@@ -13,5 +13,8 @@ doctor-core.workspace = true
 serde.workspace = true
 toml.workspace = true
 
+[dev-dependencies]
+doctor-core = { workspace = true, features = ["testing"] }
+
 [lints]
 workspace = true

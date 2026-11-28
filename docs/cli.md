@@ -23,7 +23,7 @@ Global options may come before or after the command.
 
 | Command | Does | State |
 |---|---|---|
-| `check [--area A]... [--id ID]... [--session i3\|sway\|both]` | Run checks and print findings. | works; one check (ENV-001) so far |
+| `check [--area A]... [--id ID]... [--session i3\|sway\|both]` | Run checks and print findings. | works; ENV-001 and APT-001 to APT-010 so far |
 | `explain <ID or topic>` | Print a check's documentation. Topics ("how do I change the bar font") are planned. | works for check ids |
 | `keys [--session S] [KEY]` | Effective Xresources values per session, with the file and line that set each one. | planned |
 | `config [--session S]` | Effective window manager partials with their owning packages, and every binding with its origin. | planned |

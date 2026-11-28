@@ -1,0 +1,303 @@
+//! APT-006 (entries a release upgrade switched off) and APT-009 (Regolith
+//! packages installed without any Regolith source).
+
+use doctor_core::dpkg;
+use doctor_core::sources::{self, Entry, State};
+use doctor_core::{CheckError, Context, Evidence, Finding, Severity};
+
+use super::series::installed_series;
+use super::system::System;
+use super::{DisabledByUpgrade, NoSource, classify, finding, live_sources, targets};
+use crate::data;
+
+pub(super) fn run_apt006(cx: &Context) -> Result<Vec<Finding>, CheckError> {
+    let live = live_sources(cx)?;
+    let any_enabled = !targets(&live).is_empty();
+    let severity = if any_enabled {
+        Severity::Info
+    } else {
+        Severity::Warning
+    };
+    let mut findings = Vec::new();
+    // One finding per Regolith `deb` combination of a switched-off entry,
+    // pointing at `line`.
+    let mut report = |severity, entry: &Entry, line: u32, how: &str| {
+        for combo in entry
+            .deb_combinations()
+            .filter(|c| classify(c.uri).is_some())
+        {
+            findings.push(finding(
+                DisabledByUpgrade::ID,
+                DisabledByUpgrade::FIX_CLASS,
+                severity,
+                format!(
+                    "Regolith source {} {} was switched off: {how}",
+                    combo.uri, combo.suite
+                ),
+                Evidence::file(&entry.path).at_line(line).with_note(how),
+                "Re-enable this entry with the codename of the running system, then run `apt update`.",
+            ));
+        }
+    };
+    for entry in &live {
+        match &entry.state {
+            State::Commented {
+                upgrade_marker: Some(codename),
+            } => report(
+                severity,
+                entry,
+                entry.line,
+                &format!("disabled on upgrade to {codename}"),
+            ),
+            State::Disabled { line } => report(severity, entry, *line, "Enabled: no"),
+            State::Enabled | State::Commented { .. } => {}
+        }
+    }
+    // The copies upgrades leave matter only when no live Regolith entry is
+    // enabled, so they are read only then.
+    if !any_enabled {
+        for entry in &sources::read_copies(&cx.fs)? {
+            let how = match entry.state {
+                State::Enabled if sources::is_disabled_copy(&entry.path) => {
+                    "an upgrade renamed its list aside"
+                }
+                State::Enabled => "only an upgrade's backup copy still has it",
+                // The upgrader comments entries out in the `.disabled` copy
+                // it leaves, without the marker.
+                State::Commented { .. } if sources::is_disabled_copy(&entry.path) => {
+                    "an upgrade renamed its list aside and commented it out"
+                }
+                State::Commented { .. } | State::Disabled { .. } => continue,
+            };
+            report(Severity::Warning, entry, entry.line, how);
+        }
+    }
+    Ok(findings)
+}
+
+/// The entry Regolith's install instructions would write for this system,
+/// when its family and codename are known: the current host, the stable
+/// channel and the installed series (or `main` when it is not known). A
+/// codename only the testing channel carries (Debian testing) gets the
+/// testing channel and `main`, its only component. os-release and
+/// `/etc/regolith/version` are needed for it: a lookup failure fails the
+/// check.
+fn suggested_entry(cx: &Context) -> Result<Option<String>, CheckError> {
+    let Some(system) = System::read(cx)? else {
+        return Ok(None);
+    };
+    let Some(codename) = system.expected.as_deref() else {
+        return Ok(None);
+    };
+    let family = system.family;
+    let archive = data::archive();
+    let (channel, component) = if archive.series(family, "stable", codename).is_none()
+        && archive.series(family, "testing", codename).is_some()
+    {
+        ("testing", "main".to_owned())
+    } else {
+        let series = installed_series(cx)?;
+        (
+            "stable",
+            series.map_or_else(
+                || "main".to_owned(),
+                |(major, minor)| format!("v{major}.{minor}"),
+            ),
+        )
+    };
+    Ok(Some(format!(
+        "deb [signed-by=/usr/share/keyrings/regolith-archive-keyring.gpg] https://{}/{family}/{channel} {codename} {component}",
+        archive.current_host
+    )))
+}
+
+pub(super) fn run_apt009(cx: &Context) -> Result<Vec<Finding>, CheckError> {
+    let packages = dpkg::read_status(&cx.fs)?.unwrap_or_default();
+    let live = live_sources(cx)?;
+    if !targets(&live).is_empty() {
+        return Ok(Vec::new());
+    }
+    let Some(package) = packages
+        .iter()
+        .find(|p| p.name.starts_with("regolith-") && p.is_installed())
+    else {
+        return Ok(Vec::new());
+    };
+    Ok(vec![finding(
+        NoSource::ID,
+        NoSource::FIX_CLASS,
+        Severity::Warning,
+        format!(
+            "Regolith packages such as {} are installed, but no enabled apt source provides Regolith, so they get no updates",
+            package.name
+        ),
+        Evidence::file(dpkg::STATUS)
+            .at_line(package.line)
+            .with_note(package.name.clone()),
+        match suggested_entry(cx)? {
+            Some(entry) => format!(
+                "Add the Regolith archive entry for this system to /etc/apt/sources.list.d/regolith.list, `{entry}`, with the Regolith archive key in that keyring, then run `apt update`."
+            ),
+            None => "Add the Regolith archive entry for this system's family and codename from https://archive.regolith-desktop.com, with the Regolith archive key, then run `apt update`.".to_owned(),
+        },
+    )])
+}
+
+#[cfg(test)]
+mod tests {
+    use doctor_core::Severity::{Info, Warning};
+
+    use super::super::testing::{ARCHIVE, Tree, summary};
+    use super::super::*;
+
+    const LIST: &str = "/etc/apt/sources.list.d/regolith.list";
+
+    #[test]
+    fn upgrade_marker_and_disabled_stanza() {
+        let tree = Tree::new();
+        tree.file(
+            LIST,
+            format!(
+                "# deb {ARCHIVE}/ubuntu/stable jammy v3.2 # disabled on upgrade to noble\n# deb {ARCHIVE}/ubuntu/stable jammy v3.2\n# deb-src {ARCHIVE}/ubuntu/stable jammy v3.2 # disabled on upgrade to noble\n# deb https://example.org/x jammy main # disabled on upgrade to noble\n"
+            ),
+        )
+        .file(
+            "/etc/apt/sources.list.d/r.sources",
+            format!("Types: deb\nURIs: {ARCHIVE}/ubuntu/stable\nSuites: noble\nComponents: v3.5\nenabled: No\n"),
+        );
+        assert_eq!(
+            summary(&tree.run(DisabledByUpgrade)),
+            [
+                (
+                    Warning,
+                    "/etc/apt/sources.list.d/r.sources".to_owned(),
+                    Some(5)
+                ),
+                (Warning, LIST.to_owned(), Some(1)),
+            ]
+        );
+        tree.file(
+            "/etc/apt/sources.list",
+            format!("deb {ARCHIVE}/ubuntu/stable noble v3.5\n"),
+        );
+        let findings = tree.run(DisabledByUpgrade);
+        assert_eq!(findings.len(), 2);
+        assert!(findings.iter().all(|f| f.severity == Info));
+    }
+
+    #[test]
+    fn upgrade_copies_count_only_without_a_live_entry() {
+        let tree = Tree::new();
+        tree.file(
+            "/etc/apt/sources.list.d/regolith.list.distUpgrade",
+            format!(
+                "deb {ARCHIVE}/ubuntu/stable jammy v3.2\n# deb {ARCHIVE}/ubuntu/stable focal v3.1\n"
+            ),
+        )
+        .file(
+            "/etc/apt/sources.list.save",
+            "deb http://archive.ubuntu.com/ubuntu jammy main\n",
+        );
+        assert_eq!(
+            summary(&tree.run(DisabledByUpgrade)),
+            [(
+                Warning,
+                "/etc/apt/sources.list.d/regolith.list.distUpgrade".to_owned(),
+                Some(1)
+            )]
+        );
+        tree.file(LIST, "deb https://regolith-desktop.org/x jammy main\n");
+        assert!(tree.run(DisabledByUpgrade).is_empty());
+    }
+
+    #[test]
+    fn disabled_copies_count_commented_entries_without_the_marker() {
+        let tree = Tree::new();
+        let disabled = "/etc/apt/sources.list.d/regolith.list.disabled";
+        tree.file(
+            disabled,
+            format!(
+                "# This file could not be automatically migrated to the deb822 format.\n# x\n# y\n\n# deb [arch=amd64 signed-by=/usr/share/keyrings/regolith-archive-keyring.gpg] {ARCHIVE}/ubuntu/stable questing v3.5\n# deb http://archive.ubuntu.com/ubuntu questing main\n"
+            ),
+        )
+        .file(
+            "/etc/apt/sources.list.d/regolith.list.migrate",
+            format!("deb {ARCHIVE}/ubuntu/stable questing v3.5\n"),
+        )
+        .file(
+            "/etc/apt/sources.list.d/other.list.save",
+            format!("# deb {ARCHIVE}/ubuntu/stable questing v3.5\n"),
+        );
+        assert_eq!(
+            summary(&tree.run(DisabledByUpgrade)),
+            [
+                (Warning, disabled.to_owned(), Some(5)),
+                (
+                    Warning,
+                    "/etc/apt/sources.list.d/regolith.list.migrate".to_owned(),
+                    Some(1)
+                ),
+            ]
+        );
+        tree.file(LIST, format!("deb {ARCHIVE}/ubuntu/stable resolute v3.5\n"));
+        assert!(tree.run(DisabledByUpgrade).is_empty());
+    }
+
+    #[test]
+    fn the_fix_spells_out_the_entry_for_the_system() {
+        let tree = Tree::new();
+        tree.file(
+            "/var/lib/dpkg/status",
+            "Package: regolith-desktop\nStatus: install ok installed\n",
+        );
+        let fix = |tree: &Tree| tree.run(NoSource)[0].fixes[0].summary.clone();
+        assert!(!fix(&tree).contains('<'), "{}", fix(&tree));
+        tree.ubuntu("resolute");
+        assert!(fix(&tree).contains(&format!("{ARCHIVE}/ubuntu/stable resolute main")));
+        tree.file("/etc/regolith/version", "REGOLITH_VERSION=3.5\n");
+        assert!(fix(&tree).contains(&format!("{ARCHIVE}/ubuntu/stable resolute v3.5")));
+        tree.file("/etc/os-release", "ID=debian\nVERSION_CODENAME=forky\n");
+        assert!(fix(&tree).contains(&format!("{ARCHIVE}/debian/testing testing main")));
+        // Unknown system: a generic proposal without placeholders.
+        tree.file("/etc/os-release", "ID=arch\n");
+        assert!(!fix(&tree).contains('<'));
+        assert!(!fix(&tree).contains("resolute"));
+        // Both files are needed for the proposal: a failed lookup fails the
+        // check, but only when there is a finding to propose a fix for.
+        tree.ubuntu("resolute")
+            .link("/etc/regolith/loop", "version")
+            .link("/etc/regolith/version.lnk", "loop");
+        std::fs::remove_file(tree.host("/etc/regolith/version")).unwrap();
+        tree.link("/etc/regolith/version", "version.lnk");
+        assert!(NoSource.run(&tree.context()).is_err());
+        std::fs::remove_file(tree.host("/etc/regolith/version")).unwrap();
+        std::fs::remove_file(tree.host("/etc/os-release")).unwrap();
+        tree.link("/etc/os-release", "os-release");
+        assert!(NoSource.run(&tree.context()).is_err());
+        tree.file(LIST, format!("deb {ARCHIVE}/ubuntu/stable resolute v3.5\n"));
+        assert!(tree.run(NoSource).is_empty());
+    }
+
+    #[test]
+    fn installed_packages_without_a_source() {
+        let tree = Tree::new();
+        tree.file(
+            "/var/lib/dpkg/status",
+            "Package: regolith-look-default\nStatus: deinstall ok config-files\n\nPackage: i3-wm\nStatus: install ok installed\nDescription: x\n continued\n\nPackage: regolith-desktop\nStatus: install ok installed\n\nPackage: regolith-session-sway\nStatus: install ok installed\n",
+        );
+        assert_eq!(
+            summary(&tree.run(NoSource)),
+            [(Warning, "/var/lib/dpkg/status".to_owned(), Some(9))]
+        );
+        tree.file(
+            LIST,
+            format!("deb-src {ARCHIVE}/ubuntu/stable noble main\n"),
+        );
+        assert_eq!(tree.run(NoSource).len(), 1);
+        tree.file(
+            LIST,
+            "deb http://ppa.launchpad.net/regolith-linux/release/ubuntu focal main\n",
+        );
+        assert!(tree.run(NoSource).is_empty());
+    }
+}

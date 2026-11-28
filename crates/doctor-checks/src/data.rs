@@ -1,6 +1,7 @@
 //! Data tables from the repository's `data/` directory, compiled into the
 //! binary so the doctor works offline and needs no installed data files.
 
+use std::collections::BTreeMap;
 use std::sync::LazyLock;
 
 use serde::Deserialize;
@@ -35,6 +36,114 @@ pub fn platforms() -> &'static Platforms {
     &TABLE
 }
 
+/// `data/archive.toml`: the Regolith archive, its contents and the
+/// retired endpoints.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Archive {
+    /// Host of the archive Regolith serves today.
+    pub current_host: String,
+    /// Families, the first path part of the archive.
+    pub families: Vec<String>,
+    /// Channels, the second path part.
+    pub channels: Vec<String>,
+    /// Architectures every dist builds.
+    pub architectures: Vec<String>,
+    /// Retired domains; their subdomains are retired too.
+    pub retired_domains: Vec<String>,
+    /// Start of a retired S3 bucket host.
+    pub s3_prefix: String,
+    /// Domain the S3 endpoints are under (`s3.` or `s3.<region>.` before it).
+    pub s3_domain: String,
+    /// Launchpad PPA hosts.
+    pub launchpad_hosts: Vec<String>,
+    /// Path prefixes of Regolith's PPAs on those hosts.
+    pub launchpad_paths: Vec<String>,
+    /// family → channel → codename → series components besides `main`.
+    pub suites: BTreeMap<String, BTreeMap<String, BTreeMap<String, Vec<String>>>>,
+}
+
+impl Archive {
+    /// The series components of a dist, or `None` when the archive has no
+    /// such family, channel and codename.
+    pub fn series(&self, family: &str, channel: &str, codename: &str) -> Option<&[String]> {
+        self.suites
+            .get(family)?
+            .get(channel)?
+            .get(codename)
+            .map(Vec::as_slice)
+    }
+
+    /// Whether the archive has this component in this dist.
+    pub fn has_component(
+        &self,
+        family: &str,
+        channel: &str,
+        codename: &str,
+        component: &str,
+    ) -> bool {
+        self.series(family, channel, codename)
+            .is_some_and(|series| component == "main" || series.iter().any(|s| s == component))
+    }
+
+    /// The newest series of a dist, which `main` tracks on stable.
+    pub fn newest_series(&self, family: &str, channel: &str, codename: &str) -> Option<&str> {
+        self.series(family, channel, codename)?
+            .iter()
+            .max_by_key(|s| series_number(s))
+            .map(String::as_str)
+    }
+}
+
+/// `(major, minor)` of a series such as `v3.5` or `3.5`; `None` when the
+/// text is not a series.
+pub fn series_number(text: &str) -> Option<(u32, u32)> {
+    let text = text.strip_prefix(['v', 'V']).unwrap_or(text);
+    let mut parts = text.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    Some((major, minor))
+}
+
+/// `data/keys.toml`: the keys the archive has been signed with.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Keys {
+    /// The keys.
+    pub keys: Vec<Key>,
+}
+
+/// One archive key.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Key {
+    /// Version 4 fingerprint, upper-case hexadecimal.
+    pub fingerprint: String,
+    /// What the key is.
+    pub name: String,
+    /// When it expires, for people; the doctor reads expiry from the key.
+    pub expires: String,
+}
+
+const ARCHIVE_TOML: &str = include_str!("../../../data/archive.toml");
+const KEYS_TOML: &str = include_str!("../../../data/keys.toml");
+
+/// The parsed archive table.
+pub fn archive() -> &'static Archive {
+    static TABLE: LazyLock<Archive> = LazyLock::new(|| {
+        toml::from_str(ARCHIVE_TOML).expect("data/archive.toml is valid (checked by tests)")
+    });
+    &TABLE
+}
+
+/// The parsed keys table.
+pub fn keys() -> &'static Keys {
+    static TABLE: LazyLock<Keys> = LazyLock::new(|| {
+        toml::from_str(KEYS_TOML).expect("data/keys.toml is valid (checked by tests)")
+    });
+    &TABLE
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -45,5 +154,53 @@ mod tests {
         assert_eq!(p.distributions, ["ubuntu", "debian"]);
         let debian: Vec<&str> = p.architectures.iter().map(|a| a.debian.as_str()).collect();
         assert_eq!(debian, ["amd64", "arm64"]);
+    }
+
+    #[test]
+    fn archive_table_parses_and_answers_lookups() {
+        let a = archive();
+        assert_eq!(a.current_host, "archive.regolith-desktop.com");
+        assert_eq!(a.architectures, ["amd64", "arm64", "all"]);
+        assert!(a.has_component("ubuntu", "stable", "resolute", "v3.5"));
+        assert!(a.has_component("ubuntu", "stable", "resolute", "main"));
+        assert!(!a.has_component("ubuntu", "stable", "resolute", "v3.4"));
+        assert!(!a.has_component("ubuntu", "testing", "noble", "v3.5"));
+        assert!(a.has_component("ubuntu", "testing", "stonking", "main"));
+        assert!(a.has_component("debian", "unstable", "testing", "main"));
+        assert!(!a.has_component("debian", "stable", "testing", "main"));
+        assert_eq!(a.newest_series("ubuntu", "stable", "plucky"), Some("v3.4"));
+        assert_eq!(
+            a.newest_series("debian", "stable", "bookworm"),
+            Some("v3.5")
+        );
+        assert_eq!(a.newest_series("ubuntu", "testing", "noble"), None);
+        let codenames: usize = a
+            .suites
+            .values()
+            .flat_map(|c| c.values())
+            .map(|m| m.len())
+            .sum();
+        assert_eq!(codenames, 10 + 3 + 10 + 10 + 4 + 4);
+    }
+
+    #[test]
+    fn series_numbers_compare_numerically() {
+        assert_eq!(series_number("v3.10"), Some((3, 10)));
+        assert!(series_number("v3.10") > series_number("v3.9"));
+        assert_eq!(series_number("3.5"), Some((3, 5)));
+        assert_eq!(series_number("main"), None);
+    }
+
+    #[test]
+    fn keys_table_parses() {
+        let k = keys();
+        let fingerprints: Vec<&str> = k.keys.iter().map(|k| k.fingerprint.as_str()).collect();
+        assert_eq!(
+            fingerprints,
+            [
+                "C91ECAB862037F9474087DBC7107DED133505B88",
+                "FB9CEE656F304FFCC7A719F9BFE717649A5C3D08"
+            ]
+        );
     }
 }

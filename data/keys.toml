@@ -1,0 +1,19 @@
+# OpenPGP keys the Regolith archive has been signed with.
+#
+# Source: https://archive.regolith-desktop.com/regolith.key (the current
+# key; it verifies ubuntu/stable/dists/resolute/InRelease, checked on
+# 2026-11-20) and the key named in the EXPKEYSIG reports of
+# https://github.com/orgs/regolith-linux/discussions/888 (the retired key).
+#
+# Used by APT-003. Whether a key has expired is read from the key itself;
+# `expires` here is documentation only.
+
+[[keys]]
+fingerprint = "C91ECAB862037F9474087DBC7107DED133505B88"
+name = "current archive key (RSA 3072, created 2023-08-17)"
+expires = "never"
+
+[[keys]]
+fingerprint = "FB9CEE656F304FFCC7A719F9BFE717649A5C3D08"
+name = "retired archive key (created 2021-08-15)"
+expires = "2023-08-15"
