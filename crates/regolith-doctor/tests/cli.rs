@@ -28,8 +28,15 @@ fn clean_system_exits_zero_with_an_empty_report() {
     let (code, json) = check_json("ubuntu-noble");
     assert_eq!(code, 0);
     assert_eq!(json["schema_version"], 1);
-    assert_eq!(json["checks"], serde_json::json!(["ENV-001"]));
+    assert_eq!(
+        json["checks"],
+        serde_json::json!([
+            "APT-001", "APT-002", "APT-003", "APT-004", "APT-005", "APT-006", "APT-007", "APT-008",
+            "APT-009", "APT-010", "ENV-001"
+        ])
+    );
     assert_eq!(json["findings"], serde_json::json!([]));
+    assert!(json.get("failures").is_none());
 }
 
 #[test]
@@ -60,30 +67,49 @@ fn text_output_names_the_check_and_the_file() {
     assert!(text.contains("ENV-001 error [i3, sway]:"), "{text}");
     assert!(text.contains("at /proc/sys/kernel/arch"), "{text}");
     assert!(
-        text.contains("1 check run: 1 error, 0 warnings, 0 info"),
+        text.contains("11 checks run: 1 error, 0 warnings, 0 info"),
         "{text}"
     );
 }
 
 #[test]
-fn filters_that_exclude_every_check_give_an_empty_run() {
+fn area_filter_runs_only_that_area() {
     let root = fixture("arch");
     let out = doctor(&["check", "--root", root.to_str().unwrap(), "--area", "apt"]);
     assert_eq!(out.status.code(), Some(0));
     assert!(
         String::from_utf8(out.stdout)
             .unwrap()
-            .contains("0 checks run")
+            .contains("10 checks run: 0 errors, 0 warnings, 0 info")
     );
+    let out = doctor(&["check", "--root", root.to_str().unwrap(), "--area", "env"]);
+    assert_eq!(out.status.code(), Some(2));
 }
 
 #[test]
 fn asking_for_a_planned_check_is_not_implemented() {
     let root = fixture("ubuntu-noble");
-    let out = doctor(&["check", "--root", root.to_str().unwrap(), "--id", "APT-001"]);
+    let out = doctor(&["check", "--root", root.to_str().unwrap(), "--id", "CFG-001"]);
     assert_eq!(out.status.code(), Some(4));
     let out = doctor(&["check", "--root", root.to_str().unwrap(), "--id", "APT-999"]);
     assert_eq!(out.status.code(), Some(3));
+}
+
+#[test]
+fn apt_checks_can_be_selected_by_id_and_session() {
+    let root = fixture("ubuntu-noble");
+    let root = root.to_str().unwrap();
+    let out = doctor(&[
+        "--json", "check", "--root", root, "--id", "apt-001", "--id", "APT-010",
+    ]);
+    assert_eq!(out.status.code(), Some(0));
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(json["checks"], serde_json::json!(["APT-001", "APT-010"]));
+    for session in ["i3", "sway"] {
+        let out = doctor(&["--json", "check", "--root", root, "--session", session]);
+        let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(json["checks"].as_array().unwrap().len(), 11, "{session}");
+    }
 }
 
 #[test]
@@ -110,6 +136,199 @@ fn explain_json_has_title_and_status() {
     assert_eq!(json["id"], "ENV-001");
     assert_eq!(json["title"], "Platform Regolith does not support");
     assert_eq!(json["implemented"], true);
+}
+
+#[test]
+fn explain_covers_every_apt_check() {
+    for n in 1..=10 {
+        let id = format!("APT-{n:03}");
+        let out = doctor(&["explain", &id.to_lowercase()]);
+        assert_eq!(out.status.code(), Some(0), "{id}");
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert!(text.starts_with(&format!("# {id}: ")), "{id}");
+        assert!(text.contains("| Status | implemented |"), "{id}");
+        assert!(!text.contains("does not run this check yet"), "{id}");
+
+        let out = doctor(&["--json", "explain", &id]);
+        let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(json["implemented"], true, "{id}");
+        let title = json["title"].as_str().unwrap();
+        assert!(text.starts_with(&format!("# {id}: {title}\n")), "{id}");
+    }
+}
+
+/// A fixture tree built at run time (the repository holds no links).
+struct Tree(PathBuf);
+
+impl Tree {
+    fn new(name: &str) -> Self {
+        let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+            .join(format!("cli-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        Tree(dir)
+    }
+
+    fn file(&self, path: &str, text: &str) -> &Self {
+        let host = self.0.join(path.trim_start_matches('/'));
+        std::fs::create_dir_all(host.parent().unwrap()).unwrap();
+        std::fs::write(host, text).unwrap();
+        self
+    }
+
+    fn link(&self, path: &str, target: &str) -> &Self {
+        let host = self.0.join(path.trim_start_matches('/'));
+        std::fs::create_dir_all(host.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(target, host).unwrap();
+        self
+    }
+
+    fn check(&self) -> (i32, Vec<u8>) {
+        let out = Command::new(env!("CARGO_BIN_EXE_regolith-doctor"))
+            .args(["--root", self.0.to_str().unwrap(), "--json", "check"])
+            .env_clear()
+            .output()
+            .unwrap();
+        (out.status.code().unwrap(), out.stdout)
+    }
+}
+
+impl Drop for Tree {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+const ARCHIVE: &str = "https://archive.regolith-desktop.com";
+
+fn tuples(json: &serde_json::Value) -> Vec<(String, String, String, u64)> {
+    json["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| {
+            (
+                f["id"].as_str().unwrap().to_owned(),
+                f["severity"].as_str().unwrap().to_owned(),
+                f["evidence"][0]["path"].as_str().unwrap_or("").to_owned(),
+                f["evidence"][0]["line"].as_u64().unwrap_or(0),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn apt_findings_through_linked_directories() {
+    let tree = Tree::new("linked");
+    tree.file(
+        "/usr/lib/os-release",
+        "ID=ubuntu\nVERSION_ID=\"24.04\"\nVERSION_CODENAME=noble\n",
+    )
+    .link("/etc/os-release", "../usr/lib/os-release")
+    .file(
+        "/srv/apt/regolith.list",
+        &format!(
+            "deb [signed-by=/usr/share/keyrings/none.gpg] {ARCHIVE}/ubuntu/stable jammy v3.5\n\
+                 deb http://ppa.launchpad.net/regolith-linux/release/ubuntu noble main\n"
+        ),
+    )
+    .link(
+        "/etc/apt/sources.list.d/regolith.list",
+        "/srv/apt/regolith.list",
+    )
+    .link(
+        "/etc/apt/apt.conf.d/99insecure",
+        "../../../srv/apt/insecure.conf",
+    )
+    .file(
+        "/srv/apt/insecure.conf",
+        "Acquire::https::Verify-Peer \"no\";\n",
+    );
+    let (code, out) = tree.check();
+    assert_eq!(code, 2);
+    let json: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    let list = "/etc/apt/sources.list.d/regolith.list".to_owned();
+    assert_eq!(
+        tuples(&json),
+        [
+            ("APT-001".into(), "error".into(), list.clone(), 1),
+            ("APT-002".into(), "error".into(), list.clone(), 2),
+            ("APT-003".into(), "error".into(), list.clone(), 1),
+            (
+                "APT-010".into(),
+                "warning".into(),
+                "/etc/apt/apt.conf.d/99insecure".into(),
+                1
+            ),
+        ]
+    );
+    let apt003 = &json["findings"][2];
+    assert_eq!(apt003["evidence"][0]["note"], "missing-keyring");
+    assert_eq!(
+        apt003["evidence"][1]["path"],
+        "/usr/share/keyrings/none.gpg"
+    );
+    assert_eq!(apt003["fixes"].as_array().unwrap().len(), 1);
+    assert_eq!(apt003["fixes"][0]["class"], "guided");
+}
+
+#[test]
+fn link_loops_fail_only_the_checks_that_need_the_file() {
+    let tree = Tree::new("loop");
+    tree.file("/etc/os-release", "ID=ubuntu\nVERSION_CODENAME=noble\n")
+        .link("/var/lib/dpkg/status", "status")
+        .file(
+            "/etc/apt/sources.list",
+            "deb https://regolith-desktop.io/x noble main\n",
+        );
+    let (code, out) = tree.check();
+    assert_eq!(code, 3);
+    let json: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    let failed: Vec<&str> = json["failures"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(failed, ["APT-003", "APT-005", "APT-009"]);
+    assert_eq!(json["checks"].as_array().unwrap().len(), 11);
+    assert_eq!(json["findings"][0]["id"], "APT-002");
+}
+
+#[test]
+fn output_does_not_depend_on_creation_order() {
+    let files = [
+        (
+            "/etc/os-release",
+            "ID=ubuntu\nVERSION_CODENAME=resolute\n".to_owned(),
+        ),
+        (
+            "/etc/apt/sources.list.d/a.list",
+            format!("deb {ARCHIVE}/ubuntu/stable resolute v3.4\n"),
+        ),
+        (
+            "/etc/apt/sources.list.d/b.sources",
+            format!(
+                "Types: deb\nURIs: {ARCHIVE}/ubuntu/testing\nSuites: resolute\nComponents: main v3.5\n"
+            ),
+        ),
+        (
+            "/etc/apt/sources.list.d/c.list",
+            format!("deb [trusted=yes] {ARCHIVE}/ubuntu/stable resolute main\n"),
+        ),
+    ];
+    let forward = Tree::new("forward");
+    for (path, text) in &files {
+        forward.file(path, text);
+    }
+    let backward = Tree::new("backward");
+    for (path, text) in files.iter().rev() {
+        backward.file(path, text);
+    }
+    let (code, a) = forward.check();
+    let (_, b) = backward.check();
+    assert_eq!(code, 2);
+    assert_eq!(a, b);
 }
 
 #[test]

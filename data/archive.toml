@@ -1,0 +1,100 @@
+# The Regolith package archive: where it is, what it holds, and the
+# addresses Regolith served packages from before it.
+#
+# Source: the archive at https://archive.regolith-desktop.com, checked on
+# 2026-11-20 and 2026-11-26 (the Release file of every dist listed below;
+# each says "Architectures: all amd64 arm64"), and the retired endpoints
+# named in https://github.com/regolith-linux/regolith-desktop/issues/643
+# and /issues/725 (Launchpad PPAs under ~regolith-linux, Regolith 1.x),
+# /issues/26 and /issues/32 (the earlier ~kgilmer PPAs), voulage commit
+# 2246819a (the 2023 ~regolith-desktop PPAs), /issues/639 and voulage
+# commit 5df147ab (S3 buckets, also served from s3.us-east-2),
+# https://regolith-desktop.com/posts/repo-url-change-2.1/
+# (regolith-desktop.io), https://regolith-desktop.com/posts/repo-url-change-3.3/
+# and https://github.com/orgs/regolith-linux/discussions/1157
+# (regolith-desktop.org).
+#
+# Used by APT-001 to APT-010.
+
+# The archive Regolith serves today. Its paths are /<family>/<channel>.
+current_host = "archive.regolith-desktop.com"
+families = ["ubuntu", "debian"]
+channels = ["stable", "testing", "unstable"]
+
+# Architectures every dist of the archive builds.
+architectures = ["amd64", "arm64", "all"]
+
+# Retired endpoints. A host equal to or under one of `retired_domains`; an
+# S3 bucket host `<s3_prefix><name>.s3.<s3_domain>` or
+# `<s3_prefix><name>.s3.<region>.<s3_domain>` (non-empty name, one-label
+# region); or one of `launchpad_hosts` with a path that starts with one of
+# `launchpad_paths` (compared as written) is a Regolith source that no
+# longer serves Regolith packages. `regolith-desktop.com` itself is the
+# website and `current_host` the archive; neither is retired.
+retired_domains = ["regolith-desktop.org", "regolith-desktop.io"]
+s3_prefix = "regolith-"
+s3_domain = "amazonaws.com"
+launchpad_hosts = ["ppa.launchpad.net", "ppa.launchpadcontent.net"]
+launchpad_paths = [
+    "/regolith-linux/",
+    "/regolith-desktop/",
+    "/kgilmer/regolith-stable",
+    "/kgilmer/regolith-unstable",
+    "/kgilmer/speed-ricer",
+]
+
+# Codenames of each family and channel, with the series components each
+# one has besides `main`. On stable, `main` tracks the newest series listed
+# for the codename. The testing and unstable channels have only `main`.
+[suites.ubuntu.stable]
+focal = ["v2.2", "v3.0", "v3.1"]
+jammy = ["v2.2", "v3.0", "v3.1", "v3.2", "v3.3", "v3.4", "v3.5"]
+kinetic = ["v2.2"]
+lunar = ["v3.0"]
+mantic = ["v3.1"]
+noble = ["v3.2", "v3.3", "v3.4", "v3.5"]
+oracular = ["v3.3"]
+plucky = ["v3.3", "v3.4"]
+questing = ["v3.4", "v3.5"]
+resolute = ["v3.5"]
+
+[suites.debian.stable]
+bullseye = ["v2.2", "v3.0", "v3.1"]
+bookworm = ["v3.0", "v3.1", "v3.2", "v3.3", "v3.4", "v3.5"]
+trixie = ["v3.4", "v3.5"]
+
+[suites.ubuntu.testing]
+focal = []
+jammy = []
+lunar = []
+mantic = []
+noble = []
+oracular = []
+plucky = []
+questing = []
+resolute = []
+stonking = []
+
+[suites.ubuntu.unstable]
+focal = []
+jammy = []
+lunar = []
+mantic = []
+noble = []
+oracular = []
+plucky = []
+questing = []
+resolute = []
+stonking = []
+
+[suites.debian.testing]
+bullseye = []
+bookworm = []
+trixie = []
+testing = []
+
+[suites.debian.unstable]
+bullseye = []
+bookworm = []
+trixie = []
+testing = []

@@ -1,9 +1,19 @@
-//! Minimal reader for `os-release` files.
+//! Reader for `os-release` files and files in the same syntax (such as
+//! `/etc/regolith/version`).
 //!
-//! It handles `KEY=value` lines, comments, blank lines and one pair of
-//! matching single or double quotes around a value. It does not yet handle
-//! backslash escapes or other shell quoting; a full parser that follows
-//! `os-release(5)` is planned.
+//! The syntax is the shell-compatible subset `os-release(5)` describes: one
+//! `KEY=value` assignment per line, `#` comment lines and blank lines.
+//! Values may be
+//!
+//! - double-quoted, where a backslash escapes `"`, `\`, `$` and backtick
+//!   (before any other character it stays as written);
+//! - single-quoted, taken exactly as written;
+//! - unquoted, where a backslash escapes the character after it.
+//!
+//! Quoted and unquoted parts may follow each other (`A="x"'y'z` is `xyz`).
+//! Whitespace around an unquoted value is dropped. Lines that are not valid
+//! assignments (no `=`, a key that is not a shell variable name, an
+//! unterminated quote or a trailing lone backslash) are skipped.
 
 use std::collections::BTreeMap;
 
@@ -25,6 +35,11 @@ impl OsRelease {
     /// A field's value.
     pub fn get(&self, key: &str) -> Option<&str> {
         self.fields.get(key).map(String::as_str)
+    }
+
+    /// A field's value, treating an empty value as absent.
+    pub fn non_empty(&self, key: &str) -> Option<&str> {
+        self.get(key).filter(|v| !v.is_empty())
     }
 
     /// `ID`, lower-cased; `linux` when absent, as the spec says.
@@ -50,32 +65,83 @@ impl OsRelease {
     }
 }
 
-/// Parses the text of an `os-release` file.
+/// Parses the text of an `os-release` file. A key assigned twice keeps its
+/// last value.
 pub fn parse(text: &str) -> BTreeMap<String, String> {
     let mut fields = BTreeMap::new();
     for line in text.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
+        if let Some((key, value)) = parse_line(line) {
+            fields.insert(key.to_owned(), value);
         }
-        let Some((key, value)) = line.split_once('=') else {
-            continue;
-        };
-        let value = value.trim();
-        let unquoted = b"\"'"
-            .iter()
-            .find_map(|&q| {
-                let bytes = value.as_bytes();
-                (bytes.len() >= 2 && bytes[0] == q && bytes[bytes.len() - 1] == q)
-                    .then(|| &value[1..value.len() - 1])
-            })
-            .unwrap_or(value);
-        fields.insert(key.trim().to_owned(), unquoted.to_owned());
     }
     fields
 }
 
-/// Reads the first `os-release` file found under the root.
+/// Parses one line: `Some((key, value))` for a valid assignment.
+fn parse_line(line: &str) -> Option<(&str, String)> {
+    let line = line.trim_start();
+    if line.is_empty() || line.starts_with('#') {
+        return None;
+    }
+    let (key, raw) = line.split_once('=')?;
+    if !is_variable_name(key) {
+        return None;
+    }
+    Some((key, unquote(raw)?))
+}
+
+fn is_variable_name(key: &str) -> bool {
+    let mut chars = key.chars();
+    chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// Removes quoting and escapes from a value. `None` when a quote is not
+/// closed or the value ends in a lone backslash.
+fn unquote(raw: &str) -> Option<String> {
+    let mut out = String::new();
+    // Unquoted whitespace is held back until something follows it, so that
+    // trailing whitespace is dropped and inner whitespace kept.
+    let mut held = String::new();
+    let mut chars = raw.trim_start().chars();
+    while let Some(c) = chars.next() {
+        if c.is_whitespace() {
+            held.push(c);
+            continue;
+        }
+        out.push_str(&held);
+        held.clear();
+        match c {
+            '\'' => loop {
+                match chars.next()? {
+                    '\'' => break,
+                    c => out.push(c),
+                }
+            },
+            '"' => loop {
+                match chars.next()? {
+                    '"' => break,
+                    '\\' => match chars.next()? {
+                        c @ ('"' | '\\' | '$' | '`') => out.push(c),
+                        c => {
+                            out.push('\\');
+                            out.push(c);
+                        }
+                    },
+                    c => out.push(c),
+                }
+            },
+            '\\' => out.push(chars.next()?),
+            c => out.push(c),
+        }
+    }
+    Some(out)
+}
+
+/// Reads the first `os-release` file found under the root. A path that is
+/// absent or not a regular file falls through to the next one.
 pub fn read(fs: &RootFs) -> Result<Option<OsRelease>, FsError> {
     for path in PATHS {
         if let Some(text) = fs.read_to_string(path)? {
@@ -91,6 +157,7 @@ pub fn read(fs: &RootFs) -> Result<Option<OsRelease>, FsError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testutil::TempTree;
 
     #[test]
     fn parses_quoted_and_bare_values() {
@@ -113,5 +180,54 @@ mod tests {
         assert_eq!(osr.id(), "linux");
         assert_eq!(osr.id_like(), vec!["ubuntu", "debian"]);
         assert_eq!(osr.display_name(), "linux");
+    }
+
+    #[test]
+    fn double_quotes_escape_only_the_four_special_characters() {
+        let fields = parse(concat!(r#"A="say \"hi\" \\ \$HOME \` \n""#, "\n",));
+        assert_eq!(fields["A"], r#"say "hi" \ $HOME ` \n"#);
+    }
+
+    #[test]
+    fn single_quotes_are_literal_and_unquoted_values_unescape() {
+        let fields = parse("A='a\\\"b $c'\nB=x\\ y\\\\z\\q\nC=\"x\"'y'z\nD=  spaced value  \n");
+        assert_eq!(fields["A"], "a\\\"b $c");
+        assert_eq!(fields["B"], "x y\\zq");
+        assert_eq!(fields["C"], "xyz");
+        assert_eq!(fields["D"], "spaced value");
+    }
+
+    #[test]
+    fn invalid_assignments_are_skipped() {
+        let fields = parse(
+            "1A=x\nA B=x\n-X=y\nU=\"open\nV='open\nW=trailing\\\n  # indented comment\nOK=1\n=v\n",
+        );
+        assert_eq!(fields.len(), 1, "{fields:?}");
+        assert_eq!(fields["OK"], "1");
+    }
+
+    #[test]
+    fn later_assignments_win() {
+        assert_eq!(parse("A=1\nA=2\n")["A"], "2");
+    }
+
+    #[test]
+    fn falls_back_to_usr_lib_when_etc_is_not_a_file() {
+        let tree = TempTree::new();
+        tree.dir("etc/os-release");
+        tree.file("usr/lib/os-release", "ID=debian\n");
+        let fs = RootFs::new(tree.path("")).unwrap();
+        let osr = read(&fs).unwrap().unwrap();
+        assert_eq!(osr.path, "/usr/lib/os-release");
+        assert_eq!(osr.id(), "debian");
+    }
+
+    #[test]
+    fn a_relative_link_keeps_the_etc_path() {
+        let tree = TempTree::new();
+        tree.file("usr/lib/os-release", "ID=ubuntu\n");
+        tree.link("etc/os-release", "../usr/lib/os-release");
+        let fs = RootFs::new(tree.path("")).unwrap();
+        assert_eq!(read(&fs).unwrap().unwrap().path, "/etc/os-release");
     }
 }

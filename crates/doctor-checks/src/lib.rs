@@ -5,6 +5,7 @@
 //! [`docs`] holds the text of `docs/checks/<ID>.md` for every catalogued
 //! check, implemented or not, for the `explain` command.
 
+pub mod apt;
 pub mod data;
 pub mod docs;
 pub mod env;
@@ -15,5 +16,8 @@ use doctor_core::Registry;
 pub fn registry() -> Registry {
     let mut registry = Registry::new();
     registry.register(Box::new(env::UnsupportedPlatform));
+    for check in apt::checks() {
+        registry.register(check);
+    }
     registry
 }

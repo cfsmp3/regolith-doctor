@@ -15,5 +15,10 @@ thiserror.workspace = true
 [dev-dependencies]
 serde_json.workspace = true
 
+[features]
+# Test helpers (temporary directory trees, synthetic OpenPGP keys) for the
+# tests of the crates that depend on this one. Not used by the doctor itself.
+testing = []
+
 [lints]
 workspace = true

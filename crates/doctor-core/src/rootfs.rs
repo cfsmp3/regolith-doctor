@@ -2,20 +2,44 @@
 //!
 //! Every check reads files through [`RootFs`]. Callers always use the
 //! absolute path the file would have on the inspected system
-//! (`/etc/os-release`); `RootFs` maps it under the root directory. With the
-//! default root `/` this is the live system; with a fixture tree it is that
-//! tree.
+//! (`/etc/os-release`); `RootFs` looks it up under the root directory. With
+//! the default root `/` this is the live system; with a fixture tree or a
+//! mounted image it is that tree.
 //!
-//! Current limits, to be lifted by the snapshot layer:
+//! Lookups behave as if the process had `chroot`ed into the root:
 //!
-//! - Paths with `..` components are rejected rather than resolved.
-//! - Symbolic links are followed the way the host follows them. An absolute
-//!   link inside a mounted system image therefore points at the host, not
-//!   into the image. Chroot-like link resolution (absolute targets resolved
-//!   inside the root, nothing read outside it) is planned.
+//! - A symbolic link with an absolute target restarts the lookup at the
+//!   root; one with a relative target continues from the directory that
+//!   holds the link. Links in the middle of a path resolve the same way.
+//! - `..` in a link target never climbs above the root.
+//! - Nothing outside the root is ever opened.
+//! - A link that leads nowhere is an absent file. More than [`MAX_LINKS`]
+//!   links in one lookup is an error ([`FsError::TooManyLinks`]).
+//! - Only regular files are read. A FIFO, a socket, a device or a directory
+//!   where a file is expected is passed over without being opened, as if it
+//!   were absent, so a read does not block.
+//! - A file larger than [`MAX_FILE_SIZE`] is an error
+//!   ([`FsError::TooLarge`]) rather than being read into memory.
+//!
+//! These guarantees hold for a tree that does not change while it is read:
+//! each path is examined one component at a time before the file is
+//! opened, and a component swapped for a link in between is not noticed.
+//!
+//! Paths passed by callers must be absolute and must not contain `..`;
+//! paths taken from configuration files (such as an apt `Signed-By` value)
+//! go through [`RootFs::read_configured`], which clamps `..` at the root.
 
-use std::io;
+use std::ffi::OsString;
+use std::fs::{self, Metadata};
+use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
+
+/// Most symbolic links followed during one lookup, as on Linux.
+pub const MAX_LINKS: usize = 40;
+
+/// Largest file read, in bytes. Far above any file the checks read (dpkg's
+/// status file on a large system is a few tens of MiB).
+pub const MAX_FILE_SIZE: u64 = 256 * 1024 * 1024;
 
 /// Errors from [`RootFs`].
 #[derive(Debug, thiserror::Error)]
@@ -29,6 +53,12 @@ pub enum FsError {
     /// The path contains `..` or another component that could leave the root.
     #[error("`{0}` contains a component that is not allowed (`..` or a prefix)")]
     Forbidden(PathBuf),
+    /// Resolving the path followed more than [`MAX_LINKS`] symbolic links.
+    #[error("cannot read `{0}`: too many levels of symbolic links")]
+    TooManyLinks(PathBuf),
+    /// The file is larger than [`MAX_FILE_SIZE`].
+    #[error("cannot read `{0}`: larger than {MAX_FILE_SIZE} bytes")]
+    TooLarge(PathBuf),
     /// Reading failed for a reason other than the file being absent.
     #[error("cannot read `{path}`: {source}")]
     Io {
@@ -40,10 +70,29 @@ pub enum FsError {
     },
 }
 
+/// What a path inside the root resolves to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileKind {
+    /// Nothing, or a link chain that ends nowhere.
+    Missing,
+    /// A regular file.
+    File,
+    /// A directory.
+    Dir,
+    /// Anything else: a FIFO, a socket or a device.
+    Other,
+}
+
 /// Read-only view of a filesystem tree rooted at a directory.
 #[derive(Debug, Clone)]
 pub struct RootFs {
     root: PathBuf,
+}
+
+/// A path that resolved to something: its host path and metadata.
+struct Resolved {
+    host: PathBuf,
+    meta: Metadata,
 }
 
 impl RootFs {
@@ -61,55 +110,228 @@ impl RootFs {
         &self.root
     }
 
-    /// Maps an absolute path inside the root to the host path.
+    /// Maps an absolute path inside the root to the host path, lexically:
+    /// symbolic links are not resolved. Reads go through the methods below,
+    /// which do resolve them.
     pub fn host_path(&self, path: impl AsRef<Path>) -> Result<PathBuf, FsError> {
         let path = path.as_ref();
-        if !path.is_absolute() {
-            return Err(FsError::NotAbsolute(path.to_owned()));
-        }
+        let parts = caller_parts(path)?;
         let mut host = self.root.clone();
-        for component in path.components() {
-            match component {
-                Component::RootDir | Component::CurDir => {}
-                Component::Normal(part) => host.push(part),
-                Component::ParentDir | Component::Prefix(_) => {
-                    return Err(FsError::Forbidden(path.to_owned()));
-                }
-            }
-        }
+        host.extend(parts);
         Ok(host)
     }
 
-    /// Reads a UTF-8 text file. Returns `Ok(None)` when the file does not
-    /// exist (or a parent is not a directory). Invalid UTF-8 is replaced
-    /// rather than rejected, because config files in the wild are not
-    /// always clean.
-    pub fn read_to_string(&self, path: impl AsRef<Path>) -> Result<Option<String>, FsError> {
+    /// What the path resolves to.
+    pub fn kind(&self, path: impl AsRef<Path>) -> Result<FileKind, FsError> {
         let path = path.as_ref();
-        let host = self.host_path(path)?;
-        match std::fs::read(&host) {
-            Ok(bytes) => Ok(Some(String::from_utf8_lossy(&bytes).into_owned())),
-            Err(e) if is_absent(&e) => Ok(None),
-            Err(source) => Err(FsError::Io {
-                path: path.to_owned(),
-                source,
-            }),
-        }
+        let parts = caller_parts(path)?;
+        Ok(kind_of(self.resolve(path, parts)?.as_ref()))
     }
 
-    /// Whether something exists at the path.
+    /// Whether something (of any kind) exists at the path.
     pub fn exists(&self, path: impl AsRef<Path>) -> Result<bool, FsError> {
+        Ok(self.kind(path)? != FileKind::Missing)
+    }
+
+    /// Reads a regular file. Returns `Ok(None)` when the path is absent,
+    /// leads nowhere, or is not a regular file.
+    pub fn read(&self, path: impl AsRef<Path>) -> Result<Option<Vec<u8>>, FsError> {
         let path = path.as_ref();
-        let host = self.host_path(path)?;
-        match std::fs::metadata(&host) {
-            Ok(_) => Ok(true),
-            Err(e) if is_absent(&e) => Ok(false),
-            Err(source) => Err(FsError::Io {
-                path: path.to_owned(),
-                source,
-            }),
+        let parts = caller_parts(path)?;
+        let resolved = self.resolve(path, parts)?;
+        read_resolved(path, resolved)
+    }
+
+    /// Reads a text file like [`RootFs::read`]. Invalid UTF-8 is replaced
+    /// rather than rejected, because config files in the wild are not always
+    /// clean.
+    pub fn read_to_string(&self, path: impl AsRef<Path>) -> Result<Option<String>, FsError> {
+        Ok(self.read(path)?.map(|bytes| {
+            String::from_utf8(bytes)
+                .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
+        }))
+    }
+
+    /// Reads a file whose path comes from configuration rather than from
+    /// code, such as an apt `Signed-By` value. `..` is clamped at the root
+    /// instead of being rejected, and a path that is not absolute is treated
+    /// as absent.
+    pub fn read_configured(&self, path: &str) -> Result<Option<Vec<u8>>, FsError> {
+        let logical = Path::new(path);
+        if !logical.has_root() {
+            return Ok(None);
+        }
+        let parts = logical
+            .components()
+            .filter_map(|c| match c {
+                Component::Normal(part) => Some(part.to_owned()),
+                Component::ParentDir => Some(OsString::from("..")),
+                Component::RootDir | Component::CurDir | Component::Prefix(_) => None,
+            })
+            .collect();
+        let resolved = self.resolve(logical, parts)?;
+        read_resolved(logical, resolved)
+    }
+
+    /// Names of the entries of a directory, sorted bytewise so that output
+    /// never depends on the order entries were created in. An absent path
+    /// or one that is not a directory gives an empty list. Names that are
+    /// not valid UTF-8 are left out.
+    pub fn read_dir(&self, path: impl AsRef<Path>) -> Result<Vec<String>, FsError> {
+        let path = path.as_ref();
+        let parts = caller_parts(path)?;
+        let Some(resolved) = self.resolve(path, parts)? else {
+            return Ok(Vec::new());
+        };
+        if !resolved.meta.is_dir() {
+            return Ok(Vec::new());
+        }
+        let io_error = |source| FsError::Io {
+            path: path.to_owned(),
+            source,
+        };
+        let mut names = Vec::new();
+        for entry in fs::read_dir(&resolved.host).map_err(io_error)? {
+            if let Ok(name) = entry.map_err(io_error)?.file_name().into_string() {
+                names.push(name);
+            }
+        }
+        names.sort_unstable();
+        Ok(names)
+    }
+
+    /// Resolves `parts` (the components of `logical`, possibly with `..`)
+    /// like a lookup inside a chroot. `None` means the path leads nowhere.
+    fn resolve(&self, logical: &Path, parts: Vec<OsString>) -> Result<Option<Resolved>, FsError> {
+        let io_error = |source| FsError::Io {
+            path: logical.to_owned(),
+            source,
+        };
+        // Components still to walk, last one on top.
+        let mut pending: Vec<OsString> = parts.into_iter().rev().collect();
+        // Directories already resolved, all real directories under the root.
+        let mut current: Vec<OsString> = Vec::new();
+        let mut last: Option<Metadata> = None;
+        let mut links = 0;
+        // Every source of components (caller paths, configured paths and
+        // link targets) leaves out empty and `.` components.
+        while let Some(part) = pending.pop() {
+            if part == ".." {
+                current.pop();
+                last = None;
+                continue;
+            }
+            let mut host = self.root.clone();
+            host.extend(&current);
+            host.push(&part);
+            let meta = match fs::symlink_metadata(&host) {
+                Ok(meta) => meta,
+                Err(e) if is_absent(&e) => return Ok(None),
+                Err(e) => return Err(io_error(e)),
+            };
+            if meta.file_type().is_symlink() {
+                links += 1;
+                if links > MAX_LINKS {
+                    return Err(FsError::TooManyLinks(logical.to_owned()));
+                }
+                let target = match fs::read_link(&host) {
+                    Ok(target) => target,
+                    Err(e) if is_absent(&e) => return Ok(None),
+                    Err(e) => return Err(io_error(e)),
+                };
+                if target.as_os_str().is_empty() {
+                    return Ok(None);
+                }
+                if target.has_root() {
+                    current.clear();
+                }
+                for component in target.components().rev() {
+                    match component {
+                        Component::Normal(name) => pending.push(name.to_owned()),
+                        Component::ParentDir => pending.push(OsString::from("..")),
+                        Component::RootDir | Component::CurDir | Component::Prefix(_) => {}
+                    }
+                }
+                last = None;
+                continue;
+            }
+            if !meta.is_dir() && !pending.is_empty() {
+                // A file used as a directory: ENOTDIR, which counts as absent.
+                return Ok(None);
+            }
+            current.push(part);
+            last = Some(meta);
+        }
+        let mut host = self.root.clone();
+        host.extend(&current);
+        let meta = match last {
+            Some(meta) => meta,
+            None => match fs::symlink_metadata(&host) {
+                Ok(meta) => meta,
+                Err(e) if is_absent(&e) => return Ok(None),
+                Err(e) => return Err(io_error(e)),
+            },
+        };
+        Ok(Some(Resolved { host, meta }))
+    }
+}
+
+/// Checks a path given by code and splits it into its components.
+fn caller_parts(path: &Path) -> Result<Vec<OsString>, FsError> {
+    if !path.is_absolute() {
+        return Err(FsError::NotAbsolute(path.to_owned()));
+    }
+    let mut parts = Vec::new();
+    for component in path.components() {
+        match component {
+            Component::RootDir | Component::CurDir => {}
+            Component::Normal(part) => parts.push(part.to_owned()),
+            Component::ParentDir | Component::Prefix(_) => {
+                return Err(FsError::Forbidden(path.to_owned()));
+            }
         }
     }
+    Ok(parts)
+}
+
+fn kind_of(resolved: Option<&Resolved>) -> FileKind {
+    match resolved {
+        None => FileKind::Missing,
+        Some(r) if r.meta.is_file() => FileKind::File,
+        Some(r) if r.meta.is_dir() => FileKind::Dir,
+        Some(_) => FileKind::Other,
+    }
+}
+
+fn read_resolved(logical: &Path, resolved: Option<Resolved>) -> Result<Option<Vec<u8>>, FsError> {
+    let Some(resolved) = resolved else {
+        return Ok(None);
+    };
+    if !resolved.meta.is_file() {
+        return Ok(None);
+    }
+    let io_error = |source| FsError::Io {
+        path: logical.to_owned(),
+        source,
+    };
+    let file = match fs::File::open(&resolved.host) {
+        Ok(file) => file,
+        Err(e) if is_absent(&e) => return Ok(None),
+        Err(e) => return Err(io_error(e)),
+    };
+    // The entry may have been swapped since it was examined; never read
+    // anything but a regular file.
+    if !file.metadata().map_err(io_error)?.is_file() {
+        return Ok(None);
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_FILE_SIZE + 1)
+        .read_to_end(&mut bytes)
+        .map_err(io_error)?;
+    if bytes.len() as u64 > MAX_FILE_SIZE {
+        return Err(FsError::TooLarge(logical.to_owned()));
+    }
+    Ok(Some(bytes))
 }
 
 fn is_absent(e: &io::Error) -> bool {
@@ -122,6 +344,7 @@ fn is_absent(e: &io::Error) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testutil::TempTree;
 
     fn fixture_root() -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/env-001/ubuntu-noble")
@@ -165,5 +388,127 @@ mod tests {
             RootFs::new(fixture_root().join("etc/os-release")),
             Err(FsError::BadRoot(_))
         ));
+    }
+
+    #[test]
+    fn absolute_links_restart_at_the_root() {
+        let tree = TempTree::new();
+        tree.file("root/usr/lib/os-release", "ID=inside\n");
+        tree.file("usr/lib/os-release", "ID=outside\n");
+        tree.link("root/etc/os-release", "/usr/lib/os-release");
+        let fs = RootFs::new(tree.path("root")).unwrap();
+        assert_eq!(
+            fs.read_to_string("/etc/os-release").unwrap().as_deref(),
+            Some("ID=inside\n")
+        );
+    }
+
+    #[test]
+    fn relative_links_start_in_the_link_directory_and_clamp_dotdot() {
+        let tree = TempTree::new();
+        tree.file("root/usr/lib/os-release", "ID=inside\n");
+        tree.file("secret", "outside\n");
+        tree.link("root/etc/os-release", "../usr/lib/os-release");
+        tree.link("root/etc/escape", "../../../../secret");
+        tree.link("root/etc/up", "../../../../usr/lib/os-release");
+        let fs = RootFs::new(tree.path("root")).unwrap();
+        assert_eq!(
+            fs.read_to_string("/etc/os-release").unwrap().as_deref(),
+            Some("ID=inside\n")
+        );
+        assert_eq!(fs.read_to_string("/etc/escape").unwrap(), None);
+        assert_eq!(
+            fs.read_to_string("/etc/up").unwrap().as_deref(),
+            Some("ID=inside\n")
+        );
+    }
+
+    #[test]
+    fn links_inside_directory_paths_resolve_in_the_root() {
+        let tree = TempTree::new();
+        tree.file("root/srv/apt/sources.list.d/a.list", "deb x y z\n");
+        tree.file("outside/sources.list.d/a.list", "bait\n");
+        tree.link("root/etc/apt", "/srv/apt");
+        tree.link("root/etc/bait", tree.path("outside").to_str().unwrap());
+        let fs = RootFs::new(tree.path("root")).unwrap();
+        assert_eq!(fs.read_dir("/etc/apt/sources.list.d").unwrap(), ["a.list"]);
+        assert!(fs.read("/etc/apt/sources.list.d/a.list").unwrap().is_some());
+        assert_eq!(fs.read("/etc/bait/sources.list.d/a.list").unwrap(), None);
+    }
+
+    #[test]
+    fn dangling_links_are_absent_and_loops_are_errors() {
+        let tree = TempTree::new();
+        tree.dir("root/etc");
+        tree.link("root/etc/dangling", "/nowhere");
+        tree.link("root/etc/a", "b");
+        tree.link("root/etc/b", "a");
+        let fs = RootFs::new(tree.path("root")).unwrap();
+        assert_eq!(fs.read("/etc/dangling").unwrap(), None);
+        assert!(!fs.exists("/etc/dangling").unwrap());
+        assert!(matches!(
+            fs.read("/etc/a"),
+            Err(FsError::TooManyLinks(p)) if p == Path::new("/etc/a")
+        ));
+    }
+
+    #[test]
+    fn forty_links_are_followed_and_forty_one_are_not() {
+        let tree = TempTree::new();
+        tree.file("root/target", "ok");
+        for i in 0..41 {
+            let next = if i == 0 {
+                "/target".to_owned()
+            } else {
+                format!("l{}", i - 1)
+            };
+            tree.link(&format!("root/l{i}"), &next);
+        }
+        let fs = RootFs::new(tree.path("root")).unwrap();
+        assert_eq!(fs.read("/l39").unwrap().as_deref(), Some(&b"ok"[..]));
+        assert!(matches!(fs.read("/l40"), Err(FsError::TooManyLinks(_))));
+    }
+
+    #[test]
+    fn non_regular_files_are_passed_over() {
+        let tree = TempTree::new();
+        tree.dir("root/etc/os-release");
+        tree.socket("root/etc/socket");
+        let fs = RootFs::new(tree.path("root")).unwrap();
+        assert_eq!(fs.read("/etc/os-release").unwrap(), None);
+        assert_eq!(fs.kind("/etc/os-release").unwrap(), FileKind::Dir);
+        assert_eq!(fs.read("/etc/socket").unwrap(), None);
+        assert_eq!(fs.kind("/etc/socket").unwrap(), FileKind::Other);
+    }
+
+    #[test]
+    fn configured_paths_clamp_dotdot_and_need_a_leading_slash() {
+        let tree = TempTree::new();
+        tree.file("root/usr/share/keyrings/k.gpg", "key");
+        tree.file("k.gpg", "bait");
+        let fs = RootFs::new(tree.path("root")).unwrap();
+        assert_eq!(
+            fs.read_configured("/../../usr/share/keyrings/k.gpg")
+                .unwrap()
+                .as_deref(),
+            Some(&b"key"[..])
+        );
+        assert_eq!(fs.read_configured("/../../../k.gpg").unwrap(), None);
+        assert_eq!(
+            fs.read_configured("usr/share/keyrings/k.gpg").unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn directory_listing_is_sorted() {
+        let tree = TempTree::new();
+        for name in ["b", "a", "C", "a.list"] {
+            tree.file(&format!("root/d/{name}"), "");
+        }
+        let fs = RootFs::new(tree.path("root")).unwrap();
+        assert_eq!(fs.read_dir("/d").unwrap(), ["C", "a", "a.list", "b"]);
+        assert!(fs.read_dir("/missing").unwrap().is_empty());
+        assert!(fs.read_dir("/d/a").unwrap().is_empty());
     }
 }

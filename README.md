@@ -6,7 +6,7 @@ It has a command-line interface; a GTK4 window is planned on top of the same cor
 
 ## Status
 
-Early development. The workspace, the command-line skeleton, the core types and one check (ENV-001, unsupported platform) exist. The other checks are documented in [docs/checks](docs/checks) but not implemented yet; commands that are not implemented exit with status 4.
+Early development. The workspace, the command-line skeleton, the core types, the platform check (ENV-001) and the apt checks (APT-001 to APT-010) exist. The other checks are documented in [docs/checks](docs/checks) but not implemented yet; commands that are not implemented exit with status 4.
 
 - [docs/architecture.md](docs/architecture.md): how it is meant to work.
 - [docs/cli.md](docs/cli.md): commands, options, exit codes and JSON output.
