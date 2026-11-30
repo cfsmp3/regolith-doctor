@@ -1,0 +1,261 @@
+//! PKG: the package state of the system.
+//!
+//! Every check reads dpkg's status file under the root, and some read more
+//! (see each check's page in `docs/checks/`). A file a check needs that
+//! cannot be read, or whose lookup follows too many links, makes that check
+//! fail to run; an absent file means there is nothing to report.
+//!
+//! A *Regolith package* is one whose recorded version ends in
+//! `regolith-<codename>`, the suffix of every package the Regolith archive
+//! builds. Package names play no part in that.
+
+mod alternatives;
+mod autoremove;
+mod conflicts;
+mod leftovers;
+mod mixed;
+mod tables;
+mod upgrade;
+mod verify;
+
+use doctor_core::{
+    Area, Check, CheckError, CheckId, CheckInfo, Context, Evidence, Finding, FixClass, Session,
+    Severity, dpkg,
+};
+
+/// Sessions every PKG check and finding concerns.
+const SESSIONS: &[Session] = &[Session::I3, Session::Sway];
+
+macro_rules! pkg_checks {
+    ($($(#[$doc:meta])* $name:ident = $number:literal, $class:ident, $title:literal, $run:path;)*) => {
+        $(
+            $(#[$doc])*
+            #[derive(Debug, Clone, Copy, Default)]
+            pub struct $name;
+
+            impl $name {
+                /// The check's id.
+                pub const ID: CheckId = CheckId::new(Area::Pkg, $number);
+                /// The fix class of its findings.
+                pub const FIX_CLASS: FixClass = FixClass::$class;
+            }
+
+            impl Check for $name {
+                fn info(&self) -> CheckInfo {
+                    CheckInfo {
+                        id: Self::ID,
+                        title: $title,
+                        sessions: SESSIONS,
+                        fix_class: Self::FIX_CLASS,
+                    }
+                }
+
+                fn run(&self, cx: &Context) -> Result<Vec<Finding>, CheckError> {
+                    $run(cx)
+                }
+            }
+        )*
+
+        /// Every implemented PKG check, boxed for the registry.
+        pub fn checks() -> Vec<Box<dyn Check>> {
+            vec![$(Box::new($name)),*]
+        }
+    };
+}
+
+pkg_checks! {
+    /// PKG-001: Regolith packages built for another codename. See
+    /// `docs/checks/PKG-001.md`.
+    MixedReleases = 1, Guided, "Regolith packages from more than one release (mixed versions)", mixed::run;
+    /// PKG-002: core packages `apt autoremove` would remove. See
+    /// `docs/checks/PKG-002.md`.
+    AutoremoveRisk = 2, Auto, "Core Regolith packages at risk of autoremove", autoremove::run;
+    /// PKG-003: held Regolith packages and upgrades `apt upgrade` keeps
+    /// back. See `docs/checks/PKG-003.md`.
+    KeptBack = 3, Guided, "Regolith upgrades kept back or held", upgrade::run;
+    /// PKG-005: declared conflicts and files claimed twice. See
+    /// `docs/checks/PKG-005.md`.
+    Conflicting = 5, Guided, "Two packages installed that should not be installed together", conflicts::run;
+    /// PKG-006: removed Regolith packages whose conffiles remain. See
+    /// `docs/checks/PKG-006.md`.
+    LeftoverConfig = 6, Guided, "Removed but not purged Regolith packages leave active config", leftovers::run;
+    /// PKG-007: Regolith package files changed or missing on disk. See
+    /// `docs/checks/PKG-007.md`.
+    ChangedFiles = 7, Guided, "Regolith files changed or missing on disk (dpkg verify)", verify::run;
+    /// PKG-008: installed versions with a known, fixed bug. See
+    /// `docs/checks/PKG-008.md`.
+    KnownBug = 8, ReportOnly, "Installed version has a known, fixed bug", tables::run_known_bugs;
+    /// PKG-010: obsolete packages of old Regolith releases. See
+    /// `docs/checks/PKG-010.md`.
+    Obsolete = 10, Guided, "Obsolete packages from Regolith 1.x/2.x still installed", tables::run_obsolete;
+    /// PKG-011: the terminal or browser alternative leads nowhere or off
+    /// the registered list. See `docs/checks/PKG-011.md`.
+    BrokenAlternative = 11, Guided, "Default terminal or browser alternative points somewhere unexpected", alternatives::run;
+}
+
+/// The codename a Regolith package was built for: what follows the last
+/// `regolith-` of its version. `None` when the version does not end in
+/// `regolith-<codename>`.
+fn build_codename(version: &str) -> Option<&str> {
+    version
+        .rsplit_once("regolith-")
+        .map(|(_, codename)| codename)
+        .filter(|codename| !codename.is_empty())
+}
+
+/// The build codename of a stanza, from `Version:` (`Config-Version:` for
+/// a `config-files` stanza); `None` when it is not a Regolith package.
+fn regolith_codename(package: &dpkg::Package) -> Option<&str> {
+    package.recorded_version().and_then(build_codename)
+}
+
+/// Whether a stanza is a Regolith package.
+fn is_regolith(package: &dpkg::Package) -> bool {
+    regolith_codename(package).is_some()
+}
+
+/// Reads the status file; an absent one has no packages.
+fn read_status(cx: &Context) -> Result<Vec<dpkg::Package>, CheckError> {
+    Ok(dpkg::read_status(&cx.fs)?.unwrap_or_default())
+}
+
+/// Evidence at a stanza's `Package:` line in the status file.
+fn at_stanza(package: &dpkg::Package) -> Evidence {
+    Evidence::file(dpkg::STATUS).at_line(package.line)
+}
+
+/// Sets the package an evidence entry is about.
+fn of_package(mut evidence: Evidence, name: &str) -> Evidence {
+    evidence.package = Some(name.to_owned());
+    evidence
+}
+
+/// A finding with the PKG sessions, its evidence and one fix.
+fn finding(
+    id: CheckId,
+    class: FixClass,
+    severity: Severity,
+    message: String,
+    evidence: Vec<Evidence>,
+    fix: impl Into<String>,
+) -> Finding {
+    evidence
+        .into_iter()
+        .fold(Finding::new(id, severity, message), Finding::with_evidence)
+        .with_sessions(SESSIONS)
+        .with_fix(class, fix)
+}
+
+#[cfg(test)]
+pub(crate) mod testing {
+    //! Status-file builders shared by the PKG tests.
+
+    /// A status stanza: `Package`, `Status`, `Architecture: amd64` and
+    /// `Version`, then the extra field lines.
+    pub fn stanza(name: &str, status: &str, version: &str, extra: &[&str]) -> String {
+        let mut text =
+            format!("Package: {name}\nStatus: {status}\nArchitecture: amd64\nVersion: {version}\n");
+        for line in extra {
+            text.push_str(line);
+            text.push('\n');
+        }
+        text.push('\n');
+        text
+    }
+
+    /// An installed stanza.
+    pub fn installed(name: &str, version: &str, extra: &[&str]) -> String {
+        stanza(name, "install ok installed", version, extra)
+    }
+
+    /// The `dpkg` stanza that sets the native architecture to amd64.
+    pub fn dpkg() -> String {
+        installed("dpkg", "1.23.7", &["Essential: yes"])
+    }
+
+    /// `(id, severity, first path, first line, first package, first note)`
+    /// of each finding, sorted, checking the sessions and the single fix.
+    pub fn tuples(findings: &[doctor_core::Finding]) -> Vec<Tuple> {
+        let mut out: Vec<Tuple> = findings
+            .iter()
+            .map(|f| {
+                assert_eq!(f.fixes.len(), 1, "{f:?}");
+                assert_eq!(f.sessions.len(), 2, "{f:?}");
+                let first = &f.evidence[0];
+                (
+                    f.severity,
+                    first.path.clone().unwrap_or_default(),
+                    first.line,
+                    first.package.clone(),
+                    first.note.clone(),
+                )
+            })
+            .collect();
+        out.sort();
+        out
+    }
+
+    pub type Tuple = (
+        doctor_core::Severity,
+        String,
+        Option<u32>,
+        Option<String>,
+        Option<String>,
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn infos_match_the_docs() {
+        for check in checks() {
+            let info = check.info();
+            let doc = crate::docs::doc(info.id).unwrap();
+            assert!(
+                doc.starts_with(&format!("# {}: {}\n", info.id, info.title)),
+                "{}",
+                info.id
+            );
+            let class = match info.fix_class {
+                FixClass::ReportOnly => "| Fix class | report-only |",
+                FixClass::Guided => "| Fix class | guided |",
+                FixClass::Auto => "| Fix class | auto |",
+            };
+            assert!(doc.contains(class), "{}: {class}", info.id);
+        }
+    }
+
+    #[test]
+    fn nine_checks() {
+        let ids: Vec<String> = checks().iter().map(|c| c.info().id.to_string()).collect();
+        assert_eq!(
+            ids,
+            [
+                "PKG-001", "PKG-002", "PKG-003", "PKG-005", "PKG-006", "PKG-007", "PKG-008",
+                "PKG-010", "PKG-011"
+            ]
+        );
+    }
+
+    #[test]
+    fn regolith_packages_are_told_by_their_version() {
+        assert_eq!(
+            build_codename("4.11.0-1regolith-resolute"),
+            Some("resolute")
+        );
+        assert_eq!(
+            build_codename("1.3.1-1-1regolith-resolute"),
+            Some("resolute")
+        );
+        assert_eq!(
+            build_codename("1:2.1.1-1ubuntu1~ppa9-1regolith-noble"),
+            Some("noble")
+        );
+        assert_eq!(build_codename("4.11.0-1regolith-testing"), Some("testing"));
+        assert_eq!(build_codename("1.0-1regolith"), None);
+        assert_eq!(build_codename("1.0-1regolith-"), None);
+        assert_eq!(build_codename("4.24-1"), None);
+    }
+}

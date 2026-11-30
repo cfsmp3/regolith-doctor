@@ -9,6 +9,7 @@ pub mod apt;
 pub mod data;
 pub mod docs;
 pub mod env;
+pub mod pkg;
 
 use doctor_core::Registry;
 
@@ -16,7 +17,7 @@ use doctor_core::Registry;
 pub fn registry() -> Registry {
     let mut registry = Registry::new();
     registry.register(Box::new(env::UnsupportedPlatform));
-    for check in apt::checks() {
+    for check in apt::checks().into_iter().chain(pkg::checks()) {
         registry.register(check);
     }
     registry

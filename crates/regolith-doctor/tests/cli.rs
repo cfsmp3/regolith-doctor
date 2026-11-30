@@ -32,7 +32,8 @@ fn clean_system_exits_zero_with_an_empty_report() {
         json["checks"],
         serde_json::json!([
             "APT-001", "APT-002", "APT-003", "APT-004", "APT-005", "APT-006", "APT-007", "APT-008",
-            "APT-009", "APT-010", "ENV-001"
+            "APT-009", "APT-010", "ENV-001", "PKG-001", "PKG-002", "PKG-003", "PKG-005", "PKG-006",
+            "PKG-007", "PKG-008", "PKG-010", "PKG-011"
         ])
     );
     assert_eq!(json["findings"], serde_json::json!([]));
@@ -67,7 +68,7 @@ fn text_output_names_the_check_and_the_file() {
     assert!(text.contains("ENV-001 error [i3, sway]:"), "{text}");
     assert!(text.contains("at /proc/sys/kernel/arch"), "{text}");
     assert!(
-        text.contains("11 checks run: 1 error, 0 warnings, 0 info"),
+        text.contains("20 checks run: 1 error, 0 warnings, 0 info"),
         "{text}"
     );
 }
@@ -108,7 +109,7 @@ fn apt_checks_can_be_selected_by_id_and_session() {
     for session in ["i3", "sway"] {
         let out = doctor(&["--json", "check", "--root", root, "--session", session]);
         let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-        assert_eq!(json["checks"].as_array().unwrap().len(), 11, "{session}");
+        assert_eq!(json["checks"].as_array().unwrap().len(), 20, "{session}");
     }
 }
 
@@ -155,6 +156,42 @@ fn explain_covers_every_apt_check() {
         let title = json["title"].as_str().unwrap();
         assert!(text.starts_with(&format!("# {id}: {title}\n")), "{id}");
     }
+}
+
+const PKG_IDS: [&str; 9] = [
+    "PKG-001", "PKG-002", "PKG-003", "PKG-005", "PKG-006", "PKG-007", "PKG-008", "PKG-010",
+    "PKG-011",
+];
+
+#[test]
+fn explain_covers_every_package_check() {
+    for id in PKG_IDS {
+        let out = doctor(&["explain", id]);
+        assert_eq!(out.status.code(), Some(0), "{id}");
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert!(text.contains("| Status | implemented |"), "{id}");
+        assert!(!text.contains("does not run this check yet"), "{id}");
+        let out = doctor(&["--json", "explain", id]);
+        let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(json["implemented"], true, "{id}");
+    }
+    let root = fixture("ubuntu-noble");
+    let root = root.to_str().unwrap();
+    for planned in ["PKG-004", "PKG-009"] {
+        let out = doctor(&["check", "--root", root, "--id", planned]);
+        assert_eq!(out.status.code(), Some(4), "{planned}");
+        let out = doctor(&["explain", planned]);
+        assert!(
+            String::from_utf8(out.stdout)
+                .unwrap()
+                .contains("does not run this check yet"),
+            "{planned}"
+        );
+    }
+    let out = doctor(&["--json", "check", "--root", root, "--area", "pkg"]);
+    assert_eq!(out.status.code(), Some(0));
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(json["checks"], serde_json::json!(PKG_IDS));
 }
 
 /// A fixture tree built at run time (the repository holds no links).
@@ -290,8 +327,14 @@ fn link_loops_fail_only_the_checks_that_need_the_file() {
         .iter()
         .map(|f| f["id"].as_str().unwrap())
         .collect();
-    assert_eq!(failed, ["APT-003", "APT-005", "APT-009"]);
-    assert_eq!(json["checks"].as_array().unwrap().len(), 11);
+    assert_eq!(
+        failed,
+        [
+            "APT-003", "APT-005", "APT-009", "PKG-001", "PKG-002", "PKG-003", "PKG-005", "PKG-006",
+            "PKG-007", "PKG-008", "PKG-010", "PKG-011"
+        ]
+    );
+    assert_eq!(json["checks"].as_array().unwrap().len(), 20);
     assert_eq!(json["findings"][0]["id"], "APT-002");
 }
 
@@ -329,6 +372,59 @@ fn output_does_not_depend_on_creation_order() {
     let (_, b) = backward.check();
     assert_eq!(code, 2);
     assert_eq!(a, b);
+}
+
+#[test]
+fn package_findings_point_at_status_lines_and_files() {
+    let tree = Tree::new("packages");
+    tree.file("/etc/os-release", "ID=ubuntu\nVERSION_CODENAME=resolute\n")
+        .file(
+            "/var/lib/dpkg/status",
+            "Package: dpkg\nStatus: install ok installed\nArchitecture: amd64\nVersion: 1.23.7\n\n\
+             Package: regolith-wm-config\nStatus: hold ok installed\nArchitecture: amd64\nVersion: 4.11.11-1regolith-noble\n\n\
+             Package: i3-gaps-wm\nStatus: install ok installed\nArchitecture: amd64\nVersion: 4.21-1\n",
+        )
+        .file(
+            "/var/lib/dpkg/info/regolith-wm-config.md5sums",
+            "d41d8cd98f00b204e9800998ecf8427e  usr/share/regolith/i3/config.d/10_bindings\n",
+        )
+        .file(
+            "/var/lib/dpkg/info/regolith-wm-config.list",
+            "/usr/share/regolith/i3/config.d\n/usr/share/regolith/i3/config.d/10_bindings\n",
+        )
+        .link("/etc/alternatives/x-terminal-emulator", "/usr/bin/gone");
+    let (code, out) = tree.check();
+    assert_eq!(code, 2);
+    let json: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    let status = "/var/lib/dpkg/status".to_owned();
+    assert_eq!(
+        tuples(&json),
+        [
+            ("APT-009".into(), "warning".into(), status.clone(), 6),
+            ("PKG-001".into(), "warning".into(), status.clone(), 6),
+            ("PKG-003".into(), "warning".into(), status.clone(), 6),
+            (
+                "PKG-007".into(),
+                "warning".into(),
+                "/usr/share/regolith/i3/config.d/10_bindings".into(),
+                0
+            ),
+            ("PKG-008".into(), "warning".into(), status.clone(), 6),
+            ("PKG-010".into(), "warning".into(), status, 11),
+            (
+                "PKG-011".into(),
+                "error".into(),
+                "/etc/alternatives/x-terminal-emulator".into(),
+                0
+            ),
+        ]
+    );
+    assert_eq!(json["findings"][1]["evidence"][0]["note"], "noble");
+    assert_eq!(json["findings"][3]["evidence"][0]["note"], "missing");
+    assert_eq!(
+        json["findings"][4]["evidence"][0]["note"],
+        "4.11.11-1regolith-noble"
+    );
 }
 
 #[test]

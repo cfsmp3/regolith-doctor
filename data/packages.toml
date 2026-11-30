@@ -1,0 +1,116 @@
+# Package facts the package checks use: versions with a known bug that a
+# later version fixed, and packages from old Regolith releases that newer
+# packages replace.
+#
+# Used by PKG-008 (known_bugs) and PKG-010 (obsolete).
+
+# An installed package whose version lies in `affected` (every relation
+# holds, compared as Debian versions) has the bug. `fixed` is the first
+# version without it. Each entry names the change or report that shows
+# both the bug and its fix.
+
+[[known_bugs]]
+package = "regolith-session-flashback"
+affected = [">= 1.2.0", "<< 1.2.1"]
+fixed = "1.2.1"
+symptom = "The X11 session starts without GNOME's X11 services: no XSettings (running GTK apps ignore the look), no polkit agent, no idle monitor; the package also misses its i3-wm dependency"
+sources = [
+    "https://github.com/regolith-linux/regolith-session/pull/63",
+    "https://github.com/regolith-linux/regolith-session/pull/64",
+    "https://github.com/regolith-linux/regolith-desktop/issues/1153",
+]
+
+[[known_bugs]]
+package = "ilia"
+affected = ["<< 0.19"]
+fixed = "0.19"
+symptom = "The applications page freezes or leaks memory when you type right after opening it (icon loading raced the list model)"
+sources = [
+    "https://github.com/regolith-linux/ilia/pull/125",
+    "https://github.com/regolith-linux/ilia/issues/90",
+    "https://github.com/regolith-linux/ilia/issues/78",
+]
+
+[[known_bugs]]
+package = "ilia"
+affected = [">= 0.19", "<< 0.20"]
+fixed = "0.20"
+symptom = "Window-manager and desktop keys stay swallowed while ilia is open; the keybindings page shows its own parse instead of the keys the window manager actually binds"
+sources = [
+    "the 0.20.0 entry of https://github.com/regolith-linux/ilia/blob/v0.20.0/debian/changelog",
+]
+
+[[known_bugs]]
+package = "regolith-i3xrocks-config"
+affected = ["<< 6.0.0"]
+fixed = "6.0.0"
+symptom = "The volume and microphone blocklets are broken on PipeWire systems; the temperature blocklet can divide by zero"
+sources = [
+    "the 6.0.0 entry of https://github.com/regolith-linux/regolith-i3xrocks-config/blob/v6.0.0/debian/changelog",
+]
+
+[[known_bugs]]
+package = "regolith-powerd"
+affected = ["<< 0.8.0"]
+fixed = "0.8.0"
+symptom = "A machine whose power source reads as unknown is treated as running on battery; the screen can stay dimmed or off after a reload or a lock"
+sources = [
+    "https://github.com/regolith-linux/regolith-powerd/issues/20",
+    "https://github.com/regolith-linux/regolith-powerd/pull/22",
+]
+
+[[known_bugs]]
+package = "regolith-inputd"
+affected = [">= 0.6.0", "<< 0.6.1"]
+fixed = "0.6.1"
+symptom = "Typing stops in Wayland applications after a monitor is unplugged, with the automatic IBus integration"
+sources = ["https://github.com/regolith-linux/regolith-inputd/issues/35"]
+
+[[known_bugs]]
+package = "regolith-wm-config"
+affected = ["<< 4.12.0"]
+fixed = "4.12.0"
+symptom = "Hard-coded Mod1 defeats the wm.mod/wm.alt swap, and the brightness keys lack --locked, so dimming to 0 on the lock screen locks you out"
+sources = [
+    "https://github.com/regolith-linux/regolith-wm-config/pull/63",
+    "https://github.com/regolith-linux/regolith-wm-config/issues/73",
+]
+
+[[known_bugs]]
+package = "picom"
+affected = [">= 10", "<< 10.1"]
+fixed = "10.1"
+symptom = "Crashes when the shadow radius is 0"
+sources = [
+    "https://github.com/yshui/picom/releases/tag/v10.1",
+    "https://github.com/yshui/picom/issues/927",
+]
+
+[[known_bugs]]
+package = "i3-wm"
+affected = ["<< 4.22"]
+fixed = "4.22"
+symptom = "No gaps directive, so configurations written for the gap-aware fork fail"
+sources = ["https://github.com/i3/i3/blob/4.22/RELEASE-NOTES-4.22"]
+
+# Packages from Regolith 1.x and 2.x that later releases replaced. None of
+# these names is in the archive's ubuntu/stable noble (v3.4), questing and
+# resolute (v3.5) or debian/stable trixie (v3.5) package lists (checked on
+# 2026-11-29). regolith-wm-config and regolith-look-default are in all of
+# them; i3-wm comes from the distribution. Reports of the old packages surviving
+# upgrades: https://github.com/orgs/regolith-linux/discussions/861,
+# https://github.com/regolith-linux/regolith-desktop/issues/585,
+# https://github.com/orgs/regolith-linux/discussions/720 and
+# https://github.com/regolith-linux/regolith-desktop/issues/383.
+
+[[obsolete]]
+package = "i3-gaps-wm"
+replaced_by = "i3-wm"
+
+[[obsolete]]
+package = "regolith-i3-gaps-config"
+replaced_by = "regolith-wm-config"
+
+[[obsolete]]
+package = "regolith-styles"
+replaced_by = "regolith-look-default"

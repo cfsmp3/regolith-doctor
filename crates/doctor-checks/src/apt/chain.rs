@@ -104,6 +104,45 @@ fn with_verdicts(
     Ok(())
 }
 
+/// A `deb` combination of an enabled Regolith entry that the codename
+/// rules accept as the current archive for this system: it earns neither
+/// APT-002's retired-endpoint finding nor APT-005's family or layout
+/// finding.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CurrentSource {
+    /// The URI as written.
+    pub uri: String,
+    /// The suite.
+    pub suite: String,
+    /// The entry's components.
+    pub components: Vec<String>,
+    /// The entry's `arch=` list, when it has one.
+    pub architectures: Option<Vec<String>>,
+}
+
+/// Every [`CurrentSource`] of the live sources, in file order. Reads the
+/// sources and `os-release`.
+pub(crate) fn current_sources(cx: &Context) -> Result<Vec<CurrentSource>, CheckError> {
+    let system = System::read(cx)?;
+    let mut sources = Vec::new();
+    with_verdicts(cx, system.as_ref(), |target, verdict| {
+        if matches!(
+            verdict,
+            Verdict::Retired | Verdict::BadLayout | Verdict::WrongFamily { .. }
+        ) {
+            return;
+        }
+        let entry = target.entry();
+        sources.push(CurrentSource {
+            uri: target.combo.uri.to_owned(),
+            suite: target.combo.suite.to_owned(),
+            components: entry.components.value.clone(),
+            architectures: entry.options.arch.as_ref().map(|a| a.value.clone()),
+        });
+    })?;
+    Ok(sources)
+}
+
 pub(super) fn run_apt001(cx: &Context) -> Result<Vec<Finding>, CheckError> {
     let system = System::read(cx)?;
     let mut findings = Vec::new();
