@@ -12,7 +12,15 @@
 //!   syntax.
 //! - [`sources`]: apt source entries, one-line and deb822.
 //! - [`apt_conf`]: apt configuration assignments.
-//! - [`dpkg`]: the parts of dpkg's status file the checks need.
+//! - [`apt_state`]: apt's automatically-installed marks and the names of
+//!   its package lists.
+//! - [`dpkg`]: dpkg's database: the status file, file lists, md5sums,
+//!   diversions and alternatives.
+//! - [`version`]: Debian version numbers and their ordering.
+//! - [`relation`]: dependency expressions such as `Depends`.
+//! - [`installed`]: the installed set: installed packages, what satisfies a
+//!   dependency, and the files each package owns on disk.
+//! - [`md5`]: the digest dpkg records for package files.
 //! - [`openpgp`]: public keys, fingerprints and expiry from apt keyrings.
 //!
 //! Checks never read the live system directly; they go through
@@ -20,15 +28,20 @@
 //! fixture tree.
 
 pub mod apt_conf;
+pub mod apt_state;
 pub mod dpkg;
 pub mod finding;
 pub mod id;
+pub mod installed;
+pub mod md5;
 pub mod openpgp;
 pub mod os_release;
 pub mod registry;
+pub mod relation;
 pub mod report;
 pub mod rootfs;
 pub mod sources;
+pub mod version;
 
 #[cfg(any(test, feature = "testing"))]
 pub mod testutil;

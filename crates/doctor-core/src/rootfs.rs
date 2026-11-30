@@ -89,8 +89,10 @@ pub struct RootFs {
     root: PathBuf,
 }
 
-/// A path that resolved to something: its host path and metadata.
+/// A path that resolved to something: where the lookup ended, as a path
+/// inside the root and on the host, and the metadata found there.
 struct Resolved {
+    logical: PathBuf,
     host: PathBuf,
     meta: Metadata,
 }
@@ -133,6 +135,17 @@ impl RootFs {
         Ok(self.kind(path)? != FileKind::Missing)
     }
 
+    /// What a path recorded in a package database resolves to, such as a
+    /// file list entry or a conffile. Such a path that is not absolute or
+    /// that contains a `..` component names no file and reads as missing.
+    pub fn recorded_kind(&self, path: &str) -> Result<FileKind, FsError> {
+        if path.starts_with('/') && !path.split('/').any(|c| c == "..") {
+            self.kind(path)
+        } else {
+            Ok(FileKind::Missing)
+        }
+    }
+
     /// Reads a regular file. Returns `Ok(None)` when the path is absent,
     /// leads nowhere, or is not a regular file.
     pub fn read(&self, path: impl AsRef<Path>) -> Result<Option<Vec<u8>>, FsError> {
@@ -140,6 +153,49 @@ impl RootFs {
         let parts = caller_parts(path)?;
         let resolved = self.resolve(path, parts)?;
         read_resolved(path, resolved)
+    }
+
+    /// Opens a regular file for reading, for callers that stream it rather
+    /// than read it whole. Returns `Ok(None)` like [`RootFs::read`].
+    pub fn open(&self, path: impl AsRef<Path>) -> Result<Option<fs::File>, FsError> {
+        let path = path.as_ref();
+        let parts = caller_parts(path)?;
+        let resolved = self.resolve(path, parts)?;
+        open_resolved(path, resolved)
+    }
+
+    /// Where the path leads: the absolute path inside the root at which
+    /// the lookup ends, after every link is followed. `None` when the path
+    /// leads nowhere.
+    pub fn canonical(&self, path: impl AsRef<Path>) -> Result<Option<PathBuf>, FsError> {
+        let path = path.as_ref();
+        let parts = caller_parts(path)?;
+        Ok(self.resolve(path, parts)?.map(|r| r.logical))
+    }
+
+    /// Whether anything, a dangling link included, exists at the path
+    /// itself. Links in the directories leading to it are followed; a link
+    /// in the last component is not.
+    pub fn entry_exists(&self, path: impl AsRef<Path>) -> Result<bool, FsError> {
+        let path = path.as_ref();
+        let mut parts = caller_parts(path)?;
+        let Some(name) = parts.pop() else {
+            return Ok(true);
+        };
+        let Some(parent) = self.resolve(path, parts)? else {
+            return Ok(false);
+        };
+        if !parent.meta.is_dir() {
+            return Ok(false);
+        }
+        match fs::symlink_metadata(parent.host.join(name)) {
+            Ok(_) => Ok(true),
+            Err(e) if is_absent(&e) => Ok(false),
+            Err(source) => Err(FsError::Io {
+                path: path.to_owned(),
+                source,
+            }),
+        }
     }
 
     /// Reads a text file like [`RootFs::read`]. Invalid UTF-8 is replaced
@@ -264,6 +320,8 @@ impl RootFs {
         }
         let mut host = self.root.clone();
         host.extend(&current);
+        let mut in_root = PathBuf::from("/");
+        in_root.extend(&current);
         let meta = match last {
             Some(meta) => meta,
             None => match fs::symlink_metadata(&host) {
@@ -272,7 +330,11 @@ impl RootFs {
                 Err(e) => return Err(io_error(e)),
             },
         };
-        Ok(Some(Resolved { host, meta }))
+        Ok(Some(Resolved {
+            logical: in_root,
+            host,
+            meta,
+        }))
     }
 }
 
@@ -303,7 +365,7 @@ fn kind_of(resolved: Option<&Resolved>) -> FileKind {
     }
 }
 
-fn read_resolved(logical: &Path, resolved: Option<Resolved>) -> Result<Option<Vec<u8>>, FsError> {
+fn open_resolved(logical: &Path, resolved: Option<Resolved>) -> Result<Option<fs::File>, FsError> {
     let Some(resolved) = resolved else {
         return Ok(None);
     };
@@ -324,6 +386,17 @@ fn read_resolved(logical: &Path, resolved: Option<Resolved>) -> Result<Option<Ve
     if !file.metadata().map_err(io_error)?.is_file() {
         return Ok(None);
     }
+    Ok(Some(file))
+}
+
+fn read_resolved(logical: &Path, resolved: Option<Resolved>) -> Result<Option<Vec<u8>>, FsError> {
+    let Some(file) = open_resolved(logical, resolved)? else {
+        return Ok(None);
+    };
+    let io_error = |source| FsError::Io {
+        path: logical.to_owned(),
+        source,
+    };
     let mut bytes = Vec::new();
     file.take(MAX_FILE_SIZE + 1)
         .read_to_end(&mut bytes)
@@ -479,6 +552,28 @@ mod tests {
         assert_eq!(fs.kind("/etc/os-release").unwrap(), FileKind::Dir);
         assert_eq!(fs.read("/etc/socket").unwrap(), None);
         assert_eq!(fs.kind("/etc/socket").unwrap(), FileKind::Other);
+    }
+
+    #[test]
+    fn canonical_paths_and_entries_without_following_the_last_link() {
+        let tree = TempTree::new();
+        tree.file("root/usr/bin/ptyxis", "");
+        tree.link("root/bin", "usr/bin");
+        tree.link("root/etc/alternatives/x-terminal-emulator", "/bin/ptyxis");
+        tree.link("root/etc/alternatives/dangling", "/usr/bin/gone");
+        let fs = RootFs::new(tree.path("root")).unwrap();
+        assert_eq!(
+            fs.canonical("/etc/alternatives/x-terminal-emulator")
+                .unwrap(),
+            Some(PathBuf::from("/usr/bin/ptyxis"))
+        );
+        assert_eq!(fs.canonical("/").unwrap(), Some(PathBuf::from("/")));
+        assert_eq!(fs.canonical("/etc/alternatives/dangling").unwrap(), None);
+        assert!(fs.entry_exists("/etc/alternatives/dangling").unwrap());
+        assert!(!fs.entry_exists("/etc/alternatives/none").unwrap());
+        assert!(!fs.entry_exists("/usr/bin/ptyxis/child").unwrap());
+        assert!(fs.open("/bin/ptyxis").unwrap().is_some());
+        assert!(fs.open("/usr/bin").unwrap().is_none());
     }
 
     #[test]
