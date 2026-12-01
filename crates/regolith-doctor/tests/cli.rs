@@ -438,9 +438,6 @@ fn unimplemented_commands_exit_four() {
     for args in [
         &["keys"][..],
         &["config"],
-        &["fix", "--dry-run"],
-        &["undo"],
-        &["history"],
         &["validate"],
         &["snapshot", "save", "/nonexistent"],
         &["report", "--redact"],

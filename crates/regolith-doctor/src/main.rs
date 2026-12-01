@@ -4,6 +4,7 @@
 //! types live in the `doctor-checks` and `doctor-core` crates.
 
 mod cli;
+mod fix;
 
 use std::io::Write;
 use std::process::ExitCode;
@@ -21,6 +22,8 @@ enum Failure {
     NotImplemented(String),
     /// Bad input or an internal error.
     Error(String),
+    /// An error that was already reported.
+    Reported,
 }
 
 fn main() -> ExitCode {
@@ -47,6 +50,7 @@ fn main() -> ExitCode {
             eprintln!("regolith-doctor: {message}");
             ExitStatus::Failure
         }
+        Err(Failure::Reported) => ExitStatus::Failure,
     };
     ExitCode::from(status.code())
 }
@@ -87,6 +91,22 @@ fn run(cli: &Cli) -> Result<ExitStatus, Failure> {
             Ok(report.exit_status())
         }
         Command::Explain { topic } => explain(topic, global.json),
+        Command::Fix {
+            dry_run,
+            id,
+            yes,
+            plan,
+        } => fix::fix(
+            global,
+            &fix::FixArgs {
+                dry_run: *dry_run,
+                ids: id,
+                yes: *yes,
+                plan: plan.as_deref(),
+            },
+        ),
+        Command::Undo { txid } => fix::undo(global, txid.as_deref()),
+        Command::History => fix::history(global),
         other => Err(Failure::NotImplemented(format!("`{}`", other.name()))),
     }
 }
@@ -121,7 +141,7 @@ fn explain(topic: &str, json: bool) -> Result<ExitStatus, Failure> {
     Ok(ExitStatus::Clean)
 }
 
-fn print_json<T: Serialize>(value: &T) -> Result<(), Failure> {
+pub(crate) fn print_json<T: Serialize>(value: &T) -> Result<(), Failure> {
     let mut out = std::io::stdout().lock();
     serde_json::to_writer_pretty(&mut out, value)
         .map_err(|e| Failure::Error(format!("cannot write JSON: {e}")))?;

@@ -1,59 +1,81 @@
 //! APT-010: options and apt settings that turn verification off for
 //! Regolith sources.
 
+use doctor_core::edit::sources::{Override, SourceOp};
+use doctor_core::fix::{Edit, FileEdit, Proposal, Repair};
 use doctor_core::sources::{Located, is_false, is_true};
 use doctor_core::{CheckError, Context, Evidence, Finding, Severity, apt_conf};
 
-use super::{InsecureOverride, finding, is_regolith_host, live_sources, targets};
+use super::{InsecureOverride, finding, findings, is_regolith_host, live_sources, repair, targets};
 
 const FIX: &str =
     "Remove this override; the Regolith archive is served over verified HTTPS and signed.";
 
 pub(super) fn run(cx: &Context) -> Result<Vec<Finding>, CheckError> {
+    fixes(cx).map(findings)
+}
+
+/// APT-010's fixes: the source option or field goes; for a configuration
+/// setting, every assignment that gives it the insecure value goes, in
+/// every file, not only the effective one, so that no earlier one takes
+/// over. A configuration file left with nothing but whitespace is removed.
+pub(super) fn fixes(cx: &Context) -> Result<Vec<Proposal>, CheckError> {
     let entries = live_sources(cx)?;
     let config = apt_conf::read(&cx.fs)?;
-    let mut findings = Vec::new();
+    let mut proposals = Vec::new();
     for target in targets(&entries) {
         let options = &target.entry().options;
-        let named: [(&str, &Option<Located<String>>); 3] = [
-            ("trusted", &options.trusted),
-            ("allow-insecure", &options.allow_insecure),
-            ("allow-weak", &options.allow_weak),
+        let named: [(Override, &Option<Located<String>>); 3] = [
+            (Override::Trusted, &options.trusted),
+            (Override::AllowInsecure, &options.allow_insecure),
+            (Override::AllowWeak, &options.allow_weak),
         ];
-        for (name, option) in named {
+        for (option_name, option) in named {
             let Some(option) = option.as_ref().filter(|o| is_true(&o.value)) else {
                 continue;
             };
-            findings.push(finding(
-                InsecureOverride::ID,
-                InsecureOverride::FIX_CLASS,
-                Severity::Warning,
-                format!(
-                    "Regolith source {} sets {name}={}, so apt accepts it without verifying it",
-                    target.describe(),
-                    option.value
+            let name = option_name.name();
+            proposals.push(Proposal {
+                finding: finding(
+                    InsecureOverride::ID,
+                    InsecureOverride::FIX_CLASS,
+                    Severity::Warning,
+                    format!(
+                        "Regolith source {} sets {name}={}, so apt accepts it without verifying it",
+                        target.describe(),
+                        option.value
+                    ),
+                    target
+                        .at(option.line)
+                        .with_note(format!("{name}={}", option.value)),
+                    FIX,
                 ),
-                target
-                    .at(option.line)
-                    .with_note(format!("{name}={}", option.value)),
-                FIX,
-            ));
+                repair: repair::entry_repair(
+                    target.entry(),
+                    vec![SourceOp::DropOverride(option_name)],
+                ),
+            });
         }
     }
-    for (_, assignment) in config.effective() {
+    for (normalized, assignment) in config.effective() {
         let key: Vec<String> = assignment
             .key
             .iter()
             .map(|p| p.to_ascii_lowercase())
             .collect();
         let key: Vec<&str> = key.iter().map(String::as_str).collect();
-        let what = match key.as_slice() {
+        // What the setting does, and whether its insecure values are the
+        // true ones or the false ones.
+        let (what, insecure) = match key.as_slice() {
             ["acquire", "https", check @ ("verify-peer" | "verify-host")]
                 if is_false(&assignment.value) =>
             {
-                format!(
-                    "apt does not verify the HTTPS {} of any host",
-                    check_name(check)
+                (
+                    format!(
+                        "apt does not verify the HTTPS {} of any host",
+                        check_name(check)
+                    ),
+                    false,
                 )
             }
             [
@@ -61,37 +83,66 @@ pub(super) fn run(cx: &Context) -> Result<Vec<Finding>, CheckError> {
                 "https",
                 host,
                 check @ ("verify-peer" | "verify-host"),
-            ] if is_regolith_host(host) && is_false(&assignment.value) => {
+            ] if is_regolith_host(host) && is_false(&assignment.value) => (
                 format!(
                     "apt does not verify the HTTPS {} of the Regolith host {host}",
                     check_name(check)
-                )
-            }
-            ["acquire", "allowinsecurerepositories"] if is_true(&assignment.value) => {
-                "apt accepts repositories that are not signed".to_owned()
-            }
+                ),
+                false,
+            ),
+            ["acquire", "allowinsecurerepositories"] if is_true(&assignment.value) => (
+                "apt accepts repositories that are not signed".to_owned(),
+                true,
+            ),
             _ => continue,
         };
-        findings.push(finding(
-            InsecureOverride::ID,
-            InsecureOverride::FIX_CLASS,
-            Severity::Warning,
-            format!(
-                "{what} ({} \"{}\")",
-                assignment.key.join("::"),
-                assignment.value
-            ),
-            Evidence::file(&assignment.path)
-                .at_line(assignment.line)
-                .with_note(format!(
-                    "{} \"{}\"",
+        // Every file that gives the setting an insecure value, in reading
+        // order.
+        let mut paths: Vec<&str> = Vec::new();
+        for other in &config.assignments {
+            let matches = other.normalized_key() == normalized
+                && if insecure {
+                    is_true(&other.value)
+                } else {
+                    is_false(&other.value)
+                };
+            if matches && !paths.contains(&other.path.as_str()) {
+                paths.push(&other.path);
+            }
+        }
+        let edits = paths
+            .into_iter()
+            .map(|path| FileEdit {
+                path: path.to_owned(),
+                edit: Edit::RemoveAptSetting {
+                    key: normalized.clone(),
+                    value: insecure,
+                },
+            })
+            .collect();
+        proposals.push(Proposal {
+            finding: finding(
+                InsecureOverride::ID,
+                InsecureOverride::FIX_CLASS,
+                Severity::Warning,
+                format!(
+                    "{what} ({} \"{}\")",
                     assignment.key.join("::"),
                     assignment.value
-                )),
-            FIX,
-        ));
+                ),
+                Evidence::file(&assignment.path)
+                    .at_line(assignment.line)
+                    .with_note(format!(
+                        "{} \"{}\"",
+                        assignment.key.join("::"),
+                        assignment.value
+                    )),
+                FIX,
+            ),
+            repair: Repair::Edits(edits),
+        });
     }
-    Ok(findings)
+    Ok(proposals)
 }
 
 fn check_name(key: &str) -> &'static str {

@@ -8,6 +8,8 @@ It has a command-line interface; a GTK4 window is planned on top of the same cor
 
 Early development. The workspace, the command-line skeleton, the core types, the platform check (ENV-001), the apt checks (APT-001 to APT-010) and the package checks exist. The other checks are documented in [docs/checks](docs/checks) but not implemented yet; commands that are not implemented exit with status 4.
 
+`fix`, `undo` and `history` work, with the apt-source fixes and the fix for autoremove. A fix shows its change as a patch first (`fix --dry-run`), touches only the broken part of a file, keeps each file's owner, group and mode, is written as one transaction that a failure or a crash rolls back, and can be undone later byte for byte. When the doctor may not change a file, it says which command to run instead.
+
 - [docs/architecture.md](docs/architecture.md): how it is meant to work.
 - [docs/cli.md](docs/cli.md): commands, options, exit codes and JSON output.
 - [docs/checks](docs/checks): one page per check.
@@ -29,6 +31,9 @@ Run it:
 target/release/regolith-doctor check
 target/release/regolith-doctor explain ENV-001
 target/release/regolith-doctor --root tests/fixtures/env-001/arch --json check
+target/release/regolith-doctor fix --dry-run
+sudo target/release/regolith-doctor fix
+target/release/regolith-doctor history
 ```
 
 `--root` makes the doctor read another system tree instead of `/`, which is how the tests run checks against the fixtures in `tests/fixtures/`.

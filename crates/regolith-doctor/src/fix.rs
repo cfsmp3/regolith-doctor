@@ -1,0 +1,482 @@
+//! The `fix`, `undo` and `history` commands: confirmation and output on top
+//! of the engine in `doctor_core::fix`.
+
+use std::io::{self, BufRead, Write};
+use std::path::Path;
+
+use doctor_core::fix::{
+    Applied, ChangeDoc, FixError, Item, ManualDoc, PLAN_SCHEMA_VERSION, Plan, PlanDoc, Reason,
+    State, Transaction,
+};
+use doctor_core::{CheckId, Context, ExitStatus, RootFs};
+use serde::Serialize;
+
+use crate::Failure;
+use crate::cli::Global;
+
+/// What `fix` was asked to do.
+pub struct FixArgs<'a> {
+    pub dry_run: bool,
+    pub ids: &'a [CheckId],
+    pub yes: bool,
+    pub plan: Option<&'a Path>,
+}
+
+fn open(global: &Global) -> Result<RootFs, Failure> {
+    RootFs::new(&global.root).map_err(|e| Failure::Error(e.to_string()))
+}
+
+/// Refuses ids that name no implemented check, as `check --id` does.
+fn check_ids(ids: &[CheckId]) -> Result<(), Failure> {
+    let registry = doctor_checks::registry();
+    for wanted in ids {
+        if registry.get(*wanted).is_none() {
+            return Err(match doctor_checks::docs::doc(*wanted) {
+                Some(_) => Failure::NotImplemented(format!("check {wanted}")),
+                None => Failure::Error(format!("unknown check {wanted}")),
+            });
+        }
+    }
+    Ok(())
+}
+
+pub fn fix(global: &Global, args: &FixArgs<'_>) -> Result<ExitStatus, Failure> {
+    check_ids(args.ids)?;
+    let stored = match args.plan {
+        Some(path) => {
+            let bytes = std::fs::read(path)
+                .map_err(|e| Failure::Error(format!("cannot read {}: {e}", path.display())))?;
+            let doc: PlanDoc = serde_json::from_slice(&bytes)
+                .map_err(|e| Failure::Error(format!("{} is not a plan: {e}", path.display())))?;
+            if doc.schema_version != PLAN_SCHEMA_VERSION {
+                return Err(Failure::Error(format!(
+                    "{} is a plan of schema version {}, not {PLAN_SCHEMA_VERSION}",
+                    path.display(),
+                    doc.schema_version
+                )));
+            }
+            check_ids(&doc.ids)?;
+            Some(doc)
+        }
+        None => None,
+    };
+    let fs = open(global)?;
+    let state = State::new(fs.clone());
+    // A dry run writes nothing, so it completes no interrupted transaction.
+    if !args.dry_run {
+        recover(&state, global.json)?;
+    }
+    let cx = Context {
+        fs,
+        home: global.home.clone(),
+        user: global.user.clone(),
+    };
+    let ids = stored.as_ref().map_or(args.ids, |doc| doc.ids.as_slice());
+    let registry = doctor_checks::registry();
+    let mut plan = match Plan::build(&cx, &registry, ids) {
+        Ok(plan) => plan,
+        Err(e) => return Err(Failure::Error(e.to_string())),
+    };
+    for warning in plan.warnings() {
+        eprintln!("regolith-doctor: {warning}");
+    }
+    if let Some(doc) = &stored {
+        if let Err(e) = plan.verify(doc) {
+            return refused(&e, global.json);
+        }
+    }
+    if args.dry_run {
+        dry_run(&plan, global.json)
+    } else {
+        apply(&plan, &state, args.yes, global.json)
+    }
+}
+
+fn dry_run(plan: &Plan, json: bool) -> Result<ExitStatus, Failure> {
+    let changes = plan
+        .changes(&plan.all())
+        .map_err(|e| Failure::Error(e.to_string()))?;
+    let manual = plan.manual_docs();
+    if json {
+        print_json(&plan.doc(&changes))?;
+    } else {
+        let mut out = io::stdout().lock();
+        out.write_all(&Plan::diff(&changes))
+            .and_then(|()| out.flush())
+            .map_err(|e| Failure::Error(format!("cannot write output: {e}")))?;
+        for item in &manual {
+            eprintln!("{}", manual_line(item));
+        }
+    }
+    Ok(if changes.is_empty() && manual.is_empty() {
+        ExitStatus::Clean
+    } else {
+        ExitStatus::Warnings
+    })
+}
+
+/// Asks about every guided fix, unless `yes`, then applies what was
+/// accepted.
+fn apply(plan: &Plan, state: &State, yes: bool, json: bool) -> Result<ExitStatus, Failure> {
+    let items = plan.items();
+    let mut accepted = vec![false; items.len()];
+    let mut answers = io::stdin().lock();
+    for index in plan.confirmation_order() {
+        let item = &items[index];
+        accepted[index] = !item.is_guided() || yes || confirm(plan, index, &mut answers)?;
+    }
+    let applied = match plan.apply(state, &accepted) {
+        Ok(applied) => applied,
+        Err(e) => return refused(&e, json),
+    };
+    let declined: Vec<usize> = plan
+        .confirmation_order()
+        .into_iter()
+        .filter(|&i| !accepted[i])
+        .collect();
+    let report = ApplyReport::new(plan, &applied, &declined);
+    if json {
+        print_json(&report)?;
+    } else {
+        report.print_text();
+    }
+    Ok(if report.skipped.is_empty() && report.manual.is_empty() {
+        ExitStatus::Clean
+    } else {
+        ExitStatus::Warnings
+    })
+}
+
+/// Shows one fix on standard error and reads the answer, one line from
+/// standard input: `y` or `yes` in any case accepts; anything else and the
+/// end of input decline.
+fn confirm(plan: &Plan, index: usize, answers: &mut impl BufRead) -> Result<bool, Failure> {
+    let item = &plan.items()[index];
+    let mut only = vec![false; plan.items().len()];
+    only[index] = true;
+    let changes = plan
+        .changes(&only)
+        .map_err(|e| Failure::Error(e.to_string()))?;
+    let mut err = io::stderr().lock();
+    let (path, line) = item.location();
+    let place = match (path, line) {
+        (Some(path), Some(line)) => format!("{path}:{line}: "),
+        (Some(path), None) => format!("{path}: "),
+        _ => String::new(),
+    };
+    let _ = writeln!(err, "{} {place}{}", item.finding.id, item.finding.message);
+    let _ = err.write_all(&Plan::diff(&changes));
+    let _ = write!(err, "Apply this fix? [y/N] ");
+    let _ = err.flush();
+    let mut answer = String::new();
+    let read = answers
+        .read_line(&mut answer)
+        .map_err(|e| Failure::Error(format!("cannot read the answer: {e}")))?;
+    if read == 0 {
+        let _ = writeln!(err);
+    }
+    let answer = answer.trim();
+    Ok(answer.eq_ignore_ascii_case("y") || answer.eq_ignore_ascii_case("yes"))
+}
+
+/// The command that applies a check's fixes with root's rights.
+fn sudo_command(root: &str, id: CheckId) -> String {
+    let root = if root == "/" {
+        String::new()
+    } else {
+        format!(" --root {}", shell_quote(root))
+    };
+    format!("sudo regolith-doctor{root} fix --id {id}")
+}
+
+/// The command that undoes a transaction: with `sudo` when root owns the
+/// transaction, and with the root when it is not `/`.
+fn undo_command(root: &str, txid: &str) -> String {
+    use std::os::unix::fs::MetadataExt;
+    let tx_dir = Path::new(root)
+        .join(doctor_core::fix::STATE_DIR.trim_start_matches('/'))
+        .join(txid);
+    let sudo = if std::fs::metadata(tx_dir).is_ok_and(|meta| meta.uid() == 0) {
+        "sudo "
+    } else {
+        ""
+    };
+    let root = if root == "/" {
+        String::new()
+    } else {
+        format!(" --root {}", shell_quote(root))
+    };
+    format!("{sudo}regolith-doctor{root} undo {txid}")
+}
+
+fn shell_quote(text: &str) -> String {
+    let plain = |c: char| c.is_ascii_alphanumeric() || "/._-+=:@,".contains(c);
+    if !text.is_empty() && text.chars().all(plain) {
+        text.to_owned()
+    } else {
+        format!("'{}'", text.replace('\'', "'\\''"))
+    }
+}
+
+fn manual_line(item: &ManualDoc) -> String {
+    let place = match (&item.path, item.line) {
+        (Some(path), Some(line)) => format!(" {path}:{line}"),
+        (Some(path), None) => format!(" {path}"),
+        _ => String::new(),
+    };
+    format!(
+        "manual {}{place} ({}): {}",
+        item.id, item.reason, item.message
+    )
+}
+
+/// A fix that was not applied, in `fix`'s output.
+#[derive(Debug, Serialize)]
+struct SkipDoc {
+    id: CheckId,
+    path: String,
+    reason: Reason,
+    /// The command that would apply it, when rights were the obstacle.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    command: Option<String>,
+    message: String,
+}
+
+/// The result of `fix`.
+#[derive(Debug, Serialize)]
+struct ApplyReport {
+    schema_version: u32,
+    root: String,
+    transaction: Option<String>,
+    applied: Vec<ChangeDoc>,
+    skipped: Vec<SkipDoc>,
+    manual: Vec<ManualDoc>,
+}
+
+impl ApplyReport {
+    fn new(plan: &Plan, applied: &Applied, declined: &[usize]) -> Self {
+        let items = plan.items();
+        let mut skipped: Vec<SkipDoc> = applied
+            .skipped
+            .iter()
+            .map(|skip| {
+                let item = &items[skip.item];
+                SkipDoc {
+                    id: item.finding.id,
+                    path: skip.path.clone(),
+                    reason: skip.reason,
+                    command: Some(sudo_command(plan.root(), item.finding.id)),
+                    message: item.finding.message.clone(),
+                }
+            })
+            .collect();
+        skipped.extend(declined.iter().map(|&index| {
+            let item: &Item = &items[index];
+            SkipDoc {
+                id: item.finding.id,
+                path: item
+                    .paths()
+                    .first()
+                    .map(|p| p.to_string())
+                    .unwrap_or_default(),
+                reason: Reason::Declined,
+                command: None,
+                message: item.finding.message.clone(),
+            }
+        }));
+        ApplyReport {
+            schema_version: PLAN_SCHEMA_VERSION,
+            root: plan.root().to_owned(),
+            transaction: applied.transaction.clone(),
+            applied: applied.changes.iter().map(|c| c.doc()).collect(),
+            skipped,
+            manual: plan.manual_docs(),
+        }
+    }
+
+    fn print_text(&self) {
+        let ids = |ids: &[CheckId]| {
+            ids.iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        for change in &self.applied {
+            let verb = match change.action {
+                doctor_core::fix::Action::Edit => "changed",
+                doctor_core::fix::Action::Remove => "removed",
+            };
+            println!("{verb} {} ({})", change.path, ids(&change.ids));
+        }
+        if let Some(txid) = &self.transaction {
+            println!(
+                "transaction {txid}; `{}` reverses it",
+                undo_command(&self.root, txid)
+            );
+        }
+        for skip in &self.skipped {
+            match &skip.command {
+                Some(command) => println!(
+                    "skipped {} {} ({}): run `{command}`",
+                    skip.id, skip.path, skip.reason
+                ),
+                None => println!("skipped {} {} ({})", skip.id, skip.path, skip.reason),
+            }
+        }
+        for item in &self.manual {
+            println!("{}", manual_line(item));
+        }
+        let sources_changed = self
+            .applied
+            .iter()
+            .any(|c| c.path.starts_with("/etc/apt/sources.list"));
+        if sources_changed {
+            println!("Run `apt update` so that apt reads the changed sources.");
+        }
+        if self.applied.is_empty() && self.skipped.is_empty() && self.manual.is_empty() {
+            println!("nothing to fix");
+        }
+    }
+}
+
+/// Reports a refusal or a rolled-back failure; the exit status is 3.
+fn refused(error: &FixError, json: bool) -> Result<ExitStatus, Failure> {
+    #[derive(Serialize)]
+    struct ErrorBody<'a> {
+        reason: Option<Reason>,
+        paths: &'a [String],
+        message: String,
+    }
+    #[derive(Serialize)]
+    struct ErrorDoc<'a> {
+        error: ErrorBody<'a>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        transaction: Option<&'a str>,
+    }
+    let transaction = match error {
+        FixError::WriteFailed { transaction, .. } => transaction.as_deref(),
+        FixError::RollbackFailed { transaction, .. } => Some(transaction.as_str()),
+        _ => None,
+    };
+    match error.reason() {
+        Some(reason) => eprintln!("regolith-doctor: {error} ({reason})"),
+        None => eprintln!("regolith-doctor: {error}"),
+    }
+    if json {
+        print_json(&ErrorDoc {
+            error: ErrorBody {
+                reason: error.reason(),
+                paths: error.paths(),
+                message: error.to_string(),
+            },
+            transaction,
+        })?;
+    }
+    Ok(ExitStatus::Failure)
+}
+
+/// Completes an interrupted transaction before anything else.
+fn recover(state: &State, json: bool) -> Result<(), Failure> {
+    match state.recover() {
+        Ok(recovered) => {
+            for txid in recovered {
+                eprintln!("regolith-doctor: rolled back the interrupted transaction {txid}");
+            }
+            Ok(())
+        }
+        Err(e) => {
+            refused(&e, json)?;
+            Err(Failure::Reported)
+        }
+    }
+}
+
+/// A transaction in the output of `undo` and `history`.
+#[derive(Debug, Serialize)]
+struct TransactionDoc {
+    txid: String,
+    state: &'static str,
+    ids: Vec<CheckId>,
+    paths: Vec<String>,
+}
+
+impl From<&Transaction> for TransactionDoc {
+    fn from(tx: &Transaction) -> Self {
+        TransactionDoc {
+            txid: tx.txid.clone(),
+            state: tx.state.as_str(),
+            ids: tx.ids.clone(),
+            paths: tx.paths.clone(),
+        }
+    }
+}
+
+pub fn undo(global: &Global, txid: Option<&str>) -> Result<ExitStatus, Failure> {
+    let state = State::new(open(global)?);
+    recover(&state, global.json)?;
+    match state.undo(txid) {
+        Ok(tx) => {
+            if global.json {
+                print_json(&TransactionDoc::from(&tx))?;
+            } else {
+                for path in tx.paths.iter().rev() {
+                    println!("restored {path}");
+                }
+                println!("transaction {} undone", tx.txid);
+            }
+            Ok(ExitStatus::Clean)
+        }
+        Err(e) => refused(&e, global.json),
+    }
+}
+
+pub fn history(global: &Global) -> Result<ExitStatus, Failure> {
+    let state = State::new(open(global)?);
+    // A transaction that cannot be rolled back is shown in its journal's
+    // state (`applying` or `undoing`) rather than hiding every other one.
+    match state.recover() {
+        Ok(recovered) => {
+            for txid in recovered {
+                eprintln!("regolith-doctor: rolled back the interrupted transaction {txid}");
+            }
+        }
+        Err(e @ FixError::RollbackFailed { .. }) => {
+            eprintln!("regolith-doctor: {e} ({})", Reason::RollbackFailed);
+        }
+        Err(e) => return refused(&e, global.json),
+    }
+    let (transactions, damaged) = match state.history() {
+        Ok(found) => found,
+        Err(e) => return refused(&e, global.json),
+    };
+    for txid in damaged {
+        eprintln!("regolith-doctor: the journal of transaction {txid} does not verify");
+    }
+    if global.json {
+        #[derive(Serialize)]
+        struct HistoryDoc {
+            schema_version: u32,
+            transactions: Vec<TransactionDoc>,
+        }
+        print_json(&HistoryDoc {
+            schema_version: PLAN_SCHEMA_VERSION,
+            transactions: transactions.iter().map(TransactionDoc::from).collect(),
+        })?;
+    } else {
+        for tx in &transactions {
+            let ids: Vec<String> = tx.ids.iter().map(ToString::to_string).collect();
+            println!(
+                "{} {} {} {}",
+                tx.txid,
+                tx.state.as_str(),
+                ids.join(","),
+                tx.paths.join(" ")
+            );
+        }
+    }
+    Ok(ExitStatus::Clean)
+}
+
+fn print_json<T: Serialize>(value: &T) -> Result<(), Failure> {
+    crate::print_json(value)
+}

@@ -8,12 +8,15 @@
 //! channel, codename and component the archive does not have (APT-008).
 
 use doctor_core::dpkg;
+use doctor_core::edit::sources::{Field, SourceOp};
+use doctor_core::fix::{Proposal, Repair};
 use doctor_core::{CheckError, Context, Evidence, Finding, Severity};
 
+use super::repair::{self, Facts};
 use super::system::System;
 use super::{
     DerivativeCodename, Layout, Origin, PlatformMismatch, RetiredEndpoint, Target,
-    UnsupportedRelease, WrongCodename, finding, live_sources, targets,
+    UnsupportedRelease, WrongCodename, finding, findings, live_sources, targets,
 };
 use crate::data;
 
@@ -144,35 +147,87 @@ pub(crate) fn current_sources(cx: &Context) -> Result<Vec<CurrentSource>, CheckE
 }
 
 pub(super) fn run_apt001(cx: &Context) -> Result<Vec<Finding>, CheckError> {
+    fixes_apt001(cx).map(findings)
+}
+
+/// APT-001's fix: the suite becomes the expected codename and the
+/// components follow it.
+pub(super) fn fixes_apt001(cx: &Context) -> Result<Vec<Proposal>, CheckError> {
     let system = System::read(cx)?;
-    let mut findings = Vec::new();
+    let mut proposals = Vec::new();
     with_verdicts(cx, system.as_ref(), |target, verdict| {
         if let Verdict::WrongSuite { expected } = verdict {
             let suite = target.combo.suite;
-            findings.push(finding(
-                WrongCodename::ID,
-                WrongCodename::FIX_CLASS,
-                Severity::Error,
-                format!(
-                    "Regolith source {} names suite `{suite}`, but this system's codename is `{expected}`",
-                    target.combo.uri
+            let ops = repair::move_to(
+                target.entry(),
+                suite,
+                repair::layout_of(&target.origin),
+                expected,
+            );
+            proposals.push(Proposal {
+                finding: finding(
+                    WrongCodename::ID,
+                    WrongCodename::FIX_CLASS,
+                    Severity::Error,
+                    format!(
+                        "Regolith source {} names suite `{suite}`, but this system's codename is `{expected}`",
+                        target.combo.uri
+                    ),
+                    target
+                        .at(target.entry().suites.line)
+                        .with_note(format!("suite={suite}")),
+                    format!("Change the suite of this entry to `{expected}`, then run `apt update`."),
                 ),
-                target
-                    .at(target.entry().suites.line)
-                    .with_note(format!("suite={suite}")),
-                format!("Change the suite of this entry to `{expected}`, then run `apt update`."),
-            ));
+                repair: repair::entry_repair(target.entry(), ops),
+            });
         }
     })?;
-    Ok(findings)
+    Ok(proposals)
 }
 
 pub(super) fn run_apt002(cx: &Context) -> Result<Vec<Finding>, CheckError> {
-    let mut findings = Vec::new();
     // Retired endpoints do not depend on the system: os-release is not read.
+    apt002(cx, None).map(findings)
+}
+
+/// APT-002's fix: the entry moves to the current archive's stable channel
+/// for this system's family, the expected codename and one component.
+pub(super) fn fixes_apt002(cx: &Context) -> Result<Vec<Proposal>, CheckError> {
+    apt002(cx, Some(&Facts::read(cx)?))
+}
+
+fn apt002(cx: &Context, facts: Option<&Facts>) -> Result<Vec<Proposal>, CheckError> {
+    let mut proposals = Vec::new();
+    let target_system = facts.and_then(Facts::target);
     with_verdicts(cx, None, |target, verdict| {
-        if *verdict == Verdict::Retired {
-            findings.push(finding(
+        if *verdict != Verdict::Retired {
+            return;
+        }
+        let repair = match (target_system, facts) {
+            (Some((family, codename)), Some(facts)) => {
+                let uri = format!("https://{}/{family}/stable", data::archive().current_host);
+                let ops = vec![
+                    SourceOp::Replace {
+                        field: Field::Uris,
+                        from: target.combo.uri.to_owned(),
+                        to: uri,
+                    },
+                    SourceOp::Replace {
+                        field: Field::Suites,
+                        from: target.combo.suite.to_owned(),
+                        to: codename.to_owned(),
+                    },
+                    SourceOp::SetOnly {
+                        field: Field::Components,
+                        value: repair::retired_component(family, codename, facts.installed),
+                    },
+                ];
+                repair::entry_repair(target.entry(), ops)
+            }
+            _ => Repair::None,
+        };
+        proposals.push(Proposal {
+            finding: finding(
                 RetiredEndpoint::ID,
                 RetiredEndpoint::FIX_CLASS,
                 Severity::Error,
@@ -184,13 +239,22 @@ pub(super) fn run_apt002(cx: &Context) -> Result<Vec<Finding>, CheckError> {
                     .at(target.entry().uris.line)
                     .with_note(target.combo.uri.to_owned()),
                 "Replace this entry with https://archive.regolith-desktop.com/<family>/<channel> <codename> <component> for this system.",
-            ));
-        }
+            ),
+            repair,
+        });
     })?;
-    Ok(findings)
+    Ok(proposals)
 }
 
 pub(super) fn run_apt005(cx: &Context) -> Result<Vec<Finding>, CheckError> {
+    fixes_apt005(cx).map(findings)
+}
+
+/// APT-005's fixes: the URI's path becomes `/<family>/<channel>` with the
+/// suite and components following the expected codename; the native
+/// architecture is added to a list that leaves it out; architectures the
+/// archive does not build are removed.
+pub(super) fn fixes_apt005(cx: &Context) -> Result<Vec<Proposal>, CheckError> {
     let system = System::read(cx)?;
     let system = system.as_ref();
     let native = dpkg::read_status(&cx.fs)?
@@ -198,7 +262,7 @@ pub(super) fn run_apt005(cx: &Context) -> Result<Vec<Finding>, CheckError> {
         .and_then(dpkg::native_architecture)
         .map(str::to_owned);
     let built = &data::archive().architectures;
-    let mut findings = Vec::new();
+    let mut proposals = Vec::new();
     with_verdicts(cx, system, |target, verdict| {
         let family_problem = match verdict {
             Verdict::BadLayout => Some(format!(
@@ -212,20 +276,40 @@ pub(super) fn run_apt005(cx: &Context) -> Result<Vec<Finding>, CheckError> {
             )),
             _ => None,
         };
-        if let Some(message) = family_problem {
-            findings.push(finding(
-                PlatformMismatch::ID,
-                PlatformMismatch::FIX_CLASS,
-                Severity::Error,
-                message,
-                target
-                    .at(target.entry().uris.line)
-                    .with_note(target.combo.uri.to_owned()),
-                format!(
-                    "Point this entry at https://archive.regolith-desktop.com/{}/<channel>.",
-                    system.map_or("<family>", |s| s.family)
+        if let (Some(message), Some(system)) = (family_problem, system) {
+            let entry = target.entry();
+            let uri = target.combo.uri;
+            let channel = match &target.origin {
+                Origin::Current(Layout::Valid { channel, .. }) => channel.clone(),
+                _ => repair::channel_of(uri),
+            };
+            let mut ops = vec![SourceOp::Replace {
+                field: Field::Uris,
+                from: uri.to_owned(),
+                to: repair::with_path(uri, system.family, &channel),
+            }];
+            if let Some(expected) = &system.expected {
+                ops.extend(repair::move_to(
+                    entry,
+                    target.combo.suite,
+                    Some((system.family, &channel)),
+                    expected,
+                ));
+            }
+            proposals.push(Proposal {
+                finding: finding(
+                    PlatformMismatch::ID,
+                    PlatformMismatch::FIX_CLASS,
+                    Severity::Error,
+                    message,
+                    target.at(entry.uris.line).with_note(uri.to_owned()),
+                    format!(
+                        "Point this entry at https://archive.regolith-desktop.com/{}/<channel>.",
+                        system.family
+                    ),
                 ),
-            ));
+                repair: repair::entry_repair(entry, ops),
+            });
         }
         let (Some(native), Origin::Current(_), Some(arch)) =
             (&native, &target.origin, &target.entry().options.arch)
@@ -235,74 +319,126 @@ pub(super) fn run_apt005(cx: &Context) -> Result<Vec<Finding>, CheckError> {
         let listed = arch.value.join(",");
         let evidence = target.at(arch.line).with_note(format!("arch={listed}"));
         if !arch.value.iter().any(|a| a == native) {
-            findings.push(finding(
-                PlatformMismatch::ID,
-                PlatformMismatch::FIX_CLASS,
-                Severity::Error,
-                format!(
-                    "Regolith source {} is limited to architectures {listed}, which leave out this machine's {native}",
-                    target.describe()
+            // The architectures the archive does not build go in the same
+            // edit, so that one run leaves nothing for the warning below,
+            // which this error hides.
+            let unbuilt: Vec<String> = arch
+                .value
+                .iter()
+                .filter(|a| !built.contains(a))
+                .cloned()
+                .collect();
+            let mut ops = Vec::new();
+            if !unbuilt.is_empty() {
+                ops.push(SourceOp::Remove {
+                    field: Field::Architectures,
+                    values: unbuilt,
+                });
+            }
+            ops.push(SourceOp::Append {
+                field: Field::Architectures,
+                value: native.clone(),
+            });
+            proposals.push(Proposal {
+                finding: finding(
+                    PlatformMismatch::ID,
+                    PlatformMismatch::FIX_CLASS,
+                    Severity::Error,
+                    format!(
+                        "Regolith source {} is limited to architectures {listed}, which leave out this machine's {native}",
+                        target.describe()
+                    ),
+                    evidence,
+                    format!(
+                        "Add {native} to the architecture list of this entry, or remove the list."
+                    ),
                 ),
-                evidence,
-                format!("Add {native} to the architecture list of this entry, or remove the list."),
-            ));
+                repair: repair::entry_repair(target.entry(), ops),
+            });
         } else if let Some(unbuilt) = arch.value.iter().find(|a| !built.contains(a)) {
-            findings.push(finding(
-                PlatformMismatch::ID,
-                PlatformMismatch::FIX_CLASS,
-                Severity::Warning,
-                format!(
-                    "Regolith source {} lists architecture {unbuilt}, which the Regolith archive does not build",
-                    target.describe()
+            let ops = vec![SourceOp::Remove {
+                field: Field::Architectures,
+                values: arch
+                    .value
+                    .iter()
+                    .filter(|a| !built.contains(a))
+                    .cloned()
+                    .collect(),
+            }];
+            proposals.push(Proposal {
+                finding: finding(
+                    PlatformMismatch::ID,
+                    PlatformMismatch::FIX_CLASS,
+                    Severity::Warning,
+                    format!(
+                        "Regolith source {} lists architecture {unbuilt}, which the Regolith archive does not build",
+                        target.describe()
+                    ),
+                    evidence,
+                    format!(
+                        "Remove the architectures the archive does not build ({}) from this entry.",
+                        built.join(", ")
+                    ),
                 ),
-                evidence,
-                format!(
-                    "Remove the architectures the archive does not build ({}) from this entry.",
-                    built.join(", ")
-                ),
-            ));
+                repair: repair::entry_repair(target.entry(), ops),
+            });
         }
     })?;
-    Ok(findings)
+    Ok(proposals)
 }
 
 pub(super) fn run_apt007(cx: &Context) -> Result<Vec<Finding>, CheckError> {
+    fixes_apt007(cx).map(findings)
+}
+
+/// APT-007's fix: the suite becomes the base codename and the components
+/// follow it. The warning about a missing base codename has no edit.
+pub(super) fn fixes_apt007(cx: &Context) -> Result<Vec<Proposal>, CheckError> {
     let system = System::read(cx)?;
     let system = system.as_ref();
-    let mut findings = Vec::new();
+    let mut proposals = Vec::new();
     let mut no_base: Option<&'static str> = None;
     with_verdicts(cx, system, |target, verdict| match verdict {
         Verdict::OwnCodename => {
             let expected = system.and_then(|s| s.expected.as_deref()).unwrap_or("");
             let suite = target.combo.suite;
-            findings.push(finding(
-                DerivativeCodename::ID,
-                DerivativeCodename::FIX_CLASS,
-                Severity::Error,
-                format!(
-                    "Regolith source {} names the derivative's own codename `{suite}` instead of its base codename `{expected}`",
-                    target.combo.uri
+            let ops = repair::move_to(
+                target.entry(),
+                suite,
+                repair::layout_of(&target.origin),
+                expected,
+            );
+            proposals.push(Proposal {
+                finding: finding(
+                    DerivativeCodename::ID,
+                    DerivativeCodename::FIX_CLASS,
+                    Severity::Error,
+                    format!(
+                        "Regolith source {} names the derivative's own codename `{suite}` instead of its base codename `{expected}`",
+                        target.combo.uri
+                    ),
+                    target
+                        .at(target.entry().suites.line)
+                        .with_note(format!("suite={suite}")),
+                    format!("Change the suite of this entry to the base codename `{expected}`."),
                 ),
-                target
-                    .at(target.entry().suites.line)
-                    .with_note(format!("suite={suite}")),
-                format!("Change the suite of this entry to the base codename `{expected}`."),
-            ));
+                repair: repair::entry_repair(target.entry(), ops),
+            });
         }
         Verdict::NoBase => no_base = system.map(|s| s.path),
         _ => {}
     })?;
     if let Some(path) = no_base {
-        findings.push(finding(
+        proposals.push(Proposal::manual(finding(
             DerivativeCodename::ID,
             DerivativeCodename::FIX_CLASS,
             Severity::Warning,
             "this derivative distribution names no base codename (UBUNTU_CODENAME or DEBIAN_CODENAME), so the right Regolith suite cannot be told".to_owned(),
             Evidence::file(path).with_note("no UBUNTU_CODENAME or DEBIAN_CODENAME"),
             "Use the codename of the Ubuntu or Debian release this distribution is based on as the suite of the Regolith entry.",
-        ));
+        )));
     }
-    Ok(findings)
+    Ok(proposals)
 }
 
 pub(super) fn run_apt008(cx: &Context) -> Result<Vec<Finding>, CheckError> {

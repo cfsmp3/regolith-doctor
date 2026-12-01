@@ -18,6 +18,7 @@ mod tables;
 mod upgrade;
 mod verify;
 
+use doctor_core::fix::Proposal;
 use doctor_core::{
     Area, Check, CheckError, CheckId, CheckInfo, Context, Evidence, Finding, FixClass, Session,
     Severity, dpkg,
@@ -27,7 +28,7 @@ use doctor_core::{
 const SESSIONS: &[Session] = &[Session::I3, Session::Sway];
 
 macro_rules! pkg_checks {
-    ($($(#[$doc:meta])* $name:ident = $number:literal, $class:ident, $title:literal, $run:path;)*) => {
+    ($($(#[$doc:meta])* $name:ident = $number:literal, $class:ident, $title:literal, $run:path $(, fixes: $fixes:path)?;)*) => {
         $(
             $(#[$doc])*
             #[derive(Debug, Clone, Copy, Default)]
@@ -53,6 +54,16 @@ macro_rules! pkg_checks {
                 fn run(&self, cx: &Context) -> Result<Vec<Finding>, CheckError> {
                     $run(cx)
                 }
+
+                $(
+                    fn has_file_fixes(&self) -> bool {
+                        true
+                    }
+
+                    fn fixes(&self, cx: &Context) -> Result<Vec<Proposal>, CheckError> {
+                        $fixes(cx)
+                    }
+                )?
             }
         )*
 
@@ -69,7 +80,7 @@ pkg_checks! {
     MixedReleases = 1, Guided, "Regolith packages from more than one release (mixed versions)", mixed::run;
     /// PKG-002: core packages `apt autoremove` would remove. See
     /// `docs/checks/PKG-002.md`.
-    AutoremoveRisk = 2, Auto, "Core Regolith packages at risk of autoremove", autoremove::run;
+    AutoremoveRisk = 2, Auto, "Core Regolith packages at risk of autoremove", autoremove::run, fixes: autoremove::fixes;
     /// PKG-003: held Regolith packages and upgrades `apt upgrade` keeps
     /// back. See `docs/checks/PKG-003.md`.
     KeptBack = 3, Guided, "Regolith upgrades kept back or held", upgrade::run;

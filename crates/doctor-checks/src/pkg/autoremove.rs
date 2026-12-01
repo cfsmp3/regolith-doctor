@@ -9,27 +9,25 @@
 
 use std::collections::BTreeMap;
 
+use doctor_core::fix::{Edit, FileEdit, Proposal, Repair};
 use doctor_core::installed::InstalledSet;
 use doctor_core::{CheckError, Context, Evidence, Finding, Severity, apt_state, dpkg};
 
 use super::{AutoremoveRisk, finding, of_package, read_status};
 
-/// The package that pulls the desktop in.
-const META: &str = "regolith-desktop";
-/// The virtual package every session package provides.
-const SESSION: &str = "regolith-desktop-session";
-/// The dependency fields apt follows when it marks what to keep: with its
-/// defaults, `APT::AutoRemove::RecommendsImportant` and
-/// `APT::AutoRemove::SuggestsImportant` are both true.
-const KEEPING: [&str; 4] = ["Pre-Depends", "Depends", "Recommends", "Suggests"];
-
 pub(super) fn run(cx: &Context) -> Result<Vec<Finding>, CheckError> {
+    Ok(fixes(cx)?.into_iter().map(|p| p.finding).collect())
+}
+
+/// PKG-002's fix: each core package apt would remove is marked as manually
+/// installed in `extended_states`, as `apt-mark manual` would.
+pub(super) fn fixes(cx: &Context) -> Result<Vec<Proposal>, CheckError> {
     let packages = read_status(cx)?;
     let native = dpkg::native_architecture(&packages);
     let auto = apt_state::read_extended_states(&cx.fs, native)?.unwrap_or_default();
     let set = InstalledSet::new(&packages);
     let kept = kept(&set, &auto);
-    let mut findings = Vec::new();
+    let mut proposals = Vec::new();
     for (index, package) in set.packages().iter().enumerate() {
         let core = package.name() == META || package.provides.iter().any(|p| p.name == SESSION);
         if package.foreign || !core || kept[index] {
@@ -40,19 +38,37 @@ pub(super) fn run(cx: &Context) -> Result<Vec<Finding>, CheckError> {
         // has a line in extended_states.
         let mut evidence = Evidence::file(apt_state::EXTENDED_STATES);
         evidence.line = auto.get(name).copied();
-        findings.push(finding(
-            AutoremoveRisk::ID,
-            AutoremoveRisk::FIX_CLASS,
-            Severity::Error,
-            format!(
-                "{name} is marked as automatically installed and nothing that apt keeps needs it, so `apt autoremove` would remove it and the desktop with it"
+        proposals.push(Proposal {
+            finding: finding(
+                AutoremoveRisk::ID,
+                AutoremoveRisk::FIX_CLASS,
+                Severity::Error,
+                format!(
+                    "{name} is marked as automatically installed and nothing that apt keeps needs it, so `apt autoremove` would remove it and the desktop with it"
+                ),
+                vec![of_package(evidence, name)],
+                format!("Mark {name} as manually installed: `apt-mark manual {name}`."),
             ),
-            vec![of_package(evidence, name)],
-            format!("Mark {name} as manually installed: `apt-mark manual {name}`."),
-        ));
+            repair: Repair::Edits(vec![FileEdit {
+                path: apt_state::EXTENDED_STATES.to_owned(),
+                edit: Edit::MarkManual {
+                    package: name.to_owned(),
+                    native: native.map(str::to_owned),
+                },
+            }]),
+        });
     }
-    Ok(findings)
+    Ok(proposals)
 }
+
+/// The package that pulls the desktop in.
+const META: &str = "regolith-desktop";
+/// The virtual package every session package provides.
+const SESSION: &str = "regolith-desktop-session";
+/// The dependency fields apt follows when it marks what to keep: with its
+/// defaults, `APT::AutoRemove::RecommendsImportant` and
+/// `APT::AutoRemove::SuggestsImportant` are both true.
+const KEEPING: [&str; 4] = ["Pre-Depends", "Depends", "Recommends", "Suggests"];
 
 /// Which installed packages apt's autoremove keeps, by index into
 /// `set.packages()`.

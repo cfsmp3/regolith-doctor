@@ -96,9 +96,9 @@ pub enum Command {
         #[arg(long, value_enum, default_value_t = SessionArg::Both)]
         session: SessionArg,
     },
-    /// Apply fixes for findings (not implemented yet)
+    /// Apply fixes for findings
     Fix {
-        /// Show what would change without changing anything
+        /// Show what would change, as a patch, without changing anything
         #[arg(long)]
         dry_run: bool,
         /// Only fixes for this check (repeatable)
@@ -107,13 +107,16 @@ pub enum Command {
         /// Apply guided fixes without asking
         #[arg(long)]
         yes: bool,
+        /// Apply exactly the plan `fix --dry-run --json` wrote to FILE, or nothing
+        #[arg(long, value_name = "FILE", conflicts_with = "id")]
+        plan: Option<PathBuf>,
     },
-    /// Undo an applied fix transaction (not implemented yet)
+    /// Undo an applied fix transaction
     Undo {
-        /// Transaction id; the latest when omitted
+        /// Transaction id; the newest applied one when omitted
         txid: Option<String>,
     },
-    /// List applied fix transactions (not implemented yet)
+    /// List fix transactions
     History,
     /// Ask i3 and sway themselves to validate the configuration (not implemented yet)
     Validate {
