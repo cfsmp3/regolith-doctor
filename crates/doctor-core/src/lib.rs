@@ -22,15 +22,22 @@
 //!   dependency, and the files each package owns on disk.
 //! - [`md5`]: the digest dpkg records for package files.
 //! - [`openpgp`]: public keys, fingerprints and expiry from apt keyrings.
+//! - [`fix`]: the fix engine: plans, transactions, undo and history.
+//! - [`edit`]: byte-preserving edits of apt sources, apt configuration and
+//!   `extended_states`; [`diff`]: unified diffs of the changes;
+//!   [`sha256`]: the digest plans and transactions record.
 //!
 //! Checks never read the live system directly; they go through
 //! [`rootfs::RootFs`] so that the same code runs against `/` and against a
-//! fixture tree.
+//! fixture tree. Only the fix engine writes, and only inside the root.
 
 pub mod apt_conf;
 pub mod apt_state;
+pub mod diff;
 pub mod dpkg;
+pub mod edit;
 pub mod finding;
+pub mod fix;
 pub mod id;
 pub mod installed;
 pub mod md5;
@@ -40,6 +47,7 @@ pub mod registry;
 pub mod relation;
 pub mod report;
 pub mod rootfs;
+pub mod sha256;
 pub mod sources;
 pub mod version;
 

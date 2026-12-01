@@ -1,0 +1,885 @@
+//! Plans: what the fixes of one run change, file by file.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::os::unix::fs::MetadataExt;
+
+use serde::{Deserialize, Serialize};
+
+use super::state::State;
+use super::{Edit, FixError, PLAN_SCHEMA_VERSION, Proposal, Reason, Repair};
+use crate::edit::{
+    self, EditError, apt_conf as conf_edit, extended_states, sources as source_edit,
+};
+use crate::finding::{Finding, FixClass};
+use crate::id::CheckId;
+use crate::registry::{Context, Registry};
+use crate::sources::{self, Format, is_false, is_true};
+use crate::{apt_conf, diff, report, sha256};
+
+/// What a change does to its file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Action {
+    /// The file gets new bytes.
+    Edit,
+    /// The file is removed.
+    Remove,
+}
+
+/// Owner, group and permission bits of a file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Owner {
+    pub mode: u32,
+    pub uid: u32,
+    pub gid: u32,
+}
+
+/// A file as the plan read it.
+#[derive(Debug, Clone)]
+struct Original {
+    bytes: Vec<u8>,
+    owner: Owner,
+    hardlinked: bool,
+}
+
+/// One finding of a plan and what fixing it takes.
+#[derive(Debug, Clone)]
+pub struct Item {
+    /// The finding.
+    pub finding: Finding,
+    /// Its edits, or why it has none.
+    pub outcome: Outcome,
+}
+
+/// What fixing a finding takes.
+#[derive(Debug, Clone)]
+pub enum Outcome {
+    /// Edits of files, each named by its path inside the root with every
+    /// link resolved.
+    Edits(Vec<(String, Edit)>),
+    /// No edit is made, for this reason.
+    Manual(Reason),
+}
+
+impl Item {
+    /// Whether the finding's fix is guided, so it needs confirmation.
+    pub fn is_guided(&self) -> bool {
+        self.finding
+            .fixes
+            .first()
+            .is_some_and(|f| f.class == FixClass::Guided)
+    }
+
+    /// Whether the fix edits a file.
+    pub fn has_edits(&self) -> bool {
+        matches!(self.outcome, Outcome::Edits(_))
+    }
+
+    /// The files the fix edits.
+    pub fn paths(&self) -> Vec<&str> {
+        let mut paths: Vec<&str> = match &self.outcome {
+            Outcome::Edits(edits) => edits.iter().map(|(p, _)| p.as_str()).collect(),
+            Outcome::Manual(_) => Vec::new(),
+        };
+        paths.sort_unstable();
+        paths.dedup();
+        paths
+    }
+
+    fn touches(&self, path: &str) -> bool {
+        matches!(&self.outcome, Outcome::Edits(edits) if edits.iter().any(|(p, _)| p == path))
+    }
+
+    /// The first evidence path and line of the finding.
+    pub fn location(&self) -> (Option<&str>, Option<u32>) {
+        self.finding
+            .evidence
+            .first()
+            .map_or((None, None), |e| (e.path.as_deref(), e.line))
+    }
+}
+
+/// The change of one file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Change {
+    /// The file, as a path inside the root with every link resolved.
+    pub path: String,
+    /// What happens to it.
+    pub action: Action,
+    /// The checks whose fixes the change carries, sorted.
+    pub ids: Vec<CheckId>,
+    /// Its bytes now.
+    pub before: Vec<u8>,
+    /// Its new bytes; `None` when it is removed.
+    pub after: Option<Vec<u8>>,
+    pub(crate) owner: Owner,
+}
+
+impl Change {
+    /// SHA-256 of the current bytes.
+    pub fn before_sha256(&self) -> String {
+        sha256::hex(&self.before)
+    }
+
+    /// SHA-256 of the new bytes; `None` when the file is removed.
+    pub fn after_sha256(&self) -> Option<String> {
+        self.after.as_deref().map(sha256::hex)
+    }
+
+    /// The unified diff of the change, relative to the root.
+    pub fn diff(&self) -> Vec<u8> {
+        let relative = self.path.trim_start_matches('/');
+        diff::unified(relative.as_bytes(), &self.before, self.after.as_deref())
+    }
+
+    /// The change as it appears in a plan document.
+    pub fn doc(&self) -> ChangeDoc {
+        ChangeDoc {
+            path: self.path.clone(),
+            action: self.action,
+            ids: self.ids.clone(),
+            before_sha256: self.before_sha256(),
+            after_sha256: self.after_sha256(),
+        }
+    }
+}
+
+/// The JSON form of a plan, as `fix --dry-run --json` prints it and
+/// `fix --plan` reads it back.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanDoc {
+    /// [`PLAN_SCHEMA_VERSION`].
+    pub schema_version: u32,
+    /// The root the plan was made for, as an absolute host path.
+    pub root: String,
+    /// The checks the plan was made from.
+    #[serde(default)]
+    pub ids: Vec<CheckId>,
+    /// One change per file, by the byte order of the paths.
+    pub changes: Vec<ChangeDoc>,
+    /// The findings fixed by hand.
+    pub manual: Vec<ManualDoc>,
+}
+
+/// One change of a [`PlanDoc`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChangeDoc {
+    /// The file, as a path inside the root.
+    pub path: String,
+    /// `edit` or `remove`.
+    pub action: Action,
+    /// The checks whose fixes it carries.
+    pub ids: Vec<CheckId>,
+    /// SHA-256 of the file's current bytes.
+    pub before_sha256: String,
+    /// SHA-256 of its new bytes; `null` when it is removed.
+    pub after_sha256: Option<String>,
+}
+
+/// A finding a plan leaves to the user.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManualDoc {
+    /// The check.
+    pub id: CheckId,
+    /// The finding's file, as a path inside the root.
+    pub path: Option<String>,
+    /// Its line.
+    pub line: Option<u32>,
+    /// Why no edit is made.
+    pub reason: Reason,
+    /// The finding's message.
+    #[serde(default)]
+    pub message: String,
+}
+
+/// A fix that was not applied.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Skip {
+    /// The plan item.
+    pub item: usize,
+    /// The file it could not change.
+    pub path: String,
+    /// Why.
+    pub reason: Reason,
+}
+
+/// What [`Plan::apply`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Applied {
+    /// The transaction, when anything was written.
+    pub transaction: Option<String>,
+    /// The changes written, in the order they were made.
+    pub changes: Vec<Change>,
+    /// The accepted fixes the doctor's rights did not allow.
+    pub skipped: Vec<Skip>,
+}
+
+/// The fixes of one run of the checks that have them, against one root.
+#[derive(Debug)]
+pub struct Plan {
+    root: String,
+    ids: Vec<CheckId>,
+    items: Vec<Item>,
+    files: BTreeMap<String, Original>,
+    warnings: Vec<String>,
+}
+
+impl Plan {
+    /// Runs the checks `ids` (every check with file fixes when empty) and
+    /// gathers their proposals. Unknown ids are skipped; callers check them.
+    pub fn build(cx: &Context, registry: &Registry, ids: &[CheckId]) -> Result<Plan, FixError> {
+        let mut selected = Vec::new();
+        let mut proposals: Vec<Proposal> = Vec::new();
+        for check in registry.iter() {
+            let id = check.info().id;
+            let wanted = if ids.is_empty() {
+                check.has_file_fixes()
+            } else {
+                ids.contains(&id)
+            };
+            if !wanted {
+                continue;
+            }
+            selected.push(id);
+            let found = check
+                .fixes(cx)
+                .map_err(|e| FixError::Plan(format!("{id} failed to run: {e}")))?;
+            proposals.extend(found);
+        }
+        proposals.sort_by(|a, b| report::order(&a.finding, &b.finding));
+        let root = fs::canonicalize(cx.fs.root())
+            .unwrap_or_else(|_| cx.fs.root().to_owned())
+            .to_string_lossy()
+            .into_owned();
+        let mut plan = Plan {
+            root,
+            ids: selected,
+            items: Vec::new(),
+            files: BTreeMap::new(),
+            warnings: Vec::new(),
+        };
+        for proposal in proposals {
+            let outcome = match proposal.repair {
+                Repair::None => Outcome::Manual(Reason::Manual),
+                Repair::Refused(reason) => Outcome::Manual(reason),
+                Repair::Edits(edits) => plan.resolve(cx, &proposal.finding, edits)?,
+            };
+            plan.items.push(Item {
+                finding: proposal.finding,
+                outcome,
+            });
+        }
+        plan.drop_failing_edits();
+        plan.check_sources(cx)?;
+        Ok(plan)
+    }
+
+    /// Resolves the files of a fix and reads each one once.
+    fn resolve(
+        &mut self,
+        cx: &Context,
+        finding: &Finding,
+        edits: Vec<super::FileEdit>,
+    ) -> Result<Outcome, FixError> {
+        let mut resolved = Vec::new();
+        for edit in edits {
+            let error = |e: &dyn std::fmt::Display| FixError::Plan(e.to_string());
+            let canonical = cx.fs.canonical(&edit.path).map_err(|e| error(&e))?;
+            let Some(path) = canonical.and_then(|p| p.to_str().map(str::to_owned)) else {
+                self.warnings.push(format!(
+                    "{}: {} cannot be edited: it does not lead to a file",
+                    finding.id, edit.path
+                ));
+                return Ok(Outcome::Manual(Reason::Manual));
+            };
+            if !self.files.contains_key(&path) {
+                let host = cx.fs.host_path(&path).map_err(|e| error(&e))?;
+                let meta = fs::symlink_metadata(&host).map_err(|e| error(&e))?;
+                if !meta.is_file() {
+                    return Ok(Outcome::Manual(Reason::Manual));
+                }
+                let bytes = fs::read(&host)
+                    .map_err(|e| FixError::Plan(format!("cannot read {path}: {e}")))?;
+                self.files.insert(
+                    path.clone(),
+                    Original {
+                        bytes,
+                        owner: Owner {
+                            mode: meta.mode() & 0o7777,
+                            uid: meta.uid(),
+                            gid: meta.gid(),
+                        },
+                        hardlinked: meta.nlink() > 1,
+                    },
+                );
+            }
+            resolved.push((path, edit.edit));
+        }
+        if resolved.iter().any(|(p, _)| self.files[p].hardlinked) {
+            return Ok(Outcome::Manual(Reason::Hardlinked));
+        }
+        Ok(Outcome::Edits(resolved))
+    }
+
+    /// Turns a fix whose edit cannot be made into a manual item, with a
+    /// warning, so that one odd file does not stop the others.
+    fn drop_failing_edits(&mut self) {
+        loop {
+            let all = self.all();
+            let failing = self.files.iter().find_map(|(path, _)| {
+                self.render_file(path, &all)
+                    .err()
+                    .map(|e| (path.clone(), e))
+            });
+            let Some((path, error)) = failing else {
+                return;
+            };
+            for item in &mut self.items {
+                if item.touches(&path) {
+                    self.warnings
+                        .push(format!("{}: cannot edit {path}: {error}", item.finding.id));
+                    item.outcome = Outcome::Manual(Reason::Manual);
+                }
+            }
+        }
+    }
+
+    /// Checks what the source fixes do to the sources apt reads as a
+    /// whole. Two enabled entries that come to configure one source (URI
+    /// up to one trailing slash, and suite) without doing so before:
+    ///
+    /// - with different `Signed-By` values (a missing one counting as a
+    ///   value), apt would refuse to read any source, so the later fix, in
+    ///   the order of the report, is left to the user
+    ///   (`conflicting-signed-by`);
+    /// - otherwise apt reads the source twice and warns about it, which
+    ///   is better than the broken entry the fix repairs; the plan says
+    ///   which entries to merge.
+    fn check_sources(&mut self, cx: &Context) -> Result<(), FixError> {
+        let error = |e: &dyn std::fmt::Display| FixError::Plan(e.to_string());
+        let mut files = Vec::new();
+        for (path, format) in sources::live_files(&cx.fs).map_err(|e| error(&e))? {
+            let Some(text) = cx.fs.read_to_string(&path).map_err(|e| error(&e))? else {
+                continue;
+            };
+            let canonical = cx
+                .fs
+                .canonical(&path)
+                .map_err(|e| error(&e))?
+                .and_then(|p| p.to_str().map(str::to_owned));
+            files.push(LiveSource {
+                path,
+                format,
+                canonical,
+                text,
+            });
+        }
+        let edits_sources = |item: &Item| {
+            matches!(&item.outcome, Outcome::Edits(edits)
+                if edits.iter().any(|(_, e)| matches!(e, Edit::Source { .. })))
+        };
+        let mut accepted: Vec<bool> = self
+            .items
+            .iter()
+            .map(|item| item.has_edits() && !edits_sources(item))
+            .collect();
+        let before = self.source_readers(&files, &accepted);
+        let shared_before = shared_pairs(&before);
+        for index in 0..self.items.len() {
+            if !edits_sources(&self.items[index]) {
+                continue;
+            }
+            accepted[index] = true;
+            let with = self.source_readers(&files, &accepted);
+            let conflicts: Vec<String> = with
+                .iter()
+                .filter(|(_, readers)| {
+                    pairs(readers).any(|(a, b)| {
+                        a.signed_by != b.signed_by && !shared_before.contains(&(a.id, b.id))
+                    })
+                })
+                .map(|(source, readers)| describe(source, readers))
+                .collect();
+            if conflicts.is_empty() {
+                continue;
+            }
+            accepted[index] = false;
+            let item = &mut self.items[index];
+            self.warnings.push(format!(
+                "{}: the fix{} is left to you: apt would then read {} with different Signed-By values, and refuse to read any source; keep one entry for it",
+                item.finding.id,
+                place(item),
+                conflicts.join("; ")
+            ));
+            item.outcome = Outcome::Manual(Reason::ConflictingSignedBy);
+        }
+        let after = self.source_readers(&files, &accepted);
+        for (source, readers) in &after {
+            if pairs(readers).any(|(a, b)| !shared_before.contains(&(a.id, b.id))) {
+                self.warnings.push(format!(
+                    "after these fixes apt reads {} from more than one entry and warns about it; keep one of them",
+                    describe(source, readers)
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Each `deb` source (URI up to one trailing slash, and suite) of the
+    /// live source files under the accepted items, with the enabled
+    /// entries that configure it.
+    fn source_readers(&self, files: &[LiveSource], accepted: &[bool]) -> Readers {
+        let mut readers = Readers::new();
+        for (file_index, file) in files.iter().enumerate() {
+            let rendered = file
+                .canonical
+                .as_deref()
+                .filter(|c| self.files.contains_key(*c))
+                .and_then(|c| self.render_file(c, accepted).ok().flatten());
+            let text = match rendered {
+                Some(Rendered { after: None, .. }) => continue,
+                Some(Rendered {
+                    after: Some(bytes), ..
+                }) => String::from_utf8_lossy(&bytes).into_owned(),
+                None => file.text.clone(),
+            };
+            // Edits change entries but never add or remove one, so an
+            // entry is known by its file and its rank in it.
+            for (rank, entry) in sources::parse(&file.path, file.format, &text)
+                .iter()
+                .enumerate()
+            {
+                if !entry.is_enabled() {
+                    continue;
+                }
+                let reader = Reader {
+                    id: (file_index, rank),
+                    at: format!("{}:{}", entry.path, entry.line),
+                    signed_by: entry
+                        .options
+                        .signed_by
+                        .as_ref()
+                        .map(|s| s.value.written.clone()),
+                };
+                for combination in entry.deb_combinations() {
+                    let uri = combination.uri;
+                    let uri = uri.strip_suffix('/').unwrap_or(uri);
+                    let list = readers
+                        .entry((uri.to_owned(), combination.suite.to_owned()))
+                        .or_default();
+                    if !list.iter().any(|r| r.id == reader.id) {
+                        list.push(reader.clone());
+                    }
+                }
+            }
+        }
+        readers
+    }
+
+    /// The root, as an absolute host path.
+    pub fn root(&self) -> &str {
+        &self.root
+    }
+
+    /// The items, one per finding, in the order of `check`'s report.
+    pub fn items(&self) -> &[Item] {
+        &self.items
+    }
+
+    /// Problems met while planning, for people.
+    pub fn warnings(&self) -> &[String] {
+        &self.warnings
+    }
+
+    /// Every item that has edits, accepted.
+    pub fn all(&self) -> Vec<bool> {
+        self.items.iter().map(Item::has_edits).collect()
+    }
+
+    /// The indices of the items with edits, in the order their fixes are
+    /// confirmed: by the first file they change, then as the report orders
+    /// findings.
+    pub fn confirmation_order(&self) -> Vec<usize> {
+        let mut order: Vec<usize> = (0..self.items.len())
+            .filter(|&i| self.items[i].has_edits())
+            .collect();
+        order.sort_by_key(|&i| self.items[i].paths().first().map(|p| p.to_string()));
+        order
+    }
+
+    /// The changes the accepted items make, one per file, by the byte
+    /// order of the paths. `accepted` has one entry per item.
+    pub fn changes(&self, accepted: &[bool]) -> Result<Vec<Change>, EditError> {
+        let mut changes = Vec::new();
+        for (path, original) in &self.files {
+            let Some(Rendered { after, ids }) = self.render_file(path, accepted)? else {
+                continue;
+            };
+            if after.as_deref() == Some(original.bytes.as_slice()) {
+                continue;
+            }
+            changes.push(Change {
+                path: path.clone(),
+                action: if after.is_some() {
+                    Action::Edit
+                } else {
+                    Action::Remove
+                },
+                ids,
+                before: original.bytes.clone(),
+                after,
+                owner: original.owner,
+            });
+        }
+        Ok(changes)
+    }
+
+    /// The new contents of one file under the accepted items; `None` when
+    /// no accepted item touches it.
+    fn render_file(&self, path: &str, accepted: &[bool]) -> Result<Option<Rendered>, EditError> {
+        let mut edits = Vec::new();
+        let mut ids = Vec::new();
+        for (item, _) in self.items.iter().zip(accepted).filter(|(_, a)| **a) {
+            if let Outcome::Edits(list) = &item.outcome {
+                for (p, edit) in list {
+                    if p == path {
+                        edits.push(edit);
+                        ids.push(item.finding.id);
+                    }
+                }
+            }
+        }
+        if edits.is_empty() {
+            return Ok(None);
+        }
+        ids.sort_unstable();
+        ids.dedup();
+        let after = render(&self.files[path].bytes, &edits)?;
+        Ok(Some(Rendered { after, ids }))
+    }
+
+    /// The unified diff of `changes`.
+    pub fn diff(changes: &[Change]) -> Vec<u8> {
+        changes.iter().flat_map(Change::diff).collect()
+    }
+
+    /// The plan document for `changes`.
+    pub fn doc(&self, changes: &[Change]) -> PlanDoc {
+        PlanDoc {
+            schema_version: PLAN_SCHEMA_VERSION,
+            root: self.root.clone(),
+            ids: self.ids.clone(),
+            changes: changes.iter().map(Change::doc).collect(),
+            manual: self.manual_docs(),
+        }
+    }
+
+    /// The items left to the user, as plan entries.
+    pub fn manual_docs(&self) -> Vec<ManualDoc> {
+        self.items
+            .iter()
+            .filter_map(|item| match item.outcome {
+                Outcome::Manual(reason) => {
+                    let (path, line) = item.location();
+                    Some(ManualDoc {
+                        id: item.finding.id,
+                        path: path.map(str::to_owned),
+                        line,
+                        reason,
+                        message: item.finding.message.clone(),
+                    })
+                }
+                Outcome::Edits(_) => None,
+            })
+            .collect()
+    }
+
+    /// Narrows the plan to the files a stored plan lists and checks that it
+    /// still holds: same root, every listed file still has the bytes the
+    /// stored plan saw, and the fixes made from those bytes give the bytes
+    /// it promised.
+    pub fn verify(&mut self, stored: &PlanDoc) -> Result<(), FixError> {
+        if stored.root != self.root {
+            return Err(FixError::Changed {
+                message: format!(
+                    "the plan was made for the root {}, not {}",
+                    stored.root, self.root
+                ),
+                paths: Vec::new(),
+            });
+        }
+        let listed: Vec<&str> = stored.changes.iter().map(|c| c.path.as_str()).collect();
+        self.items.retain(|item| match &item.outcome {
+            Outcome::Edits(edits) => edits.iter().all(|(p, _)| listed.contains(&p.as_str())),
+            Outcome::Manual(_) => true,
+        });
+        let changes = self
+            .changes(&self.all())
+            .map_err(|e| FixError::Plan(e.to_string()))?;
+        let paths: Vec<String> = stored
+            .changes
+            .iter()
+            .filter(|want| !changes.iter().any(|have| have.doc() == **want))
+            .map(|want| want.path.clone())
+            .collect();
+        if paths.is_empty() {
+            Ok(())
+        } else {
+            Err(FixError::Changed {
+                message: format!("{} changed since the plan was made", paths.join(", ")),
+                paths,
+            })
+        }
+    }
+
+    /// Writes the accepted fixes as one transaction of `state`.
+    ///
+    /// A file the doctor cannot replace while keeping its owner, group and
+    /// mode is skipped, with every fix that touches it; the others still
+    /// apply. Nothing is written when nothing is left, and the state
+    /// directory is not created then. A file whose bytes changed since the
+    /// plan was made stops everything.
+    pub fn apply(&self, state: &State, accepted: &[bool]) -> Result<Applied, FixError> {
+        let txid = state.new_txid();
+        let mut accepted = accepted.to_vec();
+        let mut skipped = Vec::new();
+        let mut verdicts: BTreeMap<String, Result<(), Reason>> = BTreeMap::new();
+        let changes = loop {
+            let changes = self
+                .changes(&accepted)
+                .map_err(|e| FixError::Plan(e.to_string()))?;
+            let mut blocked = false;
+            for change in &changes {
+                let verdict = *verdicts
+                    .entry(change.path.clone())
+                    .or_insert_with(|| state.probe(&change.path, change.owner, &txid));
+                let Err(reason) = verdict else {
+                    continue;
+                };
+                for (index, item) in self.items.iter().enumerate() {
+                    if accepted[index] && item.touches(&change.path) {
+                        accepted[index] = false;
+                        blocked = true;
+                        skipped.push(Skip {
+                            item: index,
+                            path: change.path.clone(),
+                            reason,
+                        });
+                    }
+                }
+            }
+            if !blocked {
+                break changes;
+            }
+        };
+        if changes.is_empty() {
+            return Ok(Applied {
+                transaction: None,
+                changes,
+                skipped,
+            });
+        }
+        // Answers can take a while: a file whose bytes, owner, group or mode
+        // changed meanwhile is not replaced with what the plan saw.
+        let moved: Vec<String> = changes
+            .iter()
+            .filter(|c| {
+                state.read(&c.path).ok().flatten().as_deref() != Some(c.before.as_slice())
+                    || state.owner(&c.path).ok().flatten() != Some(c.owner)
+            })
+            .map(|c| c.path.clone())
+            .collect();
+        if !moved.is_empty() {
+            return Err(FixError::Changed {
+                message: format!("{} changed while the fix was prepared", moved.join(", ")),
+                paths: moved,
+            });
+        }
+        let mut ids: Vec<CheckId> = changes.iter().flat_map(|c| c.ids.clone()).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        state.commit(&txid, &ids, &changes)?;
+        Ok(Applied {
+            transaction: Some(txid),
+            changes,
+            skipped,
+        })
+    }
+}
+
+/// An enabled source entry that configures a source.
+#[derive(Debug, Clone)]
+struct Reader {
+    /// The entry's file (its index among the live source files) and rank.
+    id: (usize, usize),
+    /// `path:line`, for people.
+    at: String,
+    /// Its `Signed-By` value as written.
+    signed_by: Option<String>,
+}
+
+/// Sources and the entries that configure them.
+type Readers = BTreeMap<(String, String), Vec<Reader>>;
+
+/// Every pair of entries of one source, in reading order.
+fn pairs(readers: &[Reader]) -> impl Iterator<Item = (&Reader, &Reader)> {
+    readers
+        .iter()
+        .enumerate()
+        .flat_map(move |(i, a)| readers[i + 1..].iter().map(move |b| (a, b)))
+}
+
+/// The pairs of entries that configure a common source.
+fn shared_pairs(readers: &Readers) -> BTreeSet<((usize, usize), (usize, usize))> {
+    readers
+        .values()
+        .flat_map(|list| pairs(list).map(|(a, b)| (a.id, b.id)))
+        .collect()
+}
+
+fn describe((uri, suite): &(String, String), readers: &[Reader]) -> String {
+    let at: Vec<&str> = readers.iter().map(|r| r.at.as_str()).collect();
+    format!("{uri} {suite} ({})", at.join(", "))
+}
+
+/// ` for <path>:<line>` of an item's finding.
+fn place(item: &Item) -> String {
+    match item.location() {
+        (Some(path), Some(line)) => format!(" for {path}:{line}"),
+        (Some(path), None) => format!(" for {path}"),
+        _ => String::new(),
+    }
+}
+
+/// A live source file as the plan read it.
+struct LiveSource {
+    /// The path apt reads.
+    path: String,
+    format: Format,
+    /// Where it leads, the path the plan's changes use.
+    canonical: Option<String>,
+    text: String,
+}
+
+/// One file under some of the plan's fixes.
+struct Rendered {
+    /// Its new bytes; `None` when it is to be removed.
+    after: Option<Vec<u8>>,
+    /// The checks whose fixes touch it, sorted.
+    ids: Vec<CheckId>,
+}
+
+/// A file's new contents under `edits`; `None` when it is to be removed.
+fn render(bytes: &[u8], edits: &[&Edit]) -> Result<Option<Vec<u8>>, EditError> {
+    let mut splices = Vec::new();
+    // The ops of every fix that touches one source entry, together.
+    let mut entries: Vec<(Format, u32, Vec<source_edit::SourceOp>)> = Vec::new();
+    let mut settings: Vec<(&str, bool)> = Vec::new();
+    for edit in edits {
+        match edit {
+            Edit::Source { format, line, ops } => {
+                match entries
+                    .iter_mut()
+                    .find(|(f, l, _)| f == format && l == line)
+                {
+                    Some((_, _, all)) => all.extend(ops.iter().cloned()),
+                    None => entries.push((*format, *line, ops.clone())),
+                }
+            }
+            Edit::RemoveAptSetting { key, value } => settings.push((key, *value)),
+            Edit::MarkManual { package, native } => {
+                splices.extend(extended_states::mark_manual(
+                    bytes,
+                    package,
+                    native.as_deref(),
+                ));
+            }
+        }
+    }
+    for (format, line, ops) in &entries {
+        splices.extend(source_edit::edit_entry(*format, bytes, *line, ops)?);
+    }
+    if !settings.is_empty() {
+        let statements: Vec<_> = apt_conf::parse_bytes("", bytes)
+            .into_iter()
+            .filter(|a| {
+                let key = a.normalized_key();
+                settings.iter().any(|&(k, truth)| {
+                    k == key
+                        && if truth {
+                            is_true(&a.value)
+                        } else {
+                            is_false(&a.value)
+                        }
+                })
+            })
+            .map(|a| a.span)
+            .collect();
+        splices.extend(conf_edit::delete_statements(bytes, &statements));
+    }
+    let mut after = edit::apply(bytes, splices)?;
+    if !settings.is_empty() && edit::is_whitespace(&after) {
+        return Ok(None);
+    }
+    // No edit adds a newline. A file that ends without one ends with one
+    // after an edit only when its last lines were deleted together: each
+    // deleted line took its own newline, and the line left last kept its
+    // own. The file keeps ending without one.
+    if !bytes.is_empty() && !bytes.ends_with(b"\n") && after.ends_with(b"\n") {
+        after.pop();
+    }
+    Ok(Some(after))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::edit::sources::{Field, Override, SourceOp};
+
+    fn source(line: u32, ops: Vec<SourceOp>) -> Edit {
+        Edit::Source {
+            format: Format::Deb822,
+            line,
+            ops,
+        }
+    }
+
+    #[test]
+    fn a_missing_final_newline_stays_missing_when_the_last_lines_go() {
+        let stanza = "Types: deb\nURIs: https://archive.regolith-desktop.com/ubuntu/stable\nSuites: resolute\nComponents: main\n";
+        // Two fields, the last lines of the file, removed by two fixes.
+        let text = format!("{stanza}Trusted: yes\nEnabled: no");
+        let enable = source(1, vec![SourceOp::Enable]);
+        let trusted = source(1, vec![SourceOp::DropOverride(Override::Trusted)]);
+        let after = render(text.as_bytes(), &[&enable, &trusted]).unwrap();
+        assert_eq!(after.as_deref(), Some(stanza.trim_end().as_bytes()));
+        // A field and its folded line.
+        let text = format!("{stanza}Architectures: riscv64\n s390x");
+        let remove = source(
+            1,
+            vec![SourceOp::Remove {
+                field: Field::Architectures,
+                values: vec!["riscv64".into(), "s390x".into()],
+            }],
+        );
+        let after = render(text.as_bytes(), &[&remove]).unwrap();
+        assert_eq!(after.as_deref(), Some(stanza.trim_end().as_bytes()));
+        // Two apt settings on the last lines.
+        let text = "A \"1\";\nAcquire::https::Verify-Peer \"false\";\nAcquire::https::Verify-Host \"false\";";
+        let peer = Edit::RemoveAptSetting {
+            key: "acquire::https::verify-peer".into(),
+            value: false,
+        };
+        let host = Edit::RemoveAptSetting {
+            key: "acquire::https::verify-host".into(),
+            value: false,
+        };
+        let after = render(text.as_bytes(), &[&peer, &host]).unwrap();
+        assert_eq!(after.as_deref(), Some(&b"A \"1\";"[..]));
+        // A file that ends with a newline keeps it.
+        let text = format!("{stanza}Enabled: no\n");
+        let after = render(text.as_bytes(), &[&enable]).unwrap();
+        assert_eq!(after.as_deref(), Some(stanza.as_bytes()));
+    }
+}

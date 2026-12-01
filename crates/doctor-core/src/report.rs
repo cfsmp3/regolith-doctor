@@ -51,18 +51,7 @@ impl Report {
         self.checks.sort_unstable();
         self.checks.dedup();
         self.failures.sort_by_key(|f| f.id);
-        self.findings.sort_by(|a, b| {
-            let first = |f: &Finding| {
-                f.evidence
-                    .first()
-                    .map(|e| (e.path.clone(), e.line))
-                    .unwrap_or_default()
-            };
-            a.id.cmp(&b.id)
-                .then(b.severity.cmp(&a.severity))
-                .then_with(|| first(a).cmp(&first(b)))
-                .then_with(|| a.message.cmp(&b.message))
-        });
+        self.findings.sort_by(order);
     }
 
     /// The most severe finding, if any.
@@ -89,6 +78,21 @@ impl Report {
             Some(Severity::Info) | None => ExitStatus::Clean,
         }
     }
+}
+
+/// The order of findings in a report: by id, then most severe first, then
+/// by the first evidence path and line, then by message.
+pub fn order(a: &Finding, b: &Finding) -> std::cmp::Ordering {
+    let first = |f: &Finding| {
+        f.evidence
+            .first()
+            .map(|e| (e.path.clone(), e.line))
+            .unwrap_or_default()
+    };
+    a.id.cmp(&b.id)
+        .then(b.severity.cmp(&a.severity))
+        .then_with(|| first(a).cmp(&first(b)))
+        .then_with(|| a.message.cmp(&b.message))
 }
 
 /// Process exit statuses of `regolith-doctor`.

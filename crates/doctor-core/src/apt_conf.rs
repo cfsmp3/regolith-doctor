@@ -13,6 +13,7 @@
 //! [`MAX_DEPTH`].
 
 use std::collections::BTreeMap;
+use std::ops::Range;
 
 use crate::rootfs::{FsError, RootFs};
 use crate::sources::is_valid_file_name;
@@ -34,6 +35,9 @@ pub struct Assignment {
     pub path: String,
     /// 1-based line of the name.
     pub line: u32,
+    /// The statement's bytes in the file: from the first byte of its name
+    /// (inside any scopes around it) through the `;` that ends it.
+    pub span: Range<usize>,
 }
 
 impl Assignment {
@@ -88,24 +92,93 @@ enum Token {
     Semi,
 }
 
-/// Splits configuration text into tokens, each with the 1-based line it
-/// starts on. Comments and whitespace are skipped.
+/// A token with the 1-based line it starts on and its byte range.
+struct Lexeme {
+    token: Token,
+    line: u32,
+    span: Range<usize>,
+}
+
+/// The characters of a file with their byte offsets. A byte sequence that
+/// is not valid UTF-8 reads as one U+FFFD, as with
+/// [`String::from_utf8_lossy`], so text read this way matches the lossy
+/// text while every offset still points into the original bytes.
+#[derive(Clone)]
+struct Chars<'a> {
+    chunks: std::str::Utf8Chunks<'a>,
+    /// The valid characters of the current chunk.
+    valid: std::str::CharIndices<'a>,
+    /// Offset of the current chunk.
+    base: usize,
+    /// Offset of the current chunk's invalid sequence, still to be read.
+    invalid: Option<usize>,
+    /// Offset of the next chunk.
+    next_base: usize,
+}
+
+impl<'a> Chars<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Chars {
+            chunks: bytes.utf8_chunks(),
+            valid: "".char_indices(),
+            base: 0,
+            invalid: None,
+            next_base: 0,
+        }
+    }
+}
+
+impl Iterator for Chars<'_> {
+    type Item = (usize, char);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            if let Some((i, c)) = self.valid.next() {
+                return Some((self.base + i, c));
+            }
+            if let Some(at) = self.invalid.take() {
+                return Some((at, char::REPLACEMENT_CHARACTER));
+            }
+            let chunk = self.chunks.next()?;
+            self.base = self.next_base;
+            self.valid = chunk.valid().char_indices();
+            let invalid_at = self.base + chunk.valid().len();
+            self.invalid = (!chunk.invalid().is_empty()).then_some(invalid_at);
+            self.next_base = invalid_at + chunk.invalid().len();
+        }
+    }
+}
+
+/// Splits configuration text into tokens. Comments and whitespace are
+/// skipped.
 struct Lexer<'a> {
-    chars: std::iter::Peekable<std::str::Chars<'a>>,
+    chars: std::iter::Peekable<Chars<'a>>,
+    len: usize,
     line: u32,
 }
 
 impl<'a> Lexer<'a> {
-    fn new(text: &'a str) -> Self {
+    fn new(bytes: &'a [u8]) -> Self {
         Lexer {
-            chars: text.chars().peekable(),
+            chars: Chars::new(bytes).peekable(),
+            len: bytes.len(),
             line: 1,
         }
     }
 
+    /// Offset of the next character, or the end of the text.
+    fn offset(&mut self) -> usize {
+        self.chars.peek().map_or(self.len, |&(at, _)| at)
+    }
+
+    /// The next character, without consuming it.
+    fn peek(&mut self) -> Option<char> {
+        self.chars.peek().map(|&(_, c)| c)
+    }
+
     /// Consumes one character, counting lines.
     fn bump(&mut self) -> Option<char> {
-        let c = self.chars.next()?;
+        let (_, c) = self.chars.next()?;
         if c == '\n' {
             self.line += 1;
         }
@@ -114,12 +187,12 @@ impl<'a> Lexer<'a> {
 
     /// Whether the text ahead starts a `//` or `/*` comment.
     fn at_comment(&self) -> bool {
-        let mut ahead = self.chars.clone();
+        let mut ahead = self.chars.clone().map(|(_, c)| c);
         ahead.next() == Some('/') && matches!(ahead.next(), Some('/' | '*'))
     }
 
     fn skip_line(&mut self) {
-        while self.chars.next_if(|&c| c != '\n').is_some() {}
+        while self.chars.next_if(|&(_, c)| c != '\n').is_some() {}
     }
 
     fn skip_block_comment(&mut self) {
@@ -135,7 +208,7 @@ impl<'a> Lexer<'a> {
     /// Skips whitespace and comments.
     fn skip_trivia(&mut self) {
         loop {
-            match self.chars.peek().copied() {
+            match self.peek() {
                 Some(c) if c.is_whitespace() => {
                     self.bump();
                 }
@@ -155,11 +228,12 @@ impl<'a> Lexer<'a> {
 }
 
 impl Iterator for Lexer<'_> {
-    type Item = (Token, u32);
+    type Item = Lexeme;
 
     fn next(&mut self) -> Option<Self::Item> {
         self.skip_trivia();
         let line = self.line;
+        let start = self.offset();
         let token = match self.bump()? {
             '{' => Token::Open,
             '}' => Token::Close,
@@ -173,7 +247,7 @@ impl Iterator for Lexer<'_> {
             }
             first => {
                 let mut word = String::from(first);
-                while let Some(&c) = self.chars.peek() {
+                while let Some(c) = self.peek() {
                     if c.is_whitespace() || matches!(c, '{' | '}' | ';' | '"') || self.at_comment()
                     {
                         break;
@@ -184,7 +258,12 @@ impl Iterator for Lexer<'_> {
                 Token::Word(word)
             }
         };
-        Some((token, line))
+        let end = self.offset();
+        Some(Lexeme {
+            token,
+            line,
+            span: start..end,
+        })
     }
 }
 
@@ -202,6 +281,13 @@ pub const MAX_DEPTH: usize = 64;
 
 /// Parses one configuration file.
 pub fn parse(path: &str, text: &str) -> Vec<Assignment> {
+    parse_bytes(path, text.as_bytes())
+}
+
+/// Parses one configuration file given as bytes. Bytes that are not valid
+/// UTF-8 read as U+FFFD in names and values; spans are offsets into
+/// `bytes`.
+pub fn parse_bytes(path: &str, bytes: &[u8]) -> Vec<Assignment> {
     let mut assignments = Vec::new();
     // Name parts of the open scopes, outermost first.
     let mut scope: Vec<String> = Vec::new();
@@ -209,17 +295,18 @@ pub fn parse(path: &str, text: &str) -> Vec<Assignment> {
     let mut starts: Vec<usize> = Vec::new();
     // Scopes open beyond `MAX_DEPTH`, whose contents are skipped.
     let mut too_deep = 0usize;
-    // Words and strings of the statement being read.
-    let mut pending: Vec<(String, u32)> = Vec::new();
-    for (token, line) in Lexer::new(text) {
+    // Words and strings of the statement being read, with their line and
+    // first byte.
+    let mut pending: Vec<(String, u32, usize)> = Vec::new();
+    for Lexeme { token, line, span } in Lexer::new(bytes) {
         match token {
-            Token::Word(text) | Token::Quoted(text) => pending.push((text, line)),
+            Token::Word(text) | Token::Quoted(text) => pending.push((text, line, span.start)),
             Token::Open => {
                 if too_deep > 0 || starts.len() == MAX_DEPTH {
                     too_deep += 1;
                 } else {
                     starts.push(scope.len());
-                    if let Some((name, _)) = pending.first() {
+                    if let Some((name, ..)) = pending.first() {
                         scope.extend(split_name(name));
                     }
                 }
@@ -237,7 +324,8 @@ pub fn parse(path: &str, text: &str) -> Vec<Assignment> {
             Token::Semi => {
                 let mut words = pending.drain(..);
                 // `name value;` assigns; a lone value is a list item.
-                if let (Some((name, line)), Some((value, _))) = (words.next(), words.next()) {
+                if let (Some((name, line, start)), Some((value, ..))) = (words.next(), words.next())
+                {
                     let mut key = scope.clone();
                     key.extend(split_name(&name));
                     if !key.is_empty() {
@@ -246,6 +334,7 @@ pub fn parse(path: &str, text: &str) -> Vec<Assignment> {
                             value,
                             path: path.to_owned(),
                             line,
+                            span: start..span.end,
                         });
                     }
                 }
@@ -264,8 +353,9 @@ pub fn is_config_fragment(name: &str) -> bool {
         }
 }
 
-/// Reads the whole configuration.
-pub fn read(fs: &RootFs) -> Result<AptConfig, FsError> {
+/// The files apt reads its configuration from, in reading order:
+/// [`APT_CONF`], then the fragments of [`APT_CONF_DIR`] apt accepts.
+pub fn files(fs: &RootFs) -> Result<Vec<String>, FsError> {
     let mut paths = vec![APT_CONF.to_owned()];
     paths.extend(
         fs.read_dir(APT_CONF_DIR)?
@@ -273,10 +363,15 @@ pub fn read(fs: &RootFs) -> Result<AptConfig, FsError> {
             .filter(|name| is_config_fragment(name))
             .map(|name| format!("{APT_CONF_DIR}/{name}")),
     );
+    Ok(paths)
+}
+
+/// Reads the whole configuration.
+pub fn read(fs: &RootFs) -> Result<AptConfig, FsError> {
     let mut config = AptConfig::default();
-    for path in paths {
-        if let Some(text) = fs.read_to_string(&path)? {
-            config.assignments.extend(parse(&path, &text));
+    for path in files(fs)? {
+        if let Some(bytes) = fs.read(&path)? {
+            config.assignments.extend(parse_bytes(&path, &bytes));
         }
     }
     Ok(config)

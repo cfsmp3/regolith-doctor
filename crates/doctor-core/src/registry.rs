@@ -3,6 +3,7 @@
 use std::path::PathBuf;
 
 use crate::finding::{Finding, FixClass, Session};
+use crate::fix::Proposal;
 use crate::id::{Area, CheckId};
 use crate::report::{CheckFailure, Report};
 use crate::rootfs::{FsError, RootFs};
@@ -57,13 +58,27 @@ pub enum CheckError {
 /// One diagnostic check.
 ///
 /// A check reads facts through the [`Context`] only and returns findings. It
-/// never changes anything; fixes are proposals attached to findings.
+/// never changes anything; fixes are proposals attached to findings, and a
+/// check with file fixes also says which edits make them (see
+/// [`fix`](crate::fix)).
 pub trait Check: Send + Sync {
     /// The check's static description.
     fn info(&self) -> CheckInfo;
 
     /// Runs the check. An empty vector means nothing was found.
     fn run(&self, cx: &Context) -> Result<Vec<Finding>, CheckError>;
+
+    /// Whether [`Check::fixes`] can propose file edits.
+    fn has_file_fixes(&self) -> bool {
+        false
+    }
+
+    /// Runs the check for `fix`: every finding [`Check::run`] reports, each
+    /// with the file edits that fix it. It may read more than `run` to work
+    /// the edits out. By default every finding is left to the user.
+    fn fixes(&self, cx: &Context) -> Result<Vec<Proposal>, CheckError> {
+        Ok(self.run(cx)?.into_iter().map(Proposal::manual).collect())
+    }
 }
 
 /// Which checks a run should include. Empty lists mean "all".
