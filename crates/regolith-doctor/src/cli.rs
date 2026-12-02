@@ -82,6 +82,15 @@ pub enum Command {
         /// A check id such as `ENV-001`, or a topic
         topic: String,
     },
+    /// Show how each session's environment, autostart entries, portal backends and notification owners are put together
+    Session {
+        /// Session to show
+        #[arg(long, value_enum, default_value_t = SessionArg::Both)]
+        session: SessionArg,
+        /// Only these variables
+        #[arg(value_name = "VAR")]
+        vars: Vec<String>,
+    },
     /// Show effective Xresources values and where each one was set (not implemented yet)
     Keys {
         /// Session to resolve for
@@ -167,6 +176,7 @@ impl Command {
         match self {
             Command::Check { .. } => "check",
             Command::Explain { .. } => "explain",
+            Command::Session { .. } => "session",
             Command::Keys { .. } => "keys",
             Command::Settings { .. } => "settings",
             Command::Config { .. } => "config",

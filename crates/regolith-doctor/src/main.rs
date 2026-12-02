@@ -5,6 +5,7 @@
 
 mod cli;
 mod fix;
+mod session;
 mod settings;
 
 use std::io::Write;
@@ -93,6 +94,7 @@ fn run(cli: &Cli) -> Result<ExitStatus, Failure> {
             Ok(report.exit_status())
         }
         Command::Explain { topic } => explain(topic, global.json),
+        Command::Session { session, vars } => session::session(global, *session, vars),
         Command::Fix {
             dry_run,
             id,
