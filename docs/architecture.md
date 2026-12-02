@@ -6,8 +6,8 @@ regolith-doctor looks at a Regolith system, reports what is wrong and, where it 
 
 | Crate | Role |
 |---|---|
-| `crates/doctor-core` | Types every other part shares: check ids, severities, findings, reports, the check trait and registry, and file access under the root, and readers for `os-release`, apt sources, configuration and state, dpkg's database (status, file lists, md5sums, diversions, alternatives), Debian versions and dependency expressions, and OpenPGP keyrings, the GSettings model (schemas, override files, dconf databases, GVariant values, GTK accelerators; see [GSettings](#gsettings)), and the fix engine with its byte-preserving editors **(now)**. Later also the system snapshot and the parsed views of packages' files, resources and WM config. |
-| `crates/doctor-checks` | The checks, one module per area, and the text of `docs/checks/*.md` for `explain` **(now: ENV-001, APT-001 to APT-010, the package checks and the GSettings checks)**. |
+| `crates/doctor-core` | Types every other part shares: check ids, severities, findings, reports, the check trait and registry, and file access under the root, and readers for `os-release`, apt sources, configuration and state, dpkg's database (status, file lists, md5sums, diversions, alternatives), Debian versions and dependency expressions, and OpenPGP keyrings, the GSettings model (schemas, override files, dconf databases, GVariant values, GTK accelerators; see [GSettings](#gsettings)), the fix engine with its byte-preserving editors, and the session model (see [The session model](#the-session-model)) **(now)**. Later also the system snapshot and the parsed views of packages' files, resources and WM config. |
+| `crates/doctor-checks` | The checks, one module per area, and the text of `docs/checks/*.md` for `explain` **(now: ENV-001, APT-001 to APT-010, the package checks, the GSettings checks and the session checks)**. |
 | `crates/regolith-doctor` | The command-line program **(now)**. |
 | `crates/regolith-doctor-gtk` | A GTK4 window over the same core (planned). It contains no check logic. |
 
@@ -18,7 +18,7 @@ regolith-doctor looks at a Regolith system, reports what is wrong and, where it 
 1. **Everything goes through the root.** Checks never open files directly. They ask `RootFs` for absolute paths as they would appear on the inspected system (`/etc/os-release`), and `RootFs` maps them under `--root` (default `/`) **(now)**. Running against `/` inspects the live machine; running against a directory inspects a fixture tree or a mounted system image. Symbolic links resolve as in a chroot, so an absolute link inside the root stays inside it and nothing outside the root is ever read **(now)**.
 2. **Snapshot.** A `Snapshot` type gathers the facts once per run: files under the root (os-release, dpkg status and file lists, apt sources and lists, `/etc/regolith`, `/usr/share/regolith`, looks, GSettings schemas and overrides, autostart entries, portal files, excerpts of `/sys` and `/proc`) and the user's home directory (`--home`, or the home of `--user` from the root's passwd file). Commands and IPC replies (i3 and sway IPC, D-Bus name owners, the systemd user environment, the journal, `dconf dump`) are *probes*: each has a live backend and a replay backend, so `snapshot save` can record them and `--snapshot` can replay them later.
 3. **Installed set first.** Before any configuration check, a shared layer reads `/var/lib/dpkg/status` and `/var/lib/dpkg/info/*.list` and works out which packages are installed and which of their files are really on disk, after diversions **(now; the package checks use it)**. Regolith does not assume every package is installed: removing a package and dropping in one's own partial is a documented way to replace it. A user file that stands in for a removed package's file is therefore valid; collisions count only with files whose package is installed.
-4. **Parsed views, built once:** apt sources, packages and versions, the Xresources resolver (the preprocessor subset the looks use, load order, look selection), the window manager configuration (effective include list for i3 and sway, variables, bindings, bars, execs), GSettings (schema defaults, overrides per desktop, administrator and user databases; **now**, see [GSettings](#gsettings)), and environment, desktop entry and portal files.
+4. **Parsed views, built once:** apt sources, packages and versions, the Xresources resolver (the preprocessor subset the looks use, load order, look selection), the window manager configuration (effective include list for i3 and sway, variables, bindings, bars, execs), GSettings (schema defaults, overrides per desktop, administrator and user databases; **now**, see [GSettings](#gsettings)), and environment, desktop entry and portal files (**now**, see [The session model](#the-session-model)).
 
 ## GSettings
 
@@ -35,6 +35,31 @@ Most "why does my desktop do this" questions end in GNOME's settings, where the 
 - **Accelerators** are parsed with GTK 3's grammar and compared as a keysym and a set of modifiers; keysym names come from the X keysym headers, compiled in as `data/keysyms.txt`.
 
 The `settings` command prints this model. The checks built on it judge each session on its own and only where something reads the setting: GNOME Settings Daemon plugins and gnome-flashback through the session's required components in i3, `regolith-inputd` and `regolith-powerd` in sway. Their guided fixes are `gsettings` commands with their undo commands, carried in the fix plan's manual items for the user to run in the session.
+
+## The session model
+
+`doctor_core::session` works out how each installed Regolith session is put together before the window manager draws anything, from files alone: it runs no shell file, generator or portal, and asks no running session. The X11 session (i3) exists when `regolith-session-flashback` is installed, the Wayland session (sway) when `regolith-session-sway` is. A session's desktop list is its session file's `DesktopNames`, or the launcher's built-in list.
+
+**Environment, in layers.** Each value keeps the chain of assignments that made it (layer, file, line).
+
+| Layer | Built from | Scope |
+|---|---|---|
+| systemd | `HOME`, `USER`, `LOGNAME` and `SHELL` from the user's passwd entry in the root | both |
+| `environment.d` | systemd's generator rules (`session::envd`, on the lexer and expander of `session::envfile`) over the user's and the four system directories | both, unless the login environment sets the variable |
+| login environment | the display manager (`XDG_SESSION_TYPE`, `XDG_SESSION_DESKTOP`, `DESKTOP_SESSION`, `XDG_CURRENT_DESKTOP`), pam (`/etc/security/pam_env.conf`, `/etc/environment`, `~/.pam_environment`, which win over the display manager), the shell profiles the session reads, and the launcher | both; replaces the user manager's value of every variable it sets |
+| window-manager additions | the session's environment file `~/.config/regolith3/<i3\|sway>/env` (systemd's environment file syntax, no expansion), and on sway the session script's exports | window manager only |
+
+The **session scope** (the user manager, the session leader, autostart entries, services started through D-Bus or systemd) sees the first three layers; the session leader uploads its whole environment into the user manager, all but `NOTIFY_SOCKET`, `XDG_SEAT`, `XDG_SESSION_ID` and `XDG_VTNR`. The **window-manager scope** adds the fourth. On X11, Xsession reads `/etc/profile` with `/etc/profile.d/*.sh`, `~/.profile`, `/etc/xprofile`, `~/.xprofile` and `~/.xsessionrc`, then adds the session's directories to `XDG_CONFIG_DIRS` and `XDG_DATA_DIRS`, all before the launcher; on Wayland the launcher runs first and the login shell's profiles after it. Shell files are only read for top-level `[export ]NAME=VALUE` lines and Ubuntu's stock `~/.profile` `PATH` block (`session::shell`); a value the doctor cannot follow is unknown.
+
+**Programs** are looked up on a scope's `PATH` inside the root (`session::programs`), as are the `exec` lines of the installed window manager partials.
+
+**Desktop entries** are read as GLib reads them (`session::desktop`): the first group must be `[Desktop Entry]`, `Type` must be `Application`, `TryExec` must resolve; booleans are `true` or `1`; the show-in rule walks the session's desktop list. **Autostart** follows gnome-session 50 (`session::autostart`): `~/.config/autostart`, `gnome/autostart` under each `XDG_DATA_DIRS` entry, `autostart` under each `XDG_CONFIG_DIRS` entry, the first loadable file with the `Application` phase winning per id. The **application list** (`session::apps`) comes from `~/.local/share/applications` and `applications` under each `XDG_DATA_DIRS` entry, the first file of an id winning.
+
+**Portals** (`session::portal`) follow xdg-desktop-portal: backends from `.portal` files in the user's, `/usr/local/share` and `/usr/share` portal directories; one configuration file per configuration directory (the first of `<desktop>-portals.conf` per desktop and `portals.conf`), every one consulted in directory order; per interface the interface's key or `default`, `none` and `*`; `Settings` from every file; the `UseIn` and `gtk` fallbacks when no file serves an interface.
+
+**Notifications, crash reports.** D-Bus service files (`session::dbus`), the owners of `org.freedesktop.Notifications` (`session::notify`) and apport's reports in `/var/crash` (`session::apport`).
+
+The `session` command prints the model; the session checks judge it.
 
 ## Checks
 
@@ -54,7 +79,7 @@ Each fix has a safety class:
 - **guided**: the doctor shows the exact change or command and applies it only after confirmation.
 - **report-only**: the doctor explains and changes nothing.
 
-The fix engine **(now: the apt-source fixes and the fix for autoremove)** works like this:
+The fix engine **(now: the apt-source fixes, the fix for autoremove and the session fixes)** works like this:
 
 1. **Proposals.** A check with file fixes reports, for each finding, the edits that fix it, or why it has none (a finding without a file fix, a deb822 stanza shared with another archive). Checks without file fixes leave their findings to the user. Proposals are worked out from a fresh run of the checks, so a fix is always about what `check` reports now.
 2. **Plan.** The proposals become one change per file, with the edits of every fix that touches it, in the byte order of the paths; links are resolved inside the root first. An edit rewrites only the tokens, fields or statements it is about and leaves every other byte alone, which is why the editors for one-line and deb822 sources, apt configuration and apt's `extended_states` work on byte spans rather than parsed values. When several fixes touch one entry their edits are combined before anything is written. The sources apt reads are then checked as a whole: a source fix after which two entries would configure one URI and suite with different `Signed-By` values, which makes apt read no source at all, is left to the user (`conflicting-signed-by`; the fixes are tried in the report's order, so of two such fixes the first is made). Two entries that come to configure one source with the same value are only a duplicate apt warns about, better than the broken entry the fix repairs, and the plan names them so the user can keep one. `fix --dry-run` prints the plan as a unified diff that `patch -p1` applies; its JSON form records the SHA-256 of every file before and after, so that `fix --plan` can refuse a plan whose files changed since.
@@ -65,7 +90,9 @@ The fix engine **(now: the apt-source fixes and the fix for autoremove)** works 
 
 Applying the same fixes again finds nothing to change: no transaction starts. On a healthy system nothing is written and no state directory appears.
 
-Fixes for files inside a user's home are not implemented yet. Their state will live under that home, in `.local/state/regolith-doctor/`, so that the user's own transactions stay with the user.
+Fixes for files inside the user's home (the session fixes) keep their state under that home, in `.local/state/regolith-doctor/`, so that the user's own transactions stay with the user and need no root: a change belongs to the home's store when the file it changes (links resolved) lies inside the home, and to the root's store otherwise. A run with changes of both kinds writes two transactions, the system's first, with ids that keep their order across the two stores; `history` merges both stores and `undo` picks the newest `applied` transaction of either. The home's store, like the root's, is created only when a transaction is written to it.
+
+A change may create a file (`create`): nothing may sit at its path and no component of the path may be a link. Otherwise the file is not created and the fixes that write it are skipped, like a file the doctor's rights do not reach (`occupied` or `through-link`, so nothing is ever written through a link), while the other fixes apply. The file gets mode 0644, the missing directories above it mode 0755, and the journal records which directories were made. Undo removes the file while its bytes and mode are still the created ones, then those directories, deepest first, while they are empty. An append adds a line at the end of a file, first ending its last line with a newline, and creates the file when it does not exist.
 
 ## Support bundle
 

@@ -23,12 +23,13 @@ Global options may come before or after the command.
 
 | Command | Does | State |
 |---|---|---|
-| `check [--area A]... [--id ID]... [--session i3\|sway\|both]` | Run checks and print findings. | works; ENV-001, APT-001 to APT-010, the package checks, and LOOK-001, LOOK-003, KBD-001, SES-007, PWR-002 and DISP-002 so far |
+| `check [--area A]... [--id ID]... [--session i3\|sway\|both]` | Run checks and print findings. | works; ENV-001, APT-001 to APT-010, the package checks, LOOK-001, LOOK-003, KBD-001, SES-007, PWR-002 and DISP-002, and the session checks so far |
 | `explain <ID or topic>` | Print a check's documentation. Topics ("how do I change the bar font") are planned. | works for check ids |
+| `session [--session i3\|sway\|both] [VAR]...` | How each Regolith session is put together: its environment with the origin of every value, its autostart entries, portal backends and notification owners (see [Session](#session)). | works |
 | `keys [--session S] [KEY]` | Effective Xresources values per session, with the file and line that set each one. | planned |
 | `settings [--session i3\|sway\|both] [SCHEMA[:PATH] [KEY]]` | Effective GSettings values per session, with the layer each one comes from (see [Settings](#settings)). | works |
 | `config [--session S]` | Effective window manager partials with their owning packages, and every binding with its origin. | planned |
-| `fix [--dry-run] [--id ID]... [--yes] [--plan FILE]` | Apply file fixes, or show them as a patch (see [Fixes](#fixes)). | works; the apt-source fixes and the fix for autoremove |
+| `fix [--dry-run] [--id ID]... [--yes] [--plan FILE]` | Apply file fixes, or show them as a patch (see [Fixes](#fixes)). | works; the apt-source fixes, the fix for autoremove and the session fixes |
 | `undo [TXID]` | Undo a fix transaction, the newest applied one by default. | works |
 | `history` | List fix transactions. | works |
 | `validate [--session S]` | Run `i3 -C` and `sway -C -d` on the configuration and map every message to a file and line. | planned |
@@ -40,6 +41,52 @@ Global options may come before or after the command.
 `check --session i3` or `--session sway` runs the checks that concern that session and prints only the findings about it: a finding tagged for both sessions is printed tagged for the selected one alone, a finding tagged only for the other session is not printed, and a finding tagged for no session (one about the system as a whole) is printed. The summary line and the exit status count only the printed findings; the list of checks run (`checks` in `--json`) is unchanged. `--session both`, the default, prints every finding with all its sessions.
 
 Findings name only the Regolith sessions installed on the system, by the rule the settings checks use: the i3 session is installed when `/usr/share/xsessions/regolith-x11.desktop` exists, the sway session when `/usr/share/wayland-sessions/regolith-wayland.desktop` does. On a system with only the sway session, a finding about both sessions is tagged `sway`, so `--session i3` does not print it. A finding that a check tags with a session that is not installed, and no installed one, keeps its tag; on a system with neither session, findings keep the sessions their check gives them.
+
+The session checks look only at the Regolith sessions whose packages are installed: the X11 session (i3) when dpkg's status file has `regolith-session-flashback` installed, the Wayland session (sway) when it has `regolith-session-sway`. On a tree with neither they report nothing. Checks that read files in the home report nothing without a home.
+
+## Session
+
+`session [--session i3|sway|both] [VAR]...` prints how each installed Regolith session is put together, worked out from the files under the root and the home: the doctor starts no program and asks no running session anything. It writes nothing. The default is both sessions; with `VAR` arguments only those variables are shown. It exits 0, or 3 on a usage error (a `VAR` that is not a variable name: a letter or `_`, then letters, digits and `_`).
+
+The text output names every item and where it came from; [architecture](architecture.md#the-session-model) describes the model. `--json` prints one object:
+
+```json
+{
+  "schema_version": 1,
+  "sessions": {
+    "i3": {
+      "desktops": ["Regolith", "GNOME-Flashback", "GNOME"],
+      "desktops_from": { "path": "/usr/share/xsessions/regolith-x11.desktop", "line": 7 },
+      "environment": {
+        "QT_QPA_PLATFORM": {
+          "session": { "value": "wayland", "origin": [{ "layer": "environment.d", "path": "/home/user/.config/environment.d/50-mess.conf", "line": 1 }] },
+          "window_manager": { "value": "wayland", "origin": [{ "layer": "environment.d", "path": "/home/user/.config/environment.d/50-mess.conf", "line": 1 }] }
+        }
+      },
+      "autostart": [
+        { "id": "picom.desktop", "path": "/etc/xdg/xdg-regolith-x11/autostart/picom.desktop", "started": false, "reason": "hidden", "shadowed": ["/etc/xdg/autostart/picom.desktop"] }
+      ],
+      "portals": {
+        "config": "/usr/share/xdg-desktop-portal/regolith-portals.conf",
+        "fallback": false,
+        "interfaces": { "FileChooser": "gtk", "ScreenCast": null },
+        "settings": ["gtk", "gnome"],
+        "configs": ["/usr/share/xdg-desktop-portal/regolith-portals.conf"]
+      },
+      "notifications": [
+        { "source": "partial", "path": "/usr/share/regolith/common/config.d/82_rofication-ilia", "name": "rofication-daemon" }
+      ]
+    }
+  }
+}
+```
+
+- `sessions` holds the selected sessions that are installed, keyed `i3` and `sway`, `i3` first; with none installed it is an empty object.
+- `desktops` is the session's desktop list, in order: the session file's `DesktopNames`, or the launcher's built-in list (`Regolith:GNOME-Flashback:GNOME`, `Regolith-Wayland:GNOME:sway`). `desktops_from` is the `{ "path", "line" }` of the `DesktopNames` key, or the string `"default"`.
+- `environment` is keyed by variable name, sorted: every variable set in either scope, or the `VAR`s asked for. Each has a `session` and a `window_manager` entry: `value` (a string, `null` when unset in that scope or not known) and `origin`, the assignments that made the value, in the order they applied. A value the doctor cannot follow (a shell line it does not understand) has `"unknown": true`. Each origin is `{ "layer", "path", "line" }`. The layers are `systemd` (the user manager's own `HOME`, `USER`, `LOGNAME`, `SHELL`), `environment.d`, `display-manager`, `pam`, `profile` (a shell file), `xsession` (the X11 session's Xsession additions to `XDG_CONFIG_DIRS` and `XDG_DATA_DIRS`), `launcher`, `env-file` (the session's `~/.config/regolith3/<i3|sway>/env`) and `session-script` (sway's session script). `systemd`, `display-manager`, `launcher` and `pam` are built in: their `path` and `line` are `null`. `xsession` and `session-script` name their file with a `null` line.
+- `autostart` has one entry per desktop-file id found, sorted by id: `path`, the winning file (`null` when no file of the id counts), `started`, `reason` (`null` when started) and `shadowed`, the other files of the id, in directory order. The reasons are `disabled` (`X-GNOME-Autostart-enabled=false`), `hidden` (`Hidden=true`), `not-shown` (`OnlyShowIn`/`NotShowIn`), `hidden-under-systemd` (`X-GNOME-HiddenUnderSystemd=true`), `systemd-skip` (`X-systemd-skip=true`), checked in that order, and `ignored`: no file of the id loads with the `Application` phase.
+- `portals` gives the first configuration file consulted in `config` (`null` when there is none), `fallback` (`true` when no configuration file was found), `interfaces`, the backend chosen for each of `FileChooser`, `AppChooser`, `Screenshot`, `ScreenCast`, `Settings`, `Secret`, `Notification`, `Inhibit` and `Print` (`null` for none; for `Settings` the first of its backends), `settings`, every backend serving `Settings` in order, and `configs`, every configuration file consulted, in order.
+- `notifications` lists who can own `org.freedesktop.Notifications`, sorted by path: `source` is `service` (a D-Bus service file), `autostart` (a started autostart entry whose program is a known daemon) or `partial` (Regolith's own daemon, started by its window manager partial); `path` is the file naming it and `name` the program.
 
 ## Settings
 
@@ -59,9 +106,12 @@ Findings name only the Regolith sessions installed on the system, by the rule th
 - `fix --plan FILE` applies exactly the plan that `fix --dry-run --json` wrote to FILE, or nothing: when a listed file's bytes are not the ones the plan saw, when the fixes made from them would not give the bytes it promised, or when the plan was made for another root, it refuses with `changed`. Guided fixes are still confirmed.
 - The doctor changes a file only when it can replace it, with its own rights, by a file with the same owner, group and mode. Otherwise the change is skipped, the other changes still apply, and the output names the command that would work: `sudo regolith-doctor [--root DIR] fix --id <ID>`. A dry run cannot know about rights; it reports only what file metadata shows.
 - A file with more than one hard link is not changed (`hardlinked`); a deb822 stanza that also holds another archive's URI is not changed when the fix would rewrite that archive's entries too (`shared-stanza`); a source fix after which two entries would configure one URI and suite with different `Signed-By` values is left to you (`conflicting-signed-by`), since apt would then refuse to read any source (of two such fixes, the first in the report's order is made). When the values agree the fix is made, and `fix` names the entries to merge, which apt would otherwise warn about.
-- Each transaction keeps backups and a journal under `/var/lib/regolith-doctor/` inside the root, created with mode 0700 when the first transaction is written. A write that fails rolls every file of the transaction back; a transaction interrupted by a crash is rolled back by the next `fix`, `undo` or `history` before it does anything else. `check` never writes and never recovers. A file whose bytes, owner, group or mode changed while `fix` waited for answers is not replaced (`changed`). Writes and restores follow no link: a file whose directory has become a link since the plan or the transaction was made, or that names a path outside the root, is not touched.
-- `undo [TXID]` restores the files of a transaction (the newest `applied` one without an id), in reverse order, with their bytes, owner, group and mode; files the transaction removed come back. It refuses with `changed`, writing nothing, when a file is no longer as the transaction left it, when the transaction's journal or backups do not verify, or when the transaction does not exist or is not `applied`.
-- `history` lists the transactions, oldest first, with their id, state (`applied`, `undone` or `rolled-back`), the checks whose fixes they carry and the files they touched.
+- A fix may create a file (the `create` change). The new file gets mode 0644 and the directories missing above it are made with mode 0755; the transaction records which directories it made. The doctor creates no file through a symbolic link: when a directory on the path is a link (for example `~/.config/regolith3` linked into a dotfiles checkout), the file is not created and every fix that writes it is skipped with `through-link`; when something already sits at the path (of any type, a link that leads nowhere included) or a directory above it is not a directory, they are skipped with `occupied`. The other fixes still apply, and `fix` exits with 2. The output says what is in the way and what to do by hand: make the change yourself (`fix --dry-run --id <ID>` shows it), or, for `occupied`, move the thing aside and run `fix` again. Once the file exists, a fix that adds lines to it edits it through the link, as it does any existing file. In the dry-run patch a created file has a `--- /dev/null` and `+++ b/<path>` header pair, so that `patch -p1` makes it.
+- Each transaction keeps backups and a journal in a transaction store. Changes to files outside the home use the root's store, `/var/lib/regolith-doctor/` inside the root; changes to files inside the home (the session fixes) use the home's store, `<home>/.local/state/regolith-doctor/`, so that a user can fix and undo their own files without root. A run with changes of both kinds writes two transactions, the system's first, each with its own id. A store is created with mode 0700 (missing parents with 0755) only when a transaction is written to it: never by a dry run, nor for a change that is skipped or declined; the rights probe next to the file comes first. A write that fails rolls every file of the transaction back; a transaction interrupted by a crash is rolled back by the next `fix`, `undo` or `history` before it does anything else. `check`, `session` and `explain` never write and never recover. A file whose bytes, owner, group or mode changed while `fix` waited for answers is not replaced (`changed`). Writes and restores follow no link: a file whose directory has become a link since the plan or the transaction was made, or that names a path outside the root, is not touched.
+- `undo [TXID]` restores the files of a transaction (the newest `applied` one of either store without an id), in reverse order, with their bytes, owner, group and mode; files the transaction removed come back. A file the transaction created is removed only while its bytes and mode are still the ones it was created with, and then the directories the transaction made, deepest first, while they are empty. It refuses with `changed`, writing nothing, when a file is no longer as the transaction left it, when the transaction's journal or backups do not verify, or when the transaction does not exist or is not `applied`.
+- `history` lists the transactions of both stores, oldest first by id, with their id, state (`applied`, `undone` or `rolled-back`), the checks whose fixes they carry and the files they touched.
+- The home store is found through the home of the run (`--home`, or `$HOME` when the root is `/`), so `undo` and `history` see a home's transactions only with that home.
+- Writes of `fix` and `undo` land only in the directories of the files they change, in the directories a `create` makes, and in the store in use, all inside the root.
 
 Running `fix` again after it succeeded changes nothing and starts no transaction.
 
@@ -87,6 +137,8 @@ The GSettings checks with guided fixes (LOOK-001, LOOK-003, KBD-001 and SES-007)
 | `write-failed` | A write failed; the transaction was rolled back. |
 | `rollback-failed` | A transaction could not be rolled back, for example because a backup is missing. Its journal and backups stay in `/var/lib/regolith-doctor/<txid>/`; `fix` and `undo` refuse to run until it can be rolled back, and `history` lists it as `applying` or `undoing`. |
 | `locked` | The setting is locked by the administrator (or no database of the user's can hold it), so no command of the user's can change it. |
+| `through-link` | The file to create would be made through a symbolic link: a directory on its path is one. Nothing is written through it. |
+| `occupied` | Something already sits where the file is to be created (a link that leads nowhere included), or where a directory above it should be. |
 
 ## Exit status
 
@@ -102,12 +154,12 @@ The GSettings checks with guided fixes (LOOK-001, LOOK-003, KBD-001 and SES-007)
 
 The fix commands use these statuses:
 
-| Command | 0 | 1 | 3 | 4 |
-|---|---|---|---|---|
-| `fix` | No selected finding remains: everything was applied, or nothing was found. | At least one selected finding stays: manual, declined or skipped. | A refusal, or a failure that was rolled back. | `--id` names a catalogued check that is not implemented yet. |
-| `fix --dry-run` | The plan has no changes and no manual items. | There is something to show. | An error. | As for `fix`. |
-| `undo` | Undone. | | A refusal. | |
-| `history` | Listed. | | | |
+| Command | 0 | 1 | 2 | 3 | 4 |
+|---|---|---|---|---|---|
+| `fix` | No selected finding remains: everything was applied, or nothing was found. | At least one selected finding stays: manual, declined or skipped for rights. | A fix was skipped because the file it creates could not be made (`through-link` or `occupied`); the other fixes were applied. | A refusal, or a failure that was rolled back. | `--id` names a catalogued check that is not implemented yet. |
+| `fix --dry-run` | The plan has no changes and no manual items. | There is something to show. | | An error. | As for `fix`. |
+| `undo` | Undone. | | | A refusal. | |
+| `history` | Listed. | | | | |
 
 `fix --id` with an id that is not in the catalog exits with status 3, as `check --id` does.
 
@@ -163,10 +215,10 @@ The fix commands use these statuses:
 ```
 
 - `root` is the root the plan was made for, as an absolute path; `ids` are the checks it was made from.
-- Each change has the file's `path` inside the root (links resolved), its `action` (`edit` or `remove`), the checks whose fixes it carries (`ids`), the SHA-256 of its current bytes (`before_sha256`) and of its new bytes (`after_sha256`, `null` for `remove`).
+- Each change has the file's `path` inside the root (links resolved; for `create`, the path as the fix names it), its `action` (`edit`, `remove` or `create`), the checks whose fixes it carries (`ids`), the SHA-256 of its current bytes (`before_sha256`, `null` for `create`) and of its new bytes (`after_sha256`, `null` for `remove`). A `create` change also lists in `dirs` the directories it will make, outermost first, when there are any.
 - Each manual item has the finding's check, path, line, reason and message, and `command` and `undo_command`: the `gsettings` commands of a finding fixed by running one (see [Fixes](#fixes)), `null` for every other item.
 
-`fix --json` prints `{ "schema_version", "root", "transaction", "applied", "skipped", "manual" }`: the transaction id (`null` when nothing was written), the changes written (as in the plan), the fixes not applied (`{ "id", "path", "reason", "command", "message" }`, `command` only for rights) and the manual items. A refusal or a rolled-back failure prints `{ "error": { "reason", "paths", "message" } }`, with `transaction` for a rolled-back one.
+`fix --json` prints `{ "schema_version", "root", "transaction", "transactions", "applied", "skipped", "manual" }`: the transaction id (`null` when nothing was written; the system's when a run wrote two), every transaction id written, in order, the changes written (as in the plan), the fixes not applied (`{ "id", "path", "reason", "command", "detail", "message" }`, `command` only for rights, `detail` only for a file that was not created: what is in the way and what to do by hand) and the manual items. A refusal or a rolled-back failure prints `{ "error": { "reason", "paths", "message" } }`, with `transaction` for a rolled-back one.
 
 `undo --json` prints the transaction it undid, and `history --json` prints `{ "schema_version", "transactions" }`, both with transactions as `{ "txid", "state", "ids", "paths" }`.
 
