@@ -22,6 +22,13 @@
 //!   dependency, and the files each package owns on disk.
 //! - [`md5`]: the digest dpkg records for package files.
 //! - [`openpgp`]: public keys, fingerprints and expiry from apt keyrings.
+//! - [`gvariant`]: GVariant types and values, their text format and their
+//!   serialised form; [`gvdb`]: the file format of dconf databases;
+//!   [`markup`]: the XML of schema files.
+//! - [`gsettings`]: GSettings read from files: schemas, override files,
+//!   the dconf profile and its databases, and the effective value of a
+//!   key in each session with its origin.
+//! - [`accel`]: GTK keyboard accelerators.
 //! - [`fix`]: the fix engine: plans, transactions, undo and history.
 //! - [`edit`]: byte-preserving edits of apt sources, apt configuration and
 //!   `extended_states`; [`diff`]: unified diffs of the changes;
@@ -31,6 +38,7 @@
 //! [`rootfs::RootFs`] so that the same code runs against `/` and against a
 //! fixture tree. Only the fix engine writes, and only inside the root.
 
+pub mod accel;
 pub mod apt_conf;
 pub mod apt_state;
 pub mod diff;
@@ -38,8 +46,12 @@ pub mod dpkg;
 pub mod edit;
 pub mod finding;
 pub mod fix;
+pub mod gsettings;
+pub mod gvariant;
+pub mod gvdb;
 pub mod id;
 pub mod installed;
+pub mod markup;
 pub mod md5;
 pub mod openpgp;
 pub mod os_release;
