@@ -8,7 +8,7 @@ mod fix;
 mod settings;
 
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::Parser;
@@ -118,22 +118,35 @@ fn run(cli: &Cli) -> Result<ExitStatus, Failure> {
     }
 }
 
-/// The user's home directory inside the root: `--home`, else `$HOME` when
-/// the root is `/`, else none.
+/// The user's home directory as a path inside the root: `--home`, or the
+/// process's own `$HOME` when the root is `/`; otherwise there is none.
+/// `.` and `..` are resolved lexically, and a relative `--home` is taken
+/// from the root.
 pub(crate) fn home(global: &Global) -> Option<PathBuf> {
-    if let Some(home) = &global.home {
-        return Some(home.clone());
+    let given = match &global.home {
+        Some(home) => home.clone(),
+        None => {
+            let live = std::fs::canonicalize(&global.root).is_ok_and(|r| r == Path::new("/"));
+            let home = std::env::var_os("HOME")
+                .filter(|_| live)
+                .map(PathBuf::from)?;
+            if !home.is_absolute() {
+                return None;
+            }
+            home
+        }
+    };
+    let mut normal = PathBuf::from("/");
+    for component in Path::new("/").join(given).components() {
+        match component {
+            Component::Normal(part) => normal.push(part),
+            Component::ParentDir => {
+                normal.pop();
+            }
+            Component::RootDir | Component::CurDir | Component::Prefix(_) => {}
+        }
     }
-    let is_slash = |p: &Path| p == Path::new("/");
-    let live =
-        is_slash(&global.root) || std::fs::canonicalize(&global.root).is_ok_and(|p| is_slash(&p));
-    if live {
-        std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .filter(|h| h.is_absolute())
-    } else {
-        None
-    }
+    Some(normal)
 }
 
 fn explain(topic: &str, json: bool) -> Result<ExitStatus, Failure> {

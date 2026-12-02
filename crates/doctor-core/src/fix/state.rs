@@ -18,7 +18,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-use super::plan::{Action, Change, Owner};
+use super::plan::{Action, CREATED_DIR_MODE, CREATED_MODE, Change, Owner};
 use super::{FixError, Reason, STATE_DIR};
 use crate::id::CheckId;
 use crate::rootfs::RootFs;
@@ -100,6 +100,10 @@ struct Step {
     /// are `undo/<index>`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     undo: Option<Snapshot>,
+    /// For a created file: the directories the transaction made above it,
+    /// outermost first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    dirs: Vec<String>,
 }
 
 /// The journal of a transaction.
@@ -135,26 +139,43 @@ impl From<&Record> for Transaction {
     }
 }
 
-/// The fix state of one root, at [`STATE_DIR`] inside it.
+/// One transaction store of a root: [`STATE_DIR`] for the system, or the
+/// store of a home directory.
 #[derive(Debug, Clone)]
 pub struct State {
     fs: RootFs,
+    /// The store, as a path inside the root.
+    dir: String,
 }
 
 const JOURNAL: &str = "journal";
 const BACKUP: &str = "backup";
 const UNDO: &str = "undo";
 
-fn not_writable(e: impl std::fmt::Display) -> FixError {
-    FixError::StateNotWritable {
-        message: e.to_string(),
-    }
-}
-
 impl State {
-    /// The state of the tree `fs` reads.
+    /// The system store of the tree `fs` reads, at [`STATE_DIR`].
     pub fn new(fs: RootFs) -> Self {
-        State { fs }
+        State::at(fs, STATE_DIR)
+    }
+
+    /// A store at `dir`, a path inside the root.
+    pub fn at(fs: RootFs, dir: impl Into<String>) -> Self {
+        State {
+            fs,
+            dir: dir.into(),
+        }
+    }
+
+    /// The store, as a path inside the root.
+    pub fn dir(&self) -> &str {
+        &self.dir
+    }
+
+    fn not_writable(&self, e: impl std::fmt::Display) -> FixError {
+        FixError::StateNotWritable {
+            dir: self.dir.clone(),
+            message: e.to_string(),
+        }
     }
 
     /// The host path of a file the doctor writes or restores. Plans record
@@ -207,20 +228,31 @@ impl State {
 
     /// The state directory on the host: `None` when it does not exist, an
     /// error when the path is something other than a directory (a link
-    /// included). Links in `/var/lib` itself resolve inside the root.
+    /// included). Links in the directories above it resolve inside the
+    /// root.
     fn existing_dir(&self) -> Result<Option<PathBuf>, FixError> {
-        let (parent, name) = STATE_DIR.rsplit_once('/').unwrap_or(("/", STATE_DIR));
-        let Some(parent) = self.fs.canonical(parent).map_err(not_writable)? else {
+        let (parent, name) = match self.dir.rsplit_once('/') {
+            Some(("", name)) => ("/", name),
+            Some(split) => split,
+            None => ("/", self.dir.as_str()),
+        };
+        let Some(parent) = self
+            .fs
+            .canonical(parent)
+            .map_err(|e| self.not_writable(e))?
+        else {
             return Ok(None);
         };
-        let dir = self.fs.host_path(&parent).map_err(not_writable)?.join(name);
+        let dir = self
+            .fs
+            .host_path(&parent)
+            .map_err(|e| self.not_writable(e))?
+            .join(name);
         match fs::symlink_metadata(&dir) {
             Ok(meta) if meta.is_dir() => Ok(Some(dir)),
-            Ok(_) => Err(not_writable(format!(
-                "{STATE_DIR} exists and is not a directory"
-            ))),
+            Ok(_) => Err(self.not_writable(format!("{} exists and is not a directory", self.dir))),
             Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(not_writable(e)),
+            Err(e) => Err(self.not_writable(e)),
         }
     }
 
@@ -231,22 +263,28 @@ impl State {
             return Ok(dir);
         }
         let mut current = PathBuf::from("/");
-        for part in STATE_DIR.trim_start_matches('/').split('/') {
+        for part in self.dir.trim_start_matches('/').split('/') {
             let next = current.join(part);
-            match self.fs.canonical(&next).map_err(not_writable)? {
+            match self.fs.canonical(&next).map_err(|e| self.not_writable(e))? {
                 Some(resolved) => {
-                    let host = self.fs.host_path(&resolved).map_err(not_writable)?;
+                    let host = self
+                        .fs
+                        .host_path(&resolved)
+                        .map_err(|e| self.not_writable(e))?;
                     if !host.is_dir() {
-                        return Err(not_writable(format!(
-                            "{} is not a directory",
-                            next.display()
-                        )));
+                        return Err(
+                            self.not_writable(format!("{} is not a directory", next.display()))
+                        );
                     }
                     current = resolved;
                 }
                 None => {
-                    if self.fs.entry_exists(&next).map_err(not_writable)? {
-                        return Err(not_writable(format!(
+                    if self
+                        .fs
+                        .entry_exists(&next)
+                        .map_err(|e| self.not_writable(e))?
+                    {
+                        return Err(self.not_writable(format!(
                             "{} is a link that leads nowhere",
                             next.display()
                         )));
@@ -254,9 +292,9 @@ impl State {
                     let host = self
                         .fs
                         .host_path(&current)
-                        .map_err(not_writable)?
+                        .map_err(|e| self.not_writable(e))?
                         .join(part);
-                    let mode = if next == Path::new(STATE_DIR) {
+                    let mode = if next == Path::new(&self.dir) {
                         0o700
                     } else {
                         0o755
@@ -264,30 +302,30 @@ impl State {
                     DirBuilder::new()
                         .mode(mode)
                         .create(&host)
-                        .map_err(not_writable)?;
+                        .map_err(|e| self.not_writable(e))?;
                     sync_parent(&host);
                     current = next;
                 }
             }
         }
         self.existing_dir()?
-            .ok_or_else(|| not_writable(format!("{STATE_DIR} was not created")))
+            .ok_or_else(|| self.not_writable(format!("{} was not created", self.dir)))
     }
 
     /// The transaction directories, oldest first: ids sort by creation.
     fn transaction_dirs(&self, dir: &Path) -> Result<Vec<(String, PathBuf)>, FixError> {
         let entries = fs::read_dir(dir).map_err(|e| {
             if e.kind() == ErrorKind::PermissionDenied {
-                not_writable(format!(
+                self.not_writable(format!(
                     "{e}; its transactions were made by another user, root when `sudo regolith-doctor fix` made them, so run this command as that user"
                 ))
             } else {
-                not_writable(e)
+                self.not_writable(e)
             }
         })?;
         let mut found = Vec::new();
         for entry in entries {
-            let entry = entry.map_err(not_writable)?;
+            let entry = entry.map_err(|e| self.not_writable(e))?;
             let Ok(name) = entry.file_name().into_string() else {
                 continue;
             };
@@ -300,23 +338,38 @@ impl State {
         Ok(found)
     }
 
-    /// A fresh transaction id: the time in UTC, made later than every
-    /// existing id so that ids order by creation.
-    pub(crate) fn new_txid(&self) -> String {
-        let id = timestamp_id(SystemTime::now());
-        // A state directory the doctor cannot read holds nothing it can
-        // write to either; the transaction then fails when it starts.
-        let newest = self
-            .existing_dir()
+    /// The newest transaction id of the store. A state directory the
+    /// doctor cannot read holds nothing it can write to either; a
+    /// transaction then fails when it starts.
+    pub(crate) fn newest_txid(&self) -> Option<String> {
+        self.existing_dir()
             .ok()
             .flatten()
             .and_then(|dir| self.transaction_dirs(&dir).ok())
             .and_then(|mut dirs| dirs.pop())
-            .map(|(name, _)| name);
-        match newest {
-            Some(newest) if newest >= id => format!("{newest}-1"),
-            _ => id,
-        }
+            .map(|(name, _)| name)
+    }
+
+    /// Whether the store holds a transaction directory named `txid`.
+    pub(crate) fn has_transaction(&self, txid: &str) -> bool {
+        self.existing_dir()
+            .ok()
+            .flatten()
+            .and_then(|dir| self.transaction_dirs(&dir).ok())
+            .is_some_and(|dirs| dirs.iter().any(|(name, _)| name == txid))
+    }
+
+    /// The newest transaction of the store whose journal says `applied`.
+    pub(crate) fn newest_applied(&self) -> Option<String> {
+        let dir = self.existing_dir().ok().flatten()?;
+        self.transaction_dirs(&dir)
+            .ok()?
+            .into_iter()
+            .rev()
+            .find(|(name, tx_dir)| {
+                read_record(tx_dir).is_ok_and(|r| r.txid == *name && r.state == TxState::Applied)
+            })
+            .map(|(name, _)| name)
     }
 
     /// The bytes of a file inside the root (links resolved already);
@@ -379,7 +432,7 @@ impl State {
         DirBuilder::new()
             .mode(0o700)
             .create(&tx_dir)
-            .map_err(not_writable)?;
+            .map_err(|e| self.not_writable(e))?;
         sync_dir(&state_dir);
         let mut record = Record {
             txid: txid.to_owned(),
@@ -394,17 +447,24 @@ impl State {
                     before: Snapshot::of(&c.before, c.owner),
                     after_sha256: c.after_sha256(),
                     undo: None,
+                    dirs: if c.action == Action::Create {
+                        self.missing_dirs(&c.path)
+                    } else {
+                        Vec::new()
+                    },
                 })
                 .collect(),
         };
         if let Err(e) = write_record(&tx_dir, &record) {
             let _ = fs::remove_dir_all(&tx_dir);
-            return Err(not_writable(e));
+            return Err(self.not_writable(e));
         }
-        let written = self.write_changes(&tx_dir, txid, changes).and_then(|()| {
-            record.state = TxState::Applied;
-            write_record(&tx_dir, &record).map_err(|e| (STATE_DIR.to_owned(), e))
-        });
+        let written = self
+            .write_changes(&tx_dir, txid, changes, &record)
+            .and_then(|()| {
+                record.state = TxState::Applied;
+                write_record(&tx_dir, &record).map_err(|e| (self.dir.clone(), e))
+            });
         let Err((path, error)) = written else {
             return Ok(());
         };
@@ -429,33 +489,195 @@ impl State {
         tx_dir: &Path,
         txid: &str,
         changes: &[Change],
+        record: &Record,
     ) -> Result<(), (String, io::Error)> {
         let backups = tx_dir.join(BACKUP);
         DirBuilder::new()
             .mode(0o700)
             .create(&backups)
-            .map_err(|e| (STATE_DIR.to_owned(), e))?;
+            .map_err(|e| (self.dir.clone(), e))?;
         sync_dir(tx_dir);
         for (index, change) in changes.iter().enumerate() {
             write_new(&backups.join(index.to_string()), &change.before)
                 .map_err(|e| (change.path.clone(), e))?;
         }
         sync_dir(&backups);
-        for change in changes {
-            let result = self
-                .host(&change.path)
-                .and_then(|target| match &change.after {
-                    Some(after) => replace_file(
-                        &target,
-                        &temp_path(&target, txid, "new"),
-                        after,
-                        change.owner,
-                    ),
-                    None => fs::remove_file(&target).map(|()| sync_parent(&target)),
-                });
+        for (change, step) in changes.iter().zip(&record.steps) {
+            // The directories a creation needs exist before its path is
+            // checked: `host` wants every directory of the path to resolve.
+            let made = match change.action {
+                Action::Create => self.make_dirs(&step.dirs),
+                _ => Ok(()),
+            };
+            let result =
+                made.and_then(|()| self.host(&change.path))
+                    .and_then(|target| match &change.after {
+                        Some(after) if change.action == Action::Create => {
+                            create_file(&target, &temp_path(&target, txid, "new"), after)
+                        }
+                        Some(after) => replace_file(
+                            &target,
+                            &temp_path(&target, txid, "new"),
+                            after,
+                            change.owner,
+                        ),
+                        None => fs::remove_file(&target).map(|()| sync_parent(&target)),
+                    });
             result.map_err(|e| (change.path.clone(), e))?;
         }
         Ok(())
+    }
+
+    /// The directories above `path` that do not exist, outermost first.
+    fn missing_dirs(&self, path: &str) -> Vec<String> {
+        let mut dirs = Vec::new();
+        let mut prefix = String::new();
+        let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
+        for part in parts.iter().take(parts.len().saturating_sub(1)) {
+            prefix.push('/');
+            prefix.push_str(part);
+            let exists = self
+                .host(&prefix)
+                .is_ok_and(|host| fs::symlink_metadata(host).is_ok());
+            if !dirs.is_empty() || !exists {
+                dirs.push(prefix.clone());
+            }
+        }
+        dirs
+    }
+
+    /// Makes the directories `dirs` (outermost first) that do not exist,
+    /// with mode 0755.
+    fn make_dirs(&self, dirs: &[String]) -> io::Result<()> {
+        for dir in dirs {
+            let host = self.host(dir)?;
+            match DirBuilder::new().mode(CREATED_DIR_MODE).create(&host) {
+                Ok(()) => {
+                    fs::set_permissions(&host, Permissions::from_mode(CREATED_DIR_MODE))?;
+                    sync_parent(&host);
+                }
+                Err(e) if e.kind() == ErrorKind::AlreadyExists && host.is_dir() => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
+    /// Removes the directories `dirs` (outermost first), deepest first,
+    /// while they are empty.
+    fn remove_dirs(&self, dirs: &[String]) {
+        for dir in dirs.iter().rev() {
+            let Ok(host) = self.host(dir) else {
+                return;
+            };
+            if fs::remove_dir(&host).is_err() {
+                return;
+            }
+            sync_parent(&host);
+        }
+    }
+
+    /// Why a file cannot be created at `path`, if it cannot, with a
+    /// sentence that says what is in the way: `through-link` when a
+    /// directory on the way is a link (the doctor creates nothing through
+    /// one), `occupied` when something sits at the path already (a link
+    /// that leads nowhere included) or a directory above it is not one,
+    /// `not-permitted` when the path cannot be looked at.
+    pub(crate) fn check_create(&self, path: &str) -> Result<(), (Reason, String)> {
+        let mut prefix = String::new();
+        let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
+        for (index, part) in parts.iter().enumerate() {
+            prefix.push('/');
+            prefix.push_str(part);
+            let last = index + 1 == parts.len();
+            if self.fs.is_link(&prefix).unwrap_or(false) {
+                return Err(if last {
+                    (
+                        Reason::Occupied,
+                        format!("{prefix} is already there, a symbolic link that leads nowhere"),
+                    )
+                } else {
+                    let leads = match self.fs.canonical(&prefix) {
+                        Ok(Some(target)) => format!("to {}", target.display()),
+                        _ => "that leads nowhere".to_owned(),
+                    };
+                    (
+                        Reason::ThroughLink,
+                        format!("{prefix} is a symbolic link {leads}"),
+                    )
+                });
+            }
+            let host = self
+                .host(&prefix)
+                .map_err(|e| (Reason::NotPermitted, e.to_string()))?;
+            match fs::symlink_metadata(&host) {
+                Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+                Err(e) => return Err((Reason::NotPermitted, format!("{prefix}: {e}"))),
+                Ok(_) if last => {
+                    return Err((Reason::Occupied, format!("{prefix} is already there")));
+                }
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    return Err((Reason::ThroughLink, format!("{prefix} is a symbolic link")));
+                }
+                Ok(meta) if !meta.is_dir() => {
+                    return Err((
+                        Reason::Occupied,
+                        format!("{prefix} is there and is not a directory"),
+                    ));
+                }
+                Ok(_) => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether the doctor can create files where `path` would be made: an
+    /// empty file is created in the deepest directory above it that
+    /// exists, and removed straight away.
+    pub(crate) fn probe_create(&self, path: &str, txid: &str) -> Result<(), Reason> {
+        let mut dir = Path::new(path).parent();
+        while let Some(candidate) = dir {
+            let name = candidate.to_string_lossy();
+            // A directory that does not exist yet is made by the
+            // transaction; the probe goes to the deepest one that exists.
+            let resolved = match self.fs.canonical(&*name) {
+                Ok(Some(resolved)) => resolved,
+                _ => {
+                    dir = candidate.parent();
+                    continue;
+                }
+            };
+            // A link on the way is not a question of rights: `fix` skips
+            // the creation as `through-link` (see `check_create`).
+            if resolved != candidate {
+                return Ok(());
+            }
+            let Ok(host) = self.host(&name) else {
+                return Err(Reason::NotPermitted);
+            };
+            if let Ok(meta) = fs::metadata(&host) {
+                if !meta.is_dir() {
+                    return Err(Reason::NotPermitted);
+                }
+                let probe = host.join(format!(".regolith-doctor.{txid}.probe"));
+                return match OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(&probe)
+                {
+                    Ok(file) => {
+                        drop(file);
+                        let _ = fs::remove_file(&probe);
+                        Ok(())
+                    }
+                    Err(_) if meta.uid() == 0 => Err(Reason::NeedsRoot),
+                    Err(_) => Err(Reason::NotPermitted),
+                };
+            }
+            dir = candidate.parent();
+        }
+        Err(Reason::NotPermitted)
     }
 
     /// Puts back every file of an `applying` transaction that it changed,
@@ -465,9 +687,17 @@ impl State {
             let target = self.host(&step.path)?;
             let temp = temp_path(&target, &record.txid, "new");
             remove_if_exists(&temp)?;
+            if step.action == Action::Create {
+                if is_regular(&target) && digest(&target)? == step.after_sha256 {
+                    fs::remove_file(&target)?;
+                    sync_parent(&target);
+                }
+                self.remove_dirs(&step.dirs);
+                continue;
+            }
             let changed = match step.action {
                 Action::Edit => digest(&target)? == step.after_sha256,
-                Action::Remove => digest(&target)?.is_none(),
+                Action::Remove | Action::Create => digest(&target)?.is_none(),
             };
             if changed {
                 let backup =
@@ -485,6 +715,15 @@ impl State {
             let target = self.host(&step.path)?;
             let temp = temp_path(&target, &record.txid, "old");
             remove_if_exists(&temp)?;
+            if step.action == Action::Create {
+                // The undo removed the file it created: make it again.
+                if let (Some(left), Ok(false)) = (&step.undo, target.try_exists()) {
+                    let bytes = read_verified(&tx_dir.join(UNDO).join(index.to_string()), left)?;
+                    self.make_dirs(&step.dirs)?;
+                    create_file(&target, &temp, &bytes)?;
+                }
+                continue;
+            }
             if digest(&target)?.as_deref() != Some(step.before.sha256.as_str()) {
                 continue;
             }
@@ -497,7 +736,7 @@ impl State {
                     fs::remove_file(&target)?;
                     sync_parent(&target);
                 }
-                (Action::Edit, None) => {}
+                (Action::Edit | Action::Create, _) => {}
             }
         }
         Ok(())
@@ -544,7 +783,7 @@ impl State {
                 }
                 TxState::Applied | TxState::Undone | TxState::RolledBack => continue,
             }
-            write_record(&tx_dir, &record).map_err(not_writable)?;
+            write_record(&tx_dir, &record).map_err(|e| self.not_writable(e))?;
             let _ = fs::remove_dir_all(tx_dir.join(UNDO));
             recovered.push(txid);
         }
@@ -620,6 +859,13 @@ impl State {
             let as_left = match (step.action, current) {
                 (Action::Edit, Some(Ok(digest))) => digest == step.after_sha256,
                 (Action::Remove, Some(Ok(digest))) => digest.is_none(),
+                (Action::Create, Some(Ok(digest))) => {
+                    digest == step.after_sha256
+                        && target.as_deref().is_some_and(|t| {
+                            is_regular(t)
+                                && fs::metadata(t).is_ok_and(|m| m.mode() & 0o7777 == CREATED_MODE)
+                        })
+                }
                 _ => false,
             };
             match backup {
@@ -646,7 +892,12 @@ impl State {
         let mut denied = Vec::new();
         let mut reason = Reason::NotPermitted;
         for step in &record.steps {
-            if let Err(why) = self.probe(&step.path, step.before.owner(), &record.txid) {
+            let probed = if step.action == Action::Create {
+                self.probe_create(&step.path, &record.txid)
+            } else {
+                self.probe(&step.path, step.before.owner(), &record.txid)
+            };
+            if let Err(why) = probed {
                 if why == Reason::NeedsRoot {
                     reason = why;
                 }
@@ -672,7 +923,7 @@ impl State {
             });
         }
         record.state = TxState::Undoing;
-        write_record(&tx_dir, &record).map_err(not_writable)?;
+        write_record(&tx_dir, &record).map_err(|e| self.not_writable(e))?;
 
         let restored = record
             .steps
@@ -681,6 +932,13 @@ impl State {
             .rev()
             .try_for_each(|(step, backup)| {
                 let target = self.host(&step.path)?;
+                if step.action == Action::Create {
+                    fs::remove_file(&target)
+                        .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", step.path)))?;
+                    sync_parent(&target);
+                    self.remove_dirs(&step.dirs);
+                    return Ok(());
+                }
                 let temp = temp_path(&target, &record.txid, "old");
                 replace_file(&target, &temp, backup, step.before.owner())
                     .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", step.path)))
@@ -708,7 +966,7 @@ impl State {
         for step in &mut record.steps {
             step.undo = None;
         }
-        write_record(&tx_dir, &record).map_err(not_writable)?;
+        write_record(&tx_dir, &record).map_err(|e| self.not_writable(e))?;
         let _ = fs::remove_dir_all(&undo_dir);
         Ok(Transaction::from(&record))
     }
@@ -722,10 +980,10 @@ impl State {
         DirBuilder::new()
             .mode(0o700)
             .create(undo_dir)
-            .map_err(|e| (STATE_DIR.to_owned(), e))?;
+            .map_err(|e| (self.dir.clone(), e))?;
         sync_parent(undo_dir);
         for (index, step) in record.steps.iter_mut().enumerate() {
-            if step.action != Action::Edit {
+            if step.action == Action::Remove {
                 continue;
             }
             let saved = (|| {
@@ -757,6 +1015,16 @@ fn is_txid(name: &str) -> bool {
         && name
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+/// A transaction id that sorts after `newest`: the time in UTC, or
+/// `newest` followed by `-1` when the clock is not ahead of it.
+pub(crate) fn next_txid(newest: Option<String>) -> String {
+    let id = timestamp_id(SystemTime::now());
+    match newest {
+        Some(newest) if newest >= id => format!("{newest}-1"),
+        _ => id,
+    }
 }
 
 /// `YYYYMMDDTHHMMSS.nnnnnnnnnZ`, the time in UTC to the nanosecond.
@@ -881,6 +1149,34 @@ fn replace_file(target: &Path, temp: &Path, bytes: &[u8], owner: Owner) -> io::R
     result
 }
 
+/// Whether a path is a regular file itself, not a link to one.
+fn is_regular(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| m.is_file())
+}
+
+/// Creates `target`, which must not exist, holding `bytes` with mode
+/// 0644: the bytes go to `temp` first, which is then linked into place
+/// (failing when something appeared at `target`) and removed.
+fn create_file(target: &Path, temp: &Path, bytes: &[u8]) -> io::Result<()> {
+    let result = (|| {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(temp)?;
+        file.write_all(bytes)?;
+        file.set_permissions(Permissions::from_mode(CREATED_MODE))?;
+        file.sync_all()?;
+        drop(file);
+        fs::hard_link(temp, target)
+    })();
+    let _ = fs::remove_file(temp);
+    if result.is_ok() {
+        sync_parent(target);
+    }
+    result
+}
+
 /// Flushes a directory's entries to disk, as far as the system allows.
 fn sync_dir(dir: &Path) {
     if let Ok(dir) = File::open(dir) {
@@ -964,6 +1260,7 @@ mod tests {
             ids: Vec::new(),
             before: before.into(),
             after: after.map(Into::into),
+            dirs: Vec::new(),
             owner: Owner {
                 mode: meta.mode() & 0o7777,
                 uid: meta.uid(),
@@ -1031,6 +1328,135 @@ mod tests {
             state.undo(Some("T2")),
             Err(FixError::Changed { .. })
         ));
+    }
+
+    /// A change that creates `path` with `after`.
+    fn creation(path: &str, after: &str) -> Change {
+        Change {
+            path: path.to_owned(),
+            action: Action::Create,
+            ids: Vec::new(),
+            before: Vec::new(),
+            after: Some(after.into()),
+            dirs: Vec::new(),
+            owner: Owner {
+                mode: CREATED_MODE,
+                uid: 0,
+                gid: 0,
+            },
+        }
+    }
+
+    #[test]
+    fn a_created_file_and_its_directories_are_undone() {
+        let tree = TempTree::new();
+        tree.dir("/home/user");
+        let state = state_of(&tree);
+        let changes = vec![creation(
+            "/home/user/.config/autostart/picom.desktop",
+            "x\n",
+        )];
+        assert_eq!(state.check_create(&changes[0].path), Ok(()));
+        state.commit("T1", &[], &changes).unwrap();
+        let file = tree.path("/home/user/.config/autostart/picom.desktop");
+        assert_eq!(fs::read(&file).unwrap(), b"x\n");
+        assert_eq!(fs::metadata(&file).unwrap().mode() & 0o7777, 0o644);
+        assert_eq!(
+            fs::metadata(tree.path("/home/user/.config"))
+                .unwrap()
+                .mode()
+                & 0o7777,
+            0o755
+        );
+        assert!(state.check_create(&changes[0].path).is_err());
+        let names: Vec<String> = fs::read_dir(tree.path("/home/user/.config/autostart"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        assert_eq!(names, ["picom.desktop"]);
+        // A changed mode blocks undo.
+        fs::set_permissions(&file, Permissions::from_mode(0o600)).unwrap();
+        assert!(matches!(state.undo(None), Err(FixError::Changed { .. })));
+        fs::set_permissions(&file, Permissions::from_mode(0o644)).unwrap();
+        state.undo(None).unwrap();
+        assert!(!tree.path("/home/user/.config").exists());
+        assert!(tree.path("/home/user").exists());
+    }
+
+    #[test]
+    fn undo_keeps_directories_that_are_no_longer_empty() {
+        let tree = TempTree::new();
+        tree.dir("/home/user");
+        let state = state_of(&tree);
+        state
+            .commit("T1", &[], &[creation("/home/user/a/b/f", "x\n")])
+            .unwrap();
+        tree.file("/home/user/a/other", "");
+        state.undo(None).unwrap();
+        assert!(!tree.path("/home/user/a/b").exists());
+        assert!(tree.path("/home/user/a/other").exists());
+    }
+
+    #[test]
+    fn creating_refuses_existing_entries_files_above_and_links() {
+        let tree = TempTree::new();
+        tree.file("/home/user/file", "")
+            .link("/home/user/dangling", "/nowhere")
+            .dir("/real")
+            .link("/home/user/link", "/real");
+        tree.link("/home/user/gone", "/nowhere");
+        let state = state_of(&tree);
+        let why = |path: &str| state.check_create(path).unwrap_err();
+        assert_eq!(
+            why("/home/user/dangling"),
+            (
+                Reason::Occupied,
+                "/home/user/dangling is already there, a symbolic link that leads nowhere".into()
+            )
+        );
+        assert_eq!(
+            why("/home/user/file"),
+            (Reason::Occupied, "/home/user/file is already there".into())
+        );
+        assert_eq!(
+            why("/home/user/file/x"),
+            (
+                Reason::Occupied,
+                "/home/user/file is there and is not a directory".into()
+            )
+        );
+        assert_eq!(
+            why("/home/user/link/x"),
+            (
+                Reason::ThroughLink,
+                "/home/user/link is a symbolic link to /real".into()
+            )
+        );
+        assert_eq!(
+            why("/home/user/gone/a/x"),
+            (
+                Reason::ThroughLink,
+                "/home/user/gone is a symbolic link that leads nowhere".into()
+            )
+        );
+        assert!(state.check_create("/home/user/new/x").is_ok());
+    }
+
+    #[test]
+    fn an_interrupted_creation_is_rolled_back() {
+        let tree = TempTree::new();
+        tree.dir("/home/user");
+        let state = state_of(&tree);
+        state
+            .commit("T1", &[], &[creation("/home/user/d/f", "x\n")])
+            .unwrap();
+        let tx_dir = tree.path("/var/lib/regolith-doctor/T1");
+        let mut record = read_record(&tx_dir).unwrap();
+        assert_eq!(record.steps[0].dirs, ["/home/user/d"]);
+        record.state = TxState::Applying;
+        write_record(&tx_dir, &record).unwrap();
+        assert_eq!(state.recover().unwrap(), ["T1"]);
+        assert!(!tree.path("/home/user/d").exists());
     }
 
     #[test]

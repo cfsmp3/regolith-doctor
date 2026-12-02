@@ -6,7 +6,7 @@ use std::path::Path;
 
 use doctor_core::fix::{
     Applied, ChangeDoc, FixError, Item, ManualDoc, PLAN_SCHEMA_VERSION, Plan, PlanDoc, Reason,
-    State, Transaction,
+    Stores, Transaction,
 };
 use doctor_core::{CheckId, Context, ExitStatus, RootFs};
 use serde::Serialize;
@@ -24,6 +24,12 @@ pub struct FixArgs<'a> {
 
 fn open(global: &Global) -> Result<RootFs, Failure> {
     RootFs::new(&global.root).map_err(|e| Failure::Error(e.to_string()))
+}
+
+/// The transaction stores: the root's and, with a home, the home's.
+fn stores(global: &Global, fs: RootFs) -> Stores {
+    let home = crate::home(global);
+    Stores::new(fs, home.as_deref().and_then(Path::to_str))
 }
 
 /// Refuses ids that name no implemented check, as `check --id` does.
@@ -61,7 +67,7 @@ pub fn fix(global: &Global, args: &FixArgs<'_>) -> Result<ExitStatus, Failure> {
         None => None,
     };
     let fs = open(global)?;
-    let state = State::new(fs.clone());
+    let state = stores(global, fs.clone());
     // A dry run writes nothing, so it completes no interrupted transaction.
     if !args.dry_run {
         recover(&state, global.json)?;
@@ -119,7 +125,7 @@ fn dry_run(plan: &Plan, json: bool) -> Result<ExitStatus, Failure> {
 
 /// Asks about every guided fix, unless `yes`, then applies what was
 /// accepted.
-fn apply(plan: &Plan, state: &State, yes: bool, json: bool) -> Result<ExitStatus, Failure> {
+fn apply(plan: &Plan, state: &Stores, yes: bool, json: bool) -> Result<ExitStatus, Failure> {
     let items = plan.items();
     let mut accepted = vec![false; items.len()];
     let mut answers = io::stdin().lock();
@@ -142,11 +148,40 @@ fn apply(plan: &Plan, state: &State, yes: bool, json: bool) -> Result<ExitStatus
     } else {
         report.print_text();
     }
-    Ok(if report.skipped.is_empty() && report.manual.is_empty() {
+    Ok(if report.skipped.iter().any(|s| not_created(s.reason)) {
+        ExitStatus::Errors
+    } else if report.skipped.is_empty() && report.manual.is_empty() {
         ExitStatus::Clean
     } else {
         ExitStatus::Warnings
     })
+}
+
+/// Whether a skip is a file the doctor would not create where the fix
+/// names it, rather than a question of rights or a declined fix.
+fn not_created(reason: Reason) -> bool {
+    matches!(reason, Reason::ThroughLink | Reason::Occupied)
+}
+
+/// What is in the way of a file that was not created, and what to do by
+/// hand.
+fn not_created_detail(reason: Reason, what: &str, root: &str, id: CheckId) -> String {
+    let root = if root == "/" {
+        String::new()
+    } else {
+        format!(" --root {}", shell_quote(root))
+    };
+    let by_hand = format!(
+        "make the change yourself: `regolith-doctor{root} fix --dry-run --id {id}` shows it"
+    );
+    match reason {
+        Reason::ThroughLink => {
+            format!("{what}, and the doctor creates no file through a link; {by_hand}")
+        }
+        _ => {
+            format!("{what}; move it aside and run `regolith-doctor{root} fix` again, or {by_hand}")
+        }
+    }
 }
 
 /// Shows one fix on standard error and reads the answer, one line from
@@ -253,6 +288,10 @@ struct SkipDoc {
     /// The command that would apply it, when rights were the obstacle.
     #[serde(skip_serializing_if = "Option::is_none")]
     command: Option<String>,
+    /// For a file that was not created: what is in the way and what to do
+    /// by hand.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    detail: Option<String>,
     message: String,
 }
 
@@ -262,6 +301,7 @@ struct ApplyReport {
     schema_version: u32,
     root: String,
     transaction: Option<String>,
+    transactions: Vec<String>,
     applied: Vec<ChangeDoc>,
     skipped: Vec<SkipDoc>,
     manual: Vec<ManualDoc>,
@@ -275,11 +315,20 @@ impl ApplyReport {
             .iter()
             .map(|skip| {
                 let item = &items[skip.item];
+                let id = item.finding.id;
+                let (command, detail) = if not_created(skip.reason) {
+                    let what = skip.detail.as_deref().unwrap_or(&skip.path);
+                    let detail = not_created_detail(skip.reason, what, plan.root(), id);
+                    (None, Some(detail))
+                } else {
+                    (Some(sudo_command(plan.root(), id)), None)
+                };
                 SkipDoc {
-                    id: item.finding.id,
+                    id,
                     path: skip.path.clone(),
                     reason: skip.reason,
-                    command: Some(sudo_command(plan.root(), item.finding.id)),
+                    command,
+                    detail,
                     message: item.finding.message.clone(),
                 }
             })
@@ -295,6 +344,7 @@ impl ApplyReport {
                     .unwrap_or_default(),
                 reason: Reason::Declined,
                 command: None,
+                detail: None,
                 message: item.finding.message.clone(),
             }
         }));
@@ -302,6 +352,7 @@ impl ApplyReport {
             schema_version: PLAN_SCHEMA_VERSION,
             root: plan.root().to_owned(),
             transaction: applied.transaction.clone(),
+            transactions: applied.transactions.clone(),
             applied: applied.changes.iter().map(|c| c.doc()).collect(),
             skipped,
             manual: plan.manual_docs(),
@@ -319,22 +370,27 @@ impl ApplyReport {
             let verb = match change.action {
                 doctor_core::fix::Action::Edit => "changed",
                 doctor_core::fix::Action::Remove => "removed",
+                doctor_core::fix::Action::Create => "created",
             };
             println!("{verb} {} ({})", change.path, ids(&change.ids));
         }
-        if let Some(txid) = &self.transaction {
+        for txid in &self.transactions {
             println!(
                 "transaction {txid}; `{}` reverses it",
                 undo_command(&self.root, txid)
             );
         }
         for skip in &self.skipped {
-            match &skip.command {
-                Some(command) => println!(
+            match (&skip.command, &skip.detail) {
+                (Some(command), _) => println!(
                     "skipped {} {} ({}): run `{command}`",
                     skip.id, skip.path, skip.reason
                 ),
-                None => println!("skipped {} {} ({})", skip.id, skip.path, skip.reason),
+                (None, Some(detail)) => println!(
+                    "skipped {} {} ({}): not created: {detail}",
+                    skip.id, skip.path, skip.reason
+                ),
+                (None, None) => println!("skipped {} {} ({})", skip.id, skip.path, skip.reason),
             }
         }
         for item in &self.manual {
@@ -392,7 +448,7 @@ fn refused(error: &FixError, json: bool) -> Result<ExitStatus, Failure> {
 }
 
 /// Completes an interrupted transaction before anything else.
-fn recover(state: &State, json: bool) -> Result<(), Failure> {
+fn recover(state: &Stores, json: bool) -> Result<(), Failure> {
     match state.recover() {
         Ok(recovered) => {
             for txid in recovered {
@@ -428,7 +484,7 @@ impl From<&Transaction> for TransactionDoc {
 }
 
 pub fn undo(global: &Global, txid: Option<&str>) -> Result<ExitStatus, Failure> {
-    let state = State::new(open(global)?);
+    let state = stores(global, open(global)?);
     recover(&state, global.json)?;
     match state.undo(txid) {
         Ok(tx) => {
@@ -447,20 +503,8 @@ pub fn undo(global: &Global, txid: Option<&str>) -> Result<ExitStatus, Failure> 
 }
 
 pub fn history(global: &Global) -> Result<ExitStatus, Failure> {
-    let state = State::new(open(global)?);
-    // A transaction that cannot be rolled back is shown in its journal's
-    // state (`applying` or `undoing`) rather than hiding every other one.
-    match state.recover() {
-        Ok(recovered) => {
-            for txid in recovered {
-                eprintln!("regolith-doctor: rolled back the interrupted transaction {txid}");
-            }
-        }
-        Err(e @ FixError::RollbackFailed { .. }) => {
-            eprintln!("regolith-doctor: {e} ({})", Reason::RollbackFailed);
-        }
-        Err(e) => return refused(&e, global.json),
-    }
+    let state = stores(global, open(global)?);
+    recover(&state, global.json)?;
     let (transactions, damaged) = match state.history() {
         Ok(found) => found,
         Err(e) => return refused(&e, global.json),
