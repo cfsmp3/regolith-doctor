@@ -10,10 +10,12 @@ mod chain;
 mod insecure;
 mod keys;
 mod origin;
+mod repair;
 mod series;
 mod system;
 mod upgrade;
 
+use doctor_core::fix::Proposal;
 use doctor_core::sources::{self, Combination, Entry, Located, SignedByField};
 use doctor_core::{
     Area, Check, CheckError, CheckId, CheckInfo, Context, Evidence, Finding, FixClass, Session,
@@ -29,7 +31,7 @@ pub(crate) use system::System;
 const SESSIONS: &[Session] = &[Session::I3, Session::Sway];
 
 macro_rules! apt_checks {
-    ($($(#[$doc:meta])* $name:ident = $number:literal, $class:ident, $title:literal, $run:path;)*) => {
+    ($($(#[$doc:meta])* $name:ident = $number:literal, $class:ident, $title:literal, $run:path $(, fixes: $fixes:path)?;)*) => {
         $(
             $(#[$doc])*
             #[derive(Debug, Clone, Copy, Default)]
@@ -55,6 +57,16 @@ macro_rules! apt_checks {
                 fn run(&self, cx: &Context) -> Result<Vec<Finding>, CheckError> {
                     $run(cx)
                 }
+
+                $(
+                    fn has_file_fixes(&self) -> bool {
+                        true
+                    }
+
+                    fn fixes(&self, cx: &Context) -> Result<Vec<Proposal>, CheckError> {
+                        $fixes(cx)
+                    }
+                )?
             }
         )*
 
@@ -68,10 +80,10 @@ macro_rules! apt_checks {
 apt_checks! {
     /// APT-001: a Regolith entry names a suite other than the system's
     /// codename. See `docs/checks/APT-001.md`.
-    WrongCodename = 1, Guided, "Regolith apt source uses the wrong codename", chain::run_apt001;
+    WrongCodename = 1, Guided, "Regolith apt source uses the wrong codename", chain::run_apt001, fixes: chain::fixes_apt001;
     /// APT-002: a Regolith entry uses a retired endpoint. See
     /// `docs/checks/APT-002.md`.
-    RetiredEndpoint = 2, Guided, "Regolith source points at a retired host or the old Launchpad PPA", chain::run_apt002;
+    RetiredEndpoint = 2, Guided, "Regolith source points at a retired host or the old Launchpad PPA", chain::run_apt002, fixes: chain::fixes_apt002;
     /// APT-003: the archive key is missing, expired, wrong or trusted the
     /// deprecated way. See `docs/checks/APT-003.md`.
     SigningKey = 3, Guided, "Signing key missing, expired or configured the deprecated way", keys::run;
@@ -80,13 +92,13 @@ apt_checks! {
     SeriesDrift = 4, ReportOnly, "Release channel or series does not match what is installed", series::run;
     /// APT-005: an entry for the wrong family, layout or architecture. See
     /// `docs/checks/APT-005.md`.
-    PlatformMismatch = 5, Guided, "Regolith source does not match the platform (Ubuntu vs Debian, architecture)", chain::run_apt005;
+    PlatformMismatch = 5, Guided, "Regolith source does not match the platform (Ubuntu vs Debian, architecture)", chain::run_apt005, fixes: chain::fixes_apt005;
     /// APT-006: an entry a release upgrade switched off. See
     /// `docs/checks/APT-006.md`.
-    DisabledByUpgrade = 6, Guided, "Regolith source disabled by a distribution upgrade", upgrade::run_apt006;
+    DisabledByUpgrade = 6, Guided, "Regolith source disabled by a distribution upgrade", upgrade::run_apt006, fixes: upgrade::fixes_apt006;
     /// APT-007: a derivative's own codename, or a derivative without a base
     /// codename. See `docs/checks/APT-007.md`.
-    DerivativeCodename = 7, Guided, "Derivative distribution: wrong codename in the source or unsupported base", chain::run_apt007;
+    DerivativeCodename = 7, Guided, "Derivative distribution: wrong codename in the source or unsupported base", chain::run_apt007, fixes: chain::fixes_apt007;
     /// APT-008: channel, codename and component the archive does not have.
     /// See `docs/checks/APT-008.md`.
     UnsupportedRelease = 8, ReportOnly, "Base release not supported by the installed or configured Regolith series", chain::run_apt008;
@@ -95,7 +107,12 @@ apt_checks! {
     NoSource = 9, Guided, "Regolith packages installed but no Regolith source configured", upgrade::run_apt009;
     /// APT-010: insecure source options or apt settings. See
     /// `docs/checks/APT-010.md`.
-    InsecureOverride = 10, Guided, "Leftover insecure apt overrides for the Regolith host", insecure::run;
+    InsecureOverride = 10, Guided, "Leftover insecure apt overrides for the Regolith host", insecure::run, fixes: insecure::fixes;
+}
+
+/// The findings of a list of proposals.
+fn findings(proposals: Vec<Proposal>) -> Vec<Finding> {
+    proposals.into_iter().map(|p| p.finding).collect()
 }
 
 /// An enabled `deb` combination of a live Regolith entry.

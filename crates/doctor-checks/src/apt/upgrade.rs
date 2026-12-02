@@ -2,15 +2,31 @@
 //! packages installed without any Regolith source).
 
 use doctor_core::dpkg;
+use doctor_core::edit::sources::SourceOp;
+use doctor_core::fix::{Proposal, Repair};
 use doctor_core::sources::{self, Entry, State};
 use doctor_core::{CheckError, Context, Evidence, Finding, Severity};
 
+use super::repair::{self, Facts};
 use super::series::installed_series;
 use super::system::System;
-use super::{DisabledByUpgrade, NoSource, classify, finding, live_sources, targets};
+use super::{DisabledByUpgrade, NoSource, classify, finding, findings, live_sources, targets};
 use crate::data;
 
 pub(super) fn run_apt006(cx: &Context) -> Result<Vec<Finding>, CheckError> {
+    apt006(cx, None).map(findings)
+}
+
+/// APT-006's fix: a live entry switched off by an upgrade is switched on
+/// again (the comment introducer and upgrade note go, or the `Enabled:`
+/// field), and moves to the expected codename. Info-level findings and the
+/// upgrade's copies have no edit: re-enabling them would duplicate a
+/// source.
+pub(super) fn fixes_apt006(cx: &Context) -> Result<Vec<Proposal>, CheckError> {
+    apt006(cx, Some(&Facts::read(cx)?))
+}
+
+fn apt006(cx: &Context, facts: Option<&Facts>) -> Result<Vec<Proposal>, CheckError> {
     let live = live_sources(cx)?;
     let any_enabled = !targets(&live).is_empty();
     let severity = if any_enabled {
@@ -18,27 +34,44 @@ pub(super) fn run_apt006(cx: &Context) -> Result<Vec<Finding>, CheckError> {
     } else {
         Severity::Warning
     };
-    let mut findings = Vec::new();
+    let mut proposals = Vec::new();
     // One finding per Regolith `deb` combination of a switched-off entry,
-    // pointing at `line`.
-    let mut report = |severity, entry: &Entry, line: u32, how: &str| {
+    // pointing at `line`; `fixable` for the live entries that may be
+    // switched on again.
+    let mut report = |severity, entry: &Entry, line: u32, how: &str, fixable: bool| {
         for combo in entry
             .deb_combinations()
             .filter(|c| classify(c.uri).is_some())
         {
-            findings.push(finding(
-                DisabledByUpgrade::ID,
-                DisabledByUpgrade::FIX_CLASS,
-                severity,
-                format!(
-                    "Regolith source {} {} was switched off: {how}",
-                    combo.uri, combo.suite
+            let repair = match facts {
+                Some(facts) if fixable => {
+                    let mut ops = vec![SourceOp::Enable];
+                    if let Some((_, codename)) = facts.target() {
+                        let layout = classify(combo.uri);
+                        let layout = layout.as_ref().and_then(repair::layout_of);
+                        ops.extend(repair::move_to(entry, combo.suite, layout, codename));
+                    }
+                    repair::entry_repair(entry, ops)
+                }
+                _ => Repair::None,
+            };
+            proposals.push(Proposal {
+                finding: finding(
+                    DisabledByUpgrade::ID,
+                    DisabledByUpgrade::FIX_CLASS,
+                    severity,
+                    format!(
+                        "Regolith source {} {} was switched off: {how}",
+                        combo.uri, combo.suite
+                    ),
+                    Evidence::file(&entry.path).at_line(line).with_note(how),
+                    "Re-enable this entry with the codename of the running system, then run `apt update`.",
                 ),
-                Evidence::file(&entry.path).at_line(line).with_note(how),
-                "Re-enable this entry with the codename of the running system, then run `apt update`.",
-            ));
+                repair,
+            });
         }
     };
+    let fixable = severity == Severity::Warning;
     for entry in &live {
         match &entry.state {
             State::Commented {
@@ -48,8 +81,9 @@ pub(super) fn run_apt006(cx: &Context) -> Result<Vec<Finding>, CheckError> {
                 entry,
                 entry.line,
                 &format!("disabled on upgrade to {codename}"),
+                fixable,
             ),
-            State::Disabled { line } => report(severity, entry, *line, "Enabled: no"),
+            State::Disabled { line } => report(severity, entry, *line, "Enabled: no", fixable),
             State::Enabled | State::Commented { .. } => {}
         }
     }
@@ -69,10 +103,10 @@ pub(super) fn run_apt006(cx: &Context) -> Result<Vec<Finding>, CheckError> {
                 }
                 State::Commented { .. } | State::Disabled { .. } => continue,
             };
-            report(Severity::Warning, entry, entry.line, how);
+            report(Severity::Warning, entry, entry.line, how, false);
         }
     }
-    Ok(findings)
+    Ok(proposals)
 }
 
 /// The entry Regolith's install instructions would write for this system,
