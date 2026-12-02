@@ -44,7 +44,7 @@ Check ids (`AREA-NNN`) are stable. The current areas are APT, BAR, CFG, COMP, DI
 
 ## Findings and reports
 
-A finding has the check id, a severity (`error`, `warning`, `info`), the sessions it affects (`i3`, `sway`, `gnome`), a message, evidence (path inside the root, line, owning package, probe, note) and fix proposals with their safety class **(now)**. A report lists the checks that ran, the findings in a fixed order and any failures; `--json` prints it with a `schema_version` field. See [cli.md](cli.md) for exit codes.
+A finding has the check id, a severity (`error`, `warning`, `info`), the sessions it affects (`i3`, `sway`, `gnome`; of `i3` and `sway`, only the installed ones, see [Sessions](#gsettings) and [cli.md](cli.md#commands)), a message, evidence (path inside the root, line, owning package, probe, note) and fix proposals with their safety class **(now)**. A report lists the checks that ran, the findings in a fixed order and any failures; `--json` prints it with a `schema_version` field. See [cli.md](cli.md) for exit codes.
 
 ## Fixes
 
