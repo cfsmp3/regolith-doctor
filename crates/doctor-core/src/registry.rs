@@ -95,7 +95,8 @@ pub struct Selection {
     pub ids: Vec<CheckId>,
     /// Only these areas.
     pub areas: Vec<Area>,
-    /// Only checks that apply to this session.
+    /// Only checks that apply to this session, and only their findings
+    /// about it (see [`Selection::scope`]).
     pub session: Option<Session>,
 }
 
@@ -105,6 +106,24 @@ impl Selection {
         (self.ids.is_empty() || self.ids.contains(&info.id))
             && (self.areas.is_empty() || self.areas.contains(&info.id.area()))
             && self.session.is_none_or(|s| info.sessions.contains(&s))
+    }
+
+    /// A finding as the selection shows it. Without a session, unchanged.
+    /// With one, a finding that names that session is kept and names only
+    /// it; a finding that names other sessions only is dropped; a finding
+    /// that names no session at all is about the system and is kept.
+    pub fn scope(&self, mut finding: Finding) -> Option<Finding> {
+        let Some(session) = self.session else {
+            return Some(finding);
+        };
+        if finding.sessions.is_empty() {
+            return Some(finding);
+        }
+        if !finding.sessions.contains(&session) {
+            return None;
+        }
+        finding.sessions = vec![session];
+        Some(finding)
     }
 }
 
@@ -161,7 +180,9 @@ impl Registry {
             let id = check.info().id;
             report.checks.push(id);
             match check.run(cx) {
-                Ok(findings) => report.findings.extend(findings),
+                Ok(findings) => report
+                    .findings
+                    .extend(findings.into_iter().filter_map(|f| selection.scope(f))),
                 Err(e) => report.failures.push(CheckFailure {
                     id,
                     message: e.to_string(),
@@ -198,7 +219,9 @@ mod tests {
             if self.fail {
                 return Err(CheckError::Other("broken".into()));
             }
-            Ok(vec![Finding::new(self.id, Severity::Warning, "found")])
+            Ok(vec![
+                Finding::new(self.id, Severity::Warning, "found").with_sessions(self.sessions),
+            ])
         }
     }
 
@@ -251,6 +274,76 @@ mod tests {
             ..Selection::default()
         };
         assert_eq!(r.run(&context(), &one).findings.len(), 1);
+    }
+
+    /// A check whose findings name different sessions.
+    struct Mixed;
+
+    impl Check for Mixed {
+        fn info(&self) -> CheckInfo {
+            CheckInfo {
+                id: CheckId::new(Area::Ses, 1),
+                title: "mixed",
+                sessions: &[Session::I3, Session::Sway],
+                fix_class: FixClass::ReportOnly,
+            }
+        }
+
+        fn run(&self, _cx: &Context) -> Result<Vec<Finding>, CheckError> {
+            let id = self.info().id;
+            Ok(vec![
+                Finding::new(id, Severity::Warning, "i3 only").with_sessions(&[Session::I3]),
+                Finding::new(id, Severity::Error, "sway only").with_sessions(&[Session::Sway]),
+                Finding::new(id, Severity::Info, "both")
+                    .with_sessions(&[Session::I3, Session::Sway]),
+                Finding::new(id, Severity::Info, "no session"),
+            ])
+        }
+    }
+
+    #[test]
+    fn a_session_selection_keeps_only_findings_about_that_session() {
+        let mut r = Registry::new();
+        r.register(Box::new(Mixed));
+        let shown = |session| {
+            let report = r.run(
+                &context(),
+                &Selection {
+                    session,
+                    ..Selection::default()
+                },
+            );
+            let status = report.exit_status();
+            let findings: Vec<(String, Vec<Session>)> = report
+                .findings
+                .into_iter()
+                .map(|f| (f.message, f.sessions))
+                .collect();
+            (findings, status)
+        };
+        let (all, status) = shown(None);
+        assert_eq!(all.len(), 4);
+        assert_eq!(status, crate::report::ExitStatus::Errors);
+        let (i3, status) = shown(Some(Session::I3));
+        assert_eq!(
+            i3,
+            [
+                ("i3 only".to_owned(), vec![Session::I3]),
+                ("both".to_owned(), vec![Session::I3]),
+                ("no session".to_owned(), vec![]),
+            ]
+        );
+        // The sway error is not shown, so it does not count either.
+        assert_eq!(status, crate::report::ExitStatus::Warnings);
+        let (sway, _) = shown(Some(Session::Sway));
+        assert_eq!(
+            sway,
+            [
+                ("sway only".to_owned(), vec![Session::Sway]),
+                ("both".to_owned(), vec![Session::Sway]),
+                ("no session".to_owned(), vec![]),
+            ]
+        );
     }
 
     #[test]

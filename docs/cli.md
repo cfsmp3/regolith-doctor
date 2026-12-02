@@ -37,6 +37,8 @@ Global options may come before or after the command.
 
 `check --id` with a catalogued but not yet implemented id exits with status 4; an id that is not in the catalog exits with status 3.
 
+`check --session i3` or `--session sway` runs the checks that concern that session and prints only the findings about it: a finding tagged for both sessions is printed tagged for the selected one alone, a finding tagged only for the other session is not printed, and a finding tagged for no session (one about the system as a whole) is printed. The summary line and the exit status count only the printed findings; the list of checks run (`checks` in `--json`) is unchanged. `--session both`, the default, prints every finding with all its sessions.
+
 ## Settings
 
 `settings` prints the effective value of GSettings keys in each Regolith session and where each value comes from, worked out from files only: the schema files and override files of the schema directories, and the dconf databases the profile stacks (see [architecture.md](architecture.md#gsettings)). It never writes anything.
