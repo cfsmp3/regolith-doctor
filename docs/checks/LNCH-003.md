@@ -7,19 +7,19 @@
 | Releases | Regolith 3.4, 3.5 |
 | Needs | files only |
 | Fix class | guided |
-| Status | planned |
+| Status | implemented |
 
 ## What it detects
 
-ilia fails with `Settings schema 'org.regolith-linux.ilia' is not installed`.
+ilia does not start, or runs with settings that do not match its schema, because GLib's compiled schema cache is missing or out of date.
 
 ## How it is detected
 
-The doctor checks that `/usr/share/glib-2.0/schemas/org.regolith-linux.ilia.gschema.xml` exists and that `gschemas.compiled` exists and is newer than it.
+The doctor works from its model of each Regolith session that is installed (see the session model in [architecture](../architecture.md) and the `session` command in [cli](../cli.md)); with no Regolith session package installed it reports nothing. One finding per cause names every session it affects. When the `ilia` package is installed and `/usr/share/glib-2.0/schemas/org.regolith-linux.ilia.gschema.xml` exists, the doctor reports `/usr/share/glib-2.0/schemas/gschemas.compiled` when it is missing or older than the schema (by modification time). One warning.
 
 ## Fix
 
-The doctor shows the `glib-compile-schemas` command or the package reinstall that fixes it. Guided: the command is shown and run only after you confirm.
+The doctor names the command: `sudo glib-compile-schemas /usr/share/glib-2.0/schemas`. Guided: nothing is changed; you run it.
 
 ## Sources
 

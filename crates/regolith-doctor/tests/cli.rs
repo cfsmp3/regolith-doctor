@@ -31,10 +31,49 @@ fn clean_system_exits_zero_with_an_empty_report() {
     assert_eq!(
         json["checks"],
         serde_json::json!([
-            "APT-001", "APT-002", "APT-003", "APT-004", "APT-005", "APT-006", "APT-007", "APT-008",
-            "APT-009", "APT-010", "DISP-002", "ENV-001", "KBD-001", "LOOK-001", "LOOK-003",
-            "PKG-001", "PKG-002", "PKG-003", "PKG-005", "PKG-006", "PKG-007", "PKG-008", "PKG-010",
-            "PKG-011", "PWR-002", "SES-007"
+            "APT-001",
+            "APT-002",
+            "APT-003",
+            "APT-004",
+            "APT-005",
+            "APT-006",
+            "APT-007",
+            "APT-008",
+            "APT-009",
+            "APT-010",
+            "COMP-002",
+            "COMP-003",
+            "DISP-002",
+            "ENV-001",
+            "INPUT-001",
+            "KBD-001",
+            "KBD-005",
+            "LNCH-001",
+            "LNCH-002",
+            "LNCH-003",
+            "LOOK-001",
+            "LOOK-003",
+            "NOTIF-001",
+            "PKG-001",
+            "PKG-002",
+            "PKG-003",
+            "PKG-005",
+            "PKG-006",
+            "PKG-007",
+            "PKG-008",
+            "PKG-010",
+            "PKG-011",
+            "PORT-001",
+            "PWR-002",
+            "SES-001",
+            "SES-002",
+            "SES-003",
+            "SES-004",
+            "SES-006",
+            "SES-007",
+            "SES-008",
+            "SES-009",
+            "SES-010",
         ])
     );
     assert_eq!(json["findings"], serde_json::json!([]));
@@ -69,7 +108,7 @@ fn text_output_names_the_check_and_the_file() {
     assert!(text.contains("ENV-001 error [i3, sway]:"), "{text}");
     assert!(text.contains("at /proc/sys/kernel/arch"), "{text}");
     assert!(
-        text.contains("26 checks run: 1 error, 0 warnings, 0 info"),
+        text.contains("43 checks run: 1 error, 0 warnings, 0 info"),
         "{text}"
     );
 }
@@ -107,10 +146,12 @@ fn apt_checks_can_be_selected_by_id_and_session() {
     assert_eq!(out.status.code(), Some(0));
     let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(json["checks"], serde_json::json!(["APT-001", "APT-010"]));
-    for session in ["i3", "sway"] {
+    // Three session checks concern one session only: SES-003 sway,
+    // COMP-003 and INPUT-001 i3.
+    for (session, count) in [("i3", 42), ("sway", 41)] {
         let out = doctor(&["--json", "check", "--root", root, "--session", session]);
         let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-        assert_eq!(json["checks"].as_array().unwrap().len(), 26, "{session}");
+        assert_eq!(json["checks"].as_array().unwrap().len(), count, "{session}");
     }
 }
 
@@ -331,11 +372,38 @@ fn link_loops_fail_only_the_checks_that_need_the_file() {
     assert_eq!(
         failed,
         [
-            "APT-003", "APT-005", "APT-009", "PKG-001", "PKG-002", "PKG-003", "PKG-005", "PKG-006",
-            "PKG-007", "PKG-008", "PKG-010", "PKG-011"
+            "APT-003",
+            "APT-005",
+            "APT-009",
+            "COMP-002",
+            "COMP-003",
+            "INPUT-001",
+            "KBD-005",
+            "LNCH-001",
+            "LNCH-002",
+            "LNCH-003",
+            "NOTIF-001",
+            "PKG-001",
+            "PKG-002",
+            "PKG-003",
+            "PKG-005",
+            "PKG-006",
+            "PKG-007",
+            "PKG-008",
+            "PKG-010",
+            "PKG-011",
+            "PORT-001",
+            "SES-001",
+            "SES-002",
+            "SES-003",
+            "SES-004",
+            "SES-006",
+            "SES-008",
+            "SES-009",
+            "SES-010"
         ]
     );
-    assert_eq!(json["checks"].as_array().unwrap().len(), 26);
+    assert_eq!(json["checks"].as_array().unwrap().len(), 43);
     assert_eq!(json["findings"][0]["id"], "APT-002");
 }
 

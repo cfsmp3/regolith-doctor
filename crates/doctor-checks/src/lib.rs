@@ -10,6 +10,7 @@ pub mod data;
 pub mod docs;
 pub mod env;
 pub mod pkg;
+pub mod session;
 pub mod settings;
 
 use doctor_core::Registry;
@@ -22,6 +23,7 @@ pub fn registry() -> Registry {
         .into_iter()
         .chain(pkg::checks())
         .chain(settings::checks())
+        .chain(session::checks())
     {
         registry.register(check);
     }
