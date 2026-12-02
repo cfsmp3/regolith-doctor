@@ -33,6 +33,21 @@ pub fn unified(path: &[u8], old: &[u8], new: Option<&[u8]>) -> Vec<u8> {
     out
 }
 
+/// The diff that creates a file holding `new`: a `--- /dev/null` and
+/// `+++ b/<path>` header pair, so `patch -p1` makes the file.
+pub fn created(path: &[u8], new: &[u8]) -> Vec<u8> {
+    let b = split_lines(new);
+    let mut out = Vec::new();
+    out.extend_from_slice(b"--- /dev/null\n+++ ");
+    out.extend_from_slice(&quote(b"b/", path));
+    out.push(b'\n');
+    let script = diff_lines(&[], &b);
+    for hunk in hunks(&script) {
+        write_hunk(&mut out, &[], &b, &script[hunk]);
+    }
+    out
+}
+
 /// The lines of a file, each with its newline when it has one.
 fn split_lines(bytes: &[u8]) -> Vec<&[u8]> {
     bytes.split_inclusive(|&b| b == b'\n').collect()
@@ -243,6 +258,14 @@ mod tests {
 
     fn diff(old: &str, new: Option<&str>) -> String {
         String::from_utf8(unified(b"etc/x", old.as_bytes(), new.map(str::as_bytes))).unwrap()
+    }
+
+    #[test]
+    fn a_created_file_comes_from_dev_null() {
+        assert_eq!(
+            String::from_utf8(created(b"home/user/.profile", b"a\nb")).unwrap(),
+            "--- /dev/null\n+++ b/home/user/.profile\n@@ -0,0 +1,2 @@\n+a\n+b\n\\ No newline at end of file\n"
+        );
     }
 
     #[test]

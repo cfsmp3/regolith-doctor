@@ -6,7 +6,7 @@ use std::os::unix::fs::MetadataExt;
 
 use serde::{Deserialize, Serialize};
 
-use super::state::State;
+use super::stores::Stores;
 use super::{Command, Edit, FixError, PLAN_SCHEMA_VERSION, Proposal, Reason, Repair};
 use crate::edit::{
     self, EditError, apt_conf as conf_edit, extended_states, sources as source_edit,
@@ -25,7 +25,18 @@ pub enum Action {
     Edit,
     /// The file is removed.
     Remove,
+    /// The file is created: nothing may sit at its path, every existing
+    /// directory above it must be a directory and no component of its path
+    /// a link. It gets mode [`CREATED_MODE`]; the directories missing above
+    /// it are made with mode [`CREATED_DIR_MODE`].
+    Create,
 }
+
+/// The mode of a file a fix creates.
+pub const CREATED_MODE: u32 = 0o644;
+
+/// The mode of a directory a fix creates.
+pub const CREATED_DIR_MODE: u32 = 0o755;
 
 /// Owner, group and permission bits of a file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,6 +52,10 @@ struct Original {
     bytes: Vec<u8>,
     owner: Owner,
     hardlinked: bool,
+    /// The file does not exist; a change creates it.
+    absent: bool,
+    /// For an absent file, the directories missing above it.
+    dirs: Vec<String>,
 }
 
 /// One finding of a plan and what fixing it takes.
@@ -115,13 +130,16 @@ pub struct Change {
     pub before: Vec<u8>,
     /// Its new bytes; `None` when it is removed.
     pub after: Option<Vec<u8>>,
+    /// For a created file, the directories missing above it, outermost
+    /// first, when the plan was made.
+    pub dirs: Vec<String>,
     pub(crate) owner: Owner,
 }
 
 impl Change {
-    /// SHA-256 of the current bytes.
-    pub fn before_sha256(&self) -> String {
-        sha256::hex(&self.before)
+    /// SHA-256 of the current bytes; `None` for a file that is created.
+    pub fn before_sha256(&self) -> Option<String> {
+        (self.action != Action::Create).then(|| sha256::hex(&self.before))
     }
 
     /// SHA-256 of the new bytes; `None` when the file is removed.
@@ -132,7 +150,10 @@ impl Change {
     /// The unified diff of the change, relative to the root.
     pub fn diff(&self) -> Vec<u8> {
         let relative = self.path.trim_start_matches('/');
-        diff::unified(relative.as_bytes(), &self.before, self.after.as_deref())
+        match (self.action, &self.after) {
+            (Action::Create, Some(after)) => diff::created(relative.as_bytes(), after),
+            _ => diff::unified(relative.as_bytes(), &self.before, self.after.as_deref()),
+        }
     }
 
     /// The change as it appears in a plan document.
@@ -143,6 +164,7 @@ impl Change {
             ids: self.ids.clone(),
             before_sha256: self.before_sha256(),
             after_sha256: self.after_sha256(),
+            dirs: self.dirs.clone(),
         }
     }
 }
@@ -169,14 +191,17 @@ pub struct PlanDoc {
 pub struct ChangeDoc {
     /// The file, as a path inside the root.
     pub path: String,
-    /// `edit` or `remove`.
+    /// `edit`, `remove` or `create`.
     pub action: Action,
     /// The checks whose fixes it carries.
     pub ids: Vec<CheckId>,
-    /// SHA-256 of the file's current bytes.
-    pub before_sha256: String,
+    /// SHA-256 of the file's current bytes; `null` when it is created.
+    pub before_sha256: Option<String>,
     /// SHA-256 of its new bytes; `null` when it is removed.
     pub after_sha256: Option<String>,
+    /// For `create`: the directories it makes, outermost first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dirs: Vec<String>,
 }
 
 /// A finding a plan leaves to the user.
@@ -210,16 +235,22 @@ pub struct Skip {
     pub path: String,
     /// Why.
     pub reason: Reason,
+    /// For a file that could not be created, what is in the way, as a
+    /// sentence ("/home/user/.config/regolith3 is a symbolic link to …").
+    pub detail: Option<String>,
 }
 
 /// What [`Plan::apply`] did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Applied {
-    /// The transaction, when anything was written.
+    /// The (first) transaction, when anything was written.
     pub transaction: Option<String>,
+    /// Every transaction written, in order: the system's, then the home's.
+    pub transactions: Vec<String>,
     /// The changes written, in the order they were made.
     pub changes: Vec<Change>,
-    /// The accepted fixes the doctor's rights did not allow.
+    /// The accepted fixes that were not applied: the doctor's rights did
+    /// not allow them, or a file they create could not be made.
     pub skipped: Vec<Skip>,
 }
 
@@ -299,8 +330,36 @@ impl Plan {
         let mut resolved = Vec::new();
         for edit in edits {
             let error = |e: &dyn std::fmt::Display| FixError::Plan(e.to_string());
-            let canonical = cx.fs.canonical(&edit.path).map_err(|e| error(&e))?;
+            // A file to create is named by its path as given: what sits
+            // there, if anything, is looked at when the plan is applied.
+            let canonical = match edit.edit {
+                Edit::Create { .. } => None,
+                _ => cx.fs.canonical(&edit.path).map_err(|e| error(&e))?,
+            };
+            let creates = matches!(edit.edit, Edit::Create { .. } | Edit::Append { .. });
             let Some(path) = canonical.and_then(|p| p.to_str().map(str::to_owned)) else {
+                if creates {
+                    let path = lexical(&edit.path);
+                    if !self.files.contains_key(&path) {
+                        let dirs = missing_dirs(cx, &path).map_err(|e| error(&e))?;
+                        self.files.insert(
+                            path.clone(),
+                            Original {
+                                bytes: Vec::new(),
+                                owner: Owner {
+                                    mode: CREATED_MODE,
+                                    uid: 0,
+                                    gid: 0,
+                                },
+                                hardlinked: false,
+                                absent: true,
+                                dirs,
+                            },
+                        );
+                    }
+                    resolved.push((path, edit.edit));
+                    continue;
+                }
                 self.warnings.push(format!(
                     "{}: {} cannot be edited: it does not lead to a file",
                     finding.id, edit.path
@@ -325,6 +384,8 @@ impl Plan {
                             gid: meta.gid(),
                         },
                         hardlinked: meta.nlink() > 1,
+                        absent: false,
+                        dirs: Vec::new(),
                     },
                 );
             }
@@ -535,14 +596,15 @@ impl Plan {
             }
             changes.push(Change {
                 path: path.clone(),
-                action: if after.is_some() {
-                    Action::Edit
-                } else {
-                    Action::Remove
+                action: match (&after, original.absent) {
+                    (Some(_), true) => Action::Create,
+                    (Some(_), false) => Action::Edit,
+                    (None, _) => Action::Remove,
                 },
                 ids,
                 before: original.bytes.clone(),
                 after,
+                dirs: original.dirs.clone(),
                 owner: original.owner,
             });
         }
@@ -569,7 +631,8 @@ impl Plan {
         }
         ids.sort_unstable();
         ids.dedup();
-        let after = render(&self.files[path].bytes, &edits)?;
+        let original = &self.files[path];
+        let after = render(&original.bytes, original.absent, &edits)?;
         Ok(Some(Rendered { after, ids }))
     }
 
@@ -649,28 +712,47 @@ impl Plan {
         }
     }
 
-    /// Writes the accepted fixes as one transaction of `state`.
+    /// Writes the accepted fixes as one transaction of the store they
+    /// belong to: changes inside the home to the home's store, the others
+    /// to the system's; with changes of both kinds, two transactions, the
+    /// system's first.
     ///
     /// A file the doctor cannot replace while keeping its owner, group and
     /// mode is skipped, with every fix that touches it; the others still
-    /// apply. Nothing is written when nothing is left, and the state
-    /// directory is not created then. A file whose bytes changed since the
-    /// plan was made stops everything.
-    pub fn apply(&self, state: &State, accepted: &[bool]) -> Result<Applied, FixError> {
-        let txid = state.new_txid();
+    /// apply. So is a file to create whose path goes through a link or
+    /// where something sits already: nothing is written through the link.
+    /// Nothing is written when nothing is left, and no state directory is
+    /// created then. A file whose bytes changed since the plan was made
+    /// stops everything.
+    pub fn apply(&self, stores: &Stores, accepted: &[bool]) -> Result<Applied, FixError> {
+        let state = stores.system();
+        let txid = stores.new_txid();
         let mut accepted = accepted.to_vec();
         let mut skipped = Vec::new();
-        let mut verdicts: BTreeMap<String, Result<(), Reason>> = BTreeMap::new();
+        let mut verdicts: BTreeMap<String, Result<(), (Reason, Option<String>)>> = BTreeMap::new();
         let changes = loop {
             let changes = self
                 .changes(&accepted)
                 .map_err(|e| FixError::Plan(e.to_string()))?;
             let mut blocked = false;
             for change in &changes {
-                let verdict = *verdicts
-                    .entry(change.path.clone())
-                    .or_insert_with(|| state.probe(&change.path, change.owner, &txid));
-                let Err(reason) = verdict else {
+                let verdict = verdicts.entry(change.path.clone()).or_insert_with(|| {
+                    if change.action == Action::Create {
+                        state
+                            .check_create(&change.path)
+                            .map_err(|(reason, detail)| (reason, Some(detail)))
+                            .and_then(|()| {
+                                state
+                                    .probe_create(&change.path, &txid)
+                                    .map_err(|reason| (reason, None))
+                            })
+                    } else {
+                        state
+                            .probe(&change.path, change.owner, &txid)
+                            .map_err(|reason| (reason, None))
+                    }
+                });
+                let Err((reason, detail)) = verdict.clone() else {
                     continue;
                 };
                 for (index, item) in self.items.iter().enumerate() {
@@ -681,6 +763,7 @@ impl Plan {
                             item: index,
                             path: change.path.clone(),
                             reason,
+                            detail: detail.clone(),
                         });
                     }
                 }
@@ -692,6 +775,7 @@ impl Plan {
         if changes.is_empty() {
             return Ok(Applied {
                 transaction: None,
+                transactions: Vec::new(),
                 changes,
                 skipped,
             });
@@ -700,6 +784,7 @@ impl Plan {
         // changed meanwhile is not replaced with what the plan saw.
         let moved: Vec<String> = changes
             .iter()
+            .filter(|c| c.action != Action::Create)
             .filter(|c| {
                 state.read(&c.path).ok().flatten().as_deref() != Some(c.before.as_slice())
                     || state.owner(&c.path).ok().flatten() != Some(c.owner)
@@ -712,13 +797,31 @@ impl Plan {
                 paths: moved,
             });
         }
-        let mut ids: Vec<CheckId> = changes.iter().flat_map(|c| c.ids.clone()).collect();
-        ids.sort_unstable();
-        ids.dedup();
-        state.commit(&txid, &ids, &changes)?;
+        let (home, system): (Vec<Change>, Vec<Change>) =
+            changes.into_iter().partition(|c| stores.in_home(&c.path));
+        let mut transactions = Vec::new();
+        let mut written = Vec::new();
+        let groups = [(Some(state), system), (stores.home(), home)];
+        for (store, group) in groups {
+            let Some(store) = store.filter(|_| !group.is_empty()) else {
+                continue;
+            };
+            let id = if transactions.is_empty() {
+                txid.clone()
+            } else {
+                stores.new_txid()
+            };
+            let mut ids: Vec<CheckId> = group.iter().flat_map(|c| c.ids.clone()).collect();
+            ids.sort_unstable();
+            ids.dedup();
+            store.commit(&id, &ids, &group)?;
+            transactions.push(id);
+            written.extend(group);
+        }
         Ok(Applied {
-            transaction: Some(txid),
-            changes,
+            transaction: transactions.first().cloned(),
+            transactions,
+            changes: written,
             skipped,
         })
     }
@@ -786,9 +889,40 @@ struct Rendered {
     ids: Vec<CheckId>,
 }
 
+/// A path given by a check, with repeated and trailing `/` removed.
+fn lexical(path: &str) -> String {
+    let mut out = String::new();
+    for part in path.split('/').filter(|p| !p.is_empty() && *p != ".") {
+        out.push('/');
+        out.push_str(part);
+    }
+    if out.is_empty() {
+        out.push('/');
+    }
+    out
+}
+
+/// The directories above `path` that do not exist, outermost first.
+fn missing_dirs(cx: &Context, path: &str) -> Result<Vec<String>, crate::FsError> {
+    let mut dirs = Vec::new();
+    let mut prefix = String::new();
+    let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
+    for part in parts.iter().take(parts.len().saturating_sub(1)) {
+        prefix.push('/');
+        prefix.push_str(part);
+        if !dirs.is_empty() || !cx.fs.entry_exists(&prefix)? {
+            dirs.push(prefix.clone());
+        }
+    }
+    Ok(dirs)
+}
+
 /// A file's new contents under `edits`; `None` when it is to be removed.
-fn render(bytes: &[u8], edits: &[&Edit]) -> Result<Option<Vec<u8>>, EditError> {
+/// `absent`: the file does not exist yet.
+fn render(bytes: &[u8], absent: bool, edits: &[&Edit]) -> Result<Option<Vec<u8>>, EditError> {
     let mut splices = Vec::new();
+    let mut created: Option<&[u8]> = None;
+    let mut appended: Vec<&[u8]> = Vec::new();
     // The ops of every fix that touches one source entry, together.
     let mut entries: Vec<(Format, u32, Vec<source_edit::SourceOp>)> = Vec::new();
     let mut settings: Vec<(&str, bool)> = Vec::new();
@@ -810,6 +944,27 @@ fn render(bytes: &[u8], edits: &[&Edit]) -> Result<Option<Vec<u8>>, EditError> {
                     package,
                     native.as_deref(),
                 ));
+            }
+            Edit::Splice {
+                range,
+                expect,
+                with,
+            } => {
+                if bytes.get(range.clone()) != Some(expect.as_slice()) {
+                    return Err(EditError::Moved);
+                }
+                splices.push(edit::Splice::replace(range.clone(), with.clone()));
+            }
+            Edit::Create { bytes: new } => {
+                if !absent || created.is_some_and(|c| c != new.as_slice()) {
+                    return Err(EditError::Overlap);
+                }
+                created = Some(new);
+            }
+            Edit::Append { line } => {
+                if !appended.contains(&line.as_slice()) {
+                    appended.push(line);
+                }
             }
         }
     }
@@ -845,6 +1000,18 @@ fn render(bytes: &[u8], edits: &[&Edit]) -> Result<Option<Vec<u8>>, EditError> {
     if !bytes.is_empty() && !bytes.ends_with(b"\n") && after.ends_with(b"\n") {
         after.pop();
     }
+    if let Some(created) = created {
+        if !after.is_empty() {
+            return Err(EditError::Overlap);
+        }
+        after = created.to_vec();
+    }
+    for line in appended {
+        if !after.is_empty() && !after.ends_with(b"\n") {
+            after.push(b'\n');
+        }
+        after.extend_from_slice(line);
+    }
     Ok(Some(after))
 }
 
@@ -868,7 +1035,7 @@ mod tests {
         let text = format!("{stanza}Trusted: yes\nEnabled: no");
         let enable = source(1, vec![SourceOp::Enable]);
         let trusted = source(1, vec![SourceOp::DropOverride(Override::Trusted)]);
-        let after = render(text.as_bytes(), &[&enable, &trusted]).unwrap();
+        let after = render(text.as_bytes(), false, &[&enable, &trusted]).unwrap();
         assert_eq!(after.as_deref(), Some(stanza.trim_end().as_bytes()));
         // A field and its folded line.
         let text = format!("{stanza}Architectures: riscv64\n s390x");
@@ -879,7 +1046,7 @@ mod tests {
                 values: vec!["riscv64".into(), "s390x".into()],
             }],
         );
-        let after = render(text.as_bytes(), &[&remove]).unwrap();
+        let after = render(text.as_bytes(), false, &[&remove]).unwrap();
         assert_eq!(after.as_deref(), Some(stanza.trim_end().as_bytes()));
         // Two apt settings on the last lines.
         let text = "A \"1\";\nAcquire::https::Verify-Peer \"false\";\nAcquire::https::Verify-Host \"false\";";
@@ -891,11 +1058,11 @@ mod tests {
             key: "acquire::https::verify-host".into(),
             value: false,
         };
-        let after = render(text.as_bytes(), &[&peer, &host]).unwrap();
+        let after = render(text.as_bytes(), false, &[&peer, &host]).unwrap();
         assert_eq!(after.as_deref(), Some(&b"A \"1\";"[..]));
         // A file that ends with a newline keeps it.
         let text = format!("{stanza}Enabled: no\n");
-        let after = render(text.as_bytes(), &[&enable]).unwrap();
+        let after = render(text.as_bytes(), false, &[&enable]).unwrap();
         assert_eq!(after.as_deref(), Some(stanza.as_bytes()));
     }
 }

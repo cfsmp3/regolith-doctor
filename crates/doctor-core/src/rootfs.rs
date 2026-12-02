@@ -32,6 +32,7 @@
 use std::ffi::OsString;
 use std::fs::{self, Metadata};
 use std::io::{self, Read};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
 
 /// Most symbolic links followed during one lookup, as on Linux.
@@ -81,6 +82,24 @@ pub enum FileKind {
     Dir,
     /// Anything else: a FIFO, a socket or a device.
     Other,
+}
+
+/// What [`RootFs::stat`] found at a path, every link followed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Stat {
+    /// What the path is.
+    pub kind: FileKind,
+    /// Permission bits, set-id and sticky bits included.
+    pub mode: u32,
+    /// Last modification, when the filesystem records it.
+    pub modified: Option<std::time::SystemTime>,
+}
+
+impl Stat {
+    /// Whether this is a regular file somebody may execute.
+    pub fn is_executable_file(&self) -> bool {
+        self.kind == FileKind::File && self.mode & 0o111 != 0
+    }
 }
 
 /// Read-only view of a filesystem tree rooted at a directory.
@@ -190,6 +209,42 @@ impl RootFs {
         }
         match fs::symlink_metadata(parent.host.join(name)) {
             Ok(_) => Ok(true),
+            Err(e) if is_absent(&e) => Ok(false),
+            Err(source) => Err(FsError::Io {
+                path: path.to_owned(),
+                source,
+            }),
+        }
+    }
+
+    /// What the path resolves to, with its permission bits and
+    /// modification time. `None` when the path leads nowhere.
+    pub fn stat(&self, path: impl AsRef<Path>) -> Result<Option<Stat>, FsError> {
+        let path = path.as_ref();
+        let parts = caller_parts(path)?;
+        Ok(self.resolve(path, parts)?.map(|r| Stat {
+            kind: kind_of(Some(&r)),
+            mode: r.meta.permissions().mode() & 0o7777,
+            modified: r.meta.modified().ok(),
+        }))
+    }
+
+    /// Whether the path itself is a symbolic link. Links in the
+    /// directories leading to it are followed; the last component is not.
+    pub fn is_link(&self, path: impl AsRef<Path>) -> Result<bool, FsError> {
+        let path = path.as_ref();
+        let mut parts = caller_parts(path)?;
+        let Some(name) = parts.pop() else {
+            return Ok(false);
+        };
+        let Some(parent) = self.resolve(path, parts)? else {
+            return Ok(false);
+        };
+        if !parent.meta.is_dir() {
+            return Ok(false);
+        }
+        match fs::symlink_metadata(parent.host.join(name)) {
+            Ok(meta) => Ok(meta.file_type().is_symlink()),
             Err(e) if is_absent(&e) => Ok(false),
             Err(source) => Err(FsError::Io {
                 path: path.to_owned(),
@@ -593,6 +648,32 @@ mod tests {
             fs.read_configured("usr/share/keyrings/k.gpg").unwrap(),
             None
         );
+    }
+
+    #[test]
+    fn stat_follows_links_and_is_link_does_not() {
+        use std::os::unix::fs::PermissionsExt;
+        let tree = TempTree::new();
+        tree.file("root/usr/bin/tool", "#!/bin/sh\n");
+        std::fs::set_permissions(
+            tree.path("root/usr/bin/tool"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        tree.file("root/etc/plain", "");
+        tree.link("root/bin", "usr/bin");
+        tree.link("root/etc/gone", "/nowhere");
+        let fs = RootFs::new(tree.path("root")).unwrap();
+        let tool = fs.stat("/bin/tool").unwrap().unwrap();
+        assert!(tool.is_executable_file());
+        assert_eq!(tool.mode, 0o755);
+        assert!(tool.modified.is_some());
+        assert!(!fs.stat("/etc/plain").unwrap().unwrap().is_executable_file());
+        assert_eq!(fs.stat("/etc/gone").unwrap(), None);
+        assert!(fs.is_link("/bin").unwrap());
+        assert!(fs.is_link("/etc/gone").unwrap());
+        assert!(!fs.is_link("/bin/tool").unwrap());
+        assert!(!fs.is_link("/missing/x").unwrap());
     }
 
     #[test]

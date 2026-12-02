@@ -66,6 +66,9 @@ pub enum EditError {
     /// Two edits of one file change the same bytes.
     #[error("two edits change the same bytes")]
     Overlap,
+    /// The bytes an edit replaces are not the ones it was made for.
+    #[error("the text the fix is about is no longer there")]
+    Moved,
 }
 
 /// Applies splices to `bytes`. Overlapping deletions merge into one; any
