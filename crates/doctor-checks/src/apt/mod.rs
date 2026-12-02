@@ -22,6 +22,9 @@ use doctor_core::{
 
 use origin::{Layout, Origin, classify, is_regolith_host};
 
+pub(crate) use chain::current_sources;
+pub(crate) use system::System;
+
 /// Sessions every APT check and finding concerns.
 const SESSIONS: &[Session] = &[Session::I3, Session::Sway];
 

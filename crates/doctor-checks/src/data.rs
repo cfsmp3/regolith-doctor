@@ -4,6 +4,8 @@
 use std::collections::BTreeMap;
 use std::sync::LazyLock;
 
+use doctor_core::relation::Relation;
+use doctor_core::version::Version;
 use serde::Deserialize;
 
 /// `data/platforms.toml`: distributions and architectures Regolith supports.
@@ -144,9 +146,100 @@ pub fn keys() -> &'static Keys {
     &TABLE
 }
 
+/// `data/packages.toml`: package versions with known bugs and obsolete
+/// packages.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Packages {
+    /// Versions with a bug a later version fixed.
+    pub known_bugs: Vec<KnownBugEntry>,
+    /// Packages from old releases and what replaces them.
+    pub obsolete: Vec<ObsoleteEntry>,
+}
+
+/// One known-bug entry.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KnownBugEntry {
+    /// Package name.
+    pub package: String,
+    /// Relations such as `>= 1.2.0`; a version has the bug when it fulfils
+    /// all of them.
+    #[serde(deserialize_with = "relations")]
+    pub affected: Vec<Relation>,
+    /// The first version without the bug.
+    pub fixed: String,
+    /// What the user sees.
+    pub symptom: String,
+    /// Where the bug and its fix are documented.
+    pub sources: Vec<String>,
+}
+
+impl KnownBugEntry {
+    /// Whether an installed version has the bug.
+    pub fn affects(&self, version: &Version) -> bool {
+        self.affected.iter().all(|r| r.fulfilled_by(version))
+    }
+}
+
+/// One obsolete package.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ObsoleteEntry {
+    /// Package name.
+    pub package: String,
+    /// The package that replaces it.
+    pub replaced_by: String,
+}
+
+fn relations<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Vec<Relation>, D::Error> {
+    Vec::<String>::deserialize(deserializer)?
+        .iter()
+        .map(|text| text.parse().map_err(serde::de::Error::custom))
+        .collect()
+}
+
+const PACKAGES_TOML: &str = include_str!("../../../data/packages.toml");
+
+/// The parsed packages table.
+pub fn packages() -> &'static Packages {
+    static TABLE: LazyLock<Packages> = LazyLock::new(|| {
+        toml::from_str(PACKAGES_TOML).expect("data/packages.toml is valid (checked by tests)")
+    });
+    &TABLE
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn packages_table_parses_and_fixed_versions_are_outside_the_ranges() {
+        let p = packages();
+        assert_eq!(p.known_bugs.len(), 9);
+        for bug in &p.known_bugs {
+            assert!(!bug.affected.is_empty(), "{}", bug.package);
+            assert!(!bug.sources.is_empty(), "{}", bug.package);
+            let fixed = Version::parse(&bug.fixed).unwrap();
+            assert!(!bug.affects(&fixed), "{}", bug.package);
+        }
+        let flashback = &p.known_bugs[0];
+        assert!(flashback.affects(&Version::parse("1.2.0-1ubuntu1-1regolith-noble").unwrap()));
+        assert!(!flashback.affects(&Version::parse("1.3.1-1-1regolith-resolute").unwrap()));
+        let obsolete: Vec<(&str, &str)> = p
+            .obsolete
+            .iter()
+            .map(|o| (o.package.as_str(), o.replaced_by.as_str()))
+            .collect();
+        assert_eq!(
+            obsolete,
+            [
+                ("i3-gaps-wm", "i3-wm"),
+                ("regolith-i3-gaps-config", "regolith-wm-config"),
+                ("regolith-styles", "regolith-look-default"),
+            ]
+        );
+    }
 
     #[test]
     fn platforms_table_parses() {

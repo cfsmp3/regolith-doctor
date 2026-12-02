@@ -1,0 +1,149 @@
+//! PKG-008 (installed versions with a known, fixed bug) and PKG-010
+//! (obsolete packages), both from `data/packages.toml`.
+
+use doctor_core::{CheckError, Context, Finding, Severity};
+
+use super::{KnownBug, Obsolete, at_stanza, finding, of_package, read_status};
+use crate::data;
+
+pub(super) fn run_known_bugs(cx: &Context) -> Result<Vec<Finding>, CheckError> {
+    let packages = read_status(cx)?;
+    let mut findings = Vec::new();
+    for package in packages.iter().filter(|p| p.is_present()) {
+        let Some(version) = package.parsed_version() else {
+            continue;
+        };
+        let written = package.version.as_deref().unwrap_or_default();
+        for bug in data::packages()
+            .known_bugs
+            .iter()
+            .filter(|b| b.package == package.name && b.affects(&version))
+        {
+            let name = &package.name;
+            findings.push(finding(
+                KnownBug::ID,
+                KnownBug::FIX_CLASS,
+                Severity::Warning,
+                format!("{name} {written} has a known bug, fixed in {}: {}", bug.fixed, bug.symptom),
+                vec![of_package(at_stanza(package), name).with_note(written)],
+                format!(
+                    "Upgrade {name} to {} or later (`apt update`, then `apt install {name}`); see {}.",
+                    bug.fixed,
+                    bug.sources.join(", ")
+                ),
+            ));
+        }
+    }
+    Ok(findings)
+}
+
+pub(super) fn run_obsolete(cx: &Context) -> Result<Vec<Finding>, CheckError> {
+    let packages = read_status(cx)?;
+    let mut findings = Vec::new();
+    for package in packages.iter().filter(|p| p.is_present()) {
+        let Some(entry) = data::packages()
+            .obsolete
+            .iter()
+            .find(|o| o.package == package.name)
+        else {
+            continue;
+        };
+        let (name, replacement) = (&package.name, &entry.replaced_by);
+        findings.push(finding(
+            Obsolete::ID,
+            Obsolete::FIX_CLASS,
+            Severity::Warning,
+            format!("{name} is a package from an old Regolith release that {replacement} replaces"),
+            vec![at_stanza(package)],
+            format!("Remove the obsolete {name} and install {replacement}: `apt purge {name}`, then `apt install {replacement}`."),
+        ));
+    }
+    Ok(findings)
+}
+
+#[cfg(test)]
+mod tests {
+    use doctor_core::Severity::Warning;
+
+    use super::super::testing::{dpkg, installed, stanza, tuples};
+    use super::*;
+    use crate::apt::testing::Tree;
+
+    const STATUS: &str = "/var/lib/dpkg/status";
+
+    #[test]
+    fn known_bug_ranges() {
+        let tree = Tree::new();
+        tree.file(
+            STATUS,
+            [
+                dpkg(),
+                installed(
+                    "regolith-session-flashback",
+                    "1.2.0-1ubuntu1-1regolith-noble",
+                    &[],
+                ),
+                installed("ilia", "0.18.1-1regolith-noble", &[]),
+                installed("picom", "11.2.4-1regolith-resolute", &[]),
+                installed("i3-wm", "4.21.1-2build1", &[]),
+                installed("regolith-powerd", "garbage version", &[]),
+                stanza(
+                    "regolith-inputd",
+                    "deinstall ok config-files",
+                    "0.6.0-1",
+                    &[],
+                ),
+            ]
+            .concat(),
+        );
+        let row = |line: u32, name: &str, version: &str| {
+            (
+                Warning,
+                STATUS.to_owned(),
+                Some(line),
+                Some(name.to_owned()),
+                Some(version.to_owned()),
+            )
+        };
+        assert_eq!(
+            tuples(&tree.run(KnownBug)),
+            [
+                row(
+                    7,
+                    "regolith-session-flashback",
+                    "1.2.0-1ubuntu1-1regolith-noble"
+                ),
+                row(12, "ilia", "0.18.1-1regolith-noble"),
+                row(22, "i3-wm", "4.21.1-2build1"),
+            ]
+        );
+    }
+
+    #[test]
+    fn obsolete_packages_whatever_their_version() {
+        let tree = Tree::new();
+        tree.file(
+            STATUS,
+            [
+                dpkg(),
+                installed("i3-gaps-wm", "4.21.1-1regolith-jammy", &[]),
+                installed("regolith-styles", "not a version", &[]),
+                installed("regolith-look-default", "0.9.0-1regolith-resolute", &[]),
+                stanza(
+                    "regolith-i3-gaps-config",
+                    "deinstall ok config-files",
+                    "",
+                    &[],
+                ),
+            ]
+            .concat(),
+        );
+        assert_eq!(
+            tuples(&tree.run(Obsolete)),
+            [
+                (Warning, STATUS.into(), Some(7), None, None),
+                (Warning, STATUS.into(), Some(12), None, None),
+            ]
+        );
+    }
+}
