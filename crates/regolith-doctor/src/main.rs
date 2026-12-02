@@ -5,15 +5,17 @@
 
 mod cli;
 mod fix;
+mod settings;
 
 use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::Parser;
 use doctor_core::{CheckId, Context, ExitStatus, Report, RootFs, Selection, Severity};
 use serde::Serialize;
 
-use cli::{Cli, Command};
+use cli::{Cli, Command, Global};
 
 /// Why a command did not produce a normal result.
 #[derive(Debug)]
@@ -65,7 +67,7 @@ fn run(cli: &Cli) -> Result<ExitStatus, Failure> {
             let fs = RootFs::new(&global.root).map_err(|e| Failure::Error(e.to_string()))?;
             let cx = Context {
                 fs,
-                home: global.home.clone(),
+                home: home(global),
                 user: global.user.clone(),
             };
             let selection = Selection {
@@ -105,9 +107,32 @@ fn run(cli: &Cli) -> Result<ExitStatus, Failure> {
                 plan: plan.as_deref(),
             },
         ),
+        Command::Settings {
+            session,
+            schema,
+            key,
+        } => settings::settings(global, *session, schema.as_deref(), key.as_deref()),
         Command::Undo { txid } => fix::undo(global, txid.as_deref()),
         Command::History => fix::history(global),
         other => Err(Failure::NotImplemented(format!("`{}`", other.name()))),
+    }
+}
+
+/// The user's home directory inside the root: `--home`, else `$HOME` when
+/// the root is `/`, else none.
+pub(crate) fn home(global: &Global) -> Option<PathBuf> {
+    if let Some(home) = &global.home {
+        return Some(home.clone());
+    }
+    let is_slash = |p: &Path| p == Path::new("/");
+    let live =
+        is_slash(&global.root) || std::fs::canonicalize(&global.root).is_ok_and(|p| is_slash(&p));
+    if live {
+        std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .filter(|h| h.is_absolute())
+    } else {
+        None
     }
 }
 

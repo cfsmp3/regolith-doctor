@@ -68,7 +68,7 @@ pub fn fix(global: &Global, args: &FixArgs<'_>) -> Result<ExitStatus, Failure> {
     }
     let cx = Context {
         fs,
-        home: global.home.clone(),
+        home: crate::home(global),
         user: global.user.clone(),
     };
     let ids = stored.as_ref().map_or(args.ids, |doc| doc.ids.as_slice());

@@ -90,6 +90,16 @@ pub enum Command {
         /// Only this key
         key: Option<String>,
     },
+    /// Show the effective GSettings values per session and where each one comes from
+    Settings {
+        /// Session to resolve for
+        #[arg(long, value_enum, default_value_t = SessionArg::Both)]
+        session: SessionArg,
+        /// Only this schema; a relocatable schema as SCHEMA:PATH
+        schema: Option<String>,
+        /// Only this key of the schema
+        key: Option<String>,
+    },
     /// Show the effective window manager partials and bindings (not implemented yet)
     Config {
         /// Session to resolve for
@@ -158,6 +168,7 @@ impl Command {
             Command::Check { .. } => "check",
             Command::Explain { .. } => "explain",
             Command::Keys { .. } => "keys",
+            Command::Settings { .. } => "settings",
             Command::Config { .. } => "config",
             Command::Fix { .. } => "fix",
             Command::Undo { .. } => "undo",
