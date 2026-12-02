@@ -1,12 +1,15 @@
 //! dpkg's database under the root: the status file (also the syntax of
 //! apt's `Packages` lists), the per-package file lists and md5sums under
-//! `/var/lib/dpkg/info/`, diversions and the alternatives system.
+//! `/var/lib/dpkg/info/`, diversions and the alternatives system, and
+//! dpkg's path filters ([`filter`]).
 
 use std::collections::BTreeMap;
 
 use crate::relation::{self, Alternative, Group};
 use crate::rootfs::{FsError, RootFs};
 use crate::version::Version;
+
+pub mod filter;
 
 /// dpkg's status database.
 pub const STATUS: &str = "/var/lib/dpkg/status";
