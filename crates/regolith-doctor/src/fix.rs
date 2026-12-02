@@ -105,7 +105,9 @@ fn dry_run(plan: &Plan, json: bool) -> Result<ExitStatus, Failure> {
             .and_then(|()| out.flush())
             .map_err(|e| Failure::Error(format!("cannot write output: {e}")))?;
         for item in &manual {
-            eprintln!("{}", manual_line(item));
+            for line in manual_lines(item, plan.root()) {
+                eprintln!("{line}");
+            }
         }
     }
     Ok(if changes.is_empty() && manual.is_empty() {
@@ -218,16 +220,28 @@ fn shell_quote(text: &str) -> String {
     }
 }
 
-fn manual_line(item: &ManualDoc) -> String {
+/// A manual item for people: what and why, then the command that fixes
+/// it and the one that undoes it, when it has them.
+fn manual_lines(item: &ManualDoc, root: &str) -> Vec<String> {
     let place = match (&item.path, item.line) {
         (Some(path), Some(line)) => format!(" {path}:{line}"),
         (Some(path), None) => format!(" {path}"),
         _ => String::new(),
     };
-    format!(
+    let mut lines = vec![format!(
         "manual {}{place} ({}): {}",
         item.id, item.reason, item.message
-    )
+    )];
+    if let (Some(command), Some(undo)) = (&item.command, &item.undo_command) {
+        let session = if root == "/" {
+            "in your session".to_owned()
+        } else {
+            format!("in a session of the system at {root}, not on this one")
+        };
+        lines.push(format!("  run {session}: {command}"));
+        lines.push(format!("  undo it with: {undo}"));
+    }
+    lines
 }
 
 /// A fix that was not applied, in `fix`'s output.
@@ -324,7 +338,9 @@ impl ApplyReport {
             }
         }
         for item in &self.manual {
-            println!("{}", manual_line(item));
+            for line in manual_lines(item, &self.root) {
+                println!("{line}");
+            }
         }
         let sources_changed = self
             .applied

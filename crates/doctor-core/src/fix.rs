@@ -2,7 +2,9 @@
 //!
 //! - A check with file fixes returns, for each finding, a [`Proposal`]: the
 //!   finding and the [`FileEdit`]s that fix it ([`Repair::Edits`]), or why
-//!   it has none. Checks without file fixes leave every finding to the
+//!   it has none. A check whose fixes are commands the user runs gives the
+//!   command and the one that undoes it ([`Repair::Command`]); the doctor
+//!   never runs them. Checks without either leave every finding to the
 //!   user ([`Check::fixes`](crate::Check::fixes)).
 //! - A [`Plan`] gathers the proposals of one run: one [`Change`] per file,
 //!   carrying every accepted fix that touches it, in the byte order of the
@@ -33,6 +35,16 @@ use crate::sources::Format;
 
 pub use plan::{Action, Applied, Change, ChangeDoc, Item, ManualDoc, Outcome, Plan, PlanDoc, Skip};
 pub use state::{State, Transaction, TxState};
+
+/// A fix the user applies by running a command, with the command that
+/// undoes it. Each is one line of POSIX shell words.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Command {
+    /// The command that fixes the finding.
+    pub command: String,
+    /// The command that restores what was there before.
+    pub undo: String,
+}
 
 /// Version of the plan document. Bump it on any incompatible change.
 pub const PLAN_SCHEMA_VERSION: u32 = 1;
@@ -92,6 +104,9 @@ pub enum Repair {
     Edits(Vec<FileEdit>),
     /// It has a file fix, but the fix cannot be made, for this reason.
     Refused(Reason),
+    /// It has no file fix; the user runs this command (in their session)
+    /// to fix it.
+    Command(Command),
 }
 
 /// A finding with its repair.
@@ -146,6 +161,9 @@ pub enum Reason {
     /// in the state directory, and `fix` and `undo` refuse to act until it
     /// can be.
     RollbackFailed,
+    /// The setting is locked by the administrator, so no command of the
+    /// user's can change it.
+    Locked,
 }
 
 impl Reason {
@@ -163,6 +181,7 @@ impl Reason {
             Reason::StateNotWritable => "state-not-writable",
             Reason::WriteFailed => "write-failed",
             Reason::RollbackFailed => "rollback-failed",
+            Reason::Locked => "locked",
         }
     }
 }

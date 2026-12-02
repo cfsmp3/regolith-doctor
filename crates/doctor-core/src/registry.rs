@@ -74,6 +74,12 @@ pub trait Check: Send + Sync {
         false
     }
 
+    /// Whether [`Check::fixes`] can propose commands for the user to run
+    /// ([`Repair::Command`](crate::fix::Repair::Command)).
+    fn has_commands(&self) -> bool {
+        false
+    }
+
     /// Runs the check for `fix`: every finding [`Check::run`] reports, each
     /// with the file edits that fix it. It may read more than `run` to work
     /// the edits out. By default every finding is left to the user.

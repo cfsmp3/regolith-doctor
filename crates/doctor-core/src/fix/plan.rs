@@ -7,7 +7,7 @@ use std::os::unix::fs::MetadataExt;
 use serde::{Deserialize, Serialize};
 
 use super::state::State;
-use super::{Edit, FixError, PLAN_SCHEMA_VERSION, Proposal, Reason, Repair};
+use super::{Command, Edit, FixError, PLAN_SCHEMA_VERSION, Proposal, Reason, Repair};
 use crate::edit::{
     self, EditError, apt_conf as conf_edit, extended_states, sources as source_edit,
 };
@@ -50,6 +50,8 @@ pub struct Item {
     pub finding: Finding,
     /// Its edits, or why it has none.
     pub outcome: Outcome,
+    /// The command that fixes it, for a finding fixed by a command.
+    pub command: Option<Command>,
 }
 
 /// What fixing a finding takes.
@@ -191,6 +193,12 @@ pub struct ManualDoc {
     /// The finding's message.
     #[serde(default)]
     pub message: String,
+    /// The command that fixes the finding, when it is fixed by running one.
+    #[serde(default)]
+    pub command: Option<String>,
+    /// The command that undoes `command`.
+    #[serde(default)]
+    pub undo_command: Option<String>,
 }
 
 /// A fix that was not applied.
@@ -234,7 +242,7 @@ impl Plan {
         for check in registry.iter() {
             let id = check.info().id;
             let wanted = if ids.is_empty() {
-                check.has_file_fixes()
+                check.has_file_fixes() || check.has_commands()
             } else {
                 ids.contains(&id)
             };
@@ -260,14 +268,20 @@ impl Plan {
             warnings: Vec::new(),
         };
         for proposal in proposals {
+            let mut command = None;
             let outcome = match proposal.repair {
                 Repair::None => Outcome::Manual(Reason::Manual),
                 Repair::Refused(reason) => Outcome::Manual(reason),
+                Repair::Command(c) => {
+                    command = Some(c);
+                    Outcome::Manual(Reason::Manual)
+                }
                 Repair::Edits(edits) => plan.resolve(cx, &proposal.finding, edits)?,
             };
             plan.items.push(Item {
                 finding: proposal.finding,
                 outcome,
+                command,
             });
         }
         plan.drop_failing_edits();
@@ -588,6 +602,8 @@ impl Plan {
                         line,
                         reason,
                         message: item.finding.message.clone(),
+                        command: item.command.as_ref().map(|c| c.command.clone()),
+                        undo_command: item.command.as_ref().map(|c| c.undo.clone()),
                     })
                 }
                 Outcome::Edits(_) => None,
