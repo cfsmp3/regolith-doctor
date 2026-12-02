@@ -8,6 +8,10 @@
 //! Files are looked for where dpkg put them (after diversions), through the
 //! root's links. A path that resolves to anything but a regular file counts
 //! as changed and is never opened.
+//!
+//! Paths that dpkg's `path-exclude` filters keep off the disk (see
+//! [`dpkg::filter`]) are not checked: dpkg still lists them as the package's
+//! files, but it never installs them, and a reinstall would not either.
 
 use std::collections::BTreeSet;
 
@@ -27,6 +31,7 @@ pub(super) fn run(cx: &Context) -> Result<Vec<Finding>, CheckError> {
     let packages = read_status(cx)?;
     let set = InstalledSet::new(&packages);
     let files = set.files(&cx.fs, |p| is_regolith(p.stanza))?;
+    let filters = dpkg::filter::read_path_filters(&cx.fs)?;
     let mut findings = Vec::new();
     for (index, package) in set.packages().iter().enumerate() {
         if !is_regolith(package.stanza) {
@@ -47,6 +52,9 @@ pub(super) fn run(cx: &Context) -> Result<Vec<Finding>, CheckError> {
             }
         }
         for (path, hash, conffile) in checks {
+            if filters.excludes(&path) {
+                continue;
+            }
             let on_disk = files.locate(index, &path)?;
             let problem = match on_disk.kind {
                 FileKind::Missing => Some(Problem::Missing),
@@ -283,5 +291,86 @@ mod tests {
                 "changed"
             )]
         );
+    }
+
+    #[test]
+    fn files_dpkg_path_filters_keep_off_the_disk_are_not_checked() {
+        // The filters of Ubuntu's minimized and container images.
+        let tree = Tree::new();
+        let conffiles = [
+            "Conffiles:".to_owned(),
+            format!(" /etc/regolith/skipped {}", md5_of("ok\n")),
+        ];
+        let conffiles: Vec<&str> = conffiles.iter().map(String::as_str).collect();
+        let paths = [
+            "usr/bin/regolith-tool",
+            "usr/share/doc/regolith-tool/README.md.gz",
+            "usr/share/doc/regolith-tool/copyright",
+            "usr/share/locale/de/LC_MESSAGES/regolith-tool.mo",
+            "usr/share/locale/de/regolith-tool.txt",
+            "usr/share/man/man1/regolith-tool.1.gz",
+        ];
+        let md5sums: String = paths
+            .iter()
+            .map(|p| format!("{}  {p}\n", md5_of("ok\n")))
+            .collect();
+        let list: String = paths
+            .iter()
+            .map(|p| format!("/{p}\n"))
+            .chain(["/etc/regolith/skipped\n".to_owned()])
+            .collect();
+        tree.file(
+            "/var/lib/dpkg/status",
+            [
+                dpkg(),
+                installed("regolith-tool", "1.0-1regolith-resolute", &conffiles),
+            ]
+            .concat(),
+        )
+        .file("/var/lib/dpkg/info/regolith-tool.md5sums", md5sums)
+        .file("/var/lib/dpkg/info/regolith-tool.list", list)
+        .file("/usr/bin/regolith-tool", "ok\n")
+        .file(
+            "/etc/dpkg/dpkg.cfg.d/excludes",
+            "# Drop all man pages\n\
+             path-exclude=/usr/share/man/*\n\
+             \n\
+             # Drop all translations\n\
+             path-exclude=/usr/share/locale/*/LC_MESSAGES/*.mo\n\
+             \n\
+             # Drop all documentation ...\n\
+             path-exclude=/usr/share/doc/*\n\
+             \n\
+             # ... except copyright files ...\n\
+             path-include=/usr/share/doc/*/copyright\n",
+        )
+        .file("/etc/dpkg/dpkg.cfg", "path-exclude=/etc/regolith/skipped\n");
+        let tool = "regolith-tool";
+        // What the filters keep is still checked, excluded files are not,
+        // in whatever state they are.
+        assert_eq!(
+            tuples(&tree.run(ChangedFiles)),
+            [
+                tuple(
+                    Warning,
+                    "/usr/share/doc/regolith-tool/copyright",
+                    tool,
+                    "missing"
+                ),
+                tuple(
+                    Warning,
+                    "/usr/share/locale/de/regolith-tool.txt",
+                    tool,
+                    "missing"
+                ),
+            ]
+        );
+        tree.file("/usr/share/man/man1/regolith-tool.1.gz", "edited\n")
+            .file("/etc/regolith/skipped", "edited\n");
+        assert_eq!(tuples(&tree.run(ChangedFiles)).len(), 2);
+        // Without the filters every file counts again.
+        std::fs::remove_file(tree.host("/etc/dpkg/dpkg.cfg.d/excludes")).unwrap();
+        std::fs::remove_file(tree.host("/etc/dpkg/dpkg.cfg")).unwrap();
+        assert_eq!(tuples(&tree.run(ChangedFiles)).len(), 6);
     }
 }

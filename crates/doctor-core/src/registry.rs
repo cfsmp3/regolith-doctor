@@ -95,7 +95,8 @@ pub struct Selection {
     pub ids: Vec<CheckId>,
     /// Only these areas.
     pub areas: Vec<Area>,
-    /// Only checks that apply to this session.
+    /// Only checks that apply to this session, and only their findings
+    /// about it (see [`Selection::scope`]).
     pub session: Option<Session>,
 }
 
@@ -106,6 +107,58 @@ impl Selection {
             && (self.areas.is_empty() || self.areas.contains(&info.id.area()))
             && self.session.is_none_or(|s| info.sessions.contains(&s))
     }
+
+    /// A finding as the selection shows it. Without a session, unchanged.
+    /// With one, a finding that names that session is kept and names only
+    /// it; a finding that names other sessions only is dropped; a finding
+    /// that names no session at all is about the system and is kept.
+    pub fn scope(&self, mut finding: Finding) -> Option<Finding> {
+        let Some(session) = self.session else {
+            return Some(finding);
+        };
+        if finding.sessions.is_empty() {
+            return Some(finding);
+        }
+        if !finding.sessions.contains(&session) {
+            return None;
+        }
+        finding.sessions = vec![session];
+        Some(finding)
+    }
+}
+
+/// The Regolith sessions installed under the root: a session is installed
+/// when its session file exists, the rule the GSettings checks judge
+/// sessions by (see [`gsettings::sessions`](crate::gsettings::sessions)).
+/// Empty when neither is, or when the files cannot be read.
+pub fn installed_sessions(fs: &RootFs) -> Vec<Session> {
+    crate::gsettings::sessions(fs)
+        .map(|infos| {
+            infos
+                .into_iter()
+                .filter(|info| info.installed)
+                .map(|info| info.session)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// A finding with the Regolith sessions (i3, sway) that are not installed
+/// taken out of its sessions. It is left as it is when nothing is
+/// installed, or when it names no installed Regolith session: a check that
+/// tags a finding with one session only has judged that session on purpose.
+fn only_installed(mut finding: Finding, installed: &[Session]) -> Finding {
+    let regolith = |s: &Session| matches!(s, Session::I3 | Session::Sway);
+    let kept: Vec<Session> = finding
+        .sessions
+        .iter()
+        .copied()
+        .filter(|s| !regolith(s) || installed.contains(s))
+        .collect();
+    if kept.iter().any(regolith) {
+        finding.sessions = kept;
+    }
+    finding
 }
 
 /// The set of known checks.
@@ -154,14 +207,21 @@ impl Registry {
         self.checks.iter().map(|c| c.as_ref())
     }
 
-    /// Runs the selected checks and collects a finished [`Report`].
+    /// Runs the selected checks and collects a finished [`Report`]. Each
+    /// finding names only the Regolith sessions installed under the root
+    /// (see [`installed_sessions`]), then the selection scopes it.
     pub fn run(&self, cx: &Context, selection: &Selection) -> Report {
         let mut report = Report::default();
+        let installed = installed_sessions(&cx.fs);
         for check in self.iter().filter(|c| selection.matches(&c.info())) {
             let id = check.info().id;
             report.checks.push(id);
             match check.run(cx) {
-                Ok(findings) => report.findings.extend(findings),
+                Ok(findings) => report.findings.extend(
+                    findings
+                        .into_iter()
+                        .filter_map(|f| selection.scope(only_installed(f, &installed))),
+                ),
                 Err(e) => report.failures.push(CheckFailure {
                     id,
                     message: e.to_string(),
@@ -198,7 +258,9 @@ mod tests {
             if self.fail {
                 return Err(CheckError::Other("broken".into()));
             }
-            Ok(vec![Finding::new(self.id, Severity::Warning, "found")])
+            Ok(vec![
+                Finding::new(self.id, Severity::Warning, "found").with_sessions(self.sessions),
+            ])
         }
     }
 
@@ -251,6 +313,139 @@ mod tests {
             ..Selection::default()
         };
         assert_eq!(r.run(&context(), &one).findings.len(), 1);
+    }
+
+    /// A check whose findings name different sessions.
+    struct Mixed;
+
+    impl Check for Mixed {
+        fn info(&self) -> CheckInfo {
+            CheckInfo {
+                id: CheckId::new(Area::Ses, 1),
+                title: "mixed",
+                sessions: &[Session::I3, Session::Sway],
+                fix_class: FixClass::ReportOnly,
+            }
+        }
+
+        fn run(&self, _cx: &Context) -> Result<Vec<Finding>, CheckError> {
+            let id = self.info().id;
+            Ok(vec![
+                Finding::new(id, Severity::Warning, "i3 only").with_sessions(&[Session::I3]),
+                Finding::new(id, Severity::Error, "sway only").with_sessions(&[Session::Sway]),
+                Finding::new(id, Severity::Info, "both")
+                    .with_sessions(&[Session::I3, Session::Sway]),
+                Finding::new(id, Severity::Info, "no session"),
+            ])
+        }
+    }
+
+    #[test]
+    fn a_session_selection_keeps_only_findings_about_that_session() {
+        let mut r = Registry::new();
+        r.register(Box::new(Mixed));
+        let shown = |session| {
+            let report = r.run(
+                &context(),
+                &Selection {
+                    session,
+                    ..Selection::default()
+                },
+            );
+            let status = report.exit_status();
+            let findings: Vec<(String, Vec<Session>)> = report
+                .findings
+                .into_iter()
+                .map(|f| (f.message, f.sessions))
+                .collect();
+            (findings, status)
+        };
+        let (all, status) = shown(None);
+        assert_eq!(all.len(), 4);
+        assert_eq!(status, crate::report::ExitStatus::Errors);
+        let (i3, status) = shown(Some(Session::I3));
+        assert_eq!(
+            i3,
+            [
+                ("i3 only".to_owned(), vec![Session::I3]),
+                ("both".to_owned(), vec![Session::I3]),
+                ("no session".to_owned(), vec![]),
+            ]
+        );
+        // The sway error is not shown, so it does not count either.
+        assert_eq!(status, crate::report::ExitStatus::Warnings);
+        let (sway, _) = shown(Some(Session::Sway));
+        assert_eq!(
+            sway,
+            [
+                ("sway only".to_owned(), vec![Session::Sway]),
+                ("both".to_owned(), vec![Session::Sway]),
+                ("no session".to_owned(), vec![]),
+            ]
+        );
+    }
+
+    #[test]
+    fn findings_name_only_the_installed_sessions() {
+        let tree = crate::testutil::TempTree::new();
+        let mut r = Registry::new();
+        r.register(Box::new(Mixed));
+        let shown = |session| -> Vec<(String, Vec<Session>)> {
+            let cx = Context::new(RootFs::new(tree.root()).unwrap());
+            let selection = Selection {
+                session,
+                ..Selection::default()
+            };
+            r.run(&cx, &selection)
+                .findings
+                .into_iter()
+                .map(|f| (f.message, f.sessions))
+                .collect()
+        };
+        let (i3, sway) = (vec![Session::I3], vec![Session::Sway]);
+        let both = vec![Session::I3, Session::Sway];
+        let pairs = |list: &[(&str, &Vec<Session>)]| -> Vec<(String, Vec<Session>)> {
+            list.iter()
+                .map(|(m, s)| ((*m).to_owned(), (*s).clone()))
+                .collect()
+        };
+        // Neither session installed: the tags stay as the check gave them.
+        assert_eq!(
+            shown(None),
+            pairs(&[
+                ("sway only", &sway),
+                ("i3 only", &i3),
+                ("both", &both),
+                ("no session", &vec![]),
+            ])
+        );
+        // Only sway installed.
+        tree.file(
+            "/usr/share/wayland-sessions/regolith-wayland.desktop",
+            "[Desktop Entry]\nName=Regolith on Wayland\n",
+        );
+        assert_eq!(installed_sessions(&RootFs::new(tree.root()).unwrap()), sway);
+        assert_eq!(
+            shown(None),
+            pairs(&[
+                ("sway only", &sway),
+                ("i3 only", &i3),
+                ("both", &sway),
+                ("no session", &vec![]),
+            ])
+        );
+        // The finding about both sessions is about sway alone here, so the
+        // i3 selection does not show it.
+        assert_eq!(
+            shown(Some(Session::I3)),
+            pairs(&[("i3 only", &i3), ("no session", &vec![])])
+        );
+        // Both installed.
+        tree.file(
+            "/usr/share/xsessions/regolith-x11.desktop",
+            "[Desktop Entry]\nName=Regolith on X11\n",
+        );
+        assert_eq!(shown(None)[2], ("both".to_owned(), both));
     }
 
     #[test]

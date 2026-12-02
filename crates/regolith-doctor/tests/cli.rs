@@ -468,3 +468,37 @@ fn usage_errors_exit_three_and_help_exits_zero() {
     assert_eq!(doctor(&["--help"]).status.code(), Some(0));
     assert_eq!(doctor(&["--version"]).status.code(), Some(0));
 }
+
+#[test]
+fn findings_name_only_the_installed_sessions() {
+    // An unsupported distribution with only the sway session installed.
+    let tree = doctor_core::testutil::TempTree::new();
+    tree.file(
+        "/etc/os-release",
+        std::fs::read(fixture("arch").join("etc/os-release")).unwrap(),
+    )
+    .file(
+        "/usr/share/wayland-sessions/regolith-wayland.desktop",
+        "[Desktop Entry]\nName=Regolith on Wayland\n",
+    );
+    let root = tree.root().to_str().unwrap();
+    let json = |session: &str| {
+        let out = doctor(&["--root", root, "--json", "check", "--session", session]);
+        let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        (out.status.code().unwrap(), json)
+    };
+    let (code, both) = json("both");
+    assert_eq!(code, 2);
+    assert_eq!(both["findings"][0]["id"], "ENV-001");
+    assert_eq!(both["findings"][0]["sessions"], serde_json::json!(["sway"]));
+    let (code, sway) = json("sway");
+    assert_eq!(code, 2);
+    assert_eq!(sway["findings"], both["findings"]);
+    // The i3 session is not installed, so nothing is about it.
+    let (code, i3) = json("i3");
+    assert_eq!(code, 0);
+    assert_eq!(i3["findings"], serde_json::json!([]));
+    let text =
+        String::from_utf8(doctor(&["--root", root, "check", "--session", "i3"]).stdout).unwrap();
+    assert!(text.contains("0 errors, 0 warnings, 0 info"), "{text}");
+}
