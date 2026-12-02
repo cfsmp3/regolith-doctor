@@ -1,4 +1,4 @@
-//! End-to-end tests of `settings`.
+//! End-to-end tests of `settings` and of the GSettings fixes in `fix`.
 
 use std::path::Path;
 use std::process::{Command, Output};
@@ -157,4 +157,54 @@ fn settings_usage_errors_exit_three() {
         text.contains("org.gnome.gnome-flashback desktop [sway] = true"),
         "{text}"
     );
+}
+
+#[test]
+fn guided_settings_fixes_are_commands_in_manual_items() {
+    let lost = tree(Some(true));
+    let dry = doctor(lost.root(), &["--home", "/home/user", "fix", "--dry-run"]);
+    assert_eq!(dry.status.code(), Some(1));
+    assert!(dry.stdout.is_empty());
+    let err = String::from_utf8(dry.stderr).unwrap();
+    assert!(
+        err.contains("gsettings reset org.gnome.gnome-flashback desktop"),
+        "{err}"
+    );
+    assert!(err.contains("not on this one"), "{err}");
+    let plan = json(&doctor(
+        lost.root(),
+        &[
+            "--home",
+            "/home/user",
+            "--json",
+            "fix",
+            "--dry-run",
+            "--id",
+            "SES-007",
+        ],
+    ));
+    assert_eq!(plan["changes"], serde_json::json!([]));
+    let item = &plan["manual"][0];
+    assert_eq!(item["id"], "SES-007");
+    assert_eq!(item["reason"], "manual");
+    assert_eq!(item["path"], USER_DB);
+    assert_eq!(
+        item["command"],
+        "gsettings reset org.gnome.gnome-flashback desktop"
+    );
+    assert_eq!(
+        item["undo_command"],
+        "gsettings set org.gnome.gnome-flashback desktop true"
+    );
+    let applied = doctor(lost.root(), &["--home", "/home/user", "fix", "--yes"]);
+    assert_eq!(applied.status.code(), Some(1));
+    assert!(!lost.path("/var/lib/regolith-doctor").exists());
+    // The state after `gsettings reset`: nothing to report.
+    let fixed = tree(None);
+    let check = doctor(
+        fixed.root(),
+        &["--home", "/home/user", "--json", "check", "--id", "SES-007"],
+    );
+    assert_eq!(check.status.code(), Some(0));
+    assert_eq!(json(&check)["findings"], serde_json::json!([]));
 }
