@@ -33,6 +33,9 @@
 //! - [`edit`]: byte-preserving edits of apt sources, apt configuration and
 //!   `extended_states`; [`diff`]: unified diffs of the changes;
 //!   [`sha256`]: the digest plans and transactions record.
+//! - [`session`]: how each Regolith session is assembled: its layered
+//!   environment, autostart entries, application list, portal backends,
+//!   notification owners and crash reports.
 //!
 //! Checks never read the live system directly; they go through
 //! [`rootfs::RootFs`] so that the same code runs against `/` and against a
@@ -59,6 +62,7 @@ pub mod registry;
 pub mod relation;
 pub mod report;
 pub mod rootfs;
+pub mod session;
 pub mod sha256;
 pub mod sources;
 pub mod version;

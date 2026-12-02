@@ -1,0 +1,150 @@
+//! The application list a launcher presents in a session.
+//!
+//! Desktop-file ids come from `~/.local/share/applications`, then
+//! `applications` beneath each `XDG_DATA_DIRS` entry; a file in a
+//! subdirectory gets the id `dir-name.desktop`. The first file of an id
+//! wins, whatever it holds. An application is listed when that file
+//! loads (its `TryExec` resolving on the session's `PATH`), is not
+//! `Hidden`, is not `NoDisplay` and shows in the session.
+
+use std::collections::BTreeMap;
+
+use super::autostart::loads;
+use super::desktop::{DesktopEntry, Refusal};
+use super::programs;
+use super::{DEFAULT_DATA_DIRS, Inputs, SessionModel};
+use crate::rootfs::{FileKind, FsError, RootFs};
+
+/// How deep subdirectories are searched.
+const MAX_DEPTH: usize = 8;
+
+/// Why an application is not listed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verdict {
+    /// Listed.
+    Listed,
+    /// `NoDisplay=true`.
+    NoDisplay,
+    /// `Hidden=true`.
+    Hidden,
+    /// The show-in rule.
+    NotShown,
+    /// `TryExec` does not resolve.
+    TryExec,
+    /// Not an application GLib loads for another reason.
+    NotLoaded,
+}
+
+/// One desktop-file id.
+#[derive(Debug, Clone)]
+pub struct App {
+    /// The id.
+    pub id: String,
+    /// Every file of the id, the winner first.
+    pub files: Vec<String>,
+    /// The winning entry.
+    pub entry: DesktopEntry,
+    /// Its verdict.
+    pub verdict: Verdict,
+}
+
+/// The directories applications come from, in order.
+pub fn dirs(inputs: &Inputs, model: &SessionModel) -> Vec<String> {
+    let mut dirs: Vec<String> = Vec::new();
+    dirs.extend(inputs.in_home(".local/share/applications"));
+    for dir in model.session_dirs("XDG_DATA_DIRS", DEFAULT_DATA_DIRS) {
+        dirs.push(super::join(&dir, "applications"));
+    }
+    let mut seen = Vec::new();
+    dirs.retain(|d| {
+        let new = !seen.contains(d);
+        seen.push(d.clone());
+        new
+    });
+    dirs
+}
+
+/// Every id with its files, in directory order.
+pub fn files(fs: &RootFs, dirs: &[String]) -> Result<BTreeMap<String, Vec<String>>, FsError> {
+    let mut found: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for dir in dirs {
+        collect(fs, dir, "", 0, &mut found)?;
+    }
+    Ok(found)
+}
+
+/// Collects the desktop files of `dir`: its own files first, then those
+/// of its subdirectories, so a file of the directory wins over a
+/// subdirectory's file that gets the same id.
+fn collect(
+    fs: &RootFs,
+    dir: &str,
+    prefix: &str,
+    depth: usize,
+    found: &mut BTreeMap<String, Vec<String>>,
+) -> Result<(), FsError> {
+    let mut subdirs = Vec::new();
+    for name in fs.read_dir(dir)? {
+        let path = super::join(dir, &name);
+        match fs.kind(&path)? {
+            FileKind::Dir if depth < MAX_DEPTH => subdirs.push((name, path)),
+            FileKind::File if name.ends_with(".desktop") => {
+                found
+                    .entry(format!("{prefix}{name}"))
+                    .or_default()
+                    .push(path);
+            }
+            _ => {}
+        }
+    }
+    for (name, path) in subdirs {
+        collect(fs, &path, &format!("{prefix}{name}-"), depth + 1, found)?;
+    }
+    Ok(())
+}
+
+/// The verdict on one entry in a session.
+pub fn verdict(
+    inputs: &Inputs,
+    model: &SessionModel,
+    entry: &DesktopEntry,
+) -> Result<Verdict, FsError> {
+    let path = model.session_path();
+    if !loads(inputs, entry, path.as_deref())? {
+        let refusal = entry.load(&|program| {
+            programs::resolve(&inputs.fs, program, path.as_deref())
+                .map(|r| r.may_exist())
+                .unwrap_or(false)
+        });
+        return Ok(match refusal {
+            Err(Refusal::TryExec) => Verdict::TryExec,
+            _ => Verdict::NotLoaded,
+        });
+    }
+    Ok(if entry.flag("Hidden") {
+        Verdict::Hidden
+    } else if entry.flag("NoDisplay") {
+        Verdict::NoDisplay
+    } else if !entry.shows_in(&model.desktops) {
+        Verdict::NotShown
+    } else {
+        Verdict::Listed
+    })
+}
+
+/// The session's applications, by id.
+pub fn evaluate(inputs: &Inputs, model: &SessionModel) -> Result<Vec<App>, FsError> {
+    let mut apps = Vec::new();
+    for (id, files) in files(&inputs.fs, &dirs(inputs, model))? {
+        let bytes = inputs.fs.read(&files[0])?.unwrap_or_default();
+        let entry = DesktopEntry::new(files[0].clone(), &bytes);
+        let verdict = verdict(inputs, model, &entry)?;
+        apps.push(App {
+            id,
+            files,
+            entry,
+            verdict,
+        });
+    }
+    Ok(apps)
+}

@@ -1,0 +1,426 @@
+//! How each Regolith session is put together, from files alone: its
+//! environment in layers with the origin of every value, the programs it
+//! starts, the applications it lists, the portal backends it uses, who
+//! takes its notifications, and what crashed.
+//!
+//! - [`envfile`]: systemd's environment file syntax and `$` expansion;
+//!   [`envd`]: systemd's `environment.d` generator.
+//! - [`pam`]: `/etc/environment` and pam_env's `NAME DEFAULT=…` files.
+//! - [`shell`]: the few shell profile lines the doctor follows.
+//! - [`env`]: the layers of a session's environment and its two scopes.
+//! - [`desktop`]: desktop entries as GLib reads them; [`autostart`] and
+//!   [`apps`]: what a session starts and lists.
+//! - [`portal`]: portal configuration search and backend choice.
+//! - [`dbus`]: D-Bus service files; [`notify`]: who can own the
+//!   notification name; [`apport`]: crash reports.
+//! - [`programs`]: finding a program on a `PATH` inside the root, and the
+//!   programs window manager partials start.
+//!
+//! Nothing here runs a program or asks a live session anything.
+
+pub mod apport;
+pub mod apps;
+pub mod autostart;
+pub mod dbus;
+pub mod desktop;
+pub mod env;
+pub mod envd;
+pub mod envfile;
+pub mod notify;
+pub mod pam;
+pub mod portal;
+pub mod programs;
+pub mod shell;
+
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::OnceLock;
+
+use crate::finding::Session;
+use crate::registry::Context;
+use crate::rootfs::{FsError, RootFs};
+use crate::{dpkg, installed};
+
+/// Whether a session runs on X11 or Wayland.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionType {
+    /// The X11 session.
+    X11,
+    /// The Wayland session.
+    Wayland,
+}
+
+/// What the doctor knows about one Regolith session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Spec {
+    /// The session.
+    pub session: Session,
+    /// X11 or Wayland.
+    pub kind: SessionType,
+    /// The package whose installation makes the session exist.
+    pub package: &'static str,
+    /// The session's name: the session file's base name.
+    pub name: &'static str,
+    /// The display manager's session file.
+    pub session_file: &'static str,
+    /// The desktop list the launcher uses when the session file names none.
+    pub default_desktops: &'static [&'static str],
+    /// The launcher the session file runs.
+    pub launcher: &'static str,
+    /// The user unit that runs the window manager.
+    pub unit: &'static str,
+    /// The target that unit belongs to.
+    pub target: &'static str,
+    /// gnome-session's session file.
+    pub gnome_session_file: &'static str,
+    /// The drop-in that makes gnome-session's target want the session.
+    pub session_dropin: &'static str,
+    /// The window manager's program.
+    pub wm: &'static str,
+    /// The window manager's system configuration.
+    pub wm_config: &'static str,
+    /// The script the user unit runs.
+    pub session_script: &'static str,
+    /// The session's environment file, relative to the home.
+    pub env_file: &'static str,
+    /// The session's own XDG configuration directory.
+    pub xdg_dir: &'static str,
+}
+
+/// The two Regolith sessions, X11 first.
+pub const SPECS: [Spec; 2] = [
+    Spec {
+        session: Session::I3,
+        kind: SessionType::X11,
+        package: "regolith-session-flashback",
+        name: "regolith-x11",
+        session_file: "/usr/share/xsessions/regolith-x11.desktop",
+        default_desktops: &["Regolith", "GNOME-Flashback", "GNOME"],
+        launcher: "/usr/bin/regolith-session-x11-launch",
+        unit: "regolith-x11.service",
+        target: "regolith-x11.target",
+        gnome_session_file: "/usr/share/gnome-session/sessions/regolith-x11.session",
+        session_dropin: "gnome-session@regolith-x11.target.d/session.conf",
+        wm: "i3",
+        wm_config: "/etc/regolith/i3/config",
+        session_script: "/usr/bin/regolith-session-x11",
+        env_file: ".config/regolith3/i3/env",
+        xdg_dir: "/etc/xdg/xdg-regolith-x11",
+    },
+    Spec {
+        session: Session::Sway,
+        kind: SessionType::Wayland,
+        package: "regolith-session-sway",
+        name: "regolith-wayland",
+        session_file: "/usr/share/wayland-sessions/regolith-wayland.desktop",
+        default_desktops: &["Regolith-Wayland", "GNOME", "sway"],
+        launcher: "/usr/bin/regolith-session-wayland-launch",
+        unit: "regolith-wayland.service",
+        target: "regolith-wayland.target",
+        gnome_session_file: "/usr/share/gnome-session/sessions/regolith-wayland.session",
+        session_dropin: "gnome-session@regolith-wayland.target.d/session.conf",
+        wm: "sway",
+        wm_config: "/etc/regolith/sway/config",
+        session_script: "/usr/bin/regolith-session-wayland",
+        env_file: ".config/regolith3/sway/env",
+        xdg_dir: "/etc/xdg/xdg-regolith-wayland",
+    },
+];
+
+impl Spec {
+    /// The spec of a session.
+    pub fn of(session: Session) -> Option<&'static Spec> {
+        SPECS.iter().find(|s| s.session == session)
+    }
+}
+
+/// An entry of the root's `/etc/passwd`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct User {
+    /// Login name.
+    pub name: String,
+    /// Home directory.
+    pub home: String,
+    /// Login shell; may be empty.
+    pub shell: String,
+}
+
+/// Reads `/etc/passwd` inside the root.
+pub fn read_passwd(fs: &RootFs) -> Result<Vec<User>, FsError> {
+    let text = fs.read_to_string("/etc/passwd")?.unwrap_or_default();
+    Ok(text
+        .lines()
+        .filter_map(|line| {
+            let fields: Vec<&str> = line.split(':').collect();
+            (fields.len() >= 7 && !fields[0].is_empty()).then(|| User {
+                name: fields[0].to_owned(),
+                home: fields[5].to_owned(),
+                shell: fields[6].to_owned(),
+            })
+        })
+        .collect())
+}
+
+/// The user and the system as the session model sees them.
+#[derive(Debug, Clone)]
+pub struct Inputs {
+    /// The tree.
+    pub fs: RootFs,
+    /// The home directory, a path inside the root without a trailing `/`
+    /// (`/` stays `/`); `None` when there is none.
+    pub home: Option<String>,
+    /// The user's passwd entry: the one named by `--user`, else the first
+    /// whose home directory is the home.
+    pub user: Option<User>,
+    /// dpkg's status file.
+    pub packages: Vec<dpkg::Package>,
+    /// Installed packages and their versions.
+    pub installed: BTreeMap<String, String>,
+    /// Every path an installed package's file list holds, and the package.
+    owners: OnceLock<BTreeMap<String, String>>,
+}
+
+impl Inputs {
+    /// Reads what every session needs.
+    pub fn read(cx: &Context) -> Result<Inputs, FsError> {
+        let home = cx.home.as_deref().and_then(Path::to_str).map(|h| {
+            let trimmed = h.trim_end_matches('/');
+            if trimmed.is_empty() {
+                "/".to_owned()
+            } else {
+                trimmed.to_owned()
+            }
+        });
+        let users = read_passwd(&cx.fs)?;
+        let user = match &cx.user {
+            Some(name) => users.iter().find(|u| &u.name == name).cloned(),
+            None => home.as_ref().and_then(|home| {
+                users
+                    .iter()
+                    .find(|u| {
+                        let h = u.home.trim_end_matches('/');
+                        h == home || (h.is_empty() && home == "/")
+                    })
+                    .cloned()
+            }),
+        };
+        let packages = dpkg::read_status(&cx.fs)?.unwrap_or_default();
+        let installed = packages
+            .iter()
+            .filter(|p| p.is_installed())
+            .map(|p| (p.name.clone(), p.version.clone().unwrap_or_default()))
+            .collect();
+        Ok(Inputs {
+            fs: cx.fs.clone(),
+            home,
+            user,
+            packages,
+            installed,
+            owners: OnceLock::new(),
+        })
+    }
+
+    /// Whether a package is installed.
+    pub fn is_installed(&self, package: &str) -> bool {
+        self.installed.contains_key(package)
+    }
+
+    /// The sessions whose package is installed, X11 first.
+    pub fn sessions(&self) -> Vec<&'static Spec> {
+        SPECS
+            .iter()
+            .filter(|s| self.is_installed(s.package))
+            .collect()
+    }
+
+    /// A path inside the home; `None` without a home.
+    pub fn in_home(&self, rel: &str) -> Option<String> {
+        self.home.as_deref().map(|home| join(home, rel))
+    }
+
+    /// The login shell: the passwd entry's, or `/bin/bash` without one.
+    pub fn shell(&self) -> String {
+        self.user
+            .as_ref()
+            .map_or_else(|| "/bin/bash".to_owned(), |u| u.shell.clone())
+    }
+
+    /// Every path an installed package's file list holds, with the first
+    /// package (in status-file order) that lists it.
+    fn owners(&self) -> Result<&BTreeMap<String, String>, FsError> {
+        if let Some(owners) = self.owners.get() {
+            return Ok(owners);
+        }
+        let mut owners = BTreeMap::new();
+        let set = installed::InstalledSet::new(&self.packages);
+        for package in set.packages() {
+            for file in dpkg::read_file_list(&self.fs, package.stanza)?.unwrap_or_default() {
+                owners
+                    .entry(file)
+                    .or_insert_with(|| package.name().to_owned());
+            }
+        }
+        Ok(self.owners.get_or_init(|| owners))
+    }
+
+    /// The installed package whose file list holds `path`, if any.
+    pub fn owner(&self, path: &str) -> Result<Option<String>, FsError> {
+        Ok(self.owners()?.get(path).cloned())
+    }
+
+    /// The installed package that ships a program called `name` in one of
+    /// the usual directories, if any.
+    pub fn program_owner(&self, name: &str) -> Result<Option<String>, FsError> {
+        for dir in ["/usr/bin", "/bin", "/usr/sbin", "/sbin", "/usr/local/bin"] {
+            if let Some(owner) = self.owner(&format!("{dir}/{name}"))? {
+                return Ok(Some(owner));
+            }
+        }
+        Ok(None)
+    }
+}
+
+/// `dir` and `rel` joined with exactly one `/`.
+pub fn join(dir: &str, rel: &str) -> String {
+    let rel = rel.trim_start_matches('/');
+    if dir.ends_with('/') {
+        format!("{dir}{rel}")
+    } else {
+        format!("{dir}/{rel}")
+    }
+}
+
+/// A path with repeated and trailing `/` removed (`/` stays `/`).
+pub fn tidy(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    for part in path.split('/').filter(|p| !p.is_empty()) {
+        out.push('/');
+        out.push_str(part);
+    }
+    if out.is_empty() {
+        out.push('/');
+    }
+    out
+}
+
+/// The entries of a colon-separated directory list that are absolute
+/// paths, tidied, in order.
+pub fn dir_list(value: &str) -> Vec<String> {
+    value
+        .split(':')
+        .filter(|e| e.starts_with('/'))
+        .map(tidy)
+        .collect()
+}
+
+/// The `XDG_DATA_DIRS` default.
+pub const DEFAULT_DATA_DIRS: &str = "/usr/local/share/:/usr/share/";
+/// The `XDG_CONFIG_DIRS` default.
+pub const DEFAULT_CONFIG_DIRS: &str = "/etc/xdg";
+
+/// Everything the model works out for one session.
+#[derive(Debug, Clone)]
+pub struct SessionModel {
+    /// The session.
+    pub spec: &'static Spec,
+    /// The desktop list, in order.
+    pub desktops: Vec<String>,
+    /// Where the list comes from: the session file's `DesktopNames` key,
+    /// or `None` for the launcher's built-in list.
+    pub desktops_from: Option<(String, u32)>,
+    /// The environment.
+    pub env: env::Environment,
+}
+
+impl SessionModel {
+    /// Works out a session's desktop list and environment.
+    pub fn build(inputs: &Inputs, spec: &'static Spec) -> Result<SessionModel, FsError> {
+        let (desktops, desktops_from) = desktop_list(&inputs.fs, spec)?;
+        let env = env::Environment::build(inputs, spec, &desktops, desktops_from.is_some())?;
+        Ok(SessionModel {
+            spec,
+            desktops,
+            desktops_from,
+            env,
+        })
+    }
+
+    /// Every session that exists, X11 first.
+    pub fn all(inputs: &Inputs) -> Result<Vec<SessionModel>, FsError> {
+        inputs
+            .sessions()
+            .into_iter()
+            .map(|spec| SessionModel::build(inputs, spec))
+            .collect()
+    }
+
+    /// The directories of a variable that holds a directory list, in the
+    /// session scope, or of its default when it is unset or empty.
+    pub fn session_dirs(&self, name: &str, default: &str) -> Vec<String> {
+        let value = self.env.session_value(name).filter(|v| !v.is_empty());
+        dir_list(value.unwrap_or(default))
+    }
+
+    /// The session scope's `PATH` entries; `None` when its value is not
+    /// known.
+    pub fn session_path(&self) -> Option<Vec<String>> {
+        self.env.path(env::Scope::Session)
+    }
+
+    /// The window manager scope's `PATH` entries; `None` when its value
+    /// is not known.
+    pub fn wm_path(&self) -> Option<Vec<String>> {
+        self.env.path(env::Scope::WindowManager)
+    }
+}
+
+/// A desktop list and the `{path, line}` of the key it comes from.
+type DesktopList = (Vec<String>, Option<(String, u32)>);
+
+/// A session's desktop list and where it comes from.
+fn desktop_list(fs: &RootFs, spec: &Spec) -> Result<DesktopList, FsError> {
+    if let Some(bytes) = fs.read(spec.session_file)? {
+        let file = desktop::KeyFile::parse(&bytes);
+        if let Some(entry) = file.get("DesktopNames") {
+            let list = desktop::string_list(&entry.value);
+            return Ok((list, Some((spec.session_file.to_owned(), entry.line))));
+        }
+    }
+    Ok((
+        spec.default_desktops
+            .iter()
+            .map(|d| (*d).to_owned())
+            .collect(),
+        None,
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paths_join_and_tidy() {
+        assert_eq!(join("/home/user", ".config"), "/home/user/.config");
+        assert_eq!(join("/", ".config"), "/.config");
+        assert_eq!(tidy("/usr/local/share//x/"), "/usr/local/share/x");
+        assert_eq!(tidy("//"), "/");
+        assert_eq!(
+            dir_list("/usr/share/regolith-x11:/usr/local/share/:rel::/usr/share/"),
+            ["/usr/share/regolith-x11", "/usr/local/share", "/usr/share"]
+        );
+    }
+
+    #[test]
+    fn passwd_entries() {
+        let tree = crate::testutil::TempTree::new();
+        tree.file(
+            "/etc/passwd",
+            "root:x:0:0:root:/root:/bin/bash\nbroken\nuser:x:1000:1000:U:/home/user:/usr/bin/zsh\n",
+        );
+        let fs = RootFs::new(tree.root()).unwrap();
+        let users = read_passwd(&fs).unwrap();
+        assert_eq!(users.len(), 2);
+        assert_eq!(users[1].shell, "/usr/bin/zsh");
+    }
+}
