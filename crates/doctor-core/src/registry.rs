@@ -26,8 +26,9 @@ pub struct CheckInfo {
 pub struct Context {
     /// Files of the inspected system.
     pub fs: RootFs,
-    /// The user's home directory as a path inside the root, when given with
-    /// `--home`. Resolving it from the passwd database is planned.
+    /// The user's home directory as a path inside the root: `--home`, or
+    /// `$HOME` when the root is `/`; `None` otherwise. Resolving it from the
+    /// passwd database is planned.
     pub home: Option<PathBuf>,
     /// The user name given with `--user`.
     pub user: Option<String>,
@@ -70,6 +71,12 @@ pub trait Check: Send + Sync {
 
     /// Whether [`Check::fixes`] can propose file edits.
     fn has_file_fixes(&self) -> bool {
+        false
+    }
+
+    /// Whether [`Check::fixes`] can propose commands for the user to run
+    /// ([`Repair::Command`](crate::fix::Repair::Command)).
+    fn has_commands(&self) -> bool {
         false
     }
 

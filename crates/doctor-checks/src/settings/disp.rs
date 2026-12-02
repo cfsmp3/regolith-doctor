@@ -1,0 +1,104 @@
+//! DISP-002: DPI and scaling settings that disagree.
+
+use doctor_core::fix::{Proposal, Repair};
+use doctor_core::gvariant::Value;
+use doctor_core::{CheckError, Evidence, FixClass, Session, Severity};
+
+use super::{INTERFACE, Scaling, World, finding, merge, note};
+
+/// Where the session records the text scaling it derived from `Xft.dpi`.
+const RECORDED: &str = ".local/state/regolith/xft-dpi-text-scaling-factor";
+
+fn report(
+    severity: Severity,
+    session: Session,
+    message: String,
+    evidence: Vec<Evidence>,
+) -> Proposal {
+    Proposal {
+        finding: finding(
+            Scaling::ID,
+            severity,
+            FixClass::ReportOnly,
+            &[session],
+            message,
+            evidence,
+            "Nothing to change automatically: use one consistent scaling setting.".into(),
+        ),
+        repair: Repair::None,
+    }
+}
+
+pub(super) fn evaluate(world: &mut World<'_>) -> Result<Vec<Proposal>, CheckError> {
+    let (Some(home), Some(user_db)) = (world.home.clone(), world.user_db().map(str::to_owned))
+    else {
+        return Ok(Vec::new());
+    };
+    let mut proposals = Vec::new();
+    let recorded_path = format!("{home}/{RECORDED}");
+    let recorded: Option<f64> = world
+        .cx
+        .fs
+        .read_to_string(&recorded_path)?
+        .and_then(|text| text.trim().parse::<f64>().ok())
+        .filter(|v| v.is_finite());
+    for key_name in ["text-scaling-factor", "scaling-factor"] {
+        let Some((schema, key)) = world.key(INTERFACE, key_name) else {
+            continue;
+        };
+        let path = schema.path.as_deref().unwrap_or("/");
+        let user = world.settings.user_value(&format!("{path}{key_name}"));
+        for session in world.installed() {
+            let resolved = world.resolve(schema, key, session);
+            if key_name == "text-scaling-factor" {
+                if let (Some(recorded), true, Some(value)) = (
+                    recorded,
+                    World::from_user(&resolved),
+                    resolved.value.as_f64(),
+                ) {
+                    if (value - recorded).powi(2) >= 1e-12 {
+                        proposals.push(report(
+                            Severity::Warning,
+                            session.session,
+                            format!(
+                                "text-scaling-factor is {} in the user's settings but the session recorded {recorded} from Xft.dpi; as long as Xft.dpi stays set, the next login sets it back",
+                                resolved.value.print()
+                            ),
+                            vec![
+                                Evidence::file(&user_db).with_note(note(INTERFACE, key_name, &resolved.value)),
+                                Evidence::file(&recorded_path).with_note(recorded.to_string()),
+                            ],
+                        ));
+                    }
+                }
+            }
+            let Some(value) = &user else {
+                continue;
+            };
+            let evidence =
+                vec![Evidence::file(&user_db).with_note(note(INTERFACE, key_name, value))];
+            match key.accept(value) {
+                Err(rejection) => proposals.push(report(
+                    Severity::Warning,
+                    session.session,
+                    format!(
+                        "the user's value {} for {INTERFACE} {key_name} is ignored: it is not a valid value for the key ({})",
+                        value.print(),
+                        rejection.as_str()
+                    ),
+                    evidence,
+                )),
+                Ok(Value::Uint32(n)) if key_name == "scaling-factor" && n != 0 && session.session == Session::Sway => {
+                    proposals.push(report(
+                        Severity::Info,
+                        session.session,
+                        format!("the user's settings set scaling-factor to {n}, which nothing reads in the sway session; sway scales outputs itself"),
+                        evidence,
+                    ));
+                }
+                Ok(_) => {}
+            }
+        }
+    }
+    Ok(merge(proposals))
+}

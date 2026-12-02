@@ -1,0 +1,652 @@
+//! Schema files (`*.gschema.xml`) as `glib-compile-schemas` reads them.
+//!
+//! A file the compiler would reject is left out as a whole, as the
+//! compiler does: markup it cannot read, an element or attribute it does
+//! not know, a bad key name or type, a missing or invalid default, a
+//! `<range>` or `<choices>` that does not fit the key, an enum used before
+//! it is defined, or a schema id or key name given twice. Enums are shared
+//! by the files of one directory: the enum files (`*.enums.xml`, the same
+//! markup) are read first, then the schema files, each in the byte order of
+//! their names.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::gvariant::{self, Type, Value};
+use crate::markup::{self, Element, Node};
+
+/// What kind of values a key holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyKind {
+    /// A key with a `type`.
+    Plain,
+    /// An enum key: a string that is one of the enum's nicks.
+    Enum,
+    /// A flags key: an array of the flags' nicks.
+    Flags,
+}
+
+/// One key of a schema.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Key {
+    /// The key name.
+    pub name: String,
+    /// The type of its values (`s` for an enum key, `as` for a flags key).
+    pub ty: Type,
+    /// Plain, enum or flags.
+    pub kind: KeyKind,
+    /// The schema's default value.
+    pub default: Value,
+    /// The line of the `<default>` start tag.
+    pub default_line: u32,
+    /// `<range min max>`, as values of the key's type.
+    pub range: Option<(Value, Value)>,
+    /// The strings the key accepts: the `<choices>`, or the enum's or
+    /// flags' nicks.
+    pub choices: Option<Vec<String>>,
+    /// `<aliases>`: (alias value, target).
+    pub aliases: Vec<(String, String)>,
+    /// Whether the default is marked for translation (`l10n`). Such a key
+    /// takes no per-desktop override values.
+    pub localized: bool,
+}
+
+impl Key {
+    /// Whether every string in `value` is among the accepted strings (a
+    /// key without choices accepts any).
+    fn strings_valid(&self, value: &Value) -> bool {
+        let Some(choices) = &self.choices else {
+            return true;
+        };
+        strings(value)
+            .iter()
+            .all(|s| choices.iter().any(|c| c == s))
+    }
+
+    /// Whether `value` (of the key's type) is within the key's range.
+    pub fn in_range(&self, value: &Value) -> bool {
+        match &self.range {
+            Some((min, max)) => {
+                value.compare(min).is_some_and(|o| o.is_ge())
+                    && value.compare(max).is_some_and(|o| o.is_le())
+            }
+            None => true,
+        }
+    }
+
+    /// Checks a value as schema defaults and override files are checked:
+    /// type, range, and choices or nicks (no aliases).
+    pub fn check_strict(&self, value: &Value) -> Result<(), Rejection> {
+        if value.type_string() != self.ty.as_str() {
+            return Err(Rejection::Type);
+        }
+        if !self.in_range(value) {
+            return Err(Rejection::Range);
+        }
+        if !self.strings_valid(value) {
+            return Err(Rejection::Choices);
+        }
+        Ok(())
+    }
+
+    /// Checks a value read from a database, as GSettings does: the type
+    /// must be the key's, the value within the range, and every string
+    /// among the choices or nicks, where an alias stands for its target.
+    /// Gives the value with aliases resolved.
+    pub fn accept(&self, value: &Value) -> Result<Value, Rejection> {
+        if value.type_string() != self.ty.as_str() {
+            return Err(Rejection::Type);
+        }
+        if !self.in_range(value) {
+            return Err(Rejection::Range);
+        }
+        if self.strings_valid(value) {
+            return Ok(value.clone());
+        }
+        self.resolve_aliases(value).ok_or(Rejection::Choices)
+    }
+
+    fn resolve_aliases(&self, value: &Value) -> Option<Value> {
+        let choices = self.choices.as_ref()?;
+        let fix = |s: &str| -> Option<String> {
+            if choices.iter().any(|c| c == s) {
+                return Some(s.to_owned());
+            }
+            self.aliases
+                .iter()
+                .find(|(alias, _)| alias == s)
+                .map(|(_, target)| target.clone())
+        };
+        match value {
+            Value::String(s) => fix(s).map(Value::String),
+            Value::Array(ty, items) => {
+                let fixed = items
+                    .iter()
+                    .map(|item| match item {
+                        Value::String(s) => fix(s).map(Value::String),
+                        _ => None,
+                    })
+                    .collect::<Option<Vec<_>>>()?;
+                Some(Value::Array(ty.clone(), fixed))
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Why a value does not count for a key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Rejection {
+    /// It is of another type.
+    Type,
+    /// It is outside the key's `<range>`.
+    Range,
+    /// A string is not among the choices or nicks.
+    Choices,
+}
+
+impl Rejection {
+    /// The word used in reports: `type`, `range` or `choices`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Rejection::Type => "type",
+            Rejection::Range => "range",
+            Rejection::Choices => "choices",
+        }
+    }
+}
+
+/// The strings of a string value or of an array of strings.
+fn strings(value: &Value) -> Vec<&str> {
+    match value {
+        Value::String(s) => vec![s.as_str()],
+        Value::Array(_, items) => items.iter().filter_map(Value::as_str).collect(),
+        Value::Maybe(_, Some(inner)) => strings(inner),
+        _ => Vec::new(),
+    }
+}
+
+/// One schema.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Schema {
+    /// The schema id.
+    pub id: String,
+    /// Its fixed path; `None` for a relocatable schema.
+    pub path: Option<String>,
+    /// The schema file, as a path inside the root.
+    pub file: String,
+    /// The schema directory it comes from, as a path inside the root.
+    pub dir: String,
+    /// Its keys by name.
+    pub keys: BTreeMap<String, Key>,
+}
+
+/// An enum or flags type.
+#[derive(Debug, Clone)]
+pub(crate) struct EnumDef {
+    flags: bool,
+    nicks: Vec<String>,
+}
+
+/// The enums known while a directory's files are read.
+pub(crate) type Enums = BTreeMap<String, EnumDef>;
+
+/// Reads one schema file. On success, gives its schemas and adds its
+/// enums to `enums`; on failure, nothing is added.
+pub(crate) fn parse_file(
+    text: &str,
+    file: &str,
+    dir: &str,
+    enums: &mut Enums,
+    taken: &BTreeSet<String>,
+) -> Result<Vec<Schema>, String> {
+    let root = markup::parse(text).map_err(|e| e.to_string())?;
+    if root.name != "schemalist" {
+        return Err(format!(
+            "element <{}> not allowed at the top level",
+            root.name
+        ));
+    }
+    allow_attributes(&root, &["gettext-domain"])?;
+    no_text(&root)?;
+    let list_domain = root.attribute("gettext-domain").is_some();
+    let mut local_enums = enums.clone();
+    let mut schemas = Vec::new();
+    let mut ids = taken.clone();
+    for element in root.elements() {
+        match element.name.as_str() {
+            "enum" | "flags" => {
+                let (id, def) = parse_enum(element)?;
+                if local_enums.contains_key(&id) {
+                    return Err(format!("<enum id='{id}'> already specified"));
+                }
+                local_enums.insert(id, def);
+            }
+            "schema" => {
+                let schema = parse_schema(element, file, dir, &local_enums, list_domain)?;
+                if !ids.insert(schema.id.clone()) {
+                    return Err(format!("<schema id='{}'> already specified", schema.id));
+                }
+                schemas.push(schema);
+            }
+            other => return Err(format!("element <{other}> not allowed inside <schemalist>")),
+        }
+    }
+    *enums = local_enums;
+    Ok(schemas)
+}
+
+fn allow_attributes(element: &Element, allowed: &[&str]) -> Result<(), String> {
+    match element
+        .attributes
+        .iter()
+        .find(|(name, _)| !allowed.contains(&name.as_str()))
+    {
+        Some((name, _)) => Err(format!(
+            "attribute '{name}' invalid for element '{}'",
+            element.name
+        )),
+        None => Ok(()),
+    }
+}
+
+fn no_text(element: &Element) -> Result<(), String> {
+    for node in &element.children {
+        if let Node::Text(text) = node {
+            if !text.trim().is_empty() {
+                return Err(format!("text may not appear inside <{}>", element.name));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn required<'e>(element: &'e Element, name: &str) -> Result<&'e str, String> {
+    element
+        .attribute(name)
+        .ok_or_else(|| format!("element '{}' requires attribute '{name}'", element.name))
+}
+
+fn parse_enum(element: &Element) -> Result<(String, EnumDef), String> {
+    allow_attributes(element, &["id"])?;
+    no_text(element)?;
+    let id = required(element, "id")?.to_owned();
+    let flags = element.name == "flags";
+    let mut nicks = Vec::new();
+    for value in element.elements() {
+        if value.name != "value" {
+            return Err(format!(
+                "element <{}> not allowed inside <{}>",
+                value.name, element.name
+            ));
+        }
+        allow_attributes(value, &["nick", "value"])?;
+        no_text(value)?;
+        let nick = required(value, "nick")?;
+        let number = required(value, "value")?;
+        if nick.chars().count() < 2 {
+            return Err("nick must be a minimum of 2 characters".into());
+        }
+        let number =
+            parse_c_integer(number).ok_or_else(|| format!("invalid numeric value '{number}'"))?;
+        if i32::try_from(number).is_err() && u32::try_from(number).is_err() {
+            return Err(format!("invalid numeric value '{number}'"));
+        }
+        if flags && (number as u32).count_ones() > 1 {
+            return Err("flags values must have at most 1 bit set".into());
+        }
+        if nicks.iter().any(|n: &String| n == nick) {
+            return Err(format!("<value nick='{nick}'/> already specified"));
+        }
+        nicks.push(nick.to_owned());
+    }
+    if nicks.is_empty() {
+        return Err(format!(
+            "<{}> must contain at least one <value>",
+            element.name
+        ));
+    }
+    Ok((id, EnumDef { flags, nicks }))
+}
+
+/// An integer as `strtoll` with base 0 reads it: decimal, `0x` hex or
+/// leading-zero octal, with an optional sign; the whole text must be used.
+fn parse_c_integer(text: &str) -> Option<i64> {
+    let (negative, digits) = match text.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, text.strip_prefix('+').unwrap_or(text)),
+    };
+    let (radix, body) = if let Some(hex) = digits
+        .strip_prefix("0x")
+        .or_else(|| digits.strip_prefix("0X"))
+    {
+        (16, hex)
+    } else if digits.len() > 1 && digits.starts_with('0') {
+        (8, &digits[1..])
+    } else {
+        (10, digits)
+    };
+    let value = i64::from_str_radix(body, radix).ok()?;
+    Some(if negative { -value } else { value })
+}
+
+fn parse_schema(
+    element: &Element,
+    file: &str,
+    dir: &str,
+    enums: &Enums,
+    list_domain: bool,
+) -> Result<Schema, String> {
+    allow_attributes(
+        element,
+        &["id", "path", "gettext-domain", "extends", "list-of"],
+    )?;
+    no_text(element)?;
+    let id = required(element, "id")?.to_owned();
+    let path = element.attribute("path").map(str::to_owned);
+    if let Some(path) = &path {
+        if !path.starts_with('/') || !path.ends_with('/') {
+            return Err("a path, if given, must begin and end with a slash".into());
+        }
+        if path.contains("//") {
+            return Err("the path cannot contain two adjacent slashes".into());
+        }
+    }
+    let domain = list_domain || element.attribute("gettext-domain").is_some();
+    let mut keys = BTreeMap::new();
+    for child in element.elements() {
+        match child.name.as_str() {
+            "key" => {
+                let key = parse_key(child, enums, domain)?;
+                if keys.contains_key(&key.name) {
+                    return Err(format!("<key name='{}'> already specified", key.name));
+                }
+                keys.insert(key.name.clone(), key);
+            }
+            "child" => {
+                allow_attributes(child, &["name", "schema"])?;
+                required(child, "name")?;
+                required(child, "schema")?;
+            }
+            "override" => {
+                allow_attributes(child, &["name", "l10n", "context"])?;
+            }
+            other => return Err(format!("element <{other}> not allowed inside <schema>")),
+        }
+    }
+    Ok(Schema {
+        id,
+        path,
+        file: file.to_owned(),
+        dir: dir.to_owned(),
+        keys,
+    })
+}
+
+/// Checks a key name: a lowercase letter first, then lowercase letters,
+/// digits and single dashes, not ending in a dash, at most 1024 bytes.
+fn check_key_name(name: &str) -> Result<(), String> {
+    let bytes = name.as_bytes();
+    if bytes.first().is_none_or(|b| !b.is_ascii_lowercase()) {
+        return Err(format!(
+            "invalid name '{name}': names must begin with a lowercase letter"
+        ));
+    }
+    if name.contains("--") {
+        return Err(format!(
+            "invalid name '{name}': two successive hyphens are not permitted"
+        ));
+    }
+    if name.ends_with('-') {
+        return Err(format!(
+            "invalid name '{name}': the last character may not be a hyphen"
+        ));
+    }
+    if !bytes
+        .iter()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
+    {
+        return Err(format!("invalid name '{name}': invalid character"));
+    }
+    if name.len() > 1024 {
+        return Err(format!("invalid name '{name}': maximum length is 1024"));
+    }
+    Ok(())
+}
+
+/// The smallest and largest value of a numeric type.
+fn type_limits(ty: &Type) -> Option<(Value, Value)> {
+    Some(match ty.as_str() {
+        "y" => (Value::Byte(0), Value::Byte(u8::MAX)),
+        "n" => (Value::Int16(i16::MIN), Value::Int16(i16::MAX)),
+        "q" => (Value::Uint16(0), Value::Uint16(u16::MAX)),
+        "i" => (Value::Int32(i32::MIN), Value::Int32(i32::MAX)),
+        "u" => (Value::Uint32(0), Value::Uint32(u32::MAX)),
+        "x" => (Value::Int64(i64::MIN), Value::Int64(i64::MAX)),
+        "t" => (Value::Uint64(0), Value::Uint64(u64::MAX)),
+        "d" => (Value::Double(f64::MIN), Value::Double(f64::MAX)),
+        _ => return None,
+    })
+}
+
+fn parse_key(element: &Element, enums: &Enums, domain: bool) -> Result<Key, String> {
+    allow_attributes(element, &["name", "type", "enum", "flags"])?;
+    no_text(element)?;
+    let name = required(element, "name")?.to_owned();
+    check_key_name(&name)?;
+    let given: Vec<&str> = ["type", "enum", "flags"]
+        .into_iter()
+        .filter(|a| element.attribute(a).is_some())
+        .collect();
+    if given.len() != 1 {
+        return Err(
+            "exactly one of 'type', 'enum' or 'flags' must be specified as an attribute to <key>"
+                .into(),
+        );
+    }
+    let (ty, kind, mut choices) = match given[0] {
+        "type" => {
+            let text = element.attribute("type").unwrap_or_default();
+            let ty = Type::parse(text)
+                .filter(Type::is_definite)
+                .ok_or_else(|| format!("invalid GVariant type string '{text}'"))?;
+            (ty, KeyKind::Plain, None)
+        }
+        attr => {
+            let id = element.attribute(attr).unwrap_or_default();
+            let flags = attr == "flags";
+            let def = enums
+                .get(id)
+                .filter(|d| d.flags == flags)
+                .ok_or_else(|| format!("<{attr} id='{id}'> not (yet) defined"))?;
+            let ty = Type::of(if flags { "as" } else { "s" });
+            let kind = if flags { KeyKind::Flags } else { KeyKind::Enum };
+            (ty, kind, Some(def.nicks.clone()))
+        }
+    };
+    let mut default: Option<(String, u32)> = None;
+    let mut range = None;
+    let mut aliases = Vec::new();
+    let mut has_choices = false;
+    let mut localized = false;
+    for child in element.elements() {
+        match child.name.as_str() {
+            "summary" | "description" => allow_attributes(child, &[])?,
+            "default" => {
+                allow_attributes(child, &["l10n", "context"])?;
+                if default.is_some() {
+                    return Err("<default> already specified".into());
+                }
+                if child.attribute("l10n").is_some() && !domain {
+                    return Err("l10n requested, but no gettext domain given".into());
+                }
+                default = Some((child.text(), child.line));
+                localized = child.attribute("l10n").is_some();
+            }
+            "range" => {
+                allow_attributes(child, &["min", "max"])?;
+                no_text(child)?;
+                let (lo, hi) = type_limits(&ty)
+                    .filter(|_| kind == KeyKind::Plain)
+                    .ok_or_else(|| format!("<range> not allowed for keys of type '{ty}'"))?;
+                let bound = |attr: &str, fallback: Value| -> Result<Value, String> {
+                    match child.attribute(attr) {
+                        Some(text) => gvariant::parse(text, &ty).map_err(|e| e.to_string()),
+                        None => Ok(fallback),
+                    }
+                };
+                let (min, max) = (bound("min", lo)?, bound("max", hi)?);
+                if min.compare(&max).is_some_and(|o| o.is_gt()) {
+                    return Err("<range> specified minimum is greater than maximum".into());
+                }
+                range = Some((min, max));
+            }
+            "choices" => {
+                allow_attributes(child, &[])?;
+                no_text(child)?;
+                if kind != KeyKind::Plain || !matches!(ty.as_str(), "s" | "as" | "ms") {
+                    return Err(format!("<choices> not allowed for keys of type '{ty}'"));
+                }
+                let mut list: Vec<String> = Vec::new();
+                for choice in child.elements() {
+                    if choice.name != "choice" {
+                        return Err(format!(
+                            "element <{}> not allowed inside <choices>",
+                            choice.name
+                        ));
+                    }
+                    allow_attributes(choice, &["value"])?;
+                    no_text(choice)?;
+                    let value = required(choice, "value")?;
+                    if list.iter().any(|c| c == value) {
+                        return Err(format!("<choice value='{value}'/> already given"));
+                    }
+                    list.push(value.to_owned());
+                }
+                if list.is_empty() {
+                    return Err("<choices> must contain at least one <choice>".into());
+                }
+                choices = Some(list);
+                has_choices = true;
+            }
+            "aliases" => {
+                allow_attributes(child, &[])?;
+                no_text(child)?;
+                let Some(valid) = choices
+                    .as_ref()
+                    .filter(|_| kind != KeyKind::Plain || has_choices)
+                else {
+                    return Err("<aliases> can only be specified for keys with enumerated or flags types or after <choices>".into());
+                };
+                for alias in child.elements() {
+                    if alias.name != "alias" {
+                        return Err(format!(
+                            "element <{}> not allowed inside <aliases>",
+                            alias.name
+                        ));
+                    }
+                    allow_attributes(alias, &["value", "target"])?;
+                    no_text(alias)?;
+                    let value = required(alias, "value")?;
+                    let target = required(alias, "target")?;
+                    if valid.iter().any(|c| c == value) {
+                        return Err(format!(
+                            "<alias value='{value}'/> given when it is already a valid value"
+                        ));
+                    }
+                    if !valid.iter().any(|c| c == target) {
+                        return Err(format!("<alias target='{target}'/> is not a valid value"));
+                    }
+                    if aliases.iter().any(|(v, _): &(String, String)| v == value) {
+                        return Err(format!("<alias value='{value}'/> already specified"));
+                    }
+                    aliases.push((value.to_owned(), target.to_owned()));
+                }
+            }
+            other => return Err(format!("element <{other}> not allowed inside <key>")),
+        }
+    }
+    let Some((text, default_line)) = default else {
+        return Err("element <default> is required in <key>".into());
+    };
+    let default = gvariant::parse(&text, &ty)
+        .map_err(|e| format!("failed to parse <default> value of type '{ty}': {e}"))?;
+    let key = Key {
+        name,
+        ty,
+        kind,
+        default,
+        default_line,
+        range,
+        choices,
+        aliases,
+        localized,
+    };
+    match key.check_strict(&key.default) {
+        Ok(()) => Ok(key),
+        Err(Rejection::Range) => Err("<default> is not contained in the specified range".into()),
+        Err(_) => Err("<default> contains a string not in <choices>".into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn one(xml: &str) -> Result<Vec<Schema>, String> {
+        parse_file(
+            xml,
+            "/f.gschema.xml",
+            "/d",
+            &mut Enums::new(),
+            &BTreeSet::new(),
+        )
+    }
+
+    #[test]
+    fn reads_keys_enums_ranges_and_lines() {
+        let xml = "<schemalist gettext-domain='x'>\n<enum id='e'><value nick='one' value='1'/><value nick='two' value='0x2'/></enum>\n<schema id='t' path='/t/'>\n<key name='k' enum='e'>\n  <default>'two'</default>\n  <aliases><alias value='deux' target='two'/></aliases>\n</key>\n<key name='r' type='d'><range min='0.5' max='3'/><default l10n='messages'>1</default></key>\n</schema>\n<schema id='t.reloc'><key name='s' type='s'><default>'x'</default></key></schema>\n</schemalist>\n";
+        let schemas = one(xml).unwrap();
+        let k = &schemas[0].keys["k"];
+        assert_eq!(k.kind, KeyKind::Enum);
+        assert_eq!(k.default_line, 5);
+        assert_eq!(
+            k.accept(&Value::String("deux".into())),
+            Ok(Value::String("two".into()))
+        );
+        assert_eq!(
+            k.check_strict(&Value::String("deux".into())),
+            Err(Rejection::Choices)
+        );
+        let r = &schemas[0].keys["r"];
+        assert_eq!(r.default, Value::Double(1.0));
+        assert_eq!(r.accept(&Value::Double(5.0)), Err(Rejection::Range));
+        assert_eq!(r.accept(&Value::Int32(1)), Err(Rejection::Type));
+        assert_eq!(schemas[1].path, None);
+    }
+
+    #[test]
+    fn files_the_compiler_rejects_are_rejected() {
+        let s = |body: &str| {
+            format!("<schemalist><schema id='t' path='/t/'>{body}</schema></schemalist>")
+        };
+        for bad in [
+            s("<key name='k' type='s'><default>'v'</default><foo/></key>"),
+            s("<key name='k' type='s' bogus='1'><default>'v'</default></key>"),
+            s("<key name='K' type='s'><default>'v'</default></key>"),
+            s("<key name='a--b' type='s'><default>'v'</default></key>"),
+            s("<key name='k' type='i'><default>'v'</default></key>"),
+            s("<key name='k' type='i'><range min='1' max='3'/><default>5</default></key>"),
+            s("<key name='k' type='s'><choices><choice value='a'/></choices><default>'b'</default></key>"),
+            s("<key name='k' type='s'></key>"),
+            s("<key name='k' enum='nope'><default>'v'</default></key>"),
+            s("<key name='k' type='s'><range min='1' max='3'/><default>'v'</default></key>"),
+            s("<key name='k' type='s'><default>'v'</default></key><key name='k' type='s'><default>'w'</default></key>"),
+            s("<key name='k' type='s'><default l10n='messages'>'v'</default></key>"),
+            "<schemalist><schema id='t' path='/t'><key name='k' type='s'><default>'v'</default></key></schema></schemalist>".into(),
+            "<schemalist><flags id='f'><value nick='fa' value='3'/></flags></schemalist>".into(),
+            "<schemalist><enum id='e'><value nick='a' value='1'/></enum></schemalist>".into(),
+        ] {
+            assert!(one(&bad).is_err(), "{bad}");
+        }
+    }
+}

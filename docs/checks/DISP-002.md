@@ -7,19 +7,25 @@
 | Releases | Regolith 3.4, 3.5 |
 | Needs | files only |
 | Fix class | report-only |
-| Status | planned |
+| Status | implemented |
 
 ## What it detects
 
-The DPI in resources (`Xft.dpi`) does not match the GNOME text scaling or scaling factor, the X11 bar renders at a different scale than applications, or the sway output scale does not fit the cursor size. Text and widgets end up with mixed sizes.
+Text scaling that snaps back at the next login, a scaling factor that the session never reads, and scaling values that are silently ignored. Text and widgets end up with mixed sizes.
 
 ## How it is detected
 
-The doctor compares the effective resources with the GSettings scaling values and, when a session is running, with the live output scales.
+From files in the home directory (see [the settings model](../architecture.md#gsettings)); nothing is reported without one. For each installed session:
+
+- **warning:** `~/.local/state/regolith/xft-dpi-text-scaling-factor` holds a number (the factor the session derived from `Xft.dpi` at the last login), the effective `org.gnome.desktop.interface` `text-scaling-factor` comes from the user's writable database, and the two differ (a squared difference of 1e-12 or more). As long as `Xft.dpi` stays set, the next login restores the recorded value. Evidence: the user's database, then the recorded file.
+- **info**, sway only: the user's database sets `scaling-factor` to a non-zero value, which the sway session does not read; sway scales outputs itself.
+- **warning:** the user's database holds a value for `text-scaling-factor` or `scaling-factor` that does not count because it is invalid for the key.
+
+Sessions with the same finding share it. Comparing with the effective `Xft.dpi` resource and with live output scales is not done yet.
 
 ## Fix
 
-The doctor reports a consistent set of values to use. Report-only: nothing is changed.
+The doctor reports which value takes effect. Report-only: nothing is changed.
 
 ## Sources
 
