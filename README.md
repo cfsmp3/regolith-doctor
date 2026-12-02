@@ -6,9 +6,11 @@ It has a command-line interface; a GTK4 window is planned on top of the same cor
 
 ## Status
 
-Early development. The workspace, the command-line skeleton, the core types, the platform check (ENV-001), the apt checks (APT-001 to APT-010) and the package checks exist, and so does a model of GNOME's settings read from files: `settings` shows, for each Regolith session, the value every GSettings key has and the file and line (or database) it comes from, and checks built on it find themes that are not installed, dark mode that misses GTK4 apps, Regolith's session defaults lost to user values, GNOME shortcuts on Regolith's keys, ignored power settings and disagreeing scaling. The other checks are documented in [docs/checks](docs/checks) but not implemented yet; commands that are not implemented exit with status 4.
+Early development. The workspace, the command-line skeleton, the core types, the platform check (ENV-001), the apt checks (APT-001 to APT-010), the package checks and the session checks exist, and so does a model of GNOME's settings read from files: `settings` shows, for each Regolith session, the value every GSettings key has and the file and line (or database) it comes from, and checks built on it find themes that are not installed, dark mode that misses GTK4 apps, Regolith's session defaults lost to user values, GNOME shortcuts on Regolith's keys, ignored power settings and disagreeing scaling. The other checks are documented in [docs/checks](docs/checks) but not implemented yet; commands that are not implemented exit with status 4.
 
-`fix`, `undo` and `history` work, with the apt-source fixes and the fix for autoremove. A fix shows its change as a patch first (`fix --dry-run`), touches only the broken part of a file, keeps each file's owner, group and mode, is written as one transaction that a failure or a crash rolls back, and can be undone later byte for byte. When the doctor may not change a file, it says which command to run instead.
+`session` shows how each Regolith session is put together, from the files alone: its environment with the file and line behind every value, the programs it autostarts, its portal backends and who takes its notifications.
+
+`fix`, `undo` and `history` work, with the apt-source fixes, the fix for autoremove and the session fixes. A fix shows its change as a patch first (`fix --dry-run`), touches only the broken part of a file, keeps each file's owner, group and mode, is written as one transaction that a failure or a crash rolls back, and can be undone later byte for byte. Fixes of files in the home keep their transactions in the home, so a user can fix their own files. When the doctor may not change a file, it says which command to run instead.
 
 - [docs/architecture.md](docs/architecture.md): how it is meant to work.
 - [docs/cli.md](docs/cli.md): commands, options, exit codes and JSON output.
@@ -34,6 +36,7 @@ target/release/regolith-doctor --root tests/fixtures/env-001/arch --json check
 target/release/regolith-doctor fix --dry-run
 sudo target/release/regolith-doctor fix
 target/release/regolith-doctor history
+target/release/regolith-doctor session PATH XDG_CURRENT_DESKTOP
 ```
 
 `--root` makes the doctor read another system tree instead of `/`, which is how the tests run checks against the fixtures in `tests/fixtures/`.
