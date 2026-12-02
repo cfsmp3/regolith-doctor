@@ -6,7 +6,7 @@ It has a command-line interface; a GTK4 window is planned on top of the same cor
 
 ## Status
 
-Early development. The workspace, the command-line skeleton, the core types, the platform check (ENV-001), the apt checks (APT-001 to APT-010) and the package checks exist. The other checks are documented in [docs/checks](docs/checks) but not implemented yet; commands that are not implemented exit with status 4.
+Early development. The workspace, the command-line skeleton, the core types, the platform check (ENV-001), the apt checks (APT-001 to APT-010) and the package checks exist, and so does a model of GNOME's settings read from files: `settings` shows, for each Regolith session, the value every GSettings key has and the file and line (or database) it comes from, and checks built on it find themes that are not installed, dark mode that misses GTK4 apps, Regolith's session defaults lost to user values, GNOME shortcuts on Regolith's keys, ignored power settings and disagreeing scaling. The other checks are documented in [docs/checks](docs/checks) but not implemented yet; commands that are not implemented exit with status 4.
 
 `fix`, `undo` and `history` work, with the apt-source fixes and the fix for autoremove. A fix shows its change as a patch first (`fix --dry-run`), touches only the broken part of a file, keeps each file's owner, group and mode, is written as one transaction that a failure or a crash rolls back, and can be undone later byte for byte. When the doctor may not change a file, it says which command to run instead.
 
