@@ -1,0 +1,326 @@
+//! The session checks: how each Regolith session is assembled before the
+//! window manager draws anything (environment, autostart, applications,
+//! portals, notifications, polkit, crash reports, input).
+//!
+//! Every check works from [`doctor_core::session`]'s model of the
+//! sessions that exist: a root with no Regolith session package gives no
+//! finding. A finding names every session it affects, one finding per
+//! cause, and points at the line responsible.
+
+mod compositor;
+mod env_vars;
+mod input;
+mod launch;
+mod notify;
+mod portals;
+mod ses;
+
+use std::collections::BTreeMap;
+
+use doctor_core::fix::Proposal;
+use doctor_core::session::autostart;
+use doctor_core::session::{Inputs, SessionModel};
+use doctor_core::{
+    Area, Check, CheckError, CheckId, CheckInfo, Context, Evidence, Finding, FixClass, Session,
+    Severity,
+};
+
+const BOTH: &[Session] = &[Session::I3, Session::Sway];
+const I3: &[Session] = &[Session::I3];
+const SWAY: &[Session] = &[Session::Sway];
+
+macro_rules! session_checks {
+    ($($(#[$doc:meta])* $name:ident = $area:ident $number:literal, $sessions:ident, $class:ident, $title:literal, $run:path $(, fixes: $fixes:path)?;)*) => {
+        $(
+            $(#[$doc])*
+            #[derive(Debug, Clone, Copy, Default)]
+            pub struct $name;
+
+            impl $name {
+                /// The check's id.
+                pub const ID: CheckId = CheckId::new(Area::$area, $number);
+                /// The fix class of the check.
+                pub const FIX_CLASS: FixClass = FixClass::$class;
+            }
+
+            impl Check for $name {
+                fn info(&self) -> CheckInfo {
+                    CheckInfo {
+                        id: Self::ID,
+                        title: $title,
+                        sessions: $sessions,
+                        fix_class: Self::FIX_CLASS,
+                    }
+                }
+
+                fn run(&self, cx: &Context) -> Result<Vec<Finding>, CheckError> {
+                    let world = World::read(cx)?;
+                    if world.models.is_empty() {
+                        return Ok(Vec::new());
+                    }
+                    $run(&world)
+                }
+
+                $(
+                    fn has_file_fixes(&self) -> bool {
+                        true
+                    }
+
+                    fn fixes(&self, cx: &Context) -> Result<Vec<Proposal>, CheckError> {
+                        let world = World::read(cx)?;
+                        if world.models.is_empty() {
+                            return Ok(Vec::new());
+                        }
+                        $fixes(&world)
+                    }
+                )?
+            }
+        )*
+
+        /// Every session check, boxed for the registry.
+        pub fn checks() -> Vec<Box<dyn Check>> {
+            vec![$(Box::new($name)),*]
+        }
+    };
+}
+
+session_checks! {
+    /// SES-001: session files or programs missing. See `docs/checks/SES-001.md`.
+    SessionFiles = Ses 1, BOTH, Guided, "Session cannot start: missing session files or programs", ses::files;
+    /// SES-002: environment overrides of session identity or toolkit
+    /// backends. See `docs/checks/SES-002.md`.
+    EnvironmentOverrides = Ses 2, BOTH, Guided, "User environment overrides the session's identity or toolkit backends", env_vars::overrides, fixes: env_vars::override_fixes;
+    /// SES-003: proprietary NVIDIA without the unsupported-gpu resource.
+    /// See `docs/checks/SES-003.md`.
+    NvidiaSway = Ses 3, SWAY, Guided, "Proprietary NVIDIA driver with the sway session", ses::nvidia;
+    /// SES-004: no polkit agent. See `docs/checks/SES-004.md`.
+    PolkitAgent = Ses 4, BOTH, Guided, "No polkit agent in the session", ses::polkit;
+    /// SES-006: AccountsService names another session. See
+    /// `docs/checks/SES-006.md`.
+    AccountsSession = Ses 6, BOTH, ReportOnly, "The display manager starts another session by default", ses::accounts;
+    /// SES-008: Regolith state linked into a git checkout. See
+    /// `docs/checks/SES-008.md`.
+    LinkedState = Ses 8, BOTH, ReportOnly, "Regolith runtime state is a symlink into a version-controlled checkout", ses::linked_state;
+    /// SES-009: crash reports of Regolith components. See
+    /// `docs/checks/SES-009.md`.
+    CrashReports = Ses 9, BOTH, ReportOnly, "Regolith components crashed recently", ses::crashes;
+    /// SES-010: systemd-oomd may kill the session. See
+    /// `docs/checks/SES-010.md`.
+    Oomd = Ses 10, BOTH, ReportOnly, "systemd-oomd kills the whole session", ses::oomd;
+    /// LNCH-001: programs not on the session's PATH. See
+    /// `docs/checks/LNCH-001.md`.
+    SessionPath = Lnch 1, BOTH, Guided, "Programs on the user's PATH are not on the session's PATH", launch::path, fixes: launch::path_fixes;
+    /// LNCH-002: desktop entries the launcher cannot see. See
+    /// `docs/checks/LNCH-002.md`.
+    HiddenApps = Lnch 2, BOTH, Guided, "Desktop entries the launcher cannot see", launch::apps, fixes: launch::apps_fixes;
+    /// LNCH-003: ilia schema missing or not compiled. See
+    /// `docs/checks/LNCH-003.md`.
+    IliaSchema = Lnch 3, BOTH, Guided, "ilia GSettings schema missing or not compiled", launch::schema;
+    /// COMP-002: a second compositor in autostart. See
+    /// `docs/checks/COMP-002.md`.
+    SecondCompositor = Comp 2, BOTH, Auto, "A second compositor starts from the distribution's autostart", compositor::second, fixes: compositor::second_fixes;
+    /// COMP-003: compositor configuration where it is not read. See
+    /// `docs/checks/COMP-003.md`.
+    CompositorConfig = Comp 3, I3, ReportOnly, "User compositor config is stale or in a place that is not read", compositor::config;
+    /// NOTIF-001: another notification daemon, or none. See
+    /// `docs/checks/NOTIF-001.md`.
+    NotificationDaemon = Notif 1, BOTH, Guided, "Another notification daemon takes the notifications", notify::daemon, fixes: notify::daemon_fixes;
+    /// PORT-001: portal configuration picks an absent backend. See
+    /// `docs/checks/PORT-001.md`.
+    PortalBackend = Port 1, BOTH, Guided, "Portal configuration picks a backend that is not installed", portals::backends;
+    /// KBD-005: input method forced for every session. See
+    /// `docs/checks/KBD-005.md`.
+    InputMethod = Kbd 5, BOTH, ReportOnly, "Input method forced in a way that breaks typing", env_vars::input_method;
+    /// INPUT-001: synaptics overrides libinput on touchpads. See
+    /// `docs/checks/INPUT-001.md`.
+    Synaptics = Input 1, I3, ReportOnly, "Touchpad settings not applied", input::synaptics;
+}
+
+/// The model of every session that exists, read once per check run.
+pub(crate) struct World {
+    pub inputs: Inputs,
+    pub models: Vec<SessionModel>,
+}
+
+impl World {
+    fn read(cx: &Context) -> Result<World, CheckError> {
+        let inputs = Inputs::read(cx)?;
+        let models = SessionModel::all(&inputs)?;
+        Ok(World { inputs, models })
+    }
+
+    /// Each session's autostart entries.
+    pub fn autostart(&self) -> Result<Vec<(Session, Vec<autostart::Item>)>, CheckError> {
+        self.models
+            .iter()
+            .map(|m| Ok((m.spec.session, autostart::evaluate(&self.inputs, m)?)))
+            .collect()
+    }
+}
+
+/// Findings of one check, grouped by cause: every session a cause shows
+/// up in is merged into its finding.
+pub(crate) struct Grouped<K: Ord, D> {
+    items: BTreeMap<K, (Vec<Session>, D)>,
+}
+
+impl<K: Ord, D> Grouped<K, D> {
+    pub fn new() -> Self {
+        Grouped {
+            items: BTreeMap::new(),
+        }
+    }
+
+    /// Records a cause in a session; the first record's data is kept.
+    pub fn add(&mut self, key: K, session: Session, data: D) {
+        let entry = self.items.entry(key).or_insert_with(|| (Vec::new(), data));
+        if !entry.0.contains(&session) {
+            entry.0.push(session);
+        }
+    }
+
+    /// Every cause with its sessions, sorted, and its data.
+    pub fn into_iter(self) -> impl Iterator<Item = (K, Vec<Session>, D)> {
+        self.items.into_iter().map(|(key, (mut sessions, data))| {
+            sessions.sort_unstable();
+            (key, sessions, data)
+        })
+    }
+}
+
+/// A finding with sessions, evidence and one fix proposal.
+pub(crate) fn finding(
+    id: CheckId,
+    severity: Severity,
+    sessions: &[Session],
+    message: String,
+    evidence: Vec<Evidence>,
+    class: FixClass,
+    fix: impl Into<String>,
+) -> Finding {
+    evidence
+        .into_iter()
+        .fold(Finding::new(id, severity, message), Finding::with_evidence)
+        .with_sessions(sessions)
+        .with_fix(class, fix)
+}
+
+/// Evidence at a file, and a line when known.
+pub(crate) fn at(path: &str, line: Option<u32>) -> Evidence {
+    let mut evidence = Evidence::file(path);
+    evidence.line = line;
+    evidence
+}
+
+/// Session names for messages: `i3`, `sway` or `i3 and sway`.
+pub(crate) fn names(sessions: &[Session]) -> String {
+    let names: Vec<String> = sessions.iter().map(ToString::to_string).collect();
+    names.join(" and ")
+}
+
+/// The sessions as a message names them: `the i3 session` or `the i3 and
+/// sway sessions`.
+pub(crate) fn the_sessions(sessions: &[Session]) -> String {
+    let plural = if sessions.len() > 1 { "s" } else { "" };
+    format!("the {} session{plural}", names(sessions))
+}
+
+/// [`the_sessions`] as a possessive: `the i3 session's` or `the i3 and
+/// sway sessions'`.
+pub(crate) fn sessions_possessive(sessions: &[Session]) -> String {
+    if sessions.len() > 1 {
+        format!("the {} sessions'", names(sessions))
+    } else {
+        format!("the {} session's", names(sessions))
+    }
+}
+
+/// A path written for a shell profile: `$HOME/…` when it lies under the
+/// home.
+pub(crate) fn home_relative(home: Option<&str>, dir: &str) -> String {
+    match home {
+        Some(home) if home != "/" && dir.starts_with(&format!("{home}/")) => {
+            format!("$HOME{}", &dir[home.len()..])
+        }
+        _ => dir.to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn infos_match_the_docs() {
+        for check in checks() {
+            let info = check.info();
+            let doc = crate::docs::doc(info.id).unwrap();
+            assert!(
+                doc.starts_with(&format!("# {}: {}\n", info.id, info.title)),
+                "{}",
+                info.id
+            );
+            let class = match info.fix_class {
+                FixClass::ReportOnly => "| Fix class | report-only |",
+                FixClass::Guided => "| Fix class | guided |",
+                FixClass::Auto => "| Fix class | auto |",
+            };
+            assert!(doc.contains(class), "{}: {class}", info.id);
+            assert!(doc.contains("| Status | implemented |"), "{}", info.id);
+        }
+    }
+
+    #[test]
+    fn seventeen_checks() {
+        let ids: Vec<String> = checks().iter().map(|c| c.info().id.to_string()).collect();
+        assert_eq!(
+            ids,
+            [
+                "SES-001",
+                "SES-002",
+                "SES-003",
+                "SES-004",
+                "SES-006",
+                "SES-008",
+                "SES-009",
+                "SES-010",
+                "LNCH-001",
+                "LNCH-002",
+                "LNCH-003",
+                "COMP-002",
+                "COMP-003",
+                "NOTIF-001",
+                "PORT-001",
+                "KBD-005",
+                "INPUT-001"
+            ]
+        );
+    }
+
+    #[test]
+    fn home_relative_paths() {
+        assert_eq!(
+            home_relative(Some("/home/user"), "/home/user/bin"),
+            "$HOME/bin"
+        );
+        assert_eq!(
+            home_relative(Some("/home/u"), "/home/user/bin"),
+            "/home/user/bin"
+        );
+        assert_eq!(home_relative(None, "/opt/bin"), "/opt/bin");
+    }
+
+    #[test]
+    fn session_phrases() {
+        assert_eq!(the_sessions(&[Session::I3]), "the i3 session");
+        assert_eq!(
+            the_sessions(&[Session::I3, Session::Sway]),
+            "the i3 and sway sessions"
+        );
+        assert_eq!(sessions_possessive(&[Session::Sway]), "the sway session's");
+        assert_eq!(
+            sessions_possessive(&[Session::I3, Session::Sway]),
+            "the i3 and sway sessions'"
+        );
+    }
+}

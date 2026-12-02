@@ -7,19 +7,21 @@
 | Releases | Regolith 3.4, 3.5 |
 | Needs | files only |
 | Fix class | guided |
-| Status | planned |
+| Status | implemented |
 
 ## What it detects
 
-Applications are missing from the launcher because `XDG_DATA_DIRS` lacks the flatpak, nix or home-manager export folders, because the entry is a symlink, or because `NoDisplay` or `OnlyShowIn` hides it.
+An application is installed but missing from the launcher, or a whole folder of Flatpak or Snap applications is.
 
 ## How it is detected
 
-The doctor reads the environment files and the data folders under the root, and parses the desktop entries in them.
+The doctor works from its model of each Regolith session that is installed (see the session model in [architecture](../architecture.md) and the `session` command in [cli](../cli.md)); with no Regolith session package installed it reports nothing. One finding per cause names every session it affects. The application list is built as GLib builds it: desktop-file ids from `~/.local/share/applications`, then `applications` under each `XDG_DATA_DIRS` entry (files in subfolders give `dir-name.desktop` ids), the first file of an id winning. An application is not listed when that file does not load (its `TryExec` not found on the session's `PATH`; a `PATH` directory the doctor may not look into could hold it, so then the entry counts as listed), is `Hidden=true`, or does not show in the session (`OnlyShowIn`/`NotShowIn`). One warning per entry with its reason: `shadowed` (a same-id file in an earlier folder hides an entry that would be listed), `try-exec`, `not-shown` or `hidden`. The show-in rule is applied to the user's own entries in `~/.local/share/applications` only: packages hide their entries from other desktops on purpose (Regolith's own entries are split between its two sessions). A `NoDisplay=true` entry is still reported when it is `Hidden=true` or its `TryExec` is not found, and gives no finding otherwise. Files GLib does not load as applications for another reason are skipped.
+
+It also reports each export folder that exists but is missing from the session's `XDG_DATA_DIRS`: `/var/lib/flatpak/exports/share`, `~/.local/share/flatpak/exports/share` and `/var/lib/snapd/desktop`.
 
 ## Fix
 
-The doctor offers the `environment.d` line that adds the missing folder. Guided: the change is shown and applied only after you confirm.
+When the program an entry's `TryExec` names sits in a directory that only a file the session does not read adds to `PATH`, the doctor appends the same `PATH` line as LNCH-001. For every other entry, and for export folders, it shows the change to make (for a folder, the `XDG_DATA_DIRS` line for the profile files the session reads). Guided: applied after you confirm.
 
 ## Sources
 

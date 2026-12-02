@@ -1,0 +1,968 @@
+//! End-to-end tests of the session model: the `session` command, the
+//! session checks and their fixes, on trees built at run time.
+
+use std::os::unix::fs::{PermissionsExt, symlink};
+use std::path::PathBuf;
+use std::process::{Command, Output};
+
+/// A system tree with both Regolith sessions installed, removed on drop.
+struct Tree(PathBuf);
+
+const HOME: &str = "/home/user";
+
+impl Tree {
+    fn new(name: &str) -> Self {
+        let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+            .join(format!("session-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let tree = Tree(dir);
+        let mut status = String::new();
+        for package in [
+            "regolith-session-flashback",
+            "regolith-session-sway",
+            "regolith-compositor-picom-glx",
+        ] {
+            status.push_str(&format!(
+                "Package: {package}\nStatus: install ok installed\nArchitecture: amd64\nVersion: 1.0-1regolith-resolute\n\n"
+            ));
+        }
+        tree.file("/var/lib/dpkg/status", &status)
+            .file("/etc/os-release", "ID=ubuntu\nVERSION_CODENAME=resolute\n")
+            .file("/etc/passwd", "user:x:1000:1000:U:/home/user:/bin/bash\n")
+            .file("/etc/environment", "PATH=\"/usr/local/bin:/usr/bin:/bin\"\n")
+            .link("/usr/lib/environment.d/99-environment.conf", "/etc/environment")
+            .file(
+                "/usr/share/xsessions/regolith-x11.desktop",
+                "[Desktop Entry]\nName=Regolith / X11\nExec=/usr/bin/regolith-session-x11-launch\nTryExec=/usr/bin/regolith-session-x11-launch\nType=Application\nDesktopNames=Regolith;GNOME-Flashback;GNOME\n",
+            )
+            .file(
+                "/usr/share/wayland-sessions/regolith-wayland.desktop",
+                "[Desktop Entry]\nName=Regolith / Wayland\nExec=/usr/bin/regolith-session-wayland-launch\nType=Application\nDesktopNames=Regolith-Wayland;GNOME;sway\n",
+            )
+            .file(
+                "/usr/lib/systemd/user/regolith-x11.service",
+                "[Service]\nExecStart=regolith-session-x11\n",
+            )
+            .file(
+                "/usr/lib/systemd/user/regolith-wayland.service",
+                "[Service]\nExecStart=regolith-session-wayland\n",
+            )
+            .file("/usr/lib/systemd/user/regolith-x11.target", "[Unit]\n")
+            .file("/usr/lib/systemd/user/regolith-wayland.target", "[Unit]\n")
+            .file(
+                "/usr/lib/systemd/user/gnome-flashback-polkit.service",
+                "[Service]\nExecStart=/usr/libexec/gnome-flashback-polkit\n",
+            )
+            .file("/usr/share/gnome-session/sessions/regolith-x11.session", "")
+            .file("/usr/share/gnome-session/sessions/regolith-wayland.session", "")
+            .file("/etc/regolith/i3/config", "")
+            .file("/etc/regolith/sway/config", "")
+            .file("/usr/share/regolith/sway/config.d/85_polkit", "exec mate-polkit\n")
+            .file(
+                "/usr/share/regolith/common/config.d/82_rofication-ilia",
+                "set_from_resource $wm.program.notifications wm.program.notifications /usr/bin/rofication-daemon\nexec --no-startup-id $wm.program.notifications\n",
+            )
+            .file(
+                "/usr/share/xdg-desktop-portal/regolith-portals.conf",
+                "[preferred]\ndefault=gtk\norg.freedesktop.impl.portal.Settings=gtk;gnome\norg.freedesktop.impl.portal.ScreenCast=none\n",
+            )
+            .file(
+                "/usr/share/xdg-desktop-portal/regolith-wayland-portals.conf",
+                "[preferred]\ndefault=wlr;gtk;\n",
+            )
+            .file(
+                "/usr/share/xdg-desktop-portal/portals/gtk.portal",
+                "[portal]\nDBusName=org.freedesktop.impl.portal.desktop.gtk\nInterfaces=org.freedesktop.impl.portal.FileChooser;org.freedesktop.impl.portal.AppChooser;org.freedesktop.impl.portal.Settings;org.freedesktop.impl.portal.Inhibit;org.freedesktop.impl.portal.Print;org.freedesktop.impl.portal.Notification;\nUseIn=gnome\n",
+            )
+            .file(
+                "/usr/share/xdg-desktop-portal/portals/wlr.portal",
+                "[portal]\nDBusName=org.freedesktop.impl.portal.desktop.wlr\nInterfaces=org.freedesktop.impl.portal.Screenshot;org.freedesktop.impl.portal.ScreenCast;\nUseIn=wlroots;sway;\n",
+            )
+            .file(
+                "/usr/share/dbus-1/services/org.freedesktop.impl.portal.desktop.gtk.service",
+                "[D-BUS Service]\nName=org.freedesktop.impl.portal.desktop.gtk\nExec=/usr/libexec/xdg-desktop-portal-gtk\n",
+            )
+            .file(
+                "/usr/share/dbus-1/services/org.freedesktop.impl.portal.desktop.wlr.service",
+                "[D-BUS Service]\nName=org.freedesktop.impl.portal.desktop.wlr\nExec=/usr/libexec/xdg-desktop-portal-wlr\n",
+            )
+            .file(
+                "/etc/xdg/autostart/picom.desktop",
+                "[Desktop Entry]\nType=Application\nName=picom\nTryExec=picom\nExec=picom\n",
+            )
+            .file(
+                "/etc/xdg/xdg-regolith-x11/autostart/picom.desktop",
+                "[Desktop Entry]\nType=Application\nName=picom\nExec=picom\nHidden=true\n",
+            )
+            .file(
+                "/etc/xdg/xdg-regolith-wayland/autostart/picom.desktop",
+                "[Desktop Entry]\nType=Application\nName=picom\nExec=picom\nHidden=true\n",
+            )
+            .dir(HOME);
+        for program in [
+            "/usr/bin/regolith-session-x11-launch",
+            "/usr/bin/regolith-session-wayland-launch",
+            "/usr/bin/regolith-session-x11",
+            "/usr/bin/regolith-session-wayland",
+            "/usr/bin/gnome-session",
+            "/usr/bin/i3",
+            "/usr/bin/sway",
+            "/usr/bin/picom",
+            "/usr/bin/mate-polkit",
+            "/usr/bin/rofication-daemon",
+            "/usr/libexec/gnome-flashback-polkit",
+        ] {
+            tree.program(program);
+        }
+        tree
+    }
+
+    fn host(&self, path: &str) -> PathBuf {
+        self.0.join(path.trim_start_matches('/'))
+    }
+
+    fn file(&self, path: &str, text: &str) -> &Self {
+        let host = self.host(path);
+        std::fs::create_dir_all(host.parent().unwrap()).unwrap();
+        std::fs::write(host, text).unwrap();
+        self
+    }
+
+    fn dir(&self, path: &str) -> &Self {
+        std::fs::create_dir_all(self.host(path)).unwrap();
+        self
+    }
+
+    fn link(&self, path: &str, target: &str) -> &Self {
+        let host = self.host(path);
+        std::fs::create_dir_all(host.parent().unwrap()).unwrap();
+        symlink(target, host).unwrap();
+        self
+    }
+
+    fn program(&self, path: &str) -> &Self {
+        self.file(path, "#!/bin/sh\n");
+        std::fs::set_permissions(self.host(path), std::fs::Permissions::from_mode(0o755)).unwrap();
+        self
+    }
+
+    fn remove(&self, path: &str) -> &Self {
+        std::fs::remove_file(self.host(path)).unwrap();
+        self
+    }
+
+    fn read(&self, path: &str) -> Option<String> {
+        std::fs::read(self.host(path))
+            .ok()
+            .map(|b| String::from_utf8(b).unwrap())
+    }
+
+    fn exists(&self, path: &str) -> bool {
+        std::fs::symlink_metadata(self.host(path)).is_ok()
+    }
+
+    fn is_link(&self, path: &str) -> bool {
+        std::fs::symlink_metadata(self.host(path)).is_ok_and(|m| m.file_type().is_symlink())
+    }
+
+    fn doctor(&self, args: &[&str]) -> Output {
+        Command::new(env!("CARGO_BIN_EXE_regolith-doctor"))
+            .arg("--root")
+            .arg(&self.0)
+            .arg("--home")
+            .arg(HOME)
+            .args(args)
+            .env_clear()
+            .output()
+            .unwrap()
+    }
+
+    fn json(&self, args: &[&str]) -> (i32, serde_json::Value) {
+        let mut all = vec!["--json"];
+        all.extend_from_slice(args);
+        let out = self.doctor(&all);
+        let json = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
+            panic!(
+                "{e}: {}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            )
+        });
+        (out.status.code().unwrap(), json)
+    }
+
+    /// `(id, severity, sessions, first path, first line)` of every finding
+    /// of the session checks.
+    fn findings(&self) -> Vec<(String, String, String, String, Option<u64>)> {
+        let (_, json) = self.json(&["check"]);
+        json["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|f| !f["id"].as_str().unwrap().starts_with("APT"))
+            .map(|f| {
+                let sessions: Vec<&str> = f["sessions"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|s| s.as_str().unwrap())
+                    .collect();
+                (
+                    f["id"].as_str().unwrap().to_owned(),
+                    f["severity"].as_str().unwrap().to_owned(),
+                    sessions.join(","),
+                    f["evidence"][0]["path"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned(),
+                    f["evidence"][0]["line"].as_u64(),
+                )
+            })
+            .collect()
+    }
+}
+
+impl Drop for Tree {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn a_healthy_tree_reports_nothing_and_needs_no_fix() {
+    let tree = Tree::new("healthy");
+    assert_eq!(tree.findings(), []);
+    let out = tree.doctor(&["fix", "--dry-run"]);
+    assert_eq!(out.status.code(), Some(0));
+    assert!(out.stdout.is_empty());
+    assert!(!tree.exists("/home/user/.local"));
+}
+
+#[test]
+fn session_json_reports_the_model() {
+    let tree = Tree::new("model");
+    tree.file(
+        "/home/user/.config/environment.d/50-mess.conf",
+        "QT_QPA_PLATFORM=wayland\n",
+    );
+    let (code, json) = tree.json(&["session"]);
+    assert_eq!(code, 0);
+    assert_eq!(json["schema_version"], 1);
+    let i3 = &json["sessions"]["i3"];
+    assert_eq!(
+        i3["desktops"],
+        serde_json::json!(["Regolith", "GNOME-Flashback", "GNOME"])
+    );
+    assert_eq!(
+        i3["desktops_from"]["path"],
+        "/usr/share/xsessions/regolith-x11.desktop"
+    );
+    assert_eq!(i3["desktops_from"]["line"], 6);
+    let qt = &i3["environment"]["QT_QPA_PLATFORM"]["session"];
+    assert_eq!(qt["value"], "wayland");
+    assert_eq!(
+        qt["origin"],
+        serde_json::json!([{ "layer": "environment.d", "path": "/home/user/.config/environment.d/50-mess.conf", "line": 1 }])
+    );
+    let path = &i3["environment"]["PATH"]["session"]["origin"][0];
+    assert_eq!(path["layer"], "pam");
+    assert!(path["path"].is_null() && path["line"].is_null());
+    let picom = &i3["autostart"][0];
+    assert_eq!(picom["id"], "picom.desktop");
+    assert_eq!(
+        picom["path"],
+        "/etc/xdg/xdg-regolith-x11/autostart/picom.desktop"
+    );
+    assert_eq!(picom["started"], false);
+    assert_eq!(picom["reason"], "hidden");
+    assert_eq!(
+        picom["shadowed"],
+        serde_json::json!(["/etc/xdg/autostart/picom.desktop"])
+    );
+    assert_eq!(
+        i3["portals"]["config"],
+        "/usr/share/xdg-desktop-portal/regolith-portals.conf"
+    );
+    assert_eq!(i3["portals"]["fallback"], false);
+    assert_eq!(i3["portals"]["interfaces"]["FileChooser"], "gtk");
+    assert!(i3["portals"]["interfaces"]["ScreenCast"].is_null());
+    assert_eq!(
+        json["sessions"]["sway"]["portals"]["interfaces"]["ScreenCast"],
+        "wlr"
+    );
+    assert_eq!(
+        i3["notifications"],
+        serde_json::json!([{ "source": "partial", "path": "/usr/share/regolith/common/config.d/82_rofication-ilia", "name": "rofication-daemon" }])
+    );
+    let wm_desktop =
+        &json["sessions"]["sway"]["environment"]["XDG_CURRENT_DESKTOP"]["window_manager"];
+    assert_eq!(wm_desktop["origin"][0]["layer"], "session-script");
+    let (_, only) = tree.json(&["session", "--session", "sway", "PATH", "NOPE"]);
+    assert!(only["sessions"].get("i3").is_none());
+    let env = only["sessions"]["sway"]["environment"].as_object().unwrap();
+    assert_eq!(env.keys().collect::<Vec<_>>(), ["NOPE", "PATH"]);
+    assert!(env["NOPE"]["session"]["value"].is_null());
+    assert_eq!(tree.doctor(&["session", "1BAD"]).status.code(), Some(3));
+}
+
+#[test]
+fn profiles_run_before_the_launcher_on_x11_and_after_it_on_wayland() {
+    let tree = Tree::new("profiles");
+    tree.file("/home/user/.profile", "export XDG_CONFIG_DIRS=/etc/xdg\n");
+    let (_, json) = tree.json(&["session", "XDG_CONFIG_DIRS"]);
+    let value =
+        |s: &str| json["sessions"][s]["environment"]["XDG_CONFIG_DIRS"]["session"]["value"].clone();
+    assert_eq!(value("i3"), "/etc/xdg/xdg-regolith-x11:/etc/xdg");
+    assert_eq!(value("sway"), "/etc/xdg");
+}
+
+#[test]
+fn no_regolith_session_means_no_model_and_no_finding() {
+    let tree = Tree::new("none");
+    tree.file("/var/lib/dpkg/status", "");
+    let (code, json) = tree.json(&["session"]);
+    assert_eq!(code, 0);
+    assert_eq!(json["sessions"], serde_json::json!({}));
+    assert_eq!(tree.findings(), []);
+}
+
+#[test]
+fn a_wayland_value_in_environment_d_moves_to_the_sway_file() {
+    let tree = Tree::new("move");
+    let conf = "/home/user/.config/environment.d/50-mess.conf";
+    tree.file(conf, "# mine\nQT_QPA_PLATFORM=wayland\nOTHER=1");
+    assert_eq!(
+        tree.findings(),
+        [(
+            "SES-002".into(),
+            "warning".into(),
+            "i3".into(),
+            conf.into(),
+            Some(2)
+        )]
+    );
+    let out = tree.doctor(&["fix", "--dry-run"]);
+    assert_eq!(out.status.code(), Some(1));
+    let patch = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        patch.contains("--- /dev/null\n+++ b/home/user/.config/regolith3/sway/env\n"),
+        "{patch}"
+    );
+    assert!(!tree.exists("/home/user/.local/state"));
+    let out = tree.doctor(&["fix", "--yes"]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(tree.read(conf).unwrap(), "# mine\nOTHER=1");
+    assert_eq!(
+        tree.read("/home/user/.config/regolith3/sway/env").unwrap(),
+        "QT_QPA_PLATFORM=wayland\n"
+    );
+    let store = std::fs::metadata(tree.host("/home/user/.local/state/regolith-doctor")).unwrap();
+    assert_eq!(store.permissions().mode() & 0o7777, 0o700);
+    assert!(!tree.exists("/var/lib/regolith-doctor"));
+    assert_eq!(tree.findings(), []);
+    let (_, again) = tree.json(&["fix", "--yes"]);
+    assert!(again["transaction"].is_null());
+    let out = tree.doctor(&["undo"]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        tree.read(conf).unwrap(),
+        "# mine\nQT_QPA_PLATFORM=wayland\nOTHER=1"
+    );
+    assert!(!tree.exists("/home/user/.config/regolith3"));
+}
+
+#[test]
+fn an_identity_variable_in_environment_d_has_no_effect_and_its_line_goes() {
+    let tree = Tree::new("identity");
+    let conf = "/home/user/.config/environment.d/10-desk.conf";
+    tree.file(conf, "XDG_CURRENT_DESKTOP=GNOME\n");
+    assert_eq!(
+        tree.findings(),
+        [(
+            "SES-002".into(),
+            "info".into(),
+            "i3,sway".into(),
+            conf.into(),
+            Some(1)
+        )]
+    );
+    let out = tree.doctor(&["fix", "--yes"]);
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(tree.read(conf).unwrap(), "");
+    assert!(!tree.exists("/home/user/.config/regolith3"));
+}
+
+#[test]
+fn an_identity_line_of_etc_environment_is_one_warning() {
+    // Read through the environment.d link (replaced) and by pam (in effect).
+    let tree = Tree::new("etc-identity");
+    let text = "PATH=/usr/bin:/bin\nXDG_CURRENT_DESKTOP=GNOME\n";
+    tree.file("/etc/environment", text);
+    let found: Vec<_> = tree
+        .findings()
+        .into_iter()
+        .filter(|f| f.0 == "SES-002")
+        .collect();
+    let path = "/etc/environment".into();
+    assert_eq!(
+        found,
+        [(
+            "SES-002".into(),
+            "warning".into(),
+            "i3,sway".into(),
+            path,
+            Some(2)
+        )]
+    );
+    tree.doctor(&["fix", "--yes"]);
+    assert_eq!(tree.read("/etc/environment").unwrap(), text);
+}
+
+#[test]
+fn nodisplay_spares_hidden_and_tryexec() {
+    let tree = Tree::new("nodisplay");
+    let path = "/home/user/.local/share/applications/q.desktop";
+    for (extra, n) in [
+        ("Hidden=true", 1),
+        ("TryExec=/no/q", 1),
+        ("", 0),
+        ("OnlyShowIn=X;", 0),
+    ] {
+        let body = "[Desktop Entry]\nType=Application\nName=Q\nExec=q\nNoDisplay=true\n";
+        tree.file(path, &format!("{body}{extra}\n"));
+        let found = tree.findings();
+        let mine = |f: &&(String, String, String, String, Option<u64>)| f.0 == "LNCH-002";
+        let ok = found
+            .iter()
+            .filter(mine)
+            .all(|f| f.2 == "i3,sway" && f.3 == path);
+        assert!(ok && found.iter().filter(mine).count() == n, "{extra}");
+    }
+}
+
+#[test]
+fn a_path_only_bashrc_adds_reaches_the_session_through_profile() {
+    let tree = Tree::new("path");
+    tree.file("/home/user/.bashrc", "export PATH=\"$HOME/tools:$PATH\"\n")
+        .program("/home/user/tools/mytool")
+        .file(
+            "/home/user/.local/share/applications/mytool.desktop",
+            "[Desktop Entry]\nType=Application\nName=My tool\nExec=mytool --flag\n",
+        );
+    assert_eq!(
+        tree.findings(),
+        [(
+            "LNCH-001".into(),
+            "warning".into(),
+            "i3,sway".into(),
+            "/home/user/.bashrc".into(),
+            Some(1)
+        )]
+    );
+    let out = tree.doctor(&["fix", "--yes"]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        tree.read("/home/user/.profile").unwrap(),
+        "export PATH=\"$HOME/tools:$PATH\"\n"
+    );
+    assert_eq!(tree.findings(), []);
+    assert_eq!(tree.doctor(&["undo"]).status.code(), Some(0));
+    assert!(!tree.exists("/home/user/.profile"));
+}
+
+#[test]
+fn a_path_entry_the_doctor_may_not_look_into_fails_no_check() {
+    let tree = Tree::new("closed-path");
+    let entry = "/home/user/.local/share/applications/theirs.desktop";
+    tree.program("/home/other/bin/theirtool")
+        .file(
+            "/home/user/.bashrc",
+            "export PATH=\"$PATH:/home/other/bin\"\n",
+        )
+        .file(
+            entry,
+            "[Desktop Entry]\nType=Application\nName=Theirs\nExec=theirtool\nTryExec=theirtool\n",
+        );
+    // Another user's home the doctor (not root) may not search.
+    let closed = tree.host("/home/other");
+    std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let denied = std::fs::metadata(closed.join("bin")).is_err();
+    let run = |args: &[&str]| tree.json(args);
+    // Only ~/.bashrc adds it: the session's PATH lacks it, so the entry
+    // is not listed, but where the program is cannot be told.
+    let only_bashrc = (run(&["check"]), run(&["fix", "--dry-run"]));
+    // ~/.profile adds it too: the program may be there, so no finding.
+    tree.file(
+        "/home/user/.profile",
+        "export PATH=\"$PATH:/home/other/bin\"\n",
+    );
+    let profile = run(&["check"]);
+    std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o755)).unwrap();
+    if !denied {
+        // Run as root: every directory can be looked into.
+        return;
+    }
+    let ids = |json: &serde_json::Value| -> Vec<(String, String)> {
+        json["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|f| f["id"].as_str().unwrap().starts_with("LNCH"))
+            .map(|f| {
+                (
+                    f["id"].as_str().unwrap().to_owned(),
+                    f["evidence"][0]["path"].as_str().unwrap().to_owned(),
+                )
+            })
+            .collect()
+    };
+    let ((code, check), (dry_code, plan)) = only_bashrc;
+    // (The tree has no apt source, so APT-009 is reported: exit 1.)
+    assert!(check.get("failures").is_none(), "{check}");
+    assert_eq!(code, 1, "{check}");
+    assert_eq!(ids(&check), [("LNCH-002".to_owned(), entry.to_owned())]);
+    assert_ne!(dry_code, 3, "{plan}");
+    assert!(plan.get("error").is_none(), "{plan}");
+    let (code, check) = profile;
+    assert!(check.get("failures").is_none(), "{check}");
+    assert_eq!(code, 1, "{check}");
+    assert_eq!(ids(&check), []);
+}
+
+#[test]
+fn a_compositor_from_autostart_is_hidden_for_the_user() {
+    let tree = Tree::new("compositor");
+    tree.remove("/etc/xdg/xdg-regolith-x11/autostart/picom.desktop");
+    assert_eq!(
+        tree.findings(),
+        [(
+            "COMP-002".into(),
+            "warning".into(),
+            "i3".into(),
+            "/etc/xdg/autostart/picom.desktop".into(),
+            None
+        )]
+    );
+    let out = tree.doctor(&["fix", "--dry-run"]);
+    let patch = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(
+        patch,
+        "--- /dev/null\n+++ b/home/user/.config/autostart/picom.desktop\n@@ -0,0 +1,5 @@\n+[Desktop Entry]\n+Type=Application\n+Name=picom\n+Exec=picom\n+Hidden=true\n"
+    );
+    let (_, plan) = tree.json(&["fix", "--dry-run"]);
+    let change = &plan["changes"][0];
+    assert_eq!(change["action"], "create");
+    assert!(change["before_sha256"].is_null());
+    assert_eq!(
+        change["dirs"],
+        serde_json::json!(["/home/user/.config", "/home/user/.config/autostart"])
+    );
+    let out = tree.doctor(&["fix"]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let created = tree.host("/home/user/.config/autostart/picom.desktop");
+    assert_eq!(
+        std::fs::metadata(&created).unwrap().permissions().mode() & 0o7777,
+        0o644
+    );
+    assert_eq!(tree.findings(), []);
+    let (_, history) = tree.json(&["history"]);
+    assert_eq!(
+        history["transactions"][0]["ids"],
+        serde_json::json!(["COMP-002"])
+    );
+    assert_eq!(tree.doctor(&["undo"]).status.code(), Some(0));
+    assert!(!tree.exists("/home/user/.config"));
+}
+
+#[test]
+fn a_file_over_a_dangling_link_or_through_a_link_is_skipped_and_the_rest_applies() {
+    let tree = Tree::new("dangling");
+    let picom = "/home/user/.config/autostart/picom.desktop";
+    tree.remove("/etc/xdg/xdg-regolith-x11/autostart/picom.desktop")
+        .link(picom, "/nowhere");
+    // The only fix cannot be made: nothing is written, no store is made.
+    let (code, json) = tree.json(&["fix"]);
+    assert_eq!(code, 2, "{json}");
+    assert!(json["transaction"].is_null());
+    assert_eq!(json["applied"], serde_json::json!([]));
+    let skip = &json["skipped"][0];
+    assert_eq!(
+        (&skip["id"], &skip["path"], &skip["reason"]),
+        (&"COMP-002".into(), &picom.into(), &"occupied".into())
+    );
+    assert!(skip["command"].is_null());
+    let detail = skip["detail"].as_str().unwrap();
+    assert!(
+        detail.starts_with(
+            "/home/user/.config/autostart/picom.desktop is already there, a symbolic link that leads nowhere; move it aside and run `regolith-doctor --root "
+        ),
+        "{detail}"
+    );
+    assert!(
+        detail.ends_with("fix --dry-run --id COMP-002` shows it"),
+        "{detail}"
+    );
+    assert!(!tree.exists("/home/user/.local/state"));
+    assert!(tree.is_link(picom));
+
+    // With another fix to make, that one is made and the skip reported.
+    let conf = "/home/user/.config/environment.d/10-desk.conf";
+    tree.file(conf, "XDG_CURRENT_DESKTOP=GNOME\n");
+    let out = tree.doctor(&["fix", "--yes"]);
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(out.status.code(), Some(2), "{text}");
+    assert!(
+        text.starts_with(&format!("changed {conf} (SES-002)\n")),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!(
+            "\nskipped COMP-002 {picom} (occupied): not created: {picom} is already there, a symbolic link that leads nowhere; move it aside"
+        )),
+        "{text}"
+    );
+    assert_eq!(tree.read(conf).unwrap(), "");
+    assert!(tree.is_link(picom));
+    assert_eq!(tree.doctor(&["undo"]).status.code(), Some(0));
+    assert_eq!(tree.read(conf).unwrap(), "XDG_CURRENT_DESKTOP=GNOME\n");
+
+    // A link above the file: nothing is created through it.
+    tree.remove(picom);
+    std::fs::remove_dir(tree.host("/home/user/.config/autostart")).unwrap();
+    tree.dir("/home/user/elsewhere")
+        .link("/home/user/.config/autostart", "/home/user/elsewhere");
+    let (code, json) = tree.json(&["fix", "--yes"]);
+    assert_eq!(code, 2, "{json}");
+    assert_eq!(json["applied"][0]["path"], conf);
+    let skip = &json["skipped"][0];
+    assert_eq!(
+        (&skip["id"], &skip["path"], &skip["reason"]),
+        (&"COMP-002".into(), &picom.into(), &"through-link".into())
+    );
+    let detail = skip["detail"].as_str().unwrap();
+    assert!(
+        detail.starts_with(
+            "/home/user/.config/autostart is a symbolic link to /home/user/elsewhere, and the doctor creates no file through a link; make the change yourself: `regolith-doctor --root "
+        ),
+        "{detail}"
+    );
+    assert!(!tree.exists("/home/user/elsewhere/picom.desktop"));
+    assert_eq!(tree.read(conf).unwrap(), "");
+    let (_, history) = tree.json(&["history"]);
+    let last = history["transactions"].as_array().unwrap().last().unwrap();
+    assert_eq!(last["ids"], serde_json::json!(["SES-002"]));
+}
+
+/// The messages and evidence paths of one check's findings.
+fn messages(tree: &Tree, id: &str) -> Vec<(String, String)> {
+    let (_, json) = tree.json(&["check"]);
+    json["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|f| f["id"] == id)
+        .map(|f| {
+            (
+                f["message"].as_str().unwrap().to_owned(),
+                f["evidence"][0]["path"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn state_linked_into_a_dotfiles_checkout_is_reported_once() {
+    // The stow layout: the folder is a link into a git working tree.
+    let tree = Tree::new("stow");
+    tree.dir("/home/user/dotfiles/.git")
+        .dir("/home/user/dotfiles/config/.config/regolith3/flags")
+        .dir("/home/user/dotfiles/config/.config/regolith3/kanshi/profiles")
+        .link(
+            "/home/user/.config/regolith3",
+            "../dotfiles/config/.config/regolith3",
+        );
+    assert_eq!(
+        messages(&tree, "SES-008"),
+        [(
+            "/home/user/.config/regolith3 is a symbolic link into the git working tree /home/user/dotfiles (/home/user/dotfiles/config/.config/regolith3); the session writes its state (first-login flags, kanshi profiles) there".to_owned(),
+            "/home/user/.config/regolith3".to_owned()
+        )]
+    );
+    let out = tree.doctor(&["check"]);
+    assert_eq!(out.status.code(), Some(1));
+}
+
+#[test]
+fn a_linked_regolith3_folder_without_the_sway_file_skips_only_the_move() {
+    let tree = Tree::new("stow-move");
+    let conf = "/home/user/.config/environment.d/50-desk.conf";
+    let checkout = "/home/user/dotfiles/config/.config/regolith3";
+    tree.dir("/home/user/dotfiles/.git")
+        .dir(checkout)
+        .link(
+            "/home/user/.config/regolith3",
+            "../dotfiles/config/.config/regolith3",
+        )
+        .file(conf, "XDG_CURRENT_DESKTOP=sway\nQT_QPA_PLATFORM=wayland\n");
+    let (code, json) = tree.json(&["fix", "--yes"]);
+    assert_eq!(code, 2, "{json}");
+    assert_eq!(json["applied"][0]["path"], conf);
+    let skipped = json["skipped"].as_array().unwrap();
+    assert_eq!(skipped.len(), 1, "{json}");
+    assert_eq!(
+        (
+            &skipped[0]["id"],
+            &skipped[0]["path"],
+            &skipped[0]["reason"]
+        ),
+        (
+            &"SES-002".into(),
+            &"/home/user/.config/regolith3/sway/env".into(),
+            &"through-link".into()
+        )
+    );
+    assert!(
+        skipped[0]["detail"].as_str().unwrap().starts_with(&format!(
+            "/home/user/.config/regolith3 is a symbolic link to {checkout}, and the doctor creates no file through a link"
+        )),
+        "{json}"
+    );
+    // The identity line went; the line to move stays where it was.
+    assert_eq!(tree.read(conf).unwrap(), "QT_QPA_PLATFORM=wayland\n");
+    assert!(!tree.exists(&format!("{checkout}/sway")));
+    assert_eq!(tree.doctor(&["undo"]).status.code(), Some(0));
+    assert_eq!(
+        tree.read(conf).unwrap(),
+        "XDG_CURRENT_DESKTOP=sway\nQT_QPA_PLATFORM=wayland\n"
+    );
+
+    // Once the file exists, the fix appends to it through the link.
+    tree.file(&format!("{checkout}/sway/env"), "A=1\n");
+    let out = tree.doctor(&["fix", "--yes"]);
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(matches!(out.status.code(), Some(0 | 1)), "{text}");
+    assert!(!text.contains("skipped"), "{text}");
+    assert_eq!(tree.read(conf).unwrap(), "");
+    assert_eq!(
+        tree.read(&format!("{checkout}/sway/env")).unwrap(),
+        "A=1\nQT_QPA_PLATFORM=wayland\n"
+    );
+}
+
+#[test]
+fn state_in_a_folded_config_folder_names_the_link_above_it() {
+    let tree = Tree::new("folded");
+    tree.file(
+        "/home/user/dotfiles/.git",
+        "gitdir: /home/user/src/dotfiles.git\n",
+    )
+    .dir("/home/user/dotfiles/config/.config/regolith3/flags")
+    .link("/home/user/.config", "dotfiles/config/.config");
+    assert_eq!(
+        messages(&tree, "SES-008"),
+        [(
+            "/home/user/.config/regolith3 leads into the git working tree /home/user/dotfiles through the symbolic link /home/user/.config (/home/user/dotfiles/config/.config); the session writes its state (first-login flags, kanshi profiles) there".to_owned(),
+            "/home/user/.config".to_owned()
+        )]
+    );
+}
+
+#[test]
+fn state_linked_into_a_git_directory_or_a_plain_folder() {
+    let tree = Tree::new("gitdir");
+    tree.dir("/home/user/repo/.git/regolith3/flags").link(
+        "/home/user/.config/regolith3",
+        "/home/user/repo/.git/regolith3",
+    );
+    let found = messages(&tree, "SES-008");
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(
+        found[0]
+            .0
+            .contains("into the git directory /home/user/repo/.git ("),
+        "{found:?}"
+    );
+
+    // A link into a folder outside any repository is fine, and so is a
+    // link that stays inside the working tree the home itself is.
+    let tree = Tree::new("plain");
+    tree.dir("/home/user/sync/regolith3/flags")
+        .link("/home/user/.config/regolith3", "/home/user/sync/regolith3");
+    assert_eq!(messages(&tree, "SES-008"), []);
+    tree.dir("/home/user/.git");
+    assert_eq!(messages(&tree, "SES-008"), []);
+}
+
+#[test]
+fn every_identity_line_of_the_users_environment_d_goes_in_one_run() {
+    let tree = Tree::new("identity-twice");
+    let first = "/home/user/.config/environment.d/10-tools.conf";
+    let second = "/home/user/.config/environment.d/20-desk.conf";
+    tree.file(first, "A=1\nXDG_CURRENT_DESKTOP=sway\n")
+        .file(second, "XDG_CURRENT_DESKTOP=sway\n");
+    assert_eq!(
+        tree.findings(),
+        [
+            (
+                "SES-002".into(),
+                "info".into(),
+                "i3,sway".into(),
+                first.into(),
+                Some(2)
+            ),
+            (
+                "SES-002".into(),
+                "info".into(),
+                "i3,sway".into(),
+                second.into(),
+                Some(1)
+            )
+        ]
+    );
+    let found = messages(&tree, "SES-002");
+    assert!(
+        found[0].0.ends_with(
+            "has no effect: the login environment of the i3 and sway sessions replaces it"
+        ),
+        "{found:?}"
+    );
+    let out = tree.doctor(&["fix", "--yes"]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(tree.read(first).unwrap(), "A=1\n");
+    assert_eq!(tree.read(second).unwrap(), "");
+    assert_eq!(tree.findings(), []);
+}
+
+#[test]
+fn a_hidden_toolkit_line_moves_with_the_one_that_hides_it() {
+    let tree = Tree::new("toolkit-twice");
+    let first = "/home/user/.config/environment.d/10-x.conf";
+    let second = "/home/user/.config/environment.d/20-w.conf";
+    tree.file(first, "QT_QPA_PLATFORM=xcb\n")
+        .file(second, "QT_QPA_PLATFORM=wayland\n");
+    assert_eq!(
+        tree.findings(),
+        [
+            (
+                "SES-002".into(),
+                "warning".into(),
+                "sway".into(),
+                first.into(),
+                Some(1)
+            ),
+            (
+                "SES-002".into(),
+                "warning".into(),
+                "i3".into(),
+                second.into(),
+                Some(1)
+            )
+        ]
+    );
+    let out = tree.doctor(&["fix", "--yes"]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        tree.read("/home/user/.config/regolith3/i3/env").unwrap(),
+        "QT_QPA_PLATFORM=xcb\n"
+    );
+    assert_eq!(
+        tree.read("/home/user/.config/regolith3/sway/env").unwrap(),
+        "QT_QPA_PLATFORM=wayland\n"
+    );
+    assert_eq!(tree.findings(), []);
+}
+
+#[test]
+fn a_linked_environment_d_is_named_as_the_user_knows_it() {
+    let tree = Tree::new("linked-envd");
+    let target = "/home/user/dotfiles/envd/sway_env.conf";
+    tree.file(target, "XDG_CURRENT_DESKTOP=sway\n")
+        .link("/home/user/.config/environment.d", "../dotfiles/envd");
+    let entry = "/home/user/.config/environment.d/sway_env.conf";
+    let found = messages(&tree, "SES-002");
+    assert_eq!(
+        found,
+        [(
+            format!(
+                "XDG_CURRENT_DESKTOP=sway set in {entry} (which leads to {target}) has no effect: the login environment of the i3 and sway sessions replaces it"
+            ),
+            entry.to_owned()
+        )]
+    );
+    let out = tree.doctor(&["fix", "--dry-run"]);
+    let patch = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        patch.contains("+++ b/home/user/dotfiles/envd/sway_env.conf\n"),
+        "{patch}"
+    );
+    assert_eq!(tree.doctor(&["fix", "--yes"]).status.code(), Some(0));
+    assert_eq!(tree.read(target).unwrap(), "");
+    assert!(tree.is_link("/home/user/.config/environment.d"));
+}
+
+#[test]
+fn a_sway_only_system_names_only_sway() {
+    let tree = Tree::new("sway-only");
+    tree.file(
+        "/var/lib/dpkg/status",
+        "Package: regolith-session-sway\nStatus: install ok installed\nArchitecture: amd64\nVersion: 1.0-1regolith-resolute\n\n",
+    )
+    .remove("/usr/share/xsessions/regolith-x11.desktop")
+    .file(
+        "/home/user/.config/environment.d/10-desk.conf",
+        "XDG_CURRENT_DESKTOP=sway\nQT_QPA_PLATFORM=xcb\n",
+    );
+    assert_eq!(
+        tree.findings(),
+        [
+            (
+                "SES-002".into(),
+                "warning".into(),
+                "sway".into(),
+                "/home/user/.config/environment.d/10-desk.conf".into(),
+                Some(2)
+            ),
+            (
+                "SES-002".into(),
+                "info".into(),
+                "sway".into(),
+                "/home/user/.config/environment.d/10-desk.conf".into(),
+                Some(1)
+            )
+        ]
+    );
+    let (code, json) = tree.json(&["check", "--session", "i3"]);
+    assert_eq!(code, 0, "{json}");
+    assert_eq!(json["findings"], serde_json::json!([]));
+}

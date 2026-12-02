@@ -1,0 +1,664 @@
+//! SES: the session itself (its files and programs, NVIDIA on sway, the
+//! polkit agent, AccountsService, linked state, crash reports, oomd).
+
+use doctor_core::session::desktop::{KeyFile, exec_program, unescape};
+use doctor_core::session::programs::{self, Resolution};
+use doctor_core::session::{SessionType, apport, join, pam};
+use doctor_core::{CheckError, Evidence, FileKind, Finding, Session, Severity};
+
+use super::{
+    AccountsSession, CrashReports, Grouped, LinkedState, NvidiaSway, Oomd, PolkitAgent,
+    SessionFiles, World, at, finding, the_sessions,
+};
+
+/// Where systemd looks for user units, in priority order.
+const USER_UNIT_DIRS: [&str; 3] = [
+    "/etc/systemd/user",
+    "/usr/local/lib/systemd/user",
+    "/usr/lib/systemd/user",
+];
+
+/// Where systemd looks for a bare `ExecStart=` program.
+const SYSTEMD_EXEC_PATH: [&str; 4] = ["/usr/local/sbin", "/usr/local/bin", "/usr/sbin", "/usr/bin"];
+
+/// The `PATH` GDM uses when `/etc/environment` sets none.
+const DM_DEFAULT_PATH: &str = "/usr/local/bin:/usr/bin:/bin";
+
+/// The display manager's `PATH`: the one `/etc/environment` sets.
+fn dm_path(world: &World) -> Result<Vec<String>, CheckError> {
+    let text = world
+        .inputs
+        .fs
+        .read_to_string("/etc/environment")?
+        .unwrap_or_default();
+    let value = pam::parse_environment(&text)
+        .into_iter()
+        .rev()
+        .find(|s| s.name == "PATH")
+        .and_then(|s| s.value)
+        .unwrap_or_else(|| DM_DEFAULT_PATH.to_owned());
+    Ok(value
+        .split(':')
+        .filter(|e| e.starts_with('/'))
+        .map(str::to_owned)
+        .collect())
+}
+
+/// The first user unit file of that name, as a path inside the root.
+fn user_unit(world: &World, name: &str) -> Result<Option<String>, CheckError> {
+    for dir in USER_UNIT_DIRS {
+        let path = join(dir, name);
+        if world.inputs.fs.kind(&path)? == FileKind::File {
+            return Ok(Some(path));
+        }
+    }
+    Ok(None)
+}
+
+/// A unit's `ExecStart=` program and line.
+fn exec_start(world: &World, unit: &str) -> Result<Option<(String, u32)>, CheckError> {
+    let text = world.inputs.fs.read_to_string(unit)?.unwrap_or_default();
+    Ok(text.lines().enumerate().find_map(|(i, line)| {
+        let value = line.trim().strip_prefix("ExecStart=")?;
+        let value = value.trim_start_matches(['-', '@', ':', '+', '!']);
+        let program = value.split_whitespace().next()?;
+        Some((program.to_owned(), i as u32 + 1))
+    }))
+}
+
+/// One thing a session needs that is missing.
+struct Missing {
+    message: String,
+    evidence: Evidence,
+    /// The path whose owner is the package to install.
+    lookup: Lookup,
+}
+
+enum Lookup {
+    Path(String),
+    Program(String),
+}
+
+/// SES-001.
+pub(super) fn files(world: &World) -> Result<Vec<Finding>, CheckError> {
+    let fs = &world.inputs.fs;
+    let dm_path = dm_path(world)?;
+    let mut grouped: Grouped<String, (Missing, &'static str)> = Grouped::new();
+    for model in &world.models {
+        let spec = model.spec;
+        let mut missing: Vec<(String, Missing)> = Vec::new();
+        let file = |path: &str, what: &str| {
+            (
+                path.to_owned(),
+                Missing {
+                    message: format!("{what} {path} is missing"),
+                    evidence: Evidence::file(path),
+                    lookup: Lookup::Path(path.to_owned()),
+                },
+            )
+        };
+        let program = |name: &str, what: &str, evidence: Evidence| {
+            (
+                format!("program {name}"),
+                Missing {
+                    message: format!("{what} `{name}` cannot be found"),
+                    evidence,
+                    lookup: if name.contains('/') {
+                        Lookup::Path(name.to_owned())
+                    } else {
+                        Lookup::Program(name.to_owned())
+                    },
+                },
+            )
+        };
+        match fs.read(spec.session_file)? {
+            None => missing.push(file(spec.session_file, "The session file")),
+            Some(bytes) => {
+                let keys = KeyFile::parse(&bytes);
+                for key in ["Exec", "TryExec"] {
+                    let Some(entry) = keys.get(key) else {
+                        continue;
+                    };
+                    let value = unescape(&entry.value);
+                    let name = if key == "Exec" {
+                        exec_program(&value)
+                    } else {
+                        Some(value.trim().to_owned())
+                    };
+                    let Some(name) = name.filter(|n| !n.is_empty()) else {
+                        continue;
+                    };
+                    if programs::resolve(fs, &name, Some(&dm_path))? == Resolution::Missing {
+                        missing.push(program(
+                            &name,
+                            &format!("The launcher the session file's {key} names,"),
+                            at(spec.session_file, Some(entry.line)),
+                        ));
+                    }
+                }
+            }
+        }
+        if programs::resolve(fs, "gnome-session", Some(&dm_path))? == Resolution::Missing {
+            missing.push(program(
+                "gnome-session",
+                "The session manager",
+                Evidence::file(spec.launcher),
+            ));
+        }
+        match user_unit(world, spec.unit)? {
+            None => missing.push(file(&join(USER_UNIT_DIRS[2], spec.unit), "The user unit")),
+            Some(unit) => {
+                if let Some((name, line)) = exec_start(world, &unit)? {
+                    let search: Vec<String> =
+                        SYSTEMD_EXEC_PATH.iter().map(|d| (*d).to_owned()).collect();
+                    if programs::resolve(fs, &name, Some(&search))? == Resolution::Missing {
+                        missing.push(program(
+                            &name,
+                            "The session script the user unit runs,",
+                            at(&unit, Some(line)),
+                        ));
+                    }
+                }
+            }
+        }
+        if user_unit(world, spec.target)?.is_none() {
+            missing.push(file(&join(USER_UNIT_DIRS[2], spec.target), "The user unit"));
+        }
+        if programs::resolve(fs, spec.wm, model.wm_path().as_deref())? == Resolution::Missing {
+            missing.push(program(
+                spec.wm,
+                "The window manager",
+                Evidence::file(spec.session_script),
+            ));
+        }
+        if fs.kind(spec.gnome_session_file)? != FileKind::File {
+            missing.push(file(
+                spec.gnome_session_file,
+                "gnome-session's session file",
+            ));
+        }
+        if fs.kind(spec.wm_config)? != FileKind::File {
+            missing.push(file(spec.wm_config, "The window manager configuration"));
+        }
+        for (key, item) in missing {
+            grouped.add(key, spec.session, (item, spec.package));
+        }
+    }
+    let mut out = Vec::new();
+    for (_, sessions, (item, session_package)) in grouped.into_iter() {
+        let owner = match &item.lookup {
+            Lookup::Path(path) => world.inputs.owner(path)?,
+            Lookup::Program(name) => world.inputs.program_owner(name)?,
+        };
+        let fix = match owner {
+            Some(package) => format!(
+                "Reinstall {package}, which ships it: `sudo apt install --reinstall {package}`."
+            ),
+            None => format!("Install {session_package}: `sudo apt install {session_package}`."),
+        };
+        out.push(finding(
+            SessionFiles::ID,
+            Severity::Error,
+            &sessions,
+            format!(
+                "{}, so {} cannot start",
+                item.message,
+                the_sessions(&sessions)
+            ),
+            vec![item.evidence],
+            SessionFiles::FIX_CLASS,
+            fix,
+        ));
+    }
+    Ok(out)
+}
+
+/// The resource that makes the sway session start with `--unsupported-gpu`.
+const UNSUPPORTED_GPU: &str = "regolith.sway.unsupported_gpu";
+
+/// SES-003.
+pub(super) fn nvidia(world: &World) -> Result<Vec<Finding>, CheckError> {
+    let fs = &world.inputs.fs;
+    if !world.models.iter().any(|m| m.spec.session == Session::Sway) {
+        return Ok(Vec::new());
+    }
+    let Some(xresources) = world.inputs.in_home(".config/regolith3/Xresources") else {
+        return Ok(Vec::new());
+    };
+    let evidence = if fs.kind("/sys/module/nvidia")? == FileKind::Dir {
+        Some(Evidence::file("/sys/module/nvidia"))
+    } else {
+        let modules = fs.read_to_string("/proc/modules")?.unwrap_or_default();
+        modules
+            .lines()
+            .position(|l| l.starts_with("nvidia "))
+            .map(|i| at("/proc/modules", Some(i as u32 + 1)))
+    };
+    let Some(evidence) = evidence else {
+        return Ok(Vec::new());
+    };
+    let text = fs.read_to_string(&xresources)?.unwrap_or_default();
+    let set = text.lines().any(|line| {
+        line.split_once(':').is_some_and(|(name, value)| {
+            name.trim() == UNSUPPORTED_GPU && value.trim().eq_ignore_ascii_case("true")
+        })
+    });
+    if set {
+        return Ok(Vec::new());
+    }
+    Ok(vec![finding(
+        NvidiaSway::ID,
+        Severity::Warning,
+        &[Session::Sway],
+        "The proprietary NVIDIA driver is loaded, and sway refuses to start on it without --unsupported-gpu".to_owned(),
+        vec![evidence],
+        NvidiaSway::FIX_CLASS,
+        format!("Add the line `{UNSUPPORTED_GPU}: true` to {xresources}."),
+    )])
+}
+
+/// Programs known to be polkit authentication agents.
+const POLKIT_AGENTS: [&str; 8] = [
+    "mate-polkit",
+    "polkit-mate-authentication-agent-1",
+    "polkit-gnome-authentication-agent-1",
+    "gnome-flashback-polkit",
+    "polkit-kde-authentication-agent-1",
+    "lxpolkit",
+    "lxqt-policykit-agent",
+    "xfce-polkit",
+];
+
+/// The X11 session's polkit agent unit.
+const FLASHBACK_POLKIT: &str = "gnome-flashback-polkit.service";
+
+/// SES-004.
+pub(super) fn polkit(world: &World) -> Result<Vec<Finding>, CheckError> {
+    let fs = &world.inputs.fs;
+    let mut out = Vec::new();
+    let autostart = world.autostart()?;
+    for model in &world.models {
+        let session = model.spec.session;
+        match model.spec.kind {
+            SessionType::X11 => {
+                let (evidence, ok) = match user_unit(world, FLASHBACK_POLKIT)? {
+                    None => (
+                        Evidence::file(join(USER_UNIT_DIRS[2], FLASHBACK_POLKIT)),
+                        false,
+                    ),
+                    Some(unit) => match exec_start(world, &unit)? {
+                        Some((program, line)) => {
+                            let search: Vec<String> =
+                                SYSTEMD_EXEC_PATH.iter().map(|d| (*d).to_owned()).collect();
+                            let found = programs::resolve(fs, &program, Some(&search))?;
+                            (at(&unit, Some(line)), found != Resolution::Missing)
+                        }
+                        None => (Evidence::file(unit), false),
+                    },
+                };
+                if !ok {
+                    out.push(finding(
+                        PolkitAgent::ID,
+                        Severity::Error,
+                        &[session],
+                        format!("The i3 session has no polkit agent: {FLASHBACK_POLKIT} or the program it runs is missing, so administrative actions never ask for a password"),
+                        vec![evidence],
+                        PolkitAgent::FIX_CLASS,
+                        "Install gnome-flashback: `sudo apt install gnome-flashback`.",
+                    ));
+                }
+            }
+            SessionType::Wayland => {
+                let path = model.wm_path();
+                let mut partial_evidence = None;
+                let mut ok = false;
+                for exec in programs::partial_execs(fs, model.spec.wm)? {
+                    if !exec
+                        .path
+                        .rsplit('/')
+                        .next()
+                        .unwrap_or_default()
+                        .contains("polkit")
+                    {
+                        continue;
+                    }
+                    partial_evidence.get_or_insert_with(|| at(&exec.path, Some(exec.line)));
+                    if programs::resolve(fs, &exec.program, path.as_deref())?.may_exist() {
+                        ok = true;
+                    }
+                }
+                let started_agent = autostart
+                    .iter()
+                    .filter(|(s, _)| *s == session)
+                    .flat_map(|(_, items)| items)
+                    .filter(|item| item.started())
+                    .filter_map(|item| item.winner.as_ref()?.program())
+                    .any(|p| POLKIT_AGENTS.contains(&p.rsplit('/').next().unwrap_or_default()));
+                if !ok && !started_agent {
+                    let evidence = partial_evidence.unwrap_or_else(|| {
+                        Evidence::file("/usr/share/regolith/sway/config.d/85_polkit")
+                    });
+                    out.push(finding(
+                        PolkitAgent::ID,
+                        Severity::Error,
+                        &[session],
+                        "The sway session has no polkit agent: no installed polkit partial starts a program that exists, and no autostart entry starts one, so administrative actions never ask for a password".to_owned(),
+                        vec![evidence],
+                        PolkitAgent::FIX_CLASS,
+                        "Install regolith-sway-polkit and the agent it starts: `sudo apt install regolith-sway-polkit mate-polkit-bin`.",
+                    ));
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// SES-006.
+pub(super) fn accounts(world: &World) -> Result<Vec<Finding>, CheckError> {
+    let fs = &world.inputs.fs;
+    let Some(user) = &world.inputs.user else {
+        return Ok(Vec::new());
+    };
+    let path = format!("/var/lib/AccountsService/users/{}", user.name);
+    let Some(bytes) = fs.read(&path)? else {
+        return Ok(Vec::new());
+    };
+    let keys = KeyFile::parse_group(&bytes, "User");
+    let sessions: Vec<Session> = world.models.iter().map(|m| m.spec.session).collect();
+    let mut out = Vec::new();
+    for key in ["Session", "XSession"] {
+        let Some(entry) = keys.get(key) else {
+            continue;
+        };
+        let name = entry.value.trim();
+        if name.is_empty() {
+            continue;
+        }
+        let regolith = ["regolith-x11", "regolith-wayland"].contains(&name);
+        let file_exists = fs.kind(format!("/usr/share/xsessions/{name}.desktop"))?
+            == FileKind::File
+            || fs.kind(format!("/usr/share/wayland-sessions/{name}.desktop"))? == FileKind::File;
+        let message = if !regolith {
+            format!(
+                "AccountsService's {key}={name} makes the display manager start {name}, not a Regolith session, by default"
+            )
+        } else if !file_exists {
+            format!(
+                "AccountsService's {key}={name} names a session whose session file is gone, so the display manager falls back to another session"
+            )
+        } else {
+            continue;
+        };
+        out.push(finding(
+            AccountsSession::ID,
+            Severity::Info,
+            &sessions,
+            message,
+            vec![at(&path, Some(entry.line))],
+            AccountsSession::FIX_CLASS,
+            "Pick a Regolith session in the display manager's session menu at the next login.",
+        ));
+    }
+    Ok(out)
+}
+
+/// Where the session writes its state, under the home.
+const STATE: [&str; 3] = [
+    ".config/regolith3",
+    ".config/regolith3/flags",
+    ".config/regolith3/kanshi/profiles",
+];
+
+/// Where a linked state folder ends up.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum Repository {
+    /// Inside a git directory: the `.git` directory itself.
+    GitDir(String),
+    /// In a git working tree: the folder that holds `.git` (a directory,
+    /// or a file for worktrees and submodules).
+    WorkTree(String),
+}
+
+/// The deepest symbolic link on the way from the home to `path`, the home
+/// itself left out.
+fn link_below(
+    fs: &doctor_core::RootFs,
+    home: &str,
+    path: &str,
+) -> Result<Option<String>, CheckError> {
+    let Some(rest) = path.strip_prefix(&join(home, "")) else {
+        return Ok(None);
+    };
+    let mut prefix = home.trim_end_matches('/').to_owned();
+    let mut deepest = None;
+    for part in rest.split('/').filter(|p| !p.is_empty()) {
+        prefix.push('/');
+        prefix.push_str(part);
+        if fs.is_link(&prefix)? {
+            deepest = Some(prefix.clone());
+        }
+    }
+    Ok(deepest)
+}
+
+/// The git repository a resolved path lies in, if any.
+fn repository(fs: &doctor_core::RootFs, target: &str) -> Result<Option<Repository>, CheckError> {
+    if let Some(at) = target.find("/.git/").or_else(|| {
+        target
+            .ends_with("/.git")
+            .then(|| target.len() - "/.git".len())
+    }) {
+        return Ok(Some(Repository::GitDir(
+            target[..at + "/.git".len()].to_owned(),
+        )));
+    }
+    let mut dir = Some(std::path::Path::new(target));
+    while let Some(candidate) = dir {
+        let name = candidate.to_string_lossy();
+        if fs.entry_exists(join(&name, ".git"))? {
+            return Ok(Some(Repository::WorkTree(name.into_owned())));
+        }
+        dir = candidate.parent();
+    }
+    Ok(None)
+}
+
+/// SES-008.
+pub(super) fn linked_state(world: &World) -> Result<Vec<Finding>, CheckError> {
+    let fs = &world.inputs.fs;
+    let sessions: Vec<Session> = world.models.iter().map(|m| m.spec.session).collect();
+    let Some(home) = world.inputs.home.as_deref() else {
+        return Ok(Vec::new());
+    };
+    // One finding per link and repository, naming the outermost state
+    // folder it covers.
+    let mut found: Vec<(String, Repository, String, String)> = Vec::new();
+    for rel in STATE {
+        let path = join(home, rel);
+        let Some(link) = link_below(fs, home, &path)? else {
+            continue;
+        };
+        let Some(target) = fs.canonical(&path)? else {
+            continue;
+        };
+        let target = target.to_string_lossy().into_owned();
+        let Some(repo) = repository(fs, &target)? else {
+            continue;
+        };
+        // A link that stays inside the repository its own folder is in
+        // does not put the state there.
+        let root = match &repo {
+            Repository::GitDir(dir) | Repository::WorkTree(dir) => dir,
+        };
+        if link.starts_with(&join(root, "")) {
+            continue;
+        }
+        if found.iter().any(|(l, r, _, _)| *l == link && *r == repo) {
+            continue;
+        }
+        found.push((link, repo, path, target));
+    }
+    let mut out = Vec::new();
+    for (link, repo, path, target) in found {
+        let link_target = fs
+            .canonical(&link)?
+            .map(|t| t.to_string_lossy().into_owned())
+            .unwrap_or_else(|| target.clone());
+        let place = match &repo {
+            Repository::GitDir(dir) => format!("into the git directory {dir}"),
+            Repository::WorkTree(dir) => format!("into the git working tree {dir}"),
+        };
+        let message = if link == path {
+            format!(
+                "{path} is a symbolic link {place} ({link_target}); the session writes its state (first-login flags, kanshi profiles) there"
+            )
+        } else {
+            format!(
+                "{path} leads {place} through the symbolic link {link} ({link_target}); the session writes its state (first-login flags, kanshi profiles) there"
+            )
+        };
+        out.push(finding(
+            LinkedState::ID,
+            Severity::Warning,
+            &sessions,
+            message,
+            vec![Evidence::file(&link).with_note(link_target)],
+            LinkedState::FIX_CLASS,
+            format!(
+                "Replace the link {link} with a real directory and keep only configuration in version control (link files rather than folders, for example with `stow --no-folding`)."
+            ),
+        ));
+    }
+    Ok(out)
+}
+
+/// Packages that count as Regolith components besides `regolith-*`.
+const COMPONENTS: [&str; 7] = [
+    "i3-wm",
+    "ilia",
+    "picom",
+    "sway-regolith",
+    "trawld",
+    "i3xrocks",
+    "regolith-rofication",
+];
+
+fn is_component(package: &str) -> bool {
+    package.starts_with("regolith-") || COMPONENTS.contains(&package)
+}
+
+/// SES-009.
+pub(super) fn crashes(world: &World) -> Result<Vec<Finding>, CheckError> {
+    let sessions: Vec<Session> = world.models.iter().map(|m| m.spec.session).collect();
+    let mut out = Vec::new();
+    for report in apport::reports(&world.inputs.fs)? {
+        let owner = match &report.executable {
+            Some(exe) => world.inputs.owner(exe)?,
+            None => None,
+        };
+        let Some(package) = owner.or_else(|| report.package_name().map(str::to_owned)) else {
+            continue;
+        };
+        if !is_component(&package) {
+            continue;
+        }
+        let what = report.executable.clone().unwrap_or_else(|| package.clone());
+        let recorded = report.package_version().unwrap_or("unknown");
+        let installed = world
+            .inputs
+            .installed
+            .get(&package)
+            .map_or("not installed", String::as_str);
+        let mut message = format!(
+            "{what} ({package}) left a {} report",
+            report.problem_type.as_deref().unwrap_or("crash")
+        );
+        if let Some(date) = &report.date {
+            message.push_str(&format!(" on {date}"));
+        }
+        if let Some(signal) = &report.signal {
+            message.push_str(&format!(" (signal {signal})"));
+        }
+        message.push_str(&format!(
+            "; the report records version {recorded}, installed is {installed}"
+        ));
+        if report.uploaded {
+            message.push_str("; it was uploaded");
+        } else if report.upload {
+            message.push_str("; it is queued for upload");
+        }
+        let mut evidence = Evidence::file(&report.path)
+            .with_note(format!("recorded {recorded}, installed {installed}"));
+        evidence.package = Some(package.clone());
+        out.push(finding(
+            CrashReports::ID,
+            Severity::Warning,
+            &sessions,
+            message,
+            vec![evidence],
+            CrashReports::FIX_CLASS,
+            format!("Read the report with `apport-cli {}` and report the crash upstream if it recurs on the installed version; remove the report once handled.", report.path),
+        ));
+    }
+    Ok(out)
+}
+
+/// The link that enables systemd-oomd.
+const OOMD_ENABLED: &str = "/etc/systemd/system/multi-user.target.wants/systemd-oomd.service";
+
+/// SES-010.
+pub(super) fn oomd(world: &World) -> Result<Vec<Finding>, CheckError> {
+    let fs = &world.inputs.fs;
+    if !fs.entry_exists(OOMD_ENABLED)? {
+        return Ok(Vec::new());
+    }
+    let sessions: Vec<Session> = world.models.iter().map(|m| m.spec.session).collect();
+    let mut out = Vec::new();
+    for unit in ["user@.service", "-.slice"] {
+        let mut by_name: std::collections::BTreeMap<String, String> = Default::default();
+        for dir in [
+            "/etc/systemd/system",
+            "/run/systemd/system",
+            "/usr/local/lib/systemd/system",
+            "/usr/lib/systemd/system",
+        ] {
+            let dropins = format!("{dir}/{unit}.d");
+            for name in fs.read_dir(&dropins)? {
+                if name.ends_with(".conf") && !by_name.contains_key(&name) {
+                    by_name.insert(name.clone(), format!("{dropins}/{name}"));
+                }
+            }
+        }
+        let mut last: std::collections::BTreeMap<&str, (String, String, u32)> = Default::default();
+        for path in by_name.values() {
+            let text = fs.read_to_string(path)?.unwrap_or_default();
+            for (i, line) in text.lines().enumerate() {
+                for key in ["ManagedOOMMemoryPressure", "ManagedOOMSwap"] {
+                    if let Some(value) = line
+                        .trim()
+                        .strip_prefix(key)
+                        .and_then(|r| r.strip_prefix('='))
+                    {
+                        last.insert(key, (value.trim().to_owned(), path.clone(), i as u32 + 1));
+                    }
+                }
+            }
+        }
+        for (key, (value, path, line)) in last {
+            if value != "kill" {
+                continue;
+            }
+            out.push(finding(
+                Oomd::ID,
+                Severity::Info,
+                &sessions,
+                format!("systemd-oomd is enabled and {key}=kill covers {unit}, so under memory pressure it kills the whole session, not one program"),
+                vec![at(&path, Some(line))],
+                Oomd::FIX_CLASS,
+                format!("To keep the session alive, override it in /etc/systemd/system/{unit}.d/ with `{key}=auto`, or disable systemd-oomd."),
+            ));
+        }
+    }
+    Ok(out)
+}
