@@ -1,0 +1,597 @@
+//! The resolver: the resources each Regolith session ends up with.
+//!
+//! The i3 session (X11) merges, with xrdb and `cpp -P` (`COLOR` defined):
+//!
+//! 1. every file of `/etc/X11/Xresources` whose name matches
+//!    `[A-Za-z0-9_-]+`, in name order, as the display manager does;
+//! 2. `~/.Xresources`, when it exists;
+//! 3. `~/.config/regolith3/Xresources`, when it exists, with
+//!    `-I ~/.config/regolith3/Xresources.d`;
+//! 4. the look's `root`, with the same `-I`, when it exists;
+//! 5. the user file again;
+//! 6. then every entry whose line `name:<TAB>value` (valid UTF-8) matches
+//!    the regular expression `wm.workspace.` gets each `"` of its value
+//!    turned into `'`.
+//!
+//! The sway session (Wayland) merges, with trawld and `cpp`:
+//!
+//! 1. `~/.Xresources`, when it is a regular file;
+//! 2. twice: the user file, the look's `root`, the user file, each when it
+//!    is a regular file, with the same `-I`; the look is selected anew in
+//!    each pass from what has been merged so far;
+//! 3. then every key that contains `wm.workspace.` gets each `"` of its
+//!    value turned into `'`.
+//!
+//! The look is the folder `regolith.look.path` names when that is an
+//! existing directory, otherwise the default look: the newest folder of
+//! `/usr/share/regolith-look` by birth time (by modification time when
+//! some folder has no birth time), or `/usr/share/regolith-look/default`
+//! when there is none. The i3 session finds the setting with the resource
+//! manager's matching and reads it as `xrescat` prints it
+//! ([`xrm::xlib_value`]); sway reads exactly that key's stored text.
+
+use std::time::SystemTime;
+
+use super::cpp::{self, Layout, Options, Output};
+use super::db::{self, Database, Definition, Entry, Grammar, Parsed};
+use super::xrm;
+use crate::finding::Session;
+use crate::rootfs::{FileKind, RootFs};
+
+/// The directory of the shipped looks.
+pub const LOOK_ROOT: &str = "/usr/share/regolith-look";
+/// The look used when nothing else can be.
+pub const BUILTIN_DEFAULT_LOOK: &str = "/usr/share/regolith-look/default";
+/// The display manager's resource directory.
+pub const SYSTEM_RESOURCES: &str = "/etc/X11/Xresources";
+/// The key that selects the look.
+pub const LOOK_KEY: &str = "regolith.look.path";
+
+/// The resource files of a home directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HomeFiles {
+    /// The home directory, as a path inside the root without a trailing
+    /// slash.
+    pub home: String,
+}
+
+impl HomeFiles {
+    /// The files of `home`.
+    pub fn new(home: &str) -> Self {
+        let home = home.trim_end_matches('/');
+        HomeFiles {
+            home: if home.is_empty() {
+                "/".into()
+            } else {
+                home.to_owned()
+            },
+        }
+    }
+
+    fn join(&self, rel: &str) -> String {
+        if self.home == "/" {
+            format!("/{rel}")
+        } else {
+            format!("{}/{rel}", self.home)
+        }
+    }
+
+    /// `~/.Xresources`.
+    pub fn xresources(&self) -> String {
+        self.join(".Xresources")
+    }
+
+    /// `~/.config/regolith3/Xresources`, the Regolith user file.
+    pub fn user_file(&self) -> String {
+        self.join(".config/regolith3/Xresources")
+    }
+
+    /// `~/.config/regolith3/Xresources.d`, the `-I` directory.
+    pub fn include_dir(&self) -> String {
+        self.join(".config/regolith3/Xresources.d")
+    }
+
+    /// `~/.config/regolith3/looks`.
+    pub fn looks(&self) -> String {
+        self.join(".config/regolith3/looks")
+    }
+
+    /// Whether a path inside the root lies in the home directory.
+    pub fn contains(&self, path: &str) -> bool {
+        self.home == "/" || path == self.home || path.starts_with(&format!("{}/", self.home))
+    }
+
+    /// A path inside the home relative to it, as `~/...`.
+    pub fn tilde(&self, path: &str) -> String {
+        match path.strip_prefix(&self.home) {
+            Some(rest) if rest.starts_with('/') && self.home != "/" => format!("~{rest}"),
+            _ => path.to_owned(),
+        }
+    }
+}
+
+/// One file a session merged.
+#[derive(Debug, Clone)]
+pub struct Merge {
+    /// The file, as a path inside the root.
+    pub path: String,
+    /// What the preprocessor made of it.
+    pub output: Output,
+    /// What the session's grammar made of that.
+    pub parsed: Parsed,
+}
+
+/// Where the look selection ended in one pass.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LookChoice {
+    /// The entry that supplied `regolith.look.path`, when one did.
+    pub setting: Option<Definition>,
+    /// The path the setting gave, as the session read it.
+    pub setting_path: Option<Vec<u8>>,
+    /// Whether the folder came from the setting (true) or from the
+    /// default-look rule.
+    pub from_setting: bool,
+    /// The folder selected, when it is an existing directory.
+    pub folder: Option<String>,
+    /// The `root` file merged, when there was one.
+    pub root: Option<String>,
+}
+
+/// Everything one session ends up with.
+#[derive(Debug, Clone)]
+pub struct Resolved {
+    /// The session.
+    pub session: Session,
+    /// The database after the last step.
+    pub db: Database,
+    /// The files merged, in order.
+    pub merges: Vec<Merge>,
+    /// The look selection of each pass: one for i3, two for sway.
+    pub looks: Vec<LookChoice>,
+}
+
+impl Resolved {
+    /// The look of the last pass.
+    pub fn look(&self) -> &LookChoice {
+        self.looks.last().expect("every session selects a look")
+    }
+
+    /// The entry the session's lookup returns for `key`: an entry stored
+    /// under exactly that name, otherwise (X11 only) the best match of the
+    /// resource manager.
+    pub fn lookup(&self, key: &[u8]) -> Option<&Entry> {
+        if self.session == Session::Sway {
+            // trawld trims the key it is asked for, as it trims stored ones.
+            let key = std::str::from_utf8(key).ok()?.trim_matches('\0').trim();
+            return self.db.get(key.as_bytes());
+        }
+        if let Some(entry) = self.db.get(key) {
+            return Some(entry);
+        }
+        if key.contains(&b'*') || key.contains(&b'?') {
+            return None;
+        }
+        let name = xrm::best_match(self.db.entries().map(|e| e.definition.name.as_slice()), key)?;
+        self.db.get(name)
+    }
+
+    /// Whether the window manager falls back to its default for `key`:
+    /// nothing supplies it, or (sway) the value is empty.
+    pub fn uses_default(&self, key: &[u8]) -> bool {
+        match self.lookup(key) {
+            None => true,
+            Some(entry) => self.session == Session::Sway && entry.definition.value.is_empty(),
+        }
+    }
+}
+
+/// Resolves `session` for the tree `fs` with the given home.
+pub fn resolve(fs: &RootFs, home: Option<&HomeFiles>, session: Session) -> Resolved {
+    let mut resolver = Resolver {
+        fs,
+        home,
+        resolved: Resolved {
+            session,
+            db: Database::default(),
+            merges: Vec::new(),
+            looks: Vec::new(),
+        },
+    };
+    match session {
+        Session::Sway => resolver.sway(),
+        _ => resolver.i3(),
+    }
+    resolver.resolved
+}
+
+struct Resolver<'a> {
+    fs: &'a RootFs,
+    home: Option<&'a HomeFiles>,
+    resolved: Resolved,
+}
+
+impl Resolver<'_> {
+    fn kind(&self, path: &str) -> FileKind {
+        self.fs.kind(path).unwrap_or(FileKind::Missing)
+    }
+
+    fn options(&self, layout: Layout, with_include_dir: bool) -> Options {
+        let include_dirs = match (with_include_dir, self.home) {
+            (true, Some(home)) => vec![home.include_dir()],
+            _ => Vec::new(),
+        };
+        Options {
+            layout,
+            include_dirs,
+            defines: match layout {
+                Layout::Logical => vec![("COLOR".into(), "1".into())],
+                Layout::Physical => Vec::new(),
+            },
+            stdin: layout == Layout::Physical,
+        }
+    }
+
+    fn merge(&mut self, path: &str, options: &Options) {
+        let Some(output) = cpp::preprocess(self.fs, path, options) else {
+            return;
+        };
+        let grammar = match options.layout {
+            Layout::Logical => Grammar::Xrdb,
+            Layout::Physical => Grammar::Trawl,
+        };
+        let parsed = db::parse(&output, grammar);
+        self.resolved.db.merge(&parsed.definitions);
+        self.resolved.merges.push(Merge {
+            path: path.to_owned(),
+            output,
+            parsed,
+        });
+    }
+
+    fn i3(&mut self) {
+        let plain = self.options(Layout::Logical, false);
+        let with_dir = self.options(Layout::Logical, true);
+        let names = self.fs.read_dir(SYSTEM_RESOURCES).unwrap_or_default();
+        for name in names {
+            let valid = !name.is_empty()
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+            let path = format!("{SYSTEM_RESOURCES}/{name}");
+            if valid && self.kind(&path) == FileKind::File {
+                self.merge(&path, &plain);
+            }
+        }
+        let home = self.home.cloned();
+        if let Some(home) = &home {
+            if self.kind(&home.xresources()) != FileKind::Missing {
+                self.merge(&home.xresources(), &plain);
+            }
+        }
+        let user = home
+            .as_ref()
+            .map(HomeFiles::user_file)
+            .filter(|p| self.kind(p) != FileKind::Missing);
+        if let Some(user) = &user {
+            self.merge(user, &with_dir);
+        }
+        let setting = self
+            .resolved
+            .lookup(LOOK_KEY.as_bytes())
+            .map(|e| e.definition.clone());
+        let setting_path = setting.as_ref().map(|d| xrm::xlib_value(&d.value));
+        let mut choice = self.choose_look(setting, setting_path);
+        if let Some(folder) = &choice.folder {
+            let root = format!("{}/root", folder.trim_end_matches('/'));
+            if self.kind(&root) != FileKind::Missing {
+                self.merge(&root, &with_dir);
+                choice.root = Some(root);
+            }
+        }
+        self.resolved.looks.push(choice);
+        if let Some(user) = &user {
+            self.merge(user, &with_dir);
+        }
+        self.resolved.db.rewrite(|name, value| {
+            let mut line = name.to_vec();
+            line.extend_from_slice(b":\t");
+            line.extend_from_slice(value);
+            let line = std::str::from_utf8(&line).ok()?;
+            (matches_workspace_regex(line) && value.contains(&b'"')).then(|| single_quotes(value))
+        });
+    }
+
+    fn sway(&mut self) {
+        let plain = self.options(Layout::Physical, false);
+        let with_dir = self.options(Layout::Physical, true);
+        let home = self.home.cloned();
+        if let Some(home) = &home {
+            if self.kind(&home.xresources()) == FileKind::File {
+                self.merge(&home.xresources(), &plain);
+            }
+        }
+        let user = home
+            .as_ref()
+            .map(HomeFiles::user_file)
+            .filter(|p| self.kind(p) == FileKind::File);
+        for _ in 0..2 {
+            if let Some(user) = &user {
+                self.merge(user, &with_dir);
+            }
+            let setting = self
+                .resolved
+                .db
+                .get(LOOK_KEY.as_bytes())
+                .map(|e| e.definition.clone());
+            let setting_path = setting.as_ref().map(|d| d.value.clone());
+            let mut choice = self.choose_look(setting, setting_path);
+            if let Some(folder) = &choice.folder {
+                let root = format!("{}/root", folder.trim_end_matches('/'));
+                if self.kind(&root) == FileKind::File {
+                    self.merge(&root, &with_dir);
+                    choice.root = Some(root);
+                }
+            }
+            self.resolved.looks.push(choice);
+            if let Some(user) = &user {
+                self.merge(user, &with_dir);
+            }
+        }
+        self.resolved.db.rewrite(|name, value| {
+            let key = std::str::from_utf8(name).ok()?;
+            (key.contains("wm.workspace.") && value.contains(&b'"')).then(|| single_quotes(value))
+        });
+    }
+
+    /// The folder for a setting (or its absence): the setting's path when
+    /// it is an existing directory, otherwise the default look.
+    fn choose_look(
+        &self,
+        setting: Option<Definition>,
+        setting_path: Option<Vec<u8>>,
+    ) -> LookChoice {
+        let as_dir = setting_path
+            .as_deref()
+            .and_then(|p| std::str::from_utf8(p).ok())
+            .and_then(cpp::normalize)
+            .filter(|p| self.kind(p) == FileKind::Dir);
+        let (from_setting, candidate) = match as_dir {
+            Some(dir) => (true, dir),
+            None => (false, default_look(self.fs)),
+        };
+        let folder = (self.kind(&candidate) == FileKind::Dir).then_some(candidate);
+        LookChoice {
+            setting,
+            setting_path,
+            from_setting,
+            folder,
+            root: None,
+        }
+    }
+}
+
+/// The default look: the newest folder of [`LOOK_ROOT`] by birth time, or
+/// by modification time when some folder reports no birth time; the
+/// built-in default when there is no folder.
+pub fn default_look(fs: &RootFs) -> String {
+    let folders = look_folders(fs, LOOK_ROOT);
+    let times = |birth: bool| -> Option<Vec<(SystemTime, String)>> {
+        folders
+            .iter()
+            .map(|path| {
+                let host = fs.host_path(fs.canonical(path).ok().flatten()?).ok()?;
+                let meta = std::fs::metadata(host).ok()?;
+                let time = if birth {
+                    meta.created()
+                        .ok()
+                        .filter(|t| *t > SystemTime::UNIX_EPOCH)?
+                } else {
+                    meta.modified().ok()?
+                };
+                Some((time, path.clone()))
+            })
+            .collect()
+    };
+    let Some(mut dated) = times(true).or_else(|| times(false)) else {
+        return folders
+            .first()
+            .cloned()
+            .unwrap_or_else(|| BUILTIN_DEFAULT_LOOK.to_owned());
+    };
+    // Newest first; among equal times the first name, as `ls -t` does.
+    dated.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    dated
+        .into_iter()
+        .next()
+        .map_or_else(|| BUILTIN_DEFAULT_LOOK.to_owned(), |(_, path)| path)
+}
+
+/// The look folders of a directory: entries not starting with `.` that are
+/// directories (or links to one), by name.
+pub fn look_folders(fs: &RootFs, dir: &str) -> Vec<String> {
+    fs.read_dir(dir)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|name| !name.starts_with('.'))
+        .map(|name| format!("{}/{name}", dir.trim_end_matches('/')))
+        .filter(|path| fs.kind(path).ok() == Some(FileKind::Dir))
+        .collect()
+}
+
+/// Whether `line` contains a match of the regular expression
+/// `wm.workspace.`, where `.` stands for any character.
+fn matches_workspace_regex(line: &str) -> bool {
+    let chars: Vec<char> = line.chars().collect();
+    let pattern: Vec<Option<char>> = "wm.workspace."
+        .chars()
+        .map(|c| (c != '.').then_some(c))
+        .collect();
+    chars.windows(pattern.len()).any(|w| {
+        w.iter()
+            .zip(&pattern)
+            .all(|(c, p)| p.is_none_or(|p| *c == p))
+    })
+}
+
+fn single_quotes(value: &[u8]) -> Vec<u8> {
+    value
+        .iter()
+        .map(|&b| if b == b'"' { b'\'' } else { b })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testutil::TempTree;
+
+    const HOME: &str = "/home/user";
+
+    fn tree() -> TempTree {
+        let tree = TempTree::new();
+        tree.file(
+            "/etc/X11/Xresources/x11-common",
+            "#ifdef COLOR\n*customization: -color\n#endif\n",
+        );
+        tree.file("/etc/X11/Xresources/skip.me", "wm.skipped: 1\n");
+        // Created first, so the default look is the newest folder.
+        tree.file(
+            "/usr/share/regolith-look/nord/root",
+            "regolith.look: nord\nwm.gaps.inner.size: 7\n",
+        );
+        tree.file(
+            "/usr/share/regolith-look/default/root",
+            "regolith.look: default\nwm.gaps.inner.size: 5\n#include \"/usr/share/regolith-look/default/wm\"\n",
+        );
+        tree.file(
+            "/usr/share/regolith-look/default/wm",
+            "wm.workspace.01.name: 1: \"one\"\n",
+        );
+        tree.dir(&format!("{HOME}/.config/regolith3"));
+        tree
+    }
+
+    fn value(r: &Resolved, key: &str) -> Option<String> {
+        r.lookup(key.as_bytes())
+            .map(|e| String::from_utf8_lossy(&e.definition.value).into_owned())
+    }
+
+    fn both(tree: &TempTree) -> (Resolved, Resolved) {
+        let fs = RootFs::new(tree.root()).unwrap();
+        let home = HomeFiles::new(HOME);
+        (
+            resolve(&fs, Some(&home), Session::I3),
+            resolve(&fs, Some(&home), Session::Sway),
+        )
+    }
+
+    #[test]
+    fn load_order_and_quote_rewrite() {
+        let tree = tree();
+        tree.file(
+            &format!("{HOME}/.Xresources"),
+            "wm.gaps.inner.size: 1\nwm.only.x: x\n",
+        );
+        tree.file(
+            &format!("{HOME}/.config/regolith3/Xresources"),
+            "wm.user: u\n",
+        );
+        let (i3, sway) = both(&tree);
+        assert_eq!(value(&i3, "customization").as_deref(), Some("-color"));
+        assert_eq!(value(&i3, "wm.skipped"), None);
+        assert_eq!(value(&i3, "wm.gaps.inner.size").as_deref(), Some("5"));
+        assert_eq!(value(&sway, "wm.gaps.inner.size").as_deref(), Some("5"));
+        assert_eq!(value(&sway, "customization"), None);
+        assert_eq!(
+            value(&i3, "wm.workspace.01.name").as_deref(),
+            Some("1: 'one'")
+        );
+        assert_eq!(
+            value(&sway, "wm.workspace.01.name").as_deref(),
+            Some("1: 'one'")
+        );
+        let entry = i3.lookup(b"wm.gaps.inner.size").unwrap();
+        assert_eq!(entry.overridden()[0].path, format!("{HOME}/.Xresources"));
+        let files: Vec<&str> = sway.merges.iter().map(|m| m.path.as_str()).collect();
+        assert_eq!(files.len(), 7);
+        assert_eq!(
+            i3.look().folder.as_deref(),
+            Some("/usr/share/regolith-look/default")
+        );
+    }
+
+    #[test]
+    fn a_quoted_or_loose_setting_selects_a_look_for_i3_only() {
+        let tree = tree();
+        tree.file(
+            &format!("{HOME}/.config/regolith3/Xresources"),
+            "regolith.look.path: \"/usr/share/regolith-look/nord\"\n",
+        );
+        let (i3, sway) = both(&tree);
+        assert_eq!(value(&i3, "regolith.look").as_deref(), Some("nord"));
+        assert!(i3.look().from_setting);
+        assert_eq!(value(&sway, "regolith.look").as_deref(), Some("default"));
+        assert!(!sway.look().from_setting);
+        tree.file(
+            &format!("{HOME}/.config/regolith3/Xresources"),
+            "regolith*look.path: /usr/share/regolith-look/nord/\n",
+        );
+        let (i3, sway) = both(&tree);
+        assert_eq!(value(&i3, "regolith.look").as_deref(), Some("nord"));
+        assert_eq!(value(&sway, "regolith.look").as_deref(), Some("default"));
+    }
+
+    #[test]
+    fn sway_follows_a_look_that_selects_another() {
+        let tree = tree();
+        tree.file(
+            &format!("{HOME}/.Xresources"),
+            format!("regolith.look.path: {HOME}/.config/regolith3/looks/a\n"),
+        );
+        tree.file(
+            &format!("{HOME}/.config/regolith3/looks/a/root"),
+            "regolith.look: a\nregolith.look.path: /usr/share/regolith-look/nord\nwm.only.a: 1\nwm.gaps.inner.size: 40\n",
+        );
+        let (i3, sway) = both(&tree);
+        assert_eq!(value(&i3, "regolith.look").as_deref(), Some("a"));
+        assert_eq!(value(&i3, "wm.gaps.inner.size").as_deref(), Some("40"));
+        assert_eq!(value(&sway, "regolith.look").as_deref(), Some("nord"));
+        assert_eq!(value(&sway, "wm.gaps.inner.size").as_deref(), Some("7"));
+        assert_eq!(value(&sway, "wm.only.a").as_deref(), Some("1"));
+        assert_eq!(sway.looks.len(), 2);
+    }
+
+    #[test]
+    fn a_folder_without_root_loads_no_look() {
+        let tree = tree();
+        tree.file(
+            &format!("{HOME}/.config/regolith3/Xresources"),
+            format!("regolith.look.path: {HOME}/mylook\n"),
+        );
+        tree.file(&format!("{HOME}/mylook/wm"), "wm.extra: x\n");
+        let (i3, sway) = both(&tree);
+        assert_eq!(value(&i3, "regolith.look"), None);
+        assert_eq!(value(&sway, "regolith.look"), None);
+        assert_eq!(i3.look().root, None);
+    }
+
+    #[test]
+    fn empty_values_and_patterns_per_session() {
+        let tree = tree();
+        tree.file(
+            &format!("{HOME}/.config/regolith3/Xresources"),
+            "wm.empty:\nwm*gaps.outer.size: 3\n",
+        );
+        let (i3, sway) = both(&tree);
+        assert!(!i3.uses_default(b"wm.empty"));
+        assert!(sway.uses_default(b"wm.empty"));
+        assert_eq!(value(&i3, "wm.gaps.outer.size").as_deref(), Some("3"));
+        assert!(sway.uses_default(b"wm.gaps.outer.size"));
+    }
+
+    #[test]
+    fn the_workspace_regex_matches_any_character() {
+        assert!(matches_workspace_regex("wmXworkspace?01:\tx"));
+        assert!(!matches_workspace_regex("wm.workspace"));
+    }
+}
