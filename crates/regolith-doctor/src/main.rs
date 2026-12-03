@@ -3,9 +3,11 @@
 //! This binary parses the command line and prints results; checks and core
 //! types live in the `doctor-checks` and `doctor-core` crates.
 
+mod bar;
 mod cli;
 mod config;
 mod fix;
+mod keyboard;
 mod keys;
 mod live;
 mod session;
@@ -125,6 +127,23 @@ fn run(cli: &Cli) -> Result<ExitStatus, Failure> {
             schema,
             key,
         } => settings::settings(global, *session, schema.as_deref(), key.as_deref()),
+        Command::Bar { session } => bar::bar(global, *session),
+        Command::Keyboard {
+            session,
+            layout,
+            variant,
+            options,
+            model,
+        } => keyboard::keyboard(
+            global,
+            *session,
+            layout.as_deref().map(|layout| keyboard::Explicit {
+                layout,
+                variant: variant.as_deref(),
+                options: options.as_deref(),
+                model: model.as_deref(),
+            }),
+        ),
         Command::Undo { txid } => fix::undo(global, txid.as_deref()),
         Command::Config { session } => config::config(global, *session),
         Command::History => fix::history(global),

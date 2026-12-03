@@ -110,6 +110,30 @@ pub enum Command {
         /// Only this key of the schema
         key: Option<String>,
     },
+    /// Show what each session's bar loads and where each entry comes from
+    Bar {
+        /// Session to show
+        #[arg(long, value_enum, default_value_t = SessionArg::Both)]
+        session: SessionArg,
+    },
+    /// Show the keyboard layouts each session settles on and what every key types
+    Keyboard {
+        /// Session to resolve for (ignored with --layout)
+        #[arg(long, value_enum, default_value_t = SessionArg::Both)]
+        session: SessionArg,
+        /// Compile these comma-separated layouts instead of a session's
+        #[arg(long, value_name = "L")]
+        layout: Option<String>,
+        /// Variants by position, with --layout
+        #[arg(long, value_name = "V", requires = "layout")]
+        variant: Option<String>,
+        /// Comma-separated XKB options, with --layout
+        #[arg(long, value_name = "O", requires = "layout")]
+        options: Option<String>,
+        /// Keyboard model, with --layout
+        #[arg(long, value_name = "M", requires = "layout")]
+        model: Option<String>,
+    },
     /// Show the files, variables, bindings, bars and execs each window manager reads
     Config {
         /// Session to show
@@ -186,6 +210,8 @@ impl Command {
             Command::Session { .. } => "session",
             Command::Keys { .. } => "keys",
             Command::Settings { .. } => "settings",
+            Command::Bar { .. } => "bar",
+            Command::Keyboard { .. } => "keyboard",
             Command::Config { .. } => "config",
             Command::Fix { .. } => "fix",
             Command::Undo { .. } => "undo",

@@ -1,5 +1,5 @@
-//! End-to-end tests of the bar checks' home fixes that move files, on
-//! trees built at run time.
+//! End-to-end tests of the `bar` command and of the home fixes that move
+//! files, on trees built at run time.
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
@@ -84,6 +84,78 @@ impl Drop for Tree {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
     }
+}
+
+#[test]
+fn bar_lists_folders_files_and_blocks() {
+    let tree = Tree::new("list");
+    tree.file(&format!("{CONF_D}/10_a"), "label=x\n[a]\ninstance=one\n")
+        .file(&format!("{CONF_D}/20_b"), "[b]\ncommand = echo\n")
+        .file(&format!("{CONF_D}/30_c"), "[c]\nfull_text=c");
+    let out = tree.doctor(&["--json", "bar", "--session", "i3"]);
+    assert_eq!(out.status.code(), Some(0));
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(doc.get("sway").is_none());
+    let i3 = &doc["i3"];
+    assert_eq!(i3["read"], serde_json::json!([CONF_D]));
+    // Every entry of both folders; the shipped folder is not read.
+    let outcomes: Vec<&str> = i3["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["outcome"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        outcomes,
+        ["loaded", "loaded", "loaded", "not-read", "not-read"]
+    );
+    let blocks = i3["blocks"].as_array().unwrap();
+    assert_eq!(blocks.len(), 3);
+    assert_eq!(blocks[0]["properties"]["label"], "x");
+    assert_eq!(blocks[0]["properties"]["instance"], "one");
+    // The key ends at the first `=`, spaces included.
+    assert_eq!(blocks[1]["properties"]["command "], " echo");
+    assert!(blocks[1]["properties"].get("command").is_none());
+    // A lost last line.
+    assert_eq!(
+        i3["dropped"],
+        serde_json::json!([{ "path": format!("{CONF_D}/30_c"), "line": 2 }])
+    );
+    assert!(blocks[2]["properties"].get("full_text").is_none());
+}
+
+#[test]
+fn a_failing_user_file_falls_back_to_the_shipped_folder() {
+    let tree = Tree::new("fail");
+    tree.file(&format!("{CONF_D}/10_a"), "[a]\n")
+        .file(&format!("{CONF_D}/20_b"), " # indented\n")
+        .file(&format!("{CONF_D}/30_c"), "[c]\n");
+    let i3 = &tree.json(&["bar", "--session", "i3"])["i3"];
+    assert_eq!(
+        i3["read"],
+        serde_json::json!([CONF_D, "/usr/share/i3xrocks/conf.d"])
+    );
+    let outcomes: Vec<&str> = i3["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["outcome"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        outcomes,
+        ["loaded", "failed", "not-read", "loaded", "loaded"]
+    );
+    assert_eq!(
+        i3["files"][1]["error"],
+        serde_json::json!({ "line": 1, "reason": "syntax" })
+    );
+    let names: Vec<&str> = i3["blocks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|b| b["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["a", "time"]);
 }
 
 #[test]
