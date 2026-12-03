@@ -5,6 +5,7 @@
 
 mod cli;
 mod fix;
+mod keys;
 mod session;
 mod settings;
 
@@ -95,6 +96,7 @@ fn run(cli: &Cli) -> Result<ExitStatus, Failure> {
         }
         Command::Explain { topic } => explain(topic, global.json),
         Command::Session { session, vars } => session::session(global, *session, vars),
+        Command::Keys { session, keys } => keys::keys(global, *session, keys),
         Command::Fix {
             dry_run,
             id,

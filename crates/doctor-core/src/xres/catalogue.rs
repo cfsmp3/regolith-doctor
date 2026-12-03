@@ -1,0 +1,223 @@
+//! The key catalogue: the resources the installed window manager
+//! configuration reads with `set_from_resource`.
+//!
+//! For each session the readers come from the session's root
+//! configuration (the user's, `~/.config/regolith3/<session>/config`, when
+//! it exists (i3) or is a regular file (sway), otherwise
+//! `/etc/regolith/<session>/config`) and from every regular file whose name
+//! does not start with `.` in the four partial directories
+//! (`/usr/share/regolith/common/config.d`,
+//! `/usr/share/regolith/<session>/config.d`,
+//! `~/.config/regolith3/common-wm/config.d`,
+//! `~/.config/regolith3/<session>/config.d`). They are listed root
+//! configuration first, then the directories in the order the root
+//! configuration's `include` lines name them (directories it does not
+//! name follow in the order above), files in byte order.
+
+use super::session::HomeFiles;
+use crate::finding::Session;
+use crate::rootfs::{FileKind, RootFs};
+
+/// One `set_from_resource` line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Reader {
+    /// The file, as a path inside the root.
+    pub path: String,
+    /// Its line.
+    pub line: u32,
+    /// The variable it sets, such as `$mod`.
+    pub variable: String,
+    /// The resource it reads.
+    pub key: String,
+    /// The default exactly as written after the key, blanks at the edges
+    /// removed and quotes kept.
+    pub default: String,
+}
+
+fn session_dir(session: Session) -> &'static str {
+    match session {
+        Session::Sway => "sway",
+        _ => "i3",
+    }
+}
+
+/// The root configuration a session reads.
+pub fn root_config(fs: &RootFs, home: Option<&HomeFiles>, session: Session) -> String {
+    let name = session_dir(session);
+    if let Some(home) = home {
+        let user = format!(
+            "{}/.config/regolith3/{name}/config",
+            home.home.trim_end_matches('/')
+        );
+        let kind = fs.kind(&user).unwrap_or(FileKind::Missing);
+        let taken = match session {
+            Session::Sway => kind == FileKind::File,
+            _ => kind != FileKind::Missing,
+        };
+        if taken {
+            return user;
+        }
+    }
+    format!("/etc/regolith/{name}/config")
+}
+
+/// The catalogue of `session`: every reader, in order.
+pub fn readers(fs: &RootFs, home: Option<&HomeFiles>, session: Session) -> Vec<Reader> {
+    let name = session_dir(session);
+    let root = root_config(fs, home, session);
+    let root_text = fs.read(&root).ok().flatten().unwrap_or_default();
+    let mut readers = parse(&root, &root_text);
+    let mut dirs = vec![
+        "/usr/share/regolith/common/config.d".to_owned(),
+        format!("/usr/share/regolith/{name}/config.d"),
+    ];
+    if let Some(home) = home {
+        let base = home.home.trim_end_matches('/');
+        dirs.push(format!("{base}/.config/regolith3/common-wm/config.d"));
+        dirs.push(format!("{base}/.config/regolith3/{name}/config.d"));
+    }
+    let included = include_order(&root_text, home);
+    dirs.sort_by_key(|dir| included.iter().position(|i| i == dir).unwrap_or(usize::MAX));
+    for dir in dirs {
+        for file in fs.read_dir(&dir).unwrap_or_default() {
+            if file.starts_with('.') {
+                continue;
+            }
+            let path = format!("{dir}/{file}");
+            if fs.kind(&path).ok() != Some(FileKind::File) {
+                continue;
+            }
+            let text = fs.read(&path).ok().flatten().unwrap_or_default();
+            readers.extend(parse(&path, &text));
+        }
+    }
+    readers
+}
+
+/// The directories the `include` lines of a root configuration name, in
+/// order, with `$HOME` and `~` expanded and the trailing `/*` removed.
+fn include_order(text: &[u8], home: Option<&HomeFiles>) -> Vec<String> {
+    let text = String::from_utf8_lossy(text);
+    let mut dirs = Vec::new();
+    for line in text.lines() {
+        let mut words = line.split_whitespace();
+        if words.next() != Some("include") {
+            continue;
+        }
+        let Some(target) = words.next() else { continue };
+        let target = match home {
+            Some(home) => {
+                let base = home.home.trim_end_matches('/');
+                let expanded = target.replace("$HOME", base);
+                match expanded.strip_prefix('~') {
+                    Some(rest) if rest.is_empty() || rest.starts_with('/') => {
+                        format!("{base}{rest}")
+                    }
+                    _ => expanded,
+                }
+            }
+            None => target.to_owned(),
+        };
+        let dir = target
+            .strip_suffix("/*")
+            .unwrap_or(&target)
+            .trim_end_matches('/');
+        if !dirs.iter().any(|d| d == dir) {
+            dirs.push(dir.to_owned());
+        }
+    }
+    dirs
+}
+
+/// The `set_from_resource` lines of one file.
+pub fn parse(path: &str, bytes: &[u8]) -> Vec<Reader> {
+    let text = String::from_utf8_lossy(bytes);
+    let mut readers = Vec::new();
+    for (index, line) in text.split('\n').enumerate() {
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        let Some(rest) = line.trim_start().strip_prefix("set_from_resource") else {
+            continue;
+        };
+        if !rest.starts_with([' ', '\t']) {
+            continue;
+        }
+        let rest = rest.trim_start();
+        let Some((variable, rest)) = split_word(rest) else {
+            continue;
+        };
+        let Some((key, rest)) = split_word(rest) else {
+            continue;
+        };
+        readers.push(Reader {
+            path: path.to_owned(),
+            line: index as u32 + 1,
+            variable: variable.to_owned(),
+            key: key.to_owned(),
+            default: rest.trim().to_owned(),
+        });
+    }
+    readers
+}
+
+fn split_word(text: &str) -> Option<(&str, &str)> {
+    let text = text.trim_start();
+    if text.is_empty() {
+        return None;
+    }
+    let end = text.find([' ', '\t']).unwrap_or(text.len());
+    Some((&text[..end], &text[end..]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testutil::TempTree;
+
+    #[test]
+    fn readers_follow_the_include_order() {
+        let tree = TempTree::new();
+        tree.file(
+            "/etc/regolith/i3/config",
+            "# set_from_resource <var> <key> <default>\nset_from_resource $mod  wm.mod Mod4\n\
+             include $HOME/.config/regolith3/i3/config.d/*\ninclude /usr/share/regolith/i3/config.d/*\n",
+        );
+        tree.file(
+            "/usr/share/regolith/i3/config.d/40_style",
+            "  set_from_resource $c wm.client.focused.color.border \"#002b36\"  \n",
+        );
+        tree.file(
+            "/usr/share/regolith/i3/config.d/.hidden",
+            "set_from_resource $h wm.hidden x\n",
+        );
+        tree.file(
+            "/usr/share/regolith/common/config.d/10_x",
+            "set_from_resource $x wm.x\n",
+        );
+        tree.file(
+            "/home/user/.config/regolith3/i3/config.d/99_mine",
+            "set_from_resource $m wm.mine 1\n",
+        );
+        let fs = RootFs::new(tree.root()).unwrap();
+        let home = HomeFiles::new("/home/user");
+        let found: Vec<(String, String)> = readers(&fs, Some(&home), Session::I3)
+            .into_iter()
+            .map(|r| (r.key, r.default))
+            .collect();
+        assert_eq!(
+            found,
+            [
+                ("wm.mod".into(), "Mod4".into()),
+                ("wm.mine".into(), "1".into()),
+                (
+                    "wm.client.focused.color.border".into(),
+                    "\"#002b36\"".into()
+                ),
+                ("wm.x".into(), String::new()),
+            ]
+        );
+        assert_eq!(
+            root_config(&fs, Some(&home), Session::Sway),
+            "/etc/regolith/sway/config"
+        );
+    }
+}

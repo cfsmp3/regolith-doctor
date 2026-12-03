@@ -37,7 +37,8 @@
 //!   environment, autostart entries, application list, portal backends,
 //!   notification owners and crash reports.
 //! - [`xres`]: X resources as each Regolith session builds them: the
-//!   preprocessor, the line grammars, the load order and look selection.
+//!   preprocessor, the line grammars, the load order and look selection,
+//!   and the key catalogue.
 //!
 //! Checks never read the live system directly; they go through
 //! [`rootfs::RootFs`] so that the same code runs against `/` and against a

@@ -8,11 +8,14 @@
 //!   databases that remember what each entry replaced;
 //! - [`xrm`]: the X resource manager's pattern matching and precedence,
 //!   and the value decoding the look selection sees on X11;
-//! - [`session`]: each session's load order and look selection.
+//! - [`session`]: each session's load order and look selection;
+//! - [`catalogue`]: the keys the installed window manager configuration
+//!   reads, with their defaults.
 //!
 //! Nothing here starts a program: the preprocessor, xrdb, trawld and the
 //! window managers are modelled, not run.
 
+pub mod catalogue;
 pub mod cpp;
 pub mod db;
 pub mod lex;
