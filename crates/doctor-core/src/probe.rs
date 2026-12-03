@@ -18,6 +18,7 @@
 //! [`view`] reads the answers into the shapes the checks and the `live`
 //! command share.
 
+pub mod action;
 pub mod dbus;
 pub mod ipc;
 pub mod journal;

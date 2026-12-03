@@ -85,6 +85,12 @@ pub trait Check: Send + Sync {
         false
     }
 
+    /// Whether [`Check::fixes`] can propose actions in the running session
+    /// ([`Repair::Action`](crate::fix::Repair::Action)).
+    fn has_actions(&self) -> bool {
+        false
+    }
+
     /// Whether the check judges the running session: it draws its facts
     /// from the probes, and is skipped when there is no session data at
     /// all.

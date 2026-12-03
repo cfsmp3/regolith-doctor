@@ -3,9 +3,12 @@
 //! - A check with file fixes returns, for each finding, a [`Proposal`]: the
 //!   finding and the [`FileEdit`]s that fix it ([`Repair::Edits`]), or why
 //!   it has none. A check whose fixes are commands the user runs gives the
-//!   command and the one that undoes it ([`Repair::Command`]); the doctor
-//!   never runs them. Checks without either leave every finding to the
-//!   user ([`Check::fixes`](crate::Check::fixes)).
+//!   command and the one that undoes it, if any ([`Repair::Command`]); the
+//!   doctor never runs them. A check whose fix is an action in the running
+//!   session gives the action ([`Repair::Action`]); the doctor performs
+//!   it only in a live session, and leaves it to the user otherwise
+//!   ([`Reason::NeedsSession`]). Checks without any of these leave every
+//!   finding to the user ([`Check::fixes`](crate::Check::fixes)).
 //! - A [`Plan`] gathers the proposals of one run: one [`Change`] per file,
 //!   carrying every accepted fix that touches it, in the byte order of the
 //!   paths. It can be shown as a unified diff or as a [`PlanDoc`], and a
@@ -45,21 +48,23 @@ use crate::edit::sources::SourceOp;
 use crate::finding::Finding;
 use crate::sources::Format;
 
+pub use crate::probe::action::SessionAction;
 pub use plan::{
-    Action, Applied, CREATED_DIR_MODE, CREATED_MODE, Change, ChangeDoc, Item, ManualDoc, Outcome,
-    Plan, PlanDoc, Skip,
+    Action, ActionDoc, Applied, CREATED_DIR_MODE, CREATED_MODE, Change, ChangeDoc, Item, ManualDoc,
+    Outcome, Plan, PlanDoc, Skip,
 };
 pub use state::{State, Transaction, TxState};
 pub use stores::Stores;
 
 /// A fix the user applies by running a command, with the command that
-/// undoes it. Each is one line of POSIX shell words.
+/// undoes it when there is one. Each is one line of POSIX shell words.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Command {
     /// The command that fixes the finding.
     pub command: String,
-    /// The command that restores what was there before.
-    pub undo: String,
+    /// The command that restores what was there before; `None` for a
+    /// command nothing undoes (reloading resources, stopping a process).
+    pub undo: Option<String>,
 }
 
 /// Version of the plan document. Bump it on any incompatible change.
@@ -152,6 +157,9 @@ pub enum Repair {
     /// It has no file fix; the user runs this command (in their session)
     /// to fix it.
     Command(Command),
+    /// It has no file fix; the doctor performs this action in the running
+    /// session.
+    Action(SessionAction),
 }
 
 /// A finding with its repair.
@@ -216,6 +224,10 @@ pub enum Reason {
     /// Something sits where the file is to be created (a link that leads
     /// nowhere included), or where a directory above it should be.
     Occupied,
+    /// The fix is an action in a running session and there is no session
+    /// to act on: the findings come from a snapshot or another root, or
+    /// the session is gone.
+    NeedsSession,
 }
 
 impl Reason {
@@ -236,6 +248,7 @@ impl Reason {
             Reason::Locked => "locked",
             Reason::ThroughLink => "through-link",
             Reason::Occupied => "occupied",
+            Reason::NeedsSession => "needs-session",
         }
     }
 }

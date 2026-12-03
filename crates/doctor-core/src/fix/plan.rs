@@ -11,8 +11,10 @@ use super::{Command, Edit, FixError, PLAN_SCHEMA_VERSION, Proposal, Reason, Repa
 use crate::edit::{
     self, EditError, apt_conf as conf_edit, extended_states, sources as source_edit,
 };
+use crate::finding::Session;
 use crate::finding::{Finding, FixClass};
 use crate::id::CheckId;
+use crate::probe::action::{Kind, SessionAction};
 use crate::registry::{Context, Registry};
 use crate::sources::{self, Format, is_false, is_true};
 use crate::{apt_conf, diff, report, sha256};
@@ -77,6 +79,8 @@ pub enum Outcome {
     Edits(Vec<(String, Edit)>),
     /// No edit is made, for this reason.
     Manual(Reason),
+    /// The doctor performs this action in the running session.
+    Action(SessionAction),
 }
 
 impl Item {
@@ -97,7 +101,7 @@ impl Item {
     pub fn paths(&self) -> Vec<&str> {
         let mut paths: Vec<&str> = match &self.outcome {
             Outcome::Edits(edits) => edits.iter().map(|(p, _)| p.as_str()).collect(),
-            Outcome::Manual(_) => Vec::new(),
+            Outcome::Manual(_) | Outcome::Action(_) => Vec::new(),
         };
         paths.sort_unstable();
         paths.dedup();
@@ -184,6 +188,39 @@ pub struct PlanDoc {
     pub changes: Vec<ChangeDoc>,
     /// The findings fixed by hand.
     pub manual: Vec<ManualDoc>,
+    /// The actions the doctor performs in the running session.
+    #[serde(default)]
+    pub actions: Vec<ActionDoc>,
+}
+
+/// An action of a [`PlanDoc`]: one per check, kind and target.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActionDoc {
+    /// The check whose findings it fixes.
+    pub id: CheckId,
+    /// The window manager session it acts on.
+    pub session: Session,
+    /// `reload` or `restart-unit`.
+    pub kind: Kind,
+    /// The IPC socket path for a reload, the unit for a restart.
+    pub target: String,
+    /// What the action does.
+    pub message: String,
+    /// The IPC socket path of the session it was planned in; the action
+    /// is performed only while that session still answers there.
+    pub socket: String,
+}
+
+impl ActionDoc {
+    /// The action it describes.
+    pub fn action(&self) -> SessionAction {
+        SessionAction {
+            kind: self.kind,
+            session: self.session,
+            target: self.target.clone(),
+            socket: self.socket.clone(),
+        }
+    }
 }
 
 /// One change of a [`PlanDoc`].
@@ -262,6 +299,10 @@ pub struct Plan {
     items: Vec<Item>,
     files: BTreeMap<String, Original>,
     warnings: Vec<String>,
+    /// Actions of a stored plan that this plan does not have.
+    stale_actions: Vec<ActionDoc>,
+    /// Actions of a stored plan left to the user.
+    manual_actions: Vec<ManualDoc>,
 }
 
 impl Plan {
@@ -273,7 +314,7 @@ impl Plan {
         for check in registry.iter() {
             let id = check.info().id;
             let wanted = if ids.is_empty() {
-                check.has_file_fixes() || check.has_commands()
+                check.has_file_fixes() || check.has_commands() || check.has_actions()
             } else {
                 ids.contains(&id)
             };
@@ -297,6 +338,8 @@ impl Plan {
             items: Vec::new(),
             files: BTreeMap::new(),
             warnings: Vec::new(),
+            stale_actions: Vec::new(),
+            manual_actions: Vec::new(),
         };
         for proposal in proposals {
             let mut command = None;
@@ -307,6 +350,10 @@ impl Plan {
                     command = Some(c);
                     Outcome::Manual(Reason::Manual)
                 }
+                // An action needs the session it was found in, answering
+                // now; a replayed session cannot be acted on.
+                Repair::Action(action) if cx.probes.is_live() => Outcome::Action(action),
+                Repair::Action(_) => Outcome::Manual(Reason::NeedsSession),
                 Repair::Edits(edits) => plan.resolve(cx, &proposal.finding, edits)?,
             };
             plan.items.push(Item {
@@ -649,6 +696,43 @@ impl Plan {
             ids: self.ids.clone(),
             changes: changes.iter().map(Change::doc).collect(),
             manual: self.manual_docs(),
+            actions: self.action_docs(),
+        }
+    }
+
+    /// The actions of the plan, one per check, kind and target, in the
+    /// order of the items.
+    pub fn action_docs(&self) -> Vec<ActionDoc> {
+        let mut docs: Vec<ActionDoc> = Vec::new();
+        for item in &self.items {
+            let Outcome::Action(action) = &item.outcome else {
+                continue;
+            };
+            let id = item.finding.id;
+            let known = docs
+                .iter()
+                .any(|d| d.id == id && d.kind == action.kind && d.target == action.target);
+            if !known {
+                docs.push(ActionDoc {
+                    id,
+                    session: action.session,
+                    kind: action.kind,
+                    target: action.target.clone(),
+                    message: action.describe(),
+                    socket: action.socket.clone(),
+                });
+            }
+        }
+        docs
+    }
+
+    /// Takes the actions out of the plan and leaves them to the user with
+    /// the reason `needs-session`: the session to act on is not there.
+    pub fn without_session(&mut self) {
+        for item in &mut self.items {
+            if matches!(item.outcome, Outcome::Action(_)) {
+                item.outcome = Outcome::Manual(Reason::NeedsSession);
+            }
         }
     }
 
@@ -666,12 +750,34 @@ impl Plan {
                         reason,
                         message: item.finding.message.clone(),
                         command: item.command.as_ref().map(|c| c.command.clone()),
-                        undo_command: item.command.as_ref().map(|c| c.undo.clone()),
+                        undo_command: item.command.as_ref().and_then(|c| c.undo.clone()),
                     })
                 }
-                Outcome::Edits(_) => None,
+                Outcome::Edits(_) | Outcome::Action(_) => None,
             })
+            .chain(self.manual_actions.iter().cloned())
             .collect()
+    }
+
+    /// The actions of the stored plan given to [`Plan::verify`] that this
+    /// plan does not have: their session no longer answers where it did,
+    /// or their findings are gone.
+    pub fn stale_actions(&self) -> &[ActionDoc] {
+        &self.stale_actions
+    }
+
+    /// Leaves an action of a stored plan to the user, with the reason
+    /// `needs-session`.
+    pub fn leave_to_user(&mut self, action: &ActionDoc) {
+        self.manual_actions.push(ManualDoc {
+            id: action.id,
+            path: None,
+            line: None,
+            reason: Reason::NeedsSession,
+            message: action.message.clone(),
+            command: None,
+            undo_command: None,
+        });
     }
 
     /// Narrows the plan to the files a stored plan lists and checks that it
@@ -691,8 +797,34 @@ impl Plan {
         let listed: Vec<&str> = stored.changes.iter().map(|c| c.path.as_str()).collect();
         self.items.retain(|item| match &item.outcome {
             Outcome::Edits(edits) => edits.iter().all(|(p, _)| listed.contains(&p.as_str())),
-            Outcome::Manual(_) => true,
+            Outcome::Manual(_) | Outcome::Action(_) => true,
         });
+        // An action is performed only as planned: in the same session,
+        // answering on the same socket.
+        let planned = |id: CheckId, action: &SessionAction| {
+            stored
+                .actions
+                .iter()
+                .any(|doc| doc.id == id && doc.action() == *action)
+        };
+        for item in &mut self.items {
+            if let Outcome::Action(action) = &item.outcome {
+                if !planned(item.finding.id, action) {
+                    item.outcome = Outcome::Manual(Reason::NeedsSession);
+                }
+            }
+        }
+        self.stale_actions = stored
+            .actions
+            .iter()
+            .filter(|doc| {
+                !self.items.iter().any(|item| {
+                    matches!(&item.outcome, Outcome::Action(a)
+                        if item.finding.id == doc.id && *a == doc.action())
+                })
+            })
+            .cloned()
+            .collect();
         let changes = self
             .changes(&self.all())
             .map_err(|e| FixError::Plan(e.to_string()))?;

@@ -6,11 +6,12 @@ use std::path::Path;
 use std::sync::Arc;
 
 use doctor_core::fix::{
-    Applied, ChangeDoc, FixError, Item, ManualDoc, PLAN_SCHEMA_VERSION, Plan, PlanDoc, Reason,
-    Stores, Transaction,
+    ActionDoc, Applied, ChangeDoc, FixError, Item, ManualDoc, PLAN_SCHEMA_VERSION, Plan, PlanDoc,
+    Reason, SessionAction, Stores, Transaction,
 };
-use doctor_core::probe::Probes;
-use doctor_core::{CheckId, Context, ExitStatus, RootFs};
+use doctor_core::probe::action::{self, Kind};
+use doctor_core::probe::{LiveEnv, Probes};
+use doctor_core::{CheckId, Context, ExitStatus, RootFs, Session};
 use serde::Serialize;
 
 use crate::Failure;
@@ -97,11 +98,27 @@ pub fn fix(
         if let Err(e) = plan.verify(doc) {
             return refused(&e, global.json);
         }
+        settle_stale_actions(&mut plan, &cx.probes);
     }
     if args.dry_run {
         dry_run(&plan, global.json)
     } else {
-        apply(&plan, &state, args.yes, global.json)
+        apply(&plan, &state, &cx, args.yes, global.json)
+    }
+}
+
+/// The actions of a stored plan that the plan made now does not have.
+/// One whose session still answers where it was planned has nothing left
+/// to do: its findings are gone. Any other is left to the user, since the
+/// session it was planned against is not there to act on.
+fn settle_stale_actions(plan: &mut Plan, probes: &Probes) {
+    let stale: Vec<ActionDoc> = plan.stale_actions().to_vec();
+    for doc in &stale {
+        let answers =
+            probes.is_live() && action::session_at(Path::new(&doc.socket)) == Some(doc.session);
+        if !answers {
+            plan.leave_to_user(doc);
+        }
     }
 }
 
@@ -110,6 +127,7 @@ fn dry_run(plan: &Plan, json: bool) -> Result<ExitStatus, Failure> {
         .changes(&plan.all())
         .map_err(|e| Failure::Error(e.to_string()))?;
     let manual = plan.manual_docs();
+    let actions = plan.action_docs();
     if json {
         print_json(&plan.doc(&changes))?;
     } else {
@@ -122,17 +140,72 @@ fn dry_run(plan: &Plan, json: bool) -> Result<ExitStatus, Failure> {
                 eprintln!("{line}");
             }
         }
+        for action in &actions {
+            eprintln!("action {} ({}): {}", action.id, action.kind, action.message);
+        }
     }
-    Ok(if changes.is_empty() && manual.is_empty() {
-        ExitStatus::Clean
-    } else {
-        ExitStatus::Warnings
-    })
+    Ok(
+        if changes.is_empty() && manual.is_empty() && actions.is_empty() {
+            ExitStatus::Clean
+        } else {
+            ExitStatus::Warnings
+        },
+    )
+}
+
+/// An action of `fix`, with how it went.
+#[derive(Debug, Serialize)]
+struct ActionResultDoc {
+    id: CheckId,
+    session: Session,
+    kind: Kind,
+    target: String,
+    message: String,
+    socket: String,
+    outcome: action::Outcome,
+    detail: Option<String>,
+}
+
+/// Performs the plan's actions in the running session, each once.
+fn perform_actions(plan: &Plan, cx: &Context) -> Vec<ActionResultDoc> {
+    let Some(env) = cx.probes.env() else {
+        return Vec::new();
+    };
+    plan.action_docs()
+        .into_iter()
+        .map(|doc| {
+            let verdict = perform(&doc.action(), env);
+            ActionResultDoc {
+                id: doc.id,
+                session: doc.session,
+                kind: doc.kind,
+                target: doc.target,
+                message: doc.message,
+                socket: doc.socket,
+                outcome: verdict.outcome,
+                detail: verdict.detail,
+            }
+        })
+        .collect()
+}
+
+/// Performs one action.
+fn perform(planned: &SessionAction, env: &LiveEnv) -> action::Verdict {
+    match planned.kind {
+        Kind::RestartUnit => action::restart_unit(env, &planned.target),
+        Kind::Reload => action::reload(Path::new(&planned.target)),
+    }
 }
 
 /// Asks about every guided fix, unless `yes`, then applies what was
-/// accepted.
-fn apply(plan: &Plan, state: &Stores, yes: bool, json: bool) -> Result<ExitStatus, Failure> {
+/// accepted, then performs the actions.
+fn apply(
+    plan: &Plan,
+    state: &Stores,
+    cx: &Context,
+    yes: bool,
+    json: bool,
+) -> Result<ExitStatus, Failure> {
     let items = plan.items();
     let mut accepted = vec![false; items.len()];
     let mut answers = io::stdin().lock();
@@ -149,15 +222,20 @@ fn apply(plan: &Plan, state: &Stores, yes: bool, json: bool) -> Result<ExitStatu
         .into_iter()
         .filter(|&i| !accepted[i])
         .collect();
-    let report = ApplyReport::new(plan, &applied, &declined);
+    let mut report = ApplyReport::new(plan, &applied, &declined);
+    report.actions = perform_actions(plan, cx);
     if json {
         print_json(&report)?;
     } else {
         report.print_text();
     }
+    let actions_done = report
+        .actions
+        .iter()
+        .all(|a| a.outcome == action::Outcome::Done);
     Ok(if report.skipped.iter().any(|s| not_created(s.reason)) {
         ExitStatus::Errors
-    } else if report.skipped.is_empty() && report.manual.is_empty() {
+    } else if report.skipped.is_empty() && report.manual.is_empty() && actions_done {
         ExitStatus::Clean
     } else {
         ExitStatus::Warnings
@@ -274,14 +352,16 @@ fn manual_lines(item: &ManualDoc, root: &str) -> Vec<String> {
         "manual {}{place} ({}): {}",
         item.id, item.reason, item.message
     )];
-    if let (Some(command), Some(undo)) = (&item.command, &item.undo_command) {
+    if let Some(command) = &item.command {
         let session = if root == "/" {
             "in your session".to_owned()
         } else {
             format!("in a session of the system at {root}, not on this one")
         };
         lines.push(format!("  run {session}: {command}"));
-        lines.push(format!("  undo it with: {undo}"));
+        if let Some(undo) = &item.undo_command {
+            lines.push(format!("  undo it with: {undo}"));
+        }
     }
     lines
 }
@@ -312,6 +392,7 @@ struct ApplyReport {
     applied: Vec<ChangeDoc>,
     skipped: Vec<SkipDoc>,
     manual: Vec<ManualDoc>,
+    actions: Vec<ActionResultDoc>,
 }
 
 impl ApplyReport {
@@ -363,6 +444,7 @@ impl ApplyReport {
             applied: applied.changes.iter().map(|c| c.doc()).collect(),
             skipped,
             manual: plan.manual_docs(),
+            actions: Vec::new(),
         }
     }
 
@@ -405,6 +487,19 @@ impl ApplyReport {
                 println!("{line}");
             }
         }
+        for done in &self.actions {
+            let detail = match &done.detail {
+                Some(detail) if done.outcome != action::Outcome::Done => format!(": {detail}"),
+                _ => String::new(),
+            };
+            println!(
+                "action {} ({}): {}: {}{detail}",
+                done.id,
+                done.kind,
+                done.message,
+                done.outcome.as_str()
+            );
+        }
         let sources_changed = self
             .applied
             .iter()
@@ -412,7 +507,11 @@ impl ApplyReport {
         if sources_changed {
             println!("Run `apt update` so that apt reads the changed sources.");
         }
-        if self.applied.is_empty() && self.skipped.is_empty() && self.manual.is_empty() {
+        if self.applied.is_empty()
+            && self.skipped.is_empty()
+            && self.manual.is_empty()
+            && self.actions.is_empty()
+        {
             println!("nothing to fix");
         }
     }

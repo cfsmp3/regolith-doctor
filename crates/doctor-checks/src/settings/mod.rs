@@ -292,17 +292,23 @@ pub(crate) fn command_repair(
     if is_locked(resolved, world) {
         Repair::Refused(Reason::Locked)
     } else {
-        Repair::Command(Command { command, undo })
+        Repair::Command(Command {
+            command,
+            undo: Some(undo),
+        })
     }
 }
 
 /// The fix text of a finding for its repair.
 pub(crate) fn fix_summary(repair: &Repair, otherwise: &str) -> String {
     match repair {
-        Repair::Command(c) => format!(
-            "Run `{}` in the session; `{}` undoes it.",
-            c.command, c.undo
-        ),
+        Repair::Command(Command {
+            command,
+            undo: Some(undo),
+        }) => format!("Run `{command}` in the session; `{undo}` undoes it."),
+        Repair::Command(Command { command, undo: None }) => {
+            format!("Run `{command}` in the session.")
+        }
         Repair::Refused(Reason::Locked) => {
             "The setting is locked by the administrator; only the administrator's database can change it.".into()
         }

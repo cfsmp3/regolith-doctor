@@ -185,7 +185,7 @@ fn strs(items: &[&str]) -> Value {
 
 fn command(repair: &Repair) -> (&str, &str) {
     match repair {
-        Repair::Command(c) => (&c.command, &c.undo),
+        Repair::Command(c) => (&c.command, c.undo.as_deref().expect("an undo command")),
         other => panic!("no command: {other:?}"),
     }
 }
