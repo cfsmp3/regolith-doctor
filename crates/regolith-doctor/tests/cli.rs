@@ -41,9 +41,14 @@ fn clean_system_exits_zero_with_an_empty_report() {
             "APT-008",
             "APT-009",
             "APT-010",
+            "BAR-004",
+            "CFG-015",
             "COMP-002",
             "COMP-003",
+            "COMP-004",
             "DISP-002",
+            "DISP-003",
+            "DISP-004",
             "ENV-001",
             "INPUT-001",
             "KBD-001",
@@ -54,6 +59,7 @@ fn clean_system_exits_zero_with_an_empty_report() {
             "LOOK-001",
             "LOOK-003",
             "NOTIF-001",
+            "NOTIF-002",
             "PKG-001",
             "PKG-002",
             "PKG-003",
@@ -64,6 +70,7 @@ fn clean_system_exits_zero_with_an_empty_report() {
             "PKG-010",
             "PKG-011",
             "PORT-001",
+            "PORT-002",
             "PWR-002",
             "SES-001",
             "SES-002",
@@ -82,10 +89,34 @@ fn clean_system_exits_zero_with_an_empty_report() {
             "XRES-006",
             "XRES-007",
             "XRES-008",
+            "XRES-009",
         ])
     );
     assert_eq!(json["findings"], serde_json::json!([]));
     assert!(json.get("failures").is_none());
+    // Another root has no session to ask: the live checks are skipped.
+    let skipped: Vec<&str> = json["skipped"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| {
+            assert_eq!(s["reason"], "needs-session");
+            s["id"].as_str().unwrap()
+        })
+        .collect();
+    assert_eq!(
+        skipped,
+        [
+            "BAR-004",
+            "CFG-015",
+            "COMP-004",
+            "DISP-003",
+            "DISP-004",
+            "NOTIF-002",
+            "PORT-002",
+            "XRES-009"
+        ]
+    );
 }
 
 #[test]
@@ -116,7 +147,7 @@ fn text_output_names_the_check_and_the_file() {
     assert!(text.contains("ENV-001 error [i3, sway]:"), "{text}");
     assert!(text.contains("at /proc/sys/kernel/arch"), "{text}");
     assert!(
-        text.contains("51 checks run: 1 error, 0 warnings, 0 info"),
+        text.contains("59 checks run: 1 error, 0 warnings, 0 info"),
         "{text}"
     );
 }
@@ -154,9 +185,9 @@ fn apt_checks_can_be_selected_by_id_and_session() {
     assert_eq!(out.status.code(), Some(0));
     let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(json["checks"], serde_json::json!(["APT-001", "APT-010"]));
-    // Three session checks concern one session only: SES-003 sway,
-    // COMP-003 and INPUT-001 i3.
-    for (session, count) in [("i3", 50), ("sway", 49)] {
+    // Four checks concern one session only: SES-003 sway, COMP-003,
+    // COMP-004 and INPUT-001 i3.
+    for (session, count) in [("i3", 58), ("sway", 56)] {
         let out = doctor(&["--json", "check", "--root", root, "--session", session]);
         let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
         assert_eq!(json["checks"].as_array().unwrap().len(), count, "{session}");
@@ -411,7 +442,7 @@ fn link_loops_fail_only_the_checks_that_need_the_file() {
             "SES-010"
         ]
     );
-    assert_eq!(json["checks"].as_array().unwrap().len(), 51);
+    assert_eq!(json["checks"].as_array().unwrap().len(), 59);
     assert_eq!(json["findings"][0]["id"], "APT-002");
 }
 

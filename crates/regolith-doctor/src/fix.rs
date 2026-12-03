@@ -11,7 +11,7 @@ use doctor_core::fix::{
 };
 use doctor_core::probe::action::{self, Kind};
 use doctor_core::probe::{LiveEnv, Probes};
-use doctor_core::{CheckId, Context, ExitStatus, RootFs, Session};
+use doctor_core::{Check, CheckId, Context, ExitStatus, RootFs, Session};
 use serde::Serialize;
 
 use crate::Failure;
@@ -174,7 +174,7 @@ fn perform_actions(plan: &Plan, cx: &Context) -> Vec<ActionResultDoc> {
     plan.action_docs()
         .into_iter()
         .map(|doc| {
-            let verdict = perform(&doc.action(), env);
+            let verdict = perform(&doc.action(), env, cx);
             ActionResultDoc {
                 id: doc.id,
                 session: doc.session,
@@ -189,11 +189,37 @@ fn perform_actions(plan: &Plan, cx: &Context) -> Vec<ActionResultDoc> {
         .collect()
 }
 
-/// Performs one action.
-fn perform(planned: &SessionAction, env: &LiveEnv) -> action::Verdict {
+/// Performs one action. A reload the window manager confirmed is done
+/// only when the running configuration no longer differs from the files.
+fn perform(planned: &SessionAction, env: &LiveEnv, cx: &Context) -> action::Verdict {
     match planned.kind {
         Kind::RestartUnit => action::restart_unit(env, &planned.target),
-        Kind::Reload => action::reload(Path::new(&planned.target)),
+        Kind::Reload => {
+            let verdict = action::reload(Path::new(&planned.target));
+            if verdict.outcome != action::Outcome::Done {
+                return verdict;
+            }
+            let fresh = Context {
+                fs: cx.fs.clone(),
+                home: cx.home.clone(),
+                user: cx.user.clone(),
+                probes: Arc::new(Probes::live(env.clone(), cx.home.clone(), false)),
+            };
+            match doctor_checks::live::RunningConfig.run(&fresh) {
+                Ok(findings) if findings.is_empty() => verdict,
+                Ok(_) => action::Verdict {
+                    outcome: action::Outcome::Failed,
+                    detail: Some(
+                        "the window manager reloaded, but the running configuration still differs from the files"
+                            .to_owned(),
+                    ),
+                },
+                Err(e) => action::Verdict {
+                    outcome: action::Outcome::Failed,
+                    detail: Some(format!("the configuration could not be read again: {e}")),
+                },
+            }
+        }
     }
 }
 

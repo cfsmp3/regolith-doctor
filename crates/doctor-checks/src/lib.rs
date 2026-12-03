@@ -9,6 +9,7 @@ pub mod apt;
 pub mod data;
 pub mod docs;
 pub mod env;
+pub mod live;
 pub mod pkg;
 pub mod session;
 pub mod settings;
@@ -25,6 +26,7 @@ pub fn registry() -> Registry {
         .chain(pkg::checks())
         .chain(settings::checks())
         .chain(session::checks())
+        .chain(live::checks())
         .chain(xres::checks())
     {
         registry.register(check);

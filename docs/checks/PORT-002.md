@@ -4,18 +4,24 @@
 |---|---|
 | Area | PORT |
 | Sessions | i3 (X11) and sway (Wayland) |
-| Releases | Regolith 3.4, 3.5 |
-| Needs | a running session (recorded output can be replayed) |
+| Releases | Regolith 3.5 |
+| Needs | a running session, or a snapshot of one (`--snapshot`) |
 | Fix class | report-only |
-| Status | planned |
+| Status | implemented |
 
 ## What it detects
 
-`org.freedesktop.portal.Desktop` cannot be activated, or reading the colour scheme through the Settings interface fails, so dialogs and dark mode break in sandboxed and GTK4 applications.
+`org.freedesktop.portal.Desktop` cannot be reached, or reading the colour scheme through its Settings interface fails, so file dialogs and dark mode break in sandboxed and GTK4 applications.
 
 ## How it is detected
 
-With a running session the doctor introspects the portal on D-Bus and calls it, with timeouts.
+When `xdg-desktop-portal` is installed, the doctor asks the session bus, each call with a 5 s timeout. One error per failure, naming the session:
+
+- the name has no owner and the bus cannot activate it (then nothing else is judged);
+- `ReadOne("org.freedesktop.appearance", "color-scheme")` on the portal's Settings interface returns an error (the evidence names the error and its message) or does not answer in time (noted as a timeout);
+- the portal object's introspection does not offer `org.freedesktop.portal.FileChooser`.
+
+The evidence is the portal probe (`bus.portal`). The answer is the same in both sessions.
 
 ## Fix
 

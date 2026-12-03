@@ -4,22 +4,30 @@
 |---|---|
 | Area | DISP |
 | Sessions | i3 (X11) and sway (Wayland) |
-| Releases | Regolith 3.4, 3.5 |
-| Needs | a running session (recorded output can be replayed) |
+| Releases | Regolith 3.5 |
+| Needs | a running session, or a snapshot of one (`--snapshot`) |
 | Fix class | report-only |
-| Status | planned |
+| Status | implemented |
 
 ## What it detects
 
-The window manager still reports outputs that are disconnected or unknown (seen with NVIDIA and headless setups), and those outputs take workspaces that then cannot be reached.
+The window manager reports outputs that cannot be used (seen with NVIDIA and headless setups), and workspaces on them cannot be reached.
 
 ## How it is detected
 
-The doctor looks in the live `get_outputs` reply for outputs with zero size, an `<Unknown>` name, or inactive outputs that still hold workspaces.
+From the window manager's outputs (`GET_OUTPUTS`) and workspaces (`GET_WORKSPACES`), one warning per output for:
+
+- an active output whose width or height is zero;
+- an output marked inactive that a workspace is on;
+- a workspace whose output is not in the output list at all (the finding names that output).
+
+i3's `xroot-0`, the pseudo-output for the whole X screen, never counts. sway keeps disabled outputs in the list, inactive and with a zero-sized rectangle; they count only when a workspace is on them.
+
+The evidence is the outputs probe (`wm.outputs`) and, when a workspace is involved, the workspaces probe (`wm.workspaces`).
 
 ## Fix
 
-The doctor lists the phantom outputs and the workspaces on them. Report-only: nothing is changed.
+The doctor names the output and the workspaces on it. Report-only: nothing is changed.
 
 ## Sources
 

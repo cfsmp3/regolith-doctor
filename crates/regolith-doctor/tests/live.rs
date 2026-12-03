@@ -70,6 +70,42 @@ fn recorded() -> (TempTree, TempTree) {
 }
 
 #[test]
+fn a_snapshot_is_judged_like_the_session() {
+    let (root, snap) = recorded();
+    let (root, snap) = (root.root().to_str().unwrap(), snap.root().to_str().unwrap());
+    let out = doctor(&[
+        "--root",
+        root,
+        "--home",
+        "/home/user",
+        "--snapshot",
+        snap,
+        "--json",
+        "check",
+        "--id",
+        "CFG-015",
+        "--id",
+        "XRES-009",
+        "--id",
+        "DISP-003",
+        "--id",
+        "DISP-004",
+        "--id",
+        "BAR-004",
+    ]);
+    assert_eq!(out.status.code(), Some(1));
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["skipped"], json!([]));
+    let findings = report["findings"].as_array().unwrap();
+    assert_eq!(findings.len(), 1, "{findings:?}");
+    assert_eq!(findings[0]["id"], "DISP-004");
+    assert_eq!(findings[0]["sessions"], json!(["i3"]));
+    assert_eq!(findings[0]["evidence"][0]["probe"], "wm.outputs");
+    assert_eq!(findings[0]["evidence"][1]["probe"], "wm.workspaces");
+    assert!(findings[0]["evidence"][0].get("line").is_none());
+}
+
+#[test]
 fn live_prints_one_shape() {
     let (root, snap) = recorded();
     let (root, snap) = (root.root().to_str().unwrap(), snap.root().to_str().unwrap());

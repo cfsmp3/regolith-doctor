@@ -1,0 +1,561 @@
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use doctor_core::fix::{Edit, Repair};
+use doctor_core::probe::action::Kind;
+use doctor_core::probe::{self, Answer, Probes, Recording};
+use doctor_core::testutil::{TempTree, Value, json};
+use doctor_core::{Check, Context, RootFs, Session, Severity};
+
+use super::*;
+
+const X11_SESSION: &str = "/usr/share/xsessions/regolith-x11.desktop";
+const WAYLAND_SESSION: &str = "/usr/share/wayland-sessions/regolith-wayland.desktop";
+
+/// A tree with both sessions installed and a home.
+fn tree() -> TempTree {
+    let tree = TempTree::new();
+    tree.file(X11_SESSION, "[Desktop Entry]\nName=Regolith on X11\n");
+    tree.file(
+        WAYLAND_SESSION,
+        "[Desktop Entry]\nName=Regolith on Wayland\n",
+    );
+    tree.dir("/home/u");
+    tree
+}
+
+fn context(tree: &TempTree, session: Option<Session>, probes: &[(&str, Value)]) -> Context {
+    let mut cx = Context::new(RootFs::new(tree.root()).unwrap());
+    cx.home = Some(PathBuf::from("/home/u"));
+    cx.probes = Arc::new(Probes::replay(Recording {
+        session,
+        socket: Some("/run/user/1000/wm.sock".to_owned()),
+        probes: probes
+            .iter()
+            .map(|(n, d)| ((*n).to_owned(), Answer::ok(d.clone())))
+            .collect::<BTreeMap<_, _>>(),
+    }));
+    cx
+}
+
+fn messages(check: &dyn Check, cx: &Context) -> Vec<String> {
+    check
+        .run(cx)
+        .unwrap()
+        .into_iter()
+        .map(|f| f.message)
+        .collect()
+}
+
+#[test]
+fn words_and_lines() {
+    assert_eq!(
+        words(r#"workspace "1: www" output 'HDMI 1' eDP-1"#),
+        ["workspace", "1: www", "output", "HDMI 1", "eDP-1"]
+    );
+    assert_eq!(
+        config_lines("# c\n\nset $a \\\n  b\nbar {\n"),
+        [(3, "set $a   b".to_owned()), (5, "bar {".to_owned())]
+    );
+}
+
+#[test]
+fn globs_match_like_the_window_managers() {
+    assert!(glob_match("*", "a"));
+    assert!(!glob_match("*", ".hidden"));
+    assert!(glob_match(".*", ".hidden"));
+    assert!(glob_match("[0-9]?_x", "40_x"));
+    assert!(!glob_match("[!0-9]*", "40_x"));
+    assert!(glob_match("[]a]", "]"));
+    assert!(glob_match("a[", "a["));
+    assert!(!glob_match("a?", "a"));
+}
+
+#[test]
+fn include_words_expand_in_byte_order() {
+    let tree = tree();
+    tree.file("/etc/wm/config.d/20_b", "")
+        .file("/etc/wm/config.d/10_a", "")
+        .file("/etc/wm/config.d/.hidden", "")
+        .dir("/etc/wm/config.d/30_dir")
+        .file("/home/u/.config/wm/x", "")
+        .file("/etc/wm/partials/p", "");
+    let cx = context(&tree, None, &[]);
+    let expand = |word| expand_include(&cx, word, "/etc/wm", Some("/home/u")).unwrap();
+    assert_eq!(
+        expand("/etc/wm/config.d/*"),
+        ["/etc/wm/config.d/10_a", "/etc/wm/config.d/20_b"]
+    );
+    assert_eq!(expand("config.d/1*"), ["/etc/wm/config.d/10_a"]);
+    assert_eq!(expand("~/.config/wm/*"), ["/home/u/.config/wm/x"]);
+    assert_eq!(expand("$HOME/.config/wm/x"), ["/home/u/.config/wm/x"]);
+    assert_eq!(expand("partials"), ["/etc/wm/partials/p"]);
+    assert!(expand("missing").is_empty());
+    assert!(expand_include(&cx, "~/x", "/", None).unwrap().is_empty());
+}
+
+#[test]
+fn live_checks_are_skipped_without_session_data() {
+    let tree = tree();
+    let cx = Context::new(RootFs::new(tree.root()).unwrap());
+    let report = crate::registry().run(&cx, &doctor_core::Selection::default());
+    let skipped: Vec<String> = report.skipped.iter().map(|s| s.id.to_string()).collect();
+    assert_eq!(
+        skipped,
+        [
+            "BAR-004",
+            "CFG-015",
+            "COMP-004",
+            "DISP-003",
+            "DISP-004",
+            "NOTIF-002",
+            "PORT-002",
+            "XRES-009"
+        ]
+    );
+    assert!(report.skipped.iter().all(|s| s.reason == "needs-session"));
+    // A snapshot without a session is session data: nothing is skipped.
+    let cx = context(&tree, None, &[]);
+    let report = crate::registry().run(&cx, &doctor_core::Selection::default());
+    assert!(report.skipped.is_empty());
+}
+
+#[test]
+fn a_session_that_is_not_installed_is_not_judged() {
+    let tree = TempTree::new();
+    tree.file(X11_SESSION, "[Desktop Entry]\n");
+    let outputs = json!([{"name": "HEADLESS-1", "active": true,
+        "rect": {"x": 0, "y": 0, "width": 0, "height": 0}}]);
+    let cx = context(
+        &tree,
+        Some(Session::Sway),
+        &[
+            (probe::WM_OUTPUTS, outputs),
+            (probe::WM_WORKSPACES, json!([])),
+        ],
+    );
+    assert!(messages(&PhantomOutputs, &cx).is_empty());
+}
+
+fn i3_config(root: &str, files: &[(&str, &str)]) -> Value {
+    let mut included = vec![json!({"path": "/etc/i3/config", "raw_contents": root,
+        "variable_replaced_contents": root})];
+    included.extend(
+        files
+            .iter()
+            .map(|(p, c)| json!({"path": p, "raw_contents": c, "variable_replaced_contents": c})),
+    );
+    json!({"config": root, "included_configs": included})
+}
+
+#[test]
+fn running_config_on_i3_judges_the_listed_files_only() {
+    let tree = tree();
+    let root = "include /etc/i3/config.d/*\n";
+    tree.file("/etc/i3/config", root)
+        .file("/etc/i3/config.d/10_same", "a\n")
+        .file("/etc/i3/config.d/20_changed", "new\n")
+        .file("/etc/i3/config.d/30_added", "x\n");
+    let cx = context(
+        &tree,
+        Some(Session::I3),
+        &[(
+            probe::WM_CONFIG,
+            i3_config(
+                root,
+                &[
+                    ("/etc/i3/config.d/10_same", "a\n"),
+                    ("/etc/i3/config.d/20_changed", "old\n"),
+                    ("/etc/i3/config.d/25_deleted", "d\n"),
+                ],
+            ),
+        )],
+    );
+    let proposals = RunningConfig.fixes(&cx).unwrap();
+    let paths: Vec<&str> = proposals
+        .iter()
+        .map(|p| p.finding.evidence[0].path.as_deref().unwrap())
+        .collect();
+    // 30_added is not listed; i3 leaves out files it read with errors,
+    // so its absence is no finding.
+    assert_eq!(
+        paths,
+        ["/etc/i3/config.d/20_changed", "/etc/i3/config.d/25_deleted"]
+    );
+    assert!(
+        proposals
+            .iter()
+            .all(|p| p.finding.evidence[0].line.is_none())
+    );
+    assert!(matches!(&proposals[0].repair,
+        Repair::Action(a) if a.kind == Kind::Reload && a.target == "/run/user/1000/wm.sock"));
+    assert_eq!(proposals[0].finding.sessions, [Session::I3]);
+}
+
+#[test]
+fn running_config_on_sway_compares_the_root_only() {
+    let tree = tree();
+    tree.file("/etc/sway/config", "include /etc/sway/config.d/*\n")
+        .file("/etc/sway/config.d/x", "changed\n");
+    let version = json!({"variant": "sway", "loaded_config_file_name": "/etc/sway/config"});
+    let same = context(
+        &tree,
+        Some(Session::Sway),
+        &[
+            (probe::WM_VERSION, version.clone()),
+            (
+                probe::WM_CONFIG,
+                json!({"config": "include /etc/sway/config.d/*\n"}),
+            ),
+        ],
+    );
+    assert!(messages(&RunningConfig, &same).is_empty());
+    let changed = context(
+        &tree,
+        Some(Session::Sway),
+        &[
+            (probe::WM_VERSION, version),
+            (probe::WM_CONFIG, json!({"config": "old\n"})),
+        ],
+    );
+    assert_eq!(messages(&RunningConfig, &changed).len(), 1);
+}
+
+#[test]
+fn loaded_resources_against_the_file() {
+    let tree = tree();
+    tree.file(
+        "/home/u/.config/regolith3/Xresources",
+        "a.b: 1\nc.d:  two words \nmissing: x\n*wild: y\nlong: one \\\ncontinued: z\nempty:\n",
+    );
+    let cx = context(
+        &tree,
+        Some(Session::Sway),
+        &[(
+            probe::TRAWL_RESOURCES,
+            json!("a.b :\t2\nc.d :\ttwo words\nempty :\t"),
+        )],
+    );
+    let proposals = LoadedResources.fixes(&cx).unwrap();
+    let lines: Vec<Option<u32>> = proposals
+        .iter()
+        .map(|p| p.finding.evidence[0].line)
+        .collect();
+    assert_eq!(lines, [Some(1), Some(3)]);
+    let second = &proposals[0].finding.evidence[1];
+    assert_eq!(second.probe.as_deref(), Some("trawl.resources"));
+    assert_eq!(second.note.as_deref(), Some("loaded: 2"));
+    assert_eq!(second.line, None);
+    assert_eq!(
+        proposals[1].finding.evidence[1].note.as_deref(),
+        Some("not loaded")
+    );
+    assert!(matches!(&proposals[0].repair,
+        Repair::Command(c) if c.command == "regolith-look refresh" && c.undo.is_none()));
+    // A preprocessor line silences the check.
+    tree.file(
+        "/home/u/.config/regolith3/Xresources",
+        "#include \"x\"\na.b: 1\n",
+    );
+    assert!(messages(&LoadedResources, &cx).is_empty());
+}
+
+#[test]
+fn workspace_rules_on_i3_and_sway() {
+    let tree = tree();
+    let root = "workspace 1 output HDMI-9 hdmi-1\nworkspace 2 output nowhere\nworkspace 3 output primary\n";
+    let outputs = json!([
+        {"name": "xroot-0", "active": false, "primary": false},
+        {"name": "HDMI-1", "active": true, "primary": false}
+    ]);
+    let cx = context(
+        &tree,
+        Some(Session::I3),
+        &[
+            (probe::WM_CONFIG, i3_config(root, &[])),
+            (probe::WM_OUTPUTS, outputs),
+        ],
+    );
+    let found = DispFindings::of(&WorkspaceOutputs, &cx);
+    assert_eq!(
+        found,
+        [
+            ("/etc/i3/config".to_owned(), Some(2)),
+            ("/etc/i3/config".to_owned(), Some(3))
+        ]
+    );
+
+    tree.file(
+        "/etc/sway/config.d/50_ws",
+        "set $out HEADLESS-2\nset_from_resource $other wm.x DP-1\nworkspace 1 output $out\nworkspace 2 output $other\nworkspace 3 output \"headless headless Unknown\"\n",
+    );
+    let sway_root = "set $dir /etc/sway/config.d\ninclude $dir/*\nworkspace 4 output *\n";
+    let cx = context(
+        &tree,
+        Some(Session::Sway),
+        &[
+            (
+                probe::WM_VERSION,
+                json!({"variant": "sway", "loaded_config_file_name": "/etc/sway/config"}),
+            ),
+            (probe::WM_CONFIG, json!({"config": sway_root})),
+            (
+                probe::WM_OUTPUTS,
+                json!([
+                    {"name": "HEADLESS-1", "active": true, "make": "headless", "model": "headless", "serial": "Unknown"},
+                    {"name": "HEADLESS-2", "active": false}
+                ]),
+            ),
+        ],
+    );
+    let found = DispFindings::of(&WorkspaceOutputs, &cx);
+    assert_eq!(
+        found,
+        [
+            ("/etc/sway/config.d/50_ws".to_owned(), Some(3)),
+            ("/etc/sway/config.d/50_ws".to_owned(), Some(4))
+        ]
+    );
+}
+
+struct DispFindings;
+
+impl DispFindings {
+    fn of(check: &dyn Check, cx: &Context) -> Vec<(String, Option<u32>)> {
+        check
+            .run(cx)
+            .unwrap()
+            .into_iter()
+            .map(|f| {
+                (
+                    f.evidence[0].path.clone().unwrap_or_default(),
+                    f.evidence[0].line,
+                )
+            })
+            .collect()
+    }
+}
+
+#[test]
+fn phantom_outputs() {
+    let tree = tree();
+    let cx = context(
+        &tree,
+        Some(Session::I3),
+        &[
+            (
+                probe::WM_OUTPUTS,
+                json!([
+                    {"name": "xroot-0", "active": false, "rect": {"width": 0, "height": 0}},
+                    {"name": "A", "active": true, "rect": {"width": 0, "height": 1080}},
+                    {"name": "B", "active": false},
+                    {"name": "C", "active": true, "rect": {"width": 10, "height": 10}}
+                ]),
+            ),
+            (
+                probe::WM_WORKSPACES,
+                json!([
+                    {"name": "1", "output": "B"},
+                    {"name": "2", "output": "GONE"},
+                    {"name": "3", "output": "C"}
+                ]),
+            ),
+        ],
+    );
+    let findings = PhantomOutputs.run(&cx).unwrap();
+    assert_eq!(findings.len(), 3);
+    assert_eq!(findings[0].evidence.len(), 1);
+    assert_eq!(findings[0].evidence[0].probe.as_deref(), Some("wm.outputs"));
+    assert_eq!(
+        findings[1].evidence[1].probe.as_deref(),
+        Some("wm.workspaces")
+    );
+    assert!(findings[2].message.contains("GONE"));
+}
+
+#[test]
+fn the_tray_rules_and_the_fix() {
+    let tree = tree();
+    let bars = |tray: Value| {
+        vec![
+            (probe::WM_BAR_IDS, json!(["bar-0"])),
+            (
+                probe::WM_BARS,
+                json!({"bar-0": {"id": "bar-0", "tray_outputs": tray}}),
+            ),
+            (
+                probe::WM_OUTPUTS,
+                json!([
+                    {"name": "xroot-0", "active": false},
+                    {"name": "screen", "active": true, "primary": false}
+                ]),
+            ),
+        ]
+    };
+    let cx = context(&tree, Some(Session::I3), &bars(json!(["primary"])));
+    let proposals = TrayOutput.fixes(&cx).unwrap();
+    assert_eq!(proposals.len(), 1);
+    assert_eq!(proposals[0].finding.severity, Severity::Warning);
+    assert_eq!(
+        proposals[0].finding.evidence[0].probe.as_deref(),
+        Some("wm.bars")
+    );
+    match &proposals[0].repair {
+        Repair::Edits(edits) => {
+            assert_eq!(edits[0].path, "/home/u/.config/regolith3/Xresources");
+            assert_eq!(
+                edits[0].edit,
+                Edit::Append {
+                    line: b"wm.bar.trayoutput: screen\n".to_vec()
+                }
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+    tree.file(
+        "/home/u/.config/regolith3/Xresources",
+        "wm.bar.trayoutput: a\nx: y\nwm.bar.trayoutput:  primary\n",
+    );
+    match &TrayOutput.fixes(&cx).unwrap()[0].repair {
+        Repair::Edits(edits) => assert_eq!(
+            edits[0].edit,
+            Edit::Splice {
+                range: 26..53,
+                expect: b"wm.bar.trayoutput:  primary".to_vec(),
+                with: b"wm.bar.trayoutput: screen".to_vec()
+            }
+        ),
+        other => panic!("{other:?}"),
+    }
+    let none = context(&tree, Some(Session::I3), &bars(json!(["None"])));
+    let proposals = TrayOutput.fixes(&none).unwrap();
+    assert_eq!(proposals[0].finding.severity, Severity::Info);
+    assert!(matches!(proposals[0].repair, Repair::None));
+    let empty = context(&tree, Some(Session::I3), &bars(json!([])));
+    assert!(TrayOutput.run(&empty).unwrap().is_empty());
+    // On sway, primary means nothing and names match byte for byte.
+    let sway = context(&tree, Some(Session::Sway), &bars(json!(["Screen"])));
+    assert_eq!(TrayOutput.run(&sway).unwrap().len(), 1);
+    let mut all = bars(json!(null));
+    all[1] = (probe::WM_BARS, json!({"bar-0": {"id": "bar-0"}}));
+    let sway = context(&tree, Some(Session::Sway), &all);
+    assert!(TrayOutput.run(&sway).unwrap().is_empty());
+}
+
+fn with_package(tree: &TempTree, package: &str) {
+    tree.file(
+        "/var/lib/dpkg/status",
+        format!(
+            "Package: {package}\nStatus: install ok installed\nVersion: 1\nArchitecture: all\n\n"
+        ),
+    );
+}
+
+#[test]
+fn the_compositor_unit() {
+    let tree = tree();
+    let unit = |state: &str, sub: &str, result: &str, restarts: u32| {
+        json!([{"unit": "regolith-compositor-picom.service", "load_state": "loaded",
+            "active_state": state, "sub_state": sub, "result": result, "n_restarts": restarts}])
+    };
+    let journal = json!([
+        {"_SYSTEMD_USER_UNIT": "regolith-compositor-picom.service", "PRIORITY": "3", "MESSAGE": "first"},
+        {"_SYSTEMD_USER_UNIT": "regolith-compositor-picom.service", "PRIORITY": "6", "MESSAGE": "info"},
+        {"USER_UNIT": "x", "UNIT": "regolith-compositor-picom.service", "PRIORITY": "4", "MESSAGE": "last"}
+    ]);
+    let cx = context(
+        &tree,
+        Some(Session::I3),
+        &[
+            (
+                probe::SYSTEMD_UNITS,
+                unit("failed", "failed", "start-limit-hit", 5),
+            ),
+            (probe::JOURNAL, journal),
+        ],
+    );
+    // Without the package, nothing.
+    assert!(CompositorUnit.run(&cx).unwrap().is_empty());
+    with_package(&tree, "regolith-compositor-picom-glx");
+    let proposals = CompositorUnit.fixes(&cx).unwrap();
+    assert_eq!(proposals.len(), 1);
+    let finding = &proposals[0].finding;
+    assert_eq!(finding.severity, Severity::Error);
+    assert!(finding.message.contains("crash loop"));
+    assert_eq!(finding.evidence[1].note.as_deref(), Some("last"));
+    assert!(matches!(&proposals[0].repair,
+        Repair::Action(a) if a.kind == Kind::RestartUnit && a.target == "regolith-compositor-picom.service"));
+    for (state, sub, restarts, expected) in [
+        ("activating", "auto-restart", 1, 1),
+        ("active", "running", 1, 1),
+        ("active", "running", 0, 0),
+        ("inactive", "dead", 0, 1),
+    ] {
+        let cx = context(
+            &tree,
+            Some(Session::I3),
+            &[(probe::SYSTEMD_UNITS, unit(state, sub, "success", restarts))],
+        );
+        assert_eq!(CompositorUnit.run(&cx).unwrap().len(), expected, "{state}");
+    }
+    // sway is not judged.
+    let sway = context(
+        &tree,
+        Some(Session::Sway),
+        &[(probe::SYSTEMD_UNITS, unit("inactive", "dead", "success", 0))],
+    );
+    assert!(CompositorUnit.run(&sway).unwrap().is_empty());
+}
+
+#[test]
+fn the_portal_answers() {
+    let tree = tree();
+    with_package(&tree, "xdg-desktop-portal");
+    let portal = |data: Value| context(&tree, Some(Session::Sway), &[(probe::BUS_PORTAL, data)]);
+    let dead = portal(
+        json!({"owner": null, "activatable": false, "interfaces": null,
+        "settings_version": null, "color_scheme": {"timeout": true}}),
+    );
+    assert_eq!(messages(&PortalAnswers, &dead).len(), 1);
+    let broken = portal(json!({"owner": ":1.4", "activatable": true,
+        "interfaces": ["org.freedesktop.portal.Settings"], "settings_version": 2,
+        "color_scheme": {"error": {"name": "org.freedesktop.portal.Error.NotFound", "message": "no"}}}));
+    let findings = PortalAnswers.run(&broken).unwrap();
+    assert_eq!(findings.len(), 2);
+    assert_eq!(
+        findings[0].evidence[0].note.as_deref(),
+        Some(
+            "ReadOne(org.freedesktop.appearance, color-scheme): org.freedesktop.portal.Error.NotFound: no"
+        )
+    );
+    let healthy = portal(json!({"owner": ":1.4", "activatable": true,
+        "interfaces": ["org.freedesktop.portal.FileChooser"], "settings_version": 2,
+        "color_scheme": {"value": 1}}));
+    assert!(messages(&PortalAnswers, &healthy).is_empty());
+}
+
+#[test]
+fn two_rofication_daemons() {
+    let tree = tree();
+    let server = json!(["rofication", "https://regolith-desktop.com", "1.6.0", "1.2"]);
+    let cx = context(
+        &tree,
+        Some(Session::I3),
+        &[(
+            probe::BUS_NOTIFICATIONS,
+            json!({"owner": ":1.5", "queue": [
+                {"name": ":1.5", "pid": 100, "server": server},
+                {"name": ":1.7", "pid": 200, "server": ["dunst", "x", "1", "1.2"]},
+                {"name": ":1.9", "pid": 300, "server": server},
+                {"name": ":1.11", "pid": 400, "server": server}
+            ]}),
+        )],
+    );
+    let proposals = Rofications.fixes(&cx).unwrap();
+    assert_eq!(proposals.len(), 1);
+    assert!(proposals[0].finding.message.contains(":1.5 (pid 100)"));
+    assert!(proposals[0].finding.message.contains(":1.11 (pid 400)"));
+    assert!(matches!(&proposals[0].repair,
+        Repair::Command(c) if c.command == "kill 100 300" && c.undo.is_none()));
+}
