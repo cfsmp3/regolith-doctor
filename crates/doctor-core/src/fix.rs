@@ -105,7 +105,7 @@ pub enum Edit {
         native: Option<String>,
     },
     /// Replaces the bytes `range` of the file, which must still be
-    /// `expect`, by `with`. The session fixes work their edits out from
+    /// `expect`, by `with`. The session and resource fixes work their edits out from
     /// the file's bytes themselves.
     Splice {
         /// The bytes replaced; empty for an insertion.
