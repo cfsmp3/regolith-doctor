@@ -270,6 +270,52 @@ fn collisions_name_both_bindings_in_reading_order() {
 }
 
 #[test]
+fn sway_runs_the_raw_match_of_a_shared_press() {
+    // Escape on both levels, as pc has BackSpace: Mod4+Shift+Escape matches
+    // the press raw, Mod4+Escape translated, so sway runs the first and
+    // Mod4+Escape keeps its own press.
+    let tree = system(&[]);
+    tree.file(
+        "/usr/share/X11/xkb/symbols/pc",
+        "default partial xkb_symbols \"pc105\" { key <ESC> {[ Escape, Escape ]}; };",
+    )
+    .file(
+        &format!("{HOME}/.config/regolith3/sway/config.d/50_more"),
+        "bindsym Mod4+Shift+Escape exec gtklock\n",
+    );
+    let found = run(&tree, &UnreachableBindings);
+    assert_eq!(messages(&found), Vec::<String>::new());
+}
+
+#[test]
+fn a_binding_whose_press_sway_matches_raw_for_another_is_reported() {
+    let tree = system(&[(SOURCES, sources(&[("xkb", "fr")]))]);
+    tree.file(
+        &format!("{HOME}/.config/regolith3/sway/config.d/50_more"),
+        "bindsym Mod4+Shift+ampersand layout tabbed\n",
+    );
+    let found = run(&tree, &UnreachableBindings);
+    let sway: Vec<&Finding> = found
+        .iter()
+        .filter(|f| f.sessions == [Session::Sway] && f.message.contains("ampersand"))
+        .collect();
+    assert_eq!(sway.len(), 1, "{:#?}", messages(&found));
+    assert_eq!(
+        sway[0].message,
+        "The binding Mod4+1 cannot be pressed in the sway session: its key press, keycode 10 \
+         with Mod4+Shift in fr, runs Mod4+Shift+ampersand, which sway matches first; set \
+         wm.workspace.01.key in ~/.config/regolith3/Xresources to a key the layout types"
+    );
+    assert_eq!(sway[0].severity, Severity::Warning);
+    assert_eq!(sway[0].evidence.len(), 2);
+    assert!(
+        !found.iter().any(|f| f.message.contains("same key press")),
+        "{:#?}",
+        messages(&found)
+    );
+}
+
+#[test]
 fn a_later_layout_is_an_info_on_sway() {
     let tree = system(&[(SOURCES, sources(&[("xkb", "us"), ("xkb", "fr")]))]);
     let found = run(&tree, &UnreachableBindings);

@@ -3,14 +3,18 @@
 //! - **i3** presses `(K, M)` for every key `K` carrying the keysym on
 //!   level 1 or 2, whatever Shift does in `M`; a keypad keysym counts only
 //!   on the level `M` selects (2 with Shift or Mod2 alone, else 1).
-//! - **sway** matches the translated and the raw keysyms: with no Shift in
-//!   `M`, `(K, M)` for the keysym on level 1 and `(K, M+Shift)` for it on
-//!   level 2; with Shift in `M`, only level 1 counts.
+//! - **sway** matches the raw and the translated keysyms: `(K, M)` for the
+//!   keysym on level 1 (a raw match), and with no Shift in `M`,
+//!   `(K, M+Shift)` for it on level 2 (a translated match, Shift consumed).
 //! - **`--to-code`** (sway): when exactly one key carries the keysym on
 //!   level 1 of the first layout, the binding is on that key in every
-//!   layout.
+//!   layout (a keycode match).
+//!
+//! sway looks for a binding among the keycode matches of a press, then the
+//! raw ones, then the translated ones, and runs the first it finds, so a
+//! press two bindings reach in different ways runs only the earlier kind.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use doctor_core::Session;
 use doctor_core::xkb::{Layout, keysym};
@@ -43,21 +47,30 @@ pub(crate) fn code_key(session: Session, binding: &Binding, first: &Layout) -> O
     }
 }
 
-/// The presses that fire a binding in `layout`; `first` is the session's
-/// first layout.
-pub(crate) fn presses(
+/// How sway matches a binding on a press, in the order it looks; i3 has
+/// one kind of match, counted as raw.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Match {
+    Keycode,
+    Raw,
+    Translated,
+}
+
+/// The presses that fire a binding in `layout`, each with how it is
+/// matched; `first` is the session's first layout.
+pub(crate) fn matches(
     session: Session,
     binding: &Binding,
     first: &Layout,
     layout: &Layout,
-) -> BTreeSet<Press> {
-    let mut out = BTreeSet::new();
+) -> BTreeMap<Press, Match> {
+    let mut out = BTreeMap::new();
     let Some(sym) = binding.keysym else {
         return out;
     };
     let mods = binding.mods;
     if let Some(key) = code_key(session, binding, first) {
-        out.insert((key, mods));
+        out.insert((key, mods), Match::Keycode);
         return out;
     }
     let Ok(keys) = &layout.keys else {
@@ -69,26 +82,40 @@ pub(crate) fn presses(
         match session {
             Session::Sway => {
                 if one == sym {
-                    out.insert((code, mods));
+                    out.insert((code, mods), Match::Raw);
                 }
                 if two == sym && !shift {
-                    out.insert((code, mods | modifier::SHIFT));
+                    out.entry((code, mods | modifier::SHIFT))
+                        .or_insert(Match::Translated);
                 }
             }
             _ if keysym::is_keypad(sym) => {
                 let second = shift != (mods & modifier::MOD2 != 0);
                 if (if second { two } else { one }) == sym {
-                    out.insert((code, mods));
+                    out.insert((code, mods), Match::Raw);
                 }
             }
             _ => {
                 if one == sym || two == sym {
-                    out.insert((code, mods));
+                    out.insert((code, mods), Match::Raw);
                 }
             }
         }
     }
     out
+}
+
+/// The presses that fire a binding in `layout`; `first` is the session's
+/// first layout.
+pub(crate) fn presses(
+    session: Session,
+    binding: &Binding,
+    first: &Layout,
+    layout: &Layout,
+) -> BTreeSet<Press> {
+    matches(session, binding, first, layout)
+        .into_keys()
+        .collect()
 }
 
 /// Modifier names for messages, such as `Mod4+Shift`.
@@ -225,6 +252,35 @@ mod tests {
         assert_eq!(
             presses(Session::Sway, &ampersand, &fr, &fr),
             set(&[(10, MOD4 | SHIFT)])
+        );
+    }
+
+    #[test]
+    fn sway_tells_raw_from_translated_matches() {
+        // pc types BackSpace on both levels of <BKSP>.
+        let keys = BTreeMap::from([(22, vec![0xff08, 0xff08])]);
+        let pc = Layout {
+            layout: "us".into(),
+            variant: String::new(),
+            keys: Ok(keys),
+        };
+        let plain = binding(0xff08, MOD4, false);
+        assert_eq!(
+            matches(Session::Sway, &plain, &pc, &pc),
+            BTreeMap::from([
+                ((22, MOD4), Match::Raw),
+                ((22, MOD4 | SHIFT), Match::Translated)
+            ])
+        );
+        let shifted = binding(0xff08, MOD4 | SHIFT, false);
+        assert_eq!(
+            matches(Session::Sway, &shifted, &pc, &pc),
+            BTreeMap::from([((22, MOD4 | SHIFT), Match::Raw)])
+        );
+        let fr = french();
+        assert_eq!(
+            matches(Session::Sway, &binding(0x2d, MOD4, true), &us(), &fr),
+            BTreeMap::from([((20, MOD4), Match::Keycode)])
         );
     }
 

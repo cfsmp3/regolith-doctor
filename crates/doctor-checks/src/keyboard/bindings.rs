@@ -4,20 +4,23 @@
 //!   layout;
 //! - warning: two bindings written with different keysym and modifier
 //!   pairs whose press sets meet in the first layout, in one mode, with
-//!   equal `--release` and, on sway, equal `--locked`;
+//!   equal `--release` and, on sway, equal `--locked`; on sway the two must
+//!   be matched the same way on that press (see [`super::press`]);
+//! - warning (sway): a binding every press of which another binding takes
+//!   by an earlier kind of match;
 //! - info (sway): a binding pressed in the first layout but not in a later
 //!   one.
 //!
 //! The message of a workspace binding suggests its `wm.workspace.NN.key`
 //! resource.
 
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 
 use doctor_core::fix::Proposal;
 use doctor_core::xkb::{Layout, keysym};
 use doctor_core::{CheckError, FixClass, Session, Severity};
 
-use super::press::{Press, code_key, modifier_names, presses};
+use super::press::{Match, Press, code_key, matches, modifier_names, presses};
 use super::{SESSIONS, UnreachableBindings, compile, resolve};
 use crate::desktop::{Desktop, at, finding};
 use crate::wm_view::{Binding, workspace_key};
@@ -36,9 +39,9 @@ pub(super) fn evaluate(desktop: &mut Desktop<'_>) -> Result<Vec<Proposal>, Check
             continue;
         };
         let bindings = desktop.wm(session)?.bindings.clone();
-        let sets: Vec<BTreeSet<Press>> = bindings
+        let sets: Vec<BTreeMap<Press, Match>> = bindings
             .iter()
-            .map(|b| presses(session, b, first, first))
+            .map(|b| matches(session, b, first, first))
             .collect();
         let report = Report { session, first };
 
@@ -47,13 +50,38 @@ pub(super) fn evaluate(desktop: &mut Desktop<'_>) -> Result<Vec<Proposal>, Check
                 out.push(report.unreachable(binding));
             }
         }
+        // Per binding, its presses another binding takes first, with the
+        // index of the first such binding.
+        let mut taken: Vec<BTreeMap<Press, usize>> = vec![BTreeMap::new(); bindings.len()];
         for (i, (a, set_a)) in bindings.iter().zip(&sets).enumerate() {
-            for (b, set_b) in bindings.iter().zip(&sets).skip(i + 1) {
-                if collide(session, a, b) {
-                    if let Some(press) = set_a.intersection(set_b).next() {
-                        out.push(report.collision(a, b, *press));
+            for (j, (b, set_b)) in bindings.iter().zip(&sets).enumerate().skip(i + 1) {
+                if !collide(session, a, b) {
+                    continue;
+                }
+                let mut collision = None;
+                for (press, how_a) in set_a {
+                    let Some(how_b) = set_b.get(press) else {
+                        continue;
+                    };
+                    if how_a == how_b {
+                        collision.get_or_insert(*press);
+                    } else if how_a < how_b {
+                        taken[j].entry(*press).or_insert(i);
+                    } else {
+                        taken[i].entry(*press).or_insert(j);
                     }
                 }
+                if let Some(press) = collision {
+                    out.push(report.collision(a, b, press));
+                }
+            }
+        }
+        for ((binding, set), taken) in bindings.iter().zip(&sets).zip(&taken) {
+            if set.is_empty() || set.len() != taken.len() {
+                continue;
+            }
+            if let Some((press, &winner)) = taken.iter().next() {
+                out.push(report.taken(binding, taken.len(), &bindings[winner], *press));
             }
         }
         if session == Session::Sway {
@@ -188,6 +216,53 @@ impl Report<'_> {
             message,
             vec![evidence(a), evidence(b)],
             "Change one of the two bindings so that each key press fires one of them.",
+        ))
+    }
+
+    /// `binding` loses each of its `count` presses; `winner` takes the
+    /// first one.
+    fn taken(
+        &self,
+        binding: &Binding,
+        count: usize,
+        winner: &Binding,
+        (code, mods): Press,
+    ) -> Proposal {
+        let press = format!(
+            "keycode {code} with {} in {}",
+            modifier_names(mods),
+            layout_name(self.first)
+        );
+        let why = if count == 1 {
+            format!("its key press, {press}, runs {}", winner.combo)
+        } else {
+            format!(
+                "each of its {count} key presses runs another binding, such as {press} running {}",
+                winner.combo
+            )
+        };
+        let mut message = format!(
+            "The binding {}{} cannot be pressed in the {} session: {why}, which sway matches first",
+            binding.combo,
+            in_mode(binding),
+            self.session_name(),
+        );
+        let fix = match workspace_hint(binding) {
+            Some(hint) => {
+                message.push_str(&format!("; {hint}"));
+                format!("To keep this workspace binding, {hint}.")
+            }
+            None => "Change one of the two bindings so that each key press fires one of them."
+                .to_owned(),
+        };
+        Proposal::manual(finding(
+            UnreachableBindings::ID,
+            Severity::Warning,
+            FixClass::ReportOnly,
+            &[self.session],
+            message,
+            vec![evidence(binding), evidence(winner)],
+            fix,
         ))
     }
 
