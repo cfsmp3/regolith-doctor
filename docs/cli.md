@@ -13,7 +13,7 @@ Commands marked *planned* parse their arguments but exit with status 4 and the m
 | `--root <DIR>` | Inspect the system rooted at DIR (default `/`). Every file is read relative to it. |
 | `--home <DIR>` | The user's home directory, as a path inside the root. Without it, the home is `$HOME` when the root is `/`; with another root there is no home, and nothing in a home is read or reported. |
 | `--user <NAME>` | The user whose configuration is inspected; the home directory comes from the root's passwd file (planned). |
-| `--snapshot <DIR>` | Replay command and IPC output recorded with `snapshot save` (planned). |
+| `--snapshot <DIR>` | Judge the session recorded with `snapshot save DIR` instead of the running one: every probe reads its answer from `DIR/snapshot.json` (see [Snapshots](#snapshots)). |
 | `--json` | Machine-readable output. |
 | `--no-color` | No colour in text output. |
 
@@ -23,17 +23,20 @@ Global options may come before or after the command.
 
 | Command | Does | State |
 |---|---|---|
+| `check [--area A]... [--id ID]... [--session i3\|sway\|both]` | Run checks and print findings. | works; ENV-001, APT-001 to APT-010, the package checks, LOOK-001, LOOK-003, KBD-001, SES-007, PWR-002 and DISP-002, the session checks, and the live checks CFG-015, XRES-009, DISP-003, DISP-004, BAR-004, COMP-004, PORT-002 and NOTIF-002 so far |
 | `check [--area A]... [--id ID]... [--session i3\|sway\|both]` | Run checks and print findings. | works; ENV-001, APT-001 to APT-010, the package checks, LOOK-001, LOOK-003, KBD-001, SES-007, PWR-002 and DISP-002, the session checks and the resource checks so far |
 | `explain <ID or topic>` | Print a check's documentation. Topics ("how do I change the bar font") are planned. | works for check ids |
 | `session [--session i3\|sway\|both] [VAR]...` | How each Regolith session is put together: its environment with the origin of every value, its autostart entries, portal backends and notification owners (see [Session](#session)). | works |
 | `keys [--session S] [KEY]...` | Effective Xresources values per session, with the file and line that set each one (see [Keys](#keys)). | works |
 | `settings [--session i3\|sway\|both] [SCHEMA[:PATH] [KEY]]` | Effective GSettings values per session, with the layer each one comes from (see [Settings](#settings)). | works |
 | `config [--session S]` | Effective window manager partials with their owning packages, and every binding with its origin. | planned |
+| `fix [--dry-run] [--id ID]... [--yes] [--plan FILE]` | Apply file fixes and actions in the running session, or show them as a patch (see [Fixes](#fixes)). | works; the apt-source fixes, the fix for autoremove, the session fixes, BAR-004's fix and the reload and restart-unit actions |
 | `fix [--dry-run] [--id ID]... [--yes] [--plan FILE]` | Apply file fixes, or show them as a patch (see [Fixes](#fixes)). | works; the apt-source fixes, the fix for autoremove, the session fixes and the resource fixes |
 | `undo [TXID]` | Undo a fix transaction, the newest applied one by default. | works |
 | `history` | List fix transactions. | works |
 | `validate [--session S]` | Run `i3 -C` and `sway -C -d` on the configuration and map every message to a file and line. | planned |
-| `snapshot save <DIR>` | Record command and IPC output for replay with `--snapshot`. | planned |
+| `live [--session i3\|sway\|both]` | What the running session (or a snapshot) reports: configuration, outputs, workspaces, bars, resources, bus, units and journal (see [Live](#live)). | works |
+| `snapshot save <DIR>` | Record every probe's answer for replay with `--snapshot` (see [Snapshots](#snapshots)). | works |
 | `report [--redact] [-o FILE]` | Support bundle for bug reports. | planned |
 
 `check --id` with a catalogued but not yet implemented id exits with status 4; an id that is not in the catalog exits with status 3.
@@ -44,6 +47,7 @@ Findings name only the Regolith sessions installed on the system, by the rule th
 
 The session checks look only at the Regolith sessions whose packages are installed: the X11 session (i3) when dpkg's status file has `regolith-session-flashback` installed, the Wayland session (sway) when it has `regolith-session-sway`. On a tree with neither they report nothing. Checks that read files in the home report nothing without a home.
 
+The live checks (CFG-015, XRES-009, DISP-003, DISP-004, BAR-004, COMP-004, PORT-002 and NOTIF-002) take their facts from the running session's answers, or from a snapshot's, and name the session the answers belong to (see [The running session](#the-running-session)). They run only for a session that is installed by the rule above (its session file exists). When there is no session data at all, because no snapshot was given and no running session was found, or the root is not `/` and no snapshot was given, each of them reports nothing and is listed as skipped: `check --json` carries `skipped`, a list of `{ "id", "reason" }` sorted by id with reason `needs-session`, and the text output prints one line naming them before the summary. A probe that did not answer `ok` makes its facts unknown, and a check whose facts are unknown reports nothing without being listed as skipped.
 The resource checks run only when dpkg's status file says `regolith-session-common` is installed (`install ok installed`); on any other tree they report nothing. Except for the look selection and workspace names, they look only at the home's resource files, so without a home they report nothing either. They resolve both sessions, then keep, by the rule above, only the installed sessions in each finding: a problem only the session that is not installed has (a line continued with `\` on an i3-only system, which only sway misreads) is not reported, and its fix is not offered.
 
 ## Session
@@ -153,9 +157,124 @@ For each key and session the doctor reports the `value` the session's lookup fin
 - The text form has one line per key and session: the schema, the key, the session, the value as `gsettings get` prints it, and its origin; database values that did not count follow on indented lines.
 - Exit status 0; 3 when the schema or the key is unknown, a relocatable schema is given without a path, a schema with a fixed path is given with one, or the path is malformed.
 
+## The running session
+
+`check`, `live`, `snapshot save` and `fix` ask the running session itself, but only for the root `/` and only without `--snapshot`. Under another root or with `--snapshot` nothing live is read: no variable below is consulted, no socket is opened and no program is started.
+
+Asking live, the doctor reads these environment variables and no others:
+
+| Variable | Use |
+|---|---|
+| `SWAYSOCK` | Window manager IPC socket, tried first. |
+| `I3SOCK` | Window manager IPC socket, tried when `SWAYSOCK` is unset or empty. |
+| `DBUS_SESSION_BUS_ADDRESS` | Session bus address: its first entry when that is `unix:path=` or `unix:abstract=`. |
+| `DISPLAY` | X11 display (`:N`, `:N.S` or `unix:N`), on i3 only. |
+| `XAUTHORITY` | X11 authority file; when unset, `<home>/.Xauthority`. |
+| `XDG_RUNTIME_DIR` | The bus address `unix:path=<XDG_RUNTIME_DIR>/bus` when `DBUS_SESSION_BUS_ADDRESS` gives none, and the journal call's environment. |
+| `HOME` | The journal call's environment. |
+
+Every other command reads no environment variable except `$HOME` for the home when the root is `/`.
+
+A run talks to one window manager session, the one whose socket answers `GET_VERSION`: a reply with `"variant": "sway"` is sway, one without `variant` is i3. When no socket answers within the timeout there is no running session; the bus, unit and journal probes still run, and `session` is `null`.
+
+Each question is a *probe*, recorded with a status: `ok`; `unavailable` when it cannot be made at all (no address, no socket, no program, or a question for the other window manager); `timeout`; or `error` with the error text when it fails in flight. The timeouts are 5 s for one IPC request, one D-Bus call and one X11 request, and 10 s for the journal call as a whole.
+
+| Probe | Asks |
+|---|---|
+| `wm.version`, `wm.outputs`, `wm.workspaces`, `wm.config`, `wm.binding_state` | `GET_VERSION`, `GET_OUTPUTS`, `GET_WORKSPACES`, `GET_CONFIG`, `GET_BINDING_STATE` over the IPC socket. |
+| `wm.bar_ids`, `wm.bars` | `GET_BAR_CONFIG` for the list of bar ids, then for each bar. |
+| `x11.resources` | i3 only: the `RESOURCE_MANAGER` property of the X11 root window. |
+| `trawl.resources` | sway only: `org.regolith.trawl1.Query("")` on the session bus. |
+| `bus.notifications` | The owner and the queued owners of `org.freedesktop.Notifications`, with each one's process id and `GetServerInformation` answer. |
+| `bus.portal` | The owner of `org.freedesktop.portal.Desktop`, whether it is activatable, the portal object's interfaces, its Settings `version` and `ReadOne("org.freedesktop.appearance", "color-scheme")`. |
+| `systemd.units` | The systemd user manager's state of `regolith-compositor-picom.service`. |
+| `systemd.environment` | The systemd user manager's `Environment`. |
+| `journal` | The compositor unit's entries in the user journal. |
+
+The one program the doctor may start is the journal reader, and only while asking live for `check`, `live` and `snapshot save`: `/usr/bin/journalctl --user --boot --output=json --no-pager --quiet --lines=200 --user-unit=regolith-compositor-picom.service`, with an environment holding only `HOME` and `XDG_RUNTIME_DIR`, standard input from `/dev/null`, killed after 10 s. A missing `journalctl`, a non-zero exit or a timeout makes the journal probe `unavailable`; the run goes on. Every other command, `fix` included, starts no program at all.
+
+[Architecture](architecture.md#reading-the-system) describes the protocols and where i3 and sway answer differently.
+
+## Live
+
+`live [--session i3|sway|both]` prints what the probes found, in one shape for both window managers, live or from `--snapshot`. It writes nothing and starts nothing but the journal call. It exits 0, or 3 on a usage error (an unreadable snapshot included).
+
+`live --json` prints one object:
+
+```json
+{
+  "schema_version": 1,
+  "session": "i3",
+  "source": "live",
+  "wm": {
+    "version": { "major": 4, "minor": 25, "patch": 1, "human_readable": "4.25.1" },
+    "socket": "/run/user/1000/i3/ipc-socket.1234",
+    "config": {
+      "root": { "path": "/etc/regolith/i3/config", "matches_disk": true },
+      "files": [{ "path": "/etc/regolith/i3/config", "matches_disk": true, "exists": true }]
+    },
+    "outputs": [{ "name": "eDP-1", "active": true, "primary": true, "rect": { "x": 0, "y": 0, "width": 1920, "height": 1080 }, "current_workspace": "1", "make": null, "model": null, "serial": null }],
+    "workspaces": [{ "name": "1", "num": 1, "output": "eDP-1", "visible": true, "focused": true }],
+    "bars": [{ "id": "bar-0", "mode": "dock", "position": "bottom", "tray_outputs": ["primary"], "status_command": "i3xrocks" }],
+    "resources": { "wm.bar.trayoutput": "primary" }
+  },
+  "bus": { "notifications": { "owner": ":1.12", "queue": [] }, "portal": null },
+  "systemd": { "units": [], "environment": [] },
+  "journal": []
+}
+```
+
+- `session` is `i3`, `sway` or `null`; `source` is `live`, `snapshot`, or `null` when there is no session data.
+- `wm` is `null` without a window manager session, and when `--session` names the other one. `socket` is the socket that answered (from the snapshot under `--snapshot`). `config.root.matches_disk` is `true` when the loaded root configuration equals the file's current bytes under the root, `false` when they differ or the file is gone, and `null` when the file cannot be read. `config.files` is `null` on sway; on i3 it lists the loaded files in loaded order, root first, each compared the same way, with `exists`.
+- `outputs` keeps the reply's order; on i3 `make`, `model` and `serial` are `null`, on sway `primary` is `false`. `workspaces` keeps the reply's order. `bars` keeps the bar-id order; on sway a bar without a tray list is shown with `["*"]`. `resources` is the loaded resource database, name to value in its order. Each of these is `null` when its probe was not `ok`.
+- `bus` holds the `bus.notifications` and `bus.portal` data, each `null` when its probe was not `ok`, and is `null` when the bus could not be reached. `systemd` holds `units` and `environment`, and is `null` when the manager could not be reached. `journal` lists `{ "unit", "priority", "message", "timestamp" }`, oldest first, from each entry's `_SYSTEMD_USER_UNIT` (or `UNIT`), `PRIORITY`, `MESSAGE` and `__REALTIME_TIMESTAMP`, or is `null`.
+
+The text form prints the same facts readably.
+
+## Snapshots
+
+`snapshot save DIR` records every probe's answer in `DIR/snapshot.json`, so that the session can be judged later, or elsewhere, with `--snapshot DIR`.
+
+- `DIR` must not exist, or must be an empty directory. It is created with mode 0700 (missing parents with 0755); the document is written with mode 0600 to a temporary file in `DIR` and renamed into place. Any other `DIR` (a file, a link, a directory with something in it) is a usage error and nothing is written.
+- Recording is live: with a `--root` other than `/`, or with `--snapshot`, `snapshot save` is a usage error.
+- The document is written without a session too (`"session": null`), and the command exits 0. It writes nothing outside `DIR`.
+- `snapshot save --json` prints `{ "schema_version", "snapshot", "session" }`: the document's path and the session recorded.
+
+The document:
+
+```json
+{
+  "schema_version": 1,
+  "session": "sway",
+  "socket": "/run/user/1000/sway-ipc.1000.1234.sock",
+  "probes": {
+    "wm.version": { "status": "ok", "error": null, "data": { "variant": "sway", "human_readable": "1.11" } },
+    "x11.resources": { "status": "unavailable", "error": null, "data": null }
+  }
+}
+```
+
+- `session` is `i3`, `sway` or `null`; `socket` is the socket that answered, or `null`.
+- `probes` holds every probe by name with `status`, `error` (the text when the status is `error`, otherwise `null`) and `data` (`null` unless the status is `ok`):
+
+| Probe | `data` |
+|---|---|
+| `wm.version`, `wm.outputs`, `wm.workspaces`, `wm.config`, `wm.binding_state` | The IPC reply's JSON, verbatim. |
+| `wm.bar_ids` | The bar-id list (an array of strings). |
+| `wm.bars` | Bar id to that bar's `GET_BAR_CONFIG` reply. |
+| `x11.resources` | The `RESOURCE_MANAGER` property as a string, `null` when unset. |
+| `trawl.resources` | The string `Query("")` returned. |
+| `bus.notifications` | `{ "owner", "queue": [{ "name", "pid", "server" }] }`: the current owner (`null` for none), then each queued owner, current owner first and newest last, with `server` the four strings of `GetServerInformation` or `null`. |
+| `bus.portal` | `{ "owner", "activatable", "interfaces", "settings_version", "color_scheme" }`: interfaces sorted; `color_scheme` is `{ "value" }`, `{ "error": { "name", "message" } }` or `{ "timeout": true }`. |
+| `systemd.units` | `[{ "unit", "load_state", "active_state", "sub_state", "result", "n_restarts" }]`; a unit the manager has not loaded is shown `inactive`/`dead`. |
+| `systemd.environment` | The manager's `Environment` strings, in its order. |
+| `journal` | The entries as `journalctl` printed them, parsed, oldest first. |
+
+`--snapshot DIR` replays the document for any command. A probe missing from it counts as `unavailable`; files still come from `--root`, so CFG-015, XRES-009 and DISP-003 compare the recorded session with the replay root's files. A missing or unreadable `snapshot.json`, invalid JSON, an unknown `schema_version`, or an unknown session or status word is a usage error (exit 3). Events are never recorded; they are used only to confirm a reload.
+
 ## Fixes
 
-`fix` works from a plan: it runs the checks that have file fixes or fix commands (all of them, or the ones given with `--id`) against `--root`. Each finding of those checks either brings the file edits that fix it or, when it has none, is listed as a manual item with its reason; selecting a check without file fixes with `--id` lists all its findings as manual items. The plan has one change per file, with every fix that touches it, ordered by the byte order of the paths. Only the bytes a fix is about change: comments, blank lines, layout, other entries and a missing final newline stay as they are. What each fix changes is in the Fix section of its check's page under [checks](checks).
+`fix` works from a plan: it runs the checks that have file fixes, fix commands or actions (all of them, or the ones given with `--id`) against `--root`. Each finding of those checks either brings the file edits that fix it or, when it has none, is listed as a manual item with its reason; selecting a check without file fixes with `--id` lists all its findings as manual items. The plan has one change per file, with every fix that touches it, ordered by the byte order of the paths. Only the bytes a fix is about change: comments, blank lines, layout, other entries and a missing final newline stay as they are. What each fix changes is in the Fix section of its check's page under [checks](checks).
 
 - `fix --dry-run` writes nothing at all and prints the plan as a unified diff on standard output, with `a/<path>` and `b/<path>` headers relative to the root (`/dev/null` for a file that is removed) and the file a symbolic link leads to named, so that `patch -p1` run from the root makes exactly the change `fix` would make. Manual items and notes go to standard error. With `--json` it prints the plan document instead.
 - `fix` asks about each guided fix: it shows the change on standard error and reads one line from standard input, in the order the plan lists the fixes; `y` or `yes` in any letter case accepts, anything else or the end of input declines. `--yes` accepts them all. Auto fixes are applied without asking. Everything accepted is then written as one transaction.
@@ -179,6 +298,20 @@ The GSettings checks with guided fixes (LOOK-001, LOOK-003, KBD-001 and SES-007)
 - `fix --dry-run` prints no patch for these items, so standard output stays empty when the plan has no file changes; the items and their commands go to standard error. `fix` applies nothing for them and exits as for any manual item.
 - With a `--root` other than `/`, the commands are for a session of the system at that root, and the text output says so.
 
+XRES-009 and NOTIF-002 have command items of the same kind, with an `undo_command` of `null`: XRES-009's carries `regolith-look refresh`, NOTIF-002's `kill` with the process ids of every queued rofication daemon but the newest, in the queue's order. BAR-004's fix is an ordinary guided file fix of the user's Xresources file through the home transaction; `fix` and `undo` write only that file, the directories its creation makes and the home store.
+
+**Actions** are what the doctor does in the running session itself. They change no file, start no transaction and never appear in `history`; nothing undoes them, and running one again does no harm.
+
+| Action | Check | Does |
+|---|---|---|
+| `reload` | CFG-015 | On a connection of its own: subscribe to workspace events, send `RUN_COMMAND` `reload`, and wait up to 10 s for the workspace event whose `change` is `reload`; then ask the window manager for its configuration again. `done` when CFG-015 no longer finds anything; `failed` when it still does (the running configuration still differs from the files), or when the command reply's first entry has `"success": false` (the window manager's error text is the detail); `timeout` without the event. |
+| `restart-unit` | COMP-004 | On the session bus: add a match for the systemd manager's `JobRemoved` signal, `ResetFailedUnit`, then `StartUnit(unit, "replace")`, and wait up to 10 s for the job's `JobRemoved`. Its result `done` is `done`; any other result is `failed` with the result as the detail; no signal is `timeout`. |
+
+- `fix` performs the actions without asking, after any file transaction of the same run. An action that fails or times out counts as a finding that remains (exit status 1).
+- `fix --dry-run` lists the actions on standard error (one line each: the check, the kind and what it does), so standard output still carries only the patch, and exits 1 when there is any.
+- Without a live session (with `--snapshot`, another root, or no session running) every action becomes a manual item with reason `needs-session`.
+- `fix --plan FILE` performs a planned action only while the session it names still answers on the socket it was planned against; otherwise the action becomes a manual item with reason `needs-session`. A plan that has actions but no file changes is applied the same way.
+
 | Reason | Meaning |
 |---|---|
 | `manual` | The finding has no file fix; its own text says what to do. |
@@ -195,6 +328,7 @@ The GSettings checks with guided fixes (LOOK-001, LOOK-003, KBD-001 and SES-007)
 | `locked` | The setting is locked by the administrator (or no database of the user's can hold it), so no command of the user's can change it. |
 | `through-link` | The file to create would be made through a symbolic link: a directory on its path is one. Nothing is written through it. |
 | `occupied` | Something already sits where the file is to be created (a link that leads nowhere included), or where a directory above it should be. |
+| `needs-session` | The fix is an action in a running session and there is no session to act on: the run replays a snapshot, inspects another root, or the session is gone (for `--plan`, it no longer answers on the planned socket). |
 
 ## Exit status
 
@@ -208,12 +342,14 @@ The GSettings checks with guided fixes (LOOK-001, LOOK-003, KBD-001 and SES-007)
 
 `settings` exits with 0, or with 3 for a usage error (unknown schema or key, missing or malformed path).
 
+`live` exits with 0, or with 3 for a usage error. `snapshot save` exits with 0, with no session as well, or with 3 when `DIR` is refused, with a root other than `/`, or with `--snapshot`. Any command given an unreadable or invalid snapshot exits with 3. Skipped live checks do not change the status of `check`. The planned commands `keys`, `config`, `validate` and `report` exit with 4.
+
 The fix commands use these statuses:
 
 | Command | 0 | 1 | 2 | 3 | 4 |
 |---|---|---|---|---|---|
-| `fix` | No selected finding remains: everything was applied, or nothing was found. | At least one selected finding stays: manual, declined or skipped for rights. | A fix was skipped because the file it creates could not be made (`through-link` or `occupied`); the other fixes were applied. | A refusal, or a failure that was rolled back. | `--id` names a catalogued check that is not implemented yet. |
-| `fix --dry-run` | The plan has no changes and no manual items. | There is something to show. | | An error. | As for `fix`. |
+| `fix` | No selected finding remains: everything was applied, or nothing was found. | At least one selected finding stays: manual, declined or skipped for rights, or an action that failed or timed out. | A fix was skipped because the file it creates could not be made (`through-link` or `occupied`); the other fixes were applied. | A refusal, or a failure that was rolled back. | `--id` names a catalogued check that is not implemented yet. |
+| `fix --dry-run` | The plan has no changes, no actions and no manual items. | There is something to show. | | An error. | As for `fix`. |
 | `undo` | Undone. | | | A refusal. | |
 | `history` | Listed. | | | | |
 
@@ -244,6 +380,7 @@ The fix commands use these statuses:
 - `findings` are sorted by id, then most severe first, then by the first evidence path and line, then by message.
 - Evidence fields that are unknown are left out. Paths are as seen inside the root.
 - `failures` (a list of `{ "id", "message" }`) appears only when a check failed to run.
+- `skipped` lists the live checks skipped for want of session data, as `{ "id", "reason" }` sorted by id, with reason `needs-session`; it is empty otherwise. A skipped check is still listed in `checks`.
 - `schema_version` changes whenever the format changes incompatibly.
 
 `explain --json` prints `{ "id", "title", "implemented", "text" }`.
@@ -272,9 +409,10 @@ The fix commands use these statuses:
 
 - `root` is the root the plan was made for, as an absolute path; `ids` are the checks it was made from.
 - Each change has the file's `path` inside the root (links resolved; for `create`, the path as the fix names it), its `action` (`edit`, `remove` or `create`), the checks whose fixes it carries (`ids`), the SHA-256 of its current bytes (`before_sha256`, `null` for `create`) and of its new bytes (`after_sha256`, `null` for `remove`). A `create` change also lists in `dirs` the directories it will make, outermost first, when there are any.
-- Each manual item has the finding's check, path, line, reason and message, and `command` and `undo_command`: the `gsettings` commands of a finding fixed by running one (see [Fixes](#fixes)), `null` for every other item.
+- Each manual item has the finding's check, path, line, reason and message, and `command` and `undo_command`: the commands of a finding fixed by running one (see [Fixes](#fixes)), `null` for every other item.
+- `actions` lists the actions to perform, one per check, kind and target: `{ "id", "session", "kind", "target", "message", "socket" }`, where `kind` is `reload` or `restart-unit`, `target` is the IPC socket path of a reload and the unit name of a restart, and `socket` is the IPC socket of the session the action was planned in (used by `fix --plan` to tell whether that session still answers).
 
-`fix --json` prints `{ "schema_version", "root", "transaction", "transactions", "applied", "skipped", "manual" }`: the transaction id (`null` when nothing was written; the system's when a run wrote two), every transaction id written, in order, the changes written (as in the plan), the fixes not applied (`{ "id", "path", "reason", "command", "detail", "message" }`, `command` only for rights, `detail` only for a file that was not created: what is in the way and what to do by hand) and the manual items. A refusal or a rolled-back failure prints `{ "error": { "reason", "paths", "message" } }`, with `transaction` for a rolled-back one.
+`fix --json` prints `{ "schema_version", "root", "transaction", "transactions", "applied", "skipped", "manual", "actions" }`: the transaction id (`null` when nothing was written; the system's when a run wrote two), every transaction id written, in order, the changes written (as in the plan), the fixes not applied (`{ "id", "path", "reason", "command", "detail", "message" }`, `command` only for rights, `detail` only for a file that was not created: what is in the way and what to do by hand), the manual items, and the actions performed: the plan's entries with `outcome` (`done`, `failed` or `timeout`) and `detail` (the window manager's error text, the job result, or what still differs; `null` when done). A refusal or a rolled-back failure prints `{ "error": { "reason", "paths", "message" } }`, with `transaction` for a rolled-back one.
 
 `undo --json` prints the transaction it undid, and `history --json` prints `{ "schema_version", "transactions" }`, both with transactions as `{ "txid", "state", "ids", "paths" }`.
 

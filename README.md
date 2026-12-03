@@ -10,6 +10,9 @@ Early development. The workspace, the command-line skeleton, the core types, the
 
 `session` shows how each Regolith session is put together, from the files alone: its environment with the file and line behind every value, the programs it autostarts, its portal backends and who takes its notifications.
 
+The doctor also asks the session you sit in: i3 or sway over their IPC socket, the session bus (notification daemons, the desktop portal, the systemd user manager), the X11 resource database and the compositor's journal. `live` prints what the running session reports in one shape for both window managers, and eight live checks judge it: a running configuration older than the files (CFG-015), loaded resources that differ from the Xresources file (XRES-009), workspace rules naming missing outputs (DISP-003), phantom outputs (DISP-004), a tray that shows on no output (BAR-004), a dead or crash-looping compositor (COMP-004), a portal that does not answer (PORT-002) and two notification daemons at once (NOTIF-002). `snapshot save DIR` records every answer, and `--snapshot DIR` judges the recording later, for any command, with the same verdicts; without a session or a snapshot the live checks are listed as skipped.
+
+`fix`, `undo` and `history` work, with the apt-source fixes, the fix for autoremove, the session fixes and BAR-004's tray fix; in a running session `fix` also reloads the window manager (CFG-015) and restarts the compositor unit (COMP-004). A fix shows its change as a patch first (`fix --dry-run`), touches only the broken part of a file, keeps each file's owner, group and mode, is written as one transaction that a failure or a crash rolls back, and can be undone later byte for byte. Fixes of files in the home keep their transactions in the home, so a user can fix their own files. When the doctor may not change a file, it says which command to run instead.
 `keys` shows what each resource key is set to in the i3 session and in the sway session, and which file and line set it, worked out from the files the way each session loads them (the C preprocessor, xrdb and trawld, the load order and the look selection), with no session running.
 
 `fix`, `undo` and `history` work, with the apt-source fixes, the fix for autoremove, the session fixes and the resource fixes. A fix shows its change as a patch first (`fix --dry-run`), touches only the broken part of a file, keeps each file's owner, group and mode, is written as one transaction that a failure or a crash rolls back, and can be undone later byte for byte. Fixes of files in the home keep their transactions in the home, so a user can fix their own files. When the doctor may not change a file, it says which command to run instead.
@@ -39,6 +42,9 @@ target/release/regolith-doctor fix --dry-run
 sudo target/release/regolith-doctor fix
 target/release/regolith-doctor history
 target/release/regolith-doctor session PATH XDG_CURRENT_DESKTOP
+target/release/regolith-doctor live
+target/release/regolith-doctor snapshot save ~/doctor-snapshot
+target/release/regolith-doctor --snapshot ~/doctor-snapshot check
 target/release/regolith-doctor keys wm.gaps.inner.size regolith.look.path
 ```
 
