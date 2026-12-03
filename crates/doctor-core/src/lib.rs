@@ -36,6 +36,8 @@
 //! - [`session`]: how each Regolith session is assembled: its layered
 //!   environment, autostart entries, application list, portal backends,
 //!   notification owners and crash reports.
+//! - [`xres`]: X resources as each Regolith session builds them: the
+//!   preprocessor, the line grammars, the load order and look selection.
 //!
 //! Checks never read the live system directly; they go through
 //! [`rootfs::RootFs`] so that the same code runs against `/` and against a
@@ -66,6 +68,7 @@ pub mod session;
 pub mod sha256;
 pub mod sources;
 pub mod version;
+pub mod xres;
 
 #[cfg(any(test, feature = "testing"))]
 pub mod testutil;
