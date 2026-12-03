@@ -36,13 +36,18 @@
 //! - [`session`]: how each Regolith session is assembled: its layered
 //!   environment, autostart entries, application list, portal backends,
 //!   notification owners and crash reports.
+//! - [`probe`]: what the running session answers (window manager IPC,
+//!   the session bus, the X11 resource database, the journal), live or
+//!   replayed from a snapshot, and the actions the doctor performs in it.
 //! - [`xres`]: X resources as each Regolith session builds them: the
 //!   preprocessor, the line grammars, the load order and look selection,
 //!   and the key catalogue.
 //!
-//! Checks never read the live system directly; they go through
+//! Checks never read the system's files directly; they go through
 //! [`rootfs::RootFs`] so that the same code runs against `/` and against a
-//! fixture tree. Only the fix engine writes, and only inside the root.
+//! fixture tree. What only a running session knows they read through the
+//! probes of the [`Context`], which answer live only for the root `/`.
+//! Only the fix engine writes files, and only inside the root.
 
 pub mod accel;
 pub mod apt_conf;
