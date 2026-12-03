@@ -1,10 +1,12 @@
 //! SES: the session itself (its files and programs, NVIDIA on sway, the
 //! polkit agent, AccountsService, linked state, crash reports, oomd).
 
+use std::io::ErrorKind;
+
 use doctor_core::session::desktop::{KeyFile, exec_program, unescape};
 use doctor_core::session::programs::{self, Resolution};
 use doctor_core::session::{SessionType, apport, join, pam};
-use doctor_core::{CheckError, Evidence, FileKind, Finding, Session, Severity};
+use doctor_core::{CheckError, Evidence, FileKind, Finding, FsError, Session, Severity};
 
 use super::{
     AccountsSession, CrashReports, Grouped, LinkedState, NvidiaSway, Oomd, PolkitAgent,
@@ -361,8 +363,16 @@ pub(super) fn accounts(world: &World) -> Result<Vec<Finding>, CheckError> {
         return Ok(Vec::new());
     };
     let path = format!("/var/lib/AccountsService/users/{}", user.name);
-    let Some(bytes) = fs.read(&path)? else {
-        return Ok(Vec::new());
+    // AccountsService keeps its users directory readable by root only, so a
+    // user's own run cannot tell which session is remembered and reports
+    // nothing.
+    let bytes = match fs.read(&path) {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => return Ok(Vec::new()),
+        Err(FsError::Io { source, .. }) if source.kind() == ErrorKind::PermissionDenied => {
+            return Ok(Vec::new());
+        }
+        Err(e) => return Err(e.into()),
     };
     let keys = KeyFile::parse_group(&bytes, "User");
     let sessions: Vec<Session> = world.models.iter().map(|m| m.spec.session).collect();

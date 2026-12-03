@@ -966,3 +966,25 @@ fn a_sway_only_system_names_only_sway() {
     assert_eq!(code, 0, "{json}");
     assert_eq!(json["findings"], serde_json::json!([]));
 }
+
+#[test]
+fn an_accounts_service_file_only_root_may_read_fails_no_check() {
+    let tree = Tree::new("accounts-closed");
+    let path = "/var/lib/AccountsService/users/user";
+    tree.file(path, "[User]\nXSession=ubuntu\n");
+    let (_, readable) = tree.json(&["check", "--id", "SES-006"]);
+    assert_eq!(readable["findings"][0]["id"], "SES-006", "{readable}");
+    // AccountsService keeps its users directory readable by root only.
+    let dir = tree.host("/var/lib/AccountsService/users");
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let denied = std::fs::read(tree.host(path)).is_err();
+    let (code, closed) = tree.json(&["check", "--id", "SES-006"]);
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    if !denied {
+        // Run as root: the file can be read.
+        return;
+    }
+    assert!(closed.get("failures").is_none(), "{closed}");
+    assert_eq!(closed["findings"], serde_json::json!([]), "{closed}");
+    assert_eq!(code, 0, "{closed}");
+}
