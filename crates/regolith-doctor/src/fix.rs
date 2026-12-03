@@ -3,11 +3,13 @@
 
 use std::io::{self, BufRead, Write};
 use std::path::Path;
+use std::sync::Arc;
 
 use doctor_core::fix::{
     Applied, ChangeDoc, FixError, Item, ManualDoc, PLAN_SCHEMA_VERSION, Plan, PlanDoc, Reason,
     Stores, Transaction,
 };
+use doctor_core::probe::Probes;
 use doctor_core::{CheckId, Context, ExitStatus, RootFs};
 use serde::Serialize;
 
@@ -46,7 +48,11 @@ fn check_ids(ids: &[CheckId]) -> Result<(), Failure> {
     Ok(())
 }
 
-pub fn fix(global: &Global, args: &FixArgs<'_>) -> Result<ExitStatus, Failure> {
+pub fn fix(
+    global: &Global,
+    probes: Arc<Probes>,
+    args: &FixArgs<'_>,
+) -> Result<ExitStatus, Failure> {
     check_ids(args.ids)?;
     let stored = match args.plan {
         Some(path) => {
@@ -76,6 +82,7 @@ pub fn fix(global: &Global, args: &FixArgs<'_>) -> Result<ExitStatus, Failure> {
         fs,
         home: crate::home(global),
         user: global.user.clone(),
+        probes,
     };
     let ids = stored.as_ref().map_or(args.ids, |doc| doc.ids.as_slice());
     let registry = doctor_checks::registry();

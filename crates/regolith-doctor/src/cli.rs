@@ -29,7 +29,7 @@ pub struct Global {
     /// The user whose configuration is inspected
     #[arg(long, global = true, value_name = "NAME")]
     pub user: Option<String>,
-    /// Replay command and IPC output recorded with `snapshot save` (not implemented yet)
+    /// Judge the session recorded with `snapshot save DIR` instead of the running one
     #[arg(long, global = true, value_name = "DIR")]
     pub snapshot: Option<PathBuf>,
     /// Print machine-readable JSON instead of text
@@ -144,7 +144,13 @@ pub enum Command {
         #[arg(long, value_enum, default_value_t = SessionArg::Both)]
         session: SessionArg,
     },
-    /// Record command and IPC output for later replay (not implemented yet)
+    /// Show what the running session reports: configuration, outputs, workspaces, bars, resources, bus, units and journal
+    Live {
+        /// Session to show
+        #[arg(long, value_enum, default_value_t = SessionArg::Both)]
+        session: SessionArg,
+    },
+    /// Record what the running session reports, for replay with --snapshot
     Snapshot {
         /// Snapshot action.
         #[command(subcommand)]
@@ -164,7 +170,7 @@ pub enum Command {
 /// `snapshot` subcommands.
 #[derive(Debug, Subcommand)]
 pub enum SnapshotAction {
-    /// Save a snapshot into DIR
+    /// Save a snapshot into DIR, which must not exist or be empty
     Save {
         /// Directory to write
         dir: PathBuf,
@@ -185,6 +191,7 @@ impl Command {
             Command::Undo { .. } => "undo",
             Command::History => "history",
             Command::Validate { .. } => "validate",
+            Command::Live { .. } => "live",
             Command::Snapshot { .. } => "snapshot save",
             Command::Report { .. } => "report",
         }

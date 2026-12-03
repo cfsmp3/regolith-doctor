@@ -6,18 +6,22 @@
 mod cli;
 mod fix;
 mod keys;
+mod live;
 mod session;
 mod settings;
+mod snapshot;
 
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
 
 use clap::Parser;
+use doctor_core::probe::{LiveEnv, Probes};
 use doctor_core::{CheckId, Context, ExitStatus, Report, RootFs, Selection, Severity};
 use serde::Serialize;
 
-use cli::{Cli, Command, Global};
+use cli::{Cli, Command, Global, SnapshotAction};
 
 /// Why a command did not produce a normal result.
 #[derive(Debug)]
@@ -61,9 +65,7 @@ fn main() -> ExitCode {
 
 fn run(cli: &Cli) -> Result<ExitStatus, Failure> {
     let global = &cli.global;
-    if global.snapshot.is_some() {
-        return Err(Failure::NotImplemented("--snapshot".into()));
-    }
+    let probes = probes(global, &cli.command)?;
     match &cli.command {
         Command::Check { area, id, session } => {
             let fs = RootFs::new(&global.root).map_err(|e| Failure::Error(e.to_string()))?;
@@ -71,6 +73,7 @@ fn run(cli: &Cli) -> Result<ExitStatus, Failure> {
                 fs,
                 home: home(global),
                 user: global.user.clone(),
+                probes,
             };
             let selection = Selection {
                 ids: id.clone(),
@@ -104,6 +107,7 @@ fn run(cli: &Cli) -> Result<ExitStatus, Failure> {
             plan,
         } => fix::fix(
             global,
+            probes,
             &fix::FixArgs {
                 dry_run: *dry_run,
                 ids: id,
@@ -111,6 +115,10 @@ fn run(cli: &Cli) -> Result<ExitStatus, Failure> {
                 plan: plan.as_deref(),
             },
         ),
+        Command::Live { session } => live::live(global, &probes, *session),
+        Command::Snapshot {
+            action: SnapshotAction::Save { dir },
+        } => snapshot::save(global, &probes, dir),
         Command::Settings {
             session,
             schema,
@@ -122,6 +130,37 @@ fn run(cli: &Cli) -> Result<ExitStatus, Failure> {
     }
 }
 
+/// Whether the root is `/`, the only root whose session can be asked.
+pub(crate) fn is_live_root(global: &Global) -> bool {
+    std::fs::canonicalize(&global.root).is_ok_and(|r| r == Path::new("/"))
+}
+
+/// The probes of a run. With `--snapshot`, the recording, for every
+/// command (an unusable recording is a usage error). Otherwise the running
+/// session, for the commands that judge it and only for the root `/`;
+/// the journal is read only by the commands that report it (`check`,
+/// `live` and `snapshot save`, never `fix`). Every other run asks nothing.
+fn probes(global: &Global, command: &Command) -> Result<Arc<Probes>, Failure> {
+    if let Some(dir) = &global.snapshot {
+        let recording =
+            doctor_core::probe::snapshot::load(dir).map_err(|e| Failure::Error(e.to_string()))?;
+        return Ok(Arc::new(Probes::replay(recording)));
+    }
+    let journal = match command {
+        Command::Check { .. } | Command::Live { .. } | Command::Snapshot { .. } => true,
+        Command::Fix { .. } => false,
+        _ => return Ok(Arc::new(Probes::off())),
+    };
+    if !is_live_root(global) {
+        return Ok(Arc::new(Probes::off()));
+    }
+    Ok(Arc::new(Probes::live(
+        LiveEnv::from_process(),
+        home(global),
+        journal,
+    )))
+}
+
 /// The user's home directory as a path inside the root: `--home`, or the
 /// process's own `$HOME` when the root is `/`; otherwise there is none.
 /// `.` and `..` are resolved lexically, and a relative `--home` is taken
@@ -130,9 +169,8 @@ pub(crate) fn home(global: &Global) -> Option<PathBuf> {
     let given = match &global.home {
         Some(home) => home.clone(),
         None => {
-            let live = std::fs::canonicalize(&global.root).is_ok_and(|r| r == Path::new("/"));
             let home = std::env::var_os("HOME")
-                .filter(|_| live)
+                .filter(|_| is_live_root(global))
                 .map(PathBuf::from)?;
             if !home.is_absolute() {
                 return None;
@@ -217,6 +255,13 @@ fn print_text(report: &Report) {
     }
     for failure in &report.failures {
         println!("{} failed to run: {}", failure.id, failure.message);
+    }
+    if !report.skipped.is_empty() {
+        let ids: Vec<String> = report.skipped.iter().map(|s| s.id.to_string()).collect();
+        println!(
+            "skipped, no running session and no snapshot: {}",
+            ids.join(", ")
+        );
     }
     let plural = |n: usize, word: &str| format!("{n} {word}{}", if n == 1 { "" } else { "s" });
     println!(

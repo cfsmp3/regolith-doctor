@@ -30,6 +30,25 @@ pub struct Report {
     /// Checks that failed to run.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub failures: Vec<CheckFailure>,
+    /// Checks that were selected but not run, sorted by id.
+    #[serde(default)]
+    pub skipped: Vec<Skipped>,
+}
+
+/// A check that was selected but not run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Skipped {
+    /// The check.
+    pub id: CheckId,
+    /// Why it was not run.
+    pub reason: String,
+}
+
+impl Skipped {
+    /// The check judges the running session and there is no session data
+    /// at all: no snapshot, and no running session found (or another
+    /// root).
+    pub const NEEDS_SESSION: &'static str = "needs-session";
 }
 
 impl Default for Report {
@@ -39,6 +58,7 @@ impl Default for Report {
             checks: Vec::new(),
             findings: Vec::new(),
             failures: Vec::new(),
+            skipped: Vec::new(),
         }
     }
 }
@@ -51,6 +71,7 @@ impl Report {
         self.checks.sort_unstable();
         self.checks.dedup();
         self.failures.sort_by_key(|f| f.id);
+        self.skipped.sort_by_key(|s| s.id);
         self.findings.sort_by(order);
     }
 

@@ -512,13 +512,7 @@ fn explain_rejects_unknown_ids_and_defers_topics() {
 
 #[test]
 fn unimplemented_commands_exit_four() {
-    for args in [
-        &["config"][..],
-        &["validate"],
-        &["snapshot", "save", "/nonexistent"],
-        &["report", "--redact"],
-        &["--snapshot", "/nonexistent", "check"],
-    ] {
+    for args in [&["config"][..], &["validate"], &["report", "--redact"]] {
         let out = doctor(args);
         assert_eq!(out.status.code(), Some(4), "{args:?}");
         assert!(

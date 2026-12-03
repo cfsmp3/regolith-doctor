@@ -1,11 +1,13 @@
 //! The [`Check`] trait and the [`Registry`] that runs checks.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use crate::finding::{Finding, FixClass, Session};
 use crate::fix::Proposal;
 use crate::id::{Area, CheckId};
-use crate::report::{CheckFailure, Report};
+use crate::probe::Probes;
+use crate::report::{CheckFailure, Report, Skipped};
 use crate::rootfs::{FsError, RootFs};
 
 /// Static description of a check.
@@ -32,15 +34,18 @@ pub struct Context {
     pub home: Option<PathBuf>,
     /// The user name given with `--user`.
     pub user: Option<String>,
+    /// What the running session answers, live or from a snapshot.
+    pub probes: Arc<Probes>,
 }
 
 impl Context {
-    /// A context with no user information.
+    /// A context with no user information and no session.
     pub fn new(fs: RootFs) -> Self {
         Context {
             fs,
             home: None,
             user: None,
+            probes: Arc::new(Probes::off()),
         }
     }
 }
@@ -77,6 +82,13 @@ pub trait Check: Send + Sync {
     /// Whether [`Check::fixes`] can propose commands for the user to run
     /// ([`Repair::Command`](crate::fix::Repair::Command)).
     fn has_commands(&self) -> bool {
+        false
+    }
+
+    /// Whether the check judges the running session: it draws its facts
+    /// from the probes, and is skipped when there is no session data at
+    /// all.
+    fn needs_session(&self) -> bool {
         false
     }
 
@@ -209,13 +221,22 @@ impl Registry {
 
     /// Runs the selected checks and collects a finished [`Report`]. Each
     /// finding names only the Regolith sessions installed under the root
-    /// (see [`installed_sessions`]), then the selection scopes it.
+    /// (see [`installed_sessions`]), then the selection scopes it. A check
+    /// that needs a session is skipped, and listed as such, when there is
+    /// no session data at all.
     pub fn run(&self, cx: &Context, selection: &Selection) -> Report {
         let mut report = Report::default();
         let installed = installed_sessions(&cx.fs);
         for check in self.iter().filter(|c| selection.matches(&c.info())) {
             let id = check.info().id;
             report.checks.push(id);
+            if check.needs_session() && !cx.probes.has_session_data() {
+                report.skipped.push(Skipped {
+                    id,
+                    reason: Skipped::NEEDS_SESSION.to_owned(),
+                });
+                continue;
+            }
             match check.run(cx) {
                 Ok(findings) => report.findings.extend(
                     findings

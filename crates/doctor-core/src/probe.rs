@@ -15,11 +15,14 @@
 //! They are gathered lazily, a group at a time, the first time a check
 //! asks, so that a run that needs no session fact asks nothing.
 //! [`snapshot`] saves every answer in one document and loads it back.
+//! [`view`] reads the answers into the shapes the checks and the `live`
+//! command share.
 
 pub mod dbus;
 pub mod ipc;
 pub mod journal;
 pub mod snapshot;
+pub mod view;
 pub mod x11;
 
 use std::collections::BTreeMap;

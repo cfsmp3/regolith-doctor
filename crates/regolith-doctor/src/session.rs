@@ -189,11 +189,9 @@ pub fn session(global: &Global, which: SessionArg, vars: &[String]) -> Result<Ex
         return Err(Failure::Error(format!("`{bad}` is not a variable name")));
     }
     let fs = RootFs::new(&global.root).map_err(|e| Failure::Error(e.to_string()))?;
-    let cx = Context {
-        fs,
-        home: crate::home(global),
-        user: global.user.clone(),
-    };
+    let mut cx = Context::new(fs);
+    cx.home = crate::home(global);
+    cx.user = global.user.clone();
     let error = |e: doctor_core::FsError| Failure::Error(e.to_string());
     let inputs = Inputs::read(&cx).map_err(error)?;
     let mut sessions = BTreeMap::new();

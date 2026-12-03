@@ -5,6 +5,10 @@ use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+/// JSON values for recorded probe answers, so that the crates that depend
+/// on this one need no JSON dependency of their own to build them.
+pub use serde_json::{Value, json};
+
 /// A temporary directory removed on drop.
 #[derive(Debug)]
 pub struct TempTree {
