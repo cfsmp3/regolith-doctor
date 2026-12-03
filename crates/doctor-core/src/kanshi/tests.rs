@@ -1,0 +1,136 @@
+use super::*;
+use crate::testutil::TempTree;
+
+const CONFIG: &str = "/home/u/.config/regolith3/kanshi/config";
+
+fn judge(tree: &TempTree, text: &[u8]) -> Kanshi {
+    tree.file(CONFIG, text);
+    let fs = RootFs::new(tree.root()).unwrap();
+    Kanshi::load(&fs, CONFIG, Some("/home/u")).unwrap().unwrap()
+}
+
+fn refusal_line(tree: &TempTree, text: &str) -> Option<Option<u32>> {
+    judge(tree, text.as_bytes())
+        .refusals
+        .first()
+        .map(|r| r.line)
+}
+
+#[test]
+fn accepted_configurations() {
+    let tree = TempTree::new();
+    tree.file(
+        "/home/u/.config/regolith3/kanshi/profiles/a",
+        "profile a {\n output A enable\n}\n",
+    );
+    for text in [
+        "",
+        "profile {}\nprofile name {}\nprofile name {}\n",
+        "profile {\n output eDP-1 mode 1920x1080 position 0,0 scale 1.5 transform flipped-90 adaptive_sync on\n}\n",
+        "profile {\n output a mode 1920x1080@60Hz\n output b mode --custom 1280x720@59.94\n output c mode 800x600\n output d mode preferred\n}\n",
+        "profile {\n output a scale 0 position -1920,-10\n}\n",
+        "profile {\n output \"<Unknown> <Unknown> \" enable\n output * disable\n output \"Dell*\" enable\n}\n",
+        "profile {\n output \"a \\\"b\\\"\" enable\n output 'c d' enable\n output \"é\" enable\n output x\\\0y enable\n}\n",
+        "output \"Dell U2720Q 1\" alias $dell\nprofile {\n output $dell enable\n}\n",
+        "include ~/.config/regolith3/kanshi/profiles/*\ninclude $HOME/.config/regolith3/kanshi/profiles/a\n",
+        "include \"${HOME}/.config/regolith3/kanshi/profiles/a\"",
+        "profile {\n exec notify-send docked\n ...output * disable\n}\n",
+        "profile {\n output a {\n  mode 1920x1080\n  scale 2\n }\n}\n",
+        "profile {\n output a unknown enable\n}\n",
+        "profile {\n output a mode 1920x1080@\n output b mode 1920x1080@Hz\n}\n",
+        "profile {output a\n}\n",
+    ] {
+        let kanshi = judge(&tree, text.as_bytes());
+        assert_eq!(kanshi.refusals, [], "{text}");
+    }
+}
+
+#[test]
+fn refused_configurations() {
+    let tree = TempTree::new();
+    tree.dir("/home/u/dir/sub");
+    for (text, line) in [
+        ("profile {\n output a enable\n output a disable\n}\n", 3),
+        ("profile {\n output a\n ...output a\n}\n", 3),
+        ("bogus\n", 1),
+        ("profile {\n bogus x\n}\n", 2),
+        ("profile {\n output a size 1\n}\n", 2),
+        ("profile {\n output a enable unknown\n}\n", 2),
+        ("profile {\n output a {\n  unknown 1\n }\n}\n", 3),
+        ("profile {\n output a mode 1920\n}\n", 2),
+        ("profile {\n output a mode 1920x1080@60fps\n}\n", 2),
+        ("profile {\n output a mode --custom\n}\n", 2),
+        ("profile {\n output a scale x\n}\n", 2),
+        ("profile {\n output a position 1\n}\n", 2),
+        ("profile {\n output a transform 45\n}\n", 2),
+        ("profile {\n output a adaptive_sync yes\n}\n", 2),
+        ("profile {\n output a enable\n", 1),
+        ("}\n", 1),
+        ("profile {\n profile {\n }\n}\n", 2),
+        ("profile {\n output\n}\n", 2),
+        ("profile a # docked\n", 1),
+        ("profile {\n output $missing enable\n}\n", 2),
+        ("profile { output eDP-1 }\n", 1),
+        ("profile {\r\n output a\r\n}\r\n", 1),
+        ("include /home/u/none\n", 1),
+        ("include /home/u/none/*\n", 1),
+        ("include relative\n", 1),
+        ("include /home/u/dir\n", 1),
+        ("include /home/u/dir/*\n", 1),
+        ("profile {\n include /home/u/x\n}\n", 2),
+        ("\ninclude a b\n", 2),
+        ("include ${HOME}/x\n", 1),
+        ("output a alias dell\n", 1),
+        ("output * enable\n", 1),
+        ("output a\noutput a\n", 2),
+        ("profile {\n output a alias $x\n}\n", 2),
+    ] {
+        assert_eq!(refusal_line(&tree, text), Some(Some(line)), "{text}");
+    }
+    let fs = RootFs::new(tree.root()).unwrap();
+    let kanshi = Kanshi::load(&fs, "/home/u/dir", Some("/home/u"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(kanshi.refusals[0].line, None);
+    assert_eq!(
+        Kanshi::load(&fs, "/home/u/nothing", Some("/home/u")).unwrap(),
+        None
+    );
+}
+
+#[test]
+fn every_refused_file_is_named() {
+    let tree = TempTree::new();
+    let dir = "/home/u/.config/regolith3/kanshi/profiles";
+    tree.file(
+        &format!("{dir}/a"),
+        "profile a {\n output A enable\n output A enable\n}\n",
+    )
+    .file(
+        &format!("{dir}/b"),
+        "profile b {\n output \"<Unknown> x\" enable\n}\n",
+    )
+    .file(&format!("{dir}/c"), "profile c { output C }\n")
+    .file("/home/other/p", "profile {\n output $other\n}\n");
+    let kanshi = judge(
+        &tree,
+        b"output X alias $x\ninclude ~/.config/regolith3/kanshi/profiles/*\ninclude /home/other/p\n",
+    );
+    let refused: Vec<(&str, Option<u32>)> = kanshi
+        .refusals
+        .iter()
+        .map(|r| (r.path.as_str(), r.line))
+        .collect();
+    assert_eq!(
+        refused,
+        [
+            ("/home/u/.config/regolith3/kanshi/profiles/a", Some(3)),
+            ("/home/u/.config/regolith3/kanshi/profiles/c", Some(1)),
+            ("/home/other/p", Some(2)),
+        ]
+    );
+    assert!(kanshi.criteria.iter().any(|c| c.name == "<Unknown> x"));
+    assert_eq!(kanshi.includes.len(), 2);
+    assert_eq!(kanshi.includes[0].targets.len(), 3);
+    assert_eq!(kanshi.files.len(), 5);
+}

@@ -33,6 +33,7 @@
 //!   folders, read the way i3xrocks reads them; [`i3status_rs`]: the
 //!   configuration of the Wayland bar, located and judged the way
 //!   i3status-rs does.
+//! - [`kanshi`]: monitor profiles, judged the way kanshi reads them.
 //! - [`fix`]: the fix engine: plans, transactions, undo and history.
 //! - [`edit`]: byte-preserving edits of apt sources, apt configuration and
 //!   `extended_states`; [`diff`]: unified diffs of the changes;
@@ -70,6 +71,7 @@ pub mod i3status_rs;
 pub mod i3xrocks;
 pub mod id;
 pub mod installed;
+pub mod kanshi;
 pub mod markup;
 pub mod md5;
 pub mod openpgp;
