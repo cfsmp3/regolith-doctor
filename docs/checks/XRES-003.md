@@ -6,20 +6,26 @@
 | Sessions | i3 (X11) and sway (Wayland) |
 | Releases | Regolith 3.4, 3.5 |
 | Needs | files only |
-| Fix class | guided |
-| Status | planned |
+| Fix class | report-only |
+| Status | implemented |
 
 ## What it detects
 
-Resource files the session never loads because of their name or location: `~/.config/regolith3/.Xresources` with a leading dot, a misspelled `Xresources.d`, files left under `regolith2`.
+Resource files that neither session loads because of their name or place, so their settings do nothing.
 
 ## How it is detected
 
-Compares the files found in HOME with the ones regolith-session loads: `~/.Xresources`, `~/.config/regolith3/Xresources` and the includes from `~/.config/regolith3/Xresources.d`.
+The check runs when `regolith-session-common` is installed and there is a home directory. Each of these regular files is a warning, with the file as evidence:
+
+- in `~/.config/regolith3/`, a file whose name differs from `Xresources` only in letter case or leading dots (`.Xresources`, `xresources`);
+- in the home, a file whose name differs from `.Xresources` in letter case or by at most two edits (`.xresources`, `.Xresource`, `Xresources`), editor backups ending in `~` aside;
+- `~/.Xdefaults`;
+- `~/.Xresources-regolith`, a Regolith 1.x file (Regolith's look selector even deletes it);
+- `Xresources` in `~/.config/regolith/` or `~/.config/regolith2/`.
 
 ## Fix
 
-Offers to rename the file or merge it into the right one. Guided: applied only after confirmation.
+The finding names the rename to make: to `~/.Xresources` for the home's near misses and `~/.Xdefaults`, to `~/.config/regolith3/Xresources` for the others. When that file exists already, it says to move the wanted settings into it instead. Report-only: the doctor changes nothing (`manual` in a fix plan).
 
 ## Sources
 

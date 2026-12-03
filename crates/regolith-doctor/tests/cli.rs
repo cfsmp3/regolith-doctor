@@ -74,6 +74,14 @@ fn clean_system_exits_zero_with_an_empty_report() {
             "SES-008",
             "SES-009",
             "SES-010",
+            "XRES-001",
+            "XRES-002",
+            "XRES-003",
+            "XRES-004",
+            "XRES-005",
+            "XRES-006",
+            "XRES-007",
+            "XRES-008",
         ])
     );
     assert_eq!(json["findings"], serde_json::json!([]));
@@ -108,7 +116,7 @@ fn text_output_names_the_check_and_the_file() {
     assert!(text.contains("ENV-001 error [i3, sway]:"), "{text}");
     assert!(text.contains("at /proc/sys/kernel/arch"), "{text}");
     assert!(
-        text.contains("43 checks run: 1 error, 0 warnings, 0 info"),
+        text.contains("51 checks run: 1 error, 0 warnings, 0 info"),
         "{text}"
     );
 }
@@ -148,7 +156,7 @@ fn apt_checks_can_be_selected_by_id_and_session() {
     assert_eq!(json["checks"], serde_json::json!(["APT-001", "APT-010"]));
     // Three session checks concern one session only: SES-003 sway,
     // COMP-003 and INPUT-001 i3.
-    for (session, count) in [("i3", 42), ("sway", 41)] {
+    for (session, count) in [("i3", 50), ("sway", 49)] {
         let out = doctor(&["--json", "check", "--root", root, "--session", session]);
         let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
         assert_eq!(json["checks"].as_array().unwrap().len(), count, "{session}");
@@ -403,7 +411,7 @@ fn link_loops_fail_only_the_checks_that_need_the_file() {
             "SES-010"
         ]
     );
-    assert_eq!(json["checks"].as_array().unwrap().len(), 43);
+    assert_eq!(json["checks"].as_array().unwrap().len(), 51);
     assert_eq!(json["findings"][0]["id"], "APT-002");
 }
 

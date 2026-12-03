@@ -7,19 +7,22 @@
 | Releases | Regolith 3.4, 3.5 |
 | Needs | files only |
 | Fix class | guided |
-| Status | planned |
+| Status | implemented |
 
 ## What it detects
 
-`wm.workspace.NN.name` values without the `N:` prefix, so sway cannot switch to the workspace by number, and names containing characters that need quoting.
+`wm.workspace.NN.name` values that do not start with the workspace's number, so the keys that switch to workspace NN by number miss it, and names with characters that end the window manager commands they are used in.
 
 ## How it is detected
 
-Parses the effective resources and checks every workspace name for the number prefix and the quoting rules.
+The check runs when `regolith-session-common` is installed, with or without a home. For each session it looks up every `wm.workspace.NN.name` key that the key catalogue or the session's resources name, after the session's quote rewrite (`"` becomes `'`). A value sway leaves empty falls back to the configuration's default and is not judged. Each problem is a warning at the line of the definition that wins, for the sessions concerned:
+
+- the value, after its leading blanks, does not start with a decimal number, or starts with a number other than NN's (`web` or `3: web` for workspace 1);
+- the value contains `;` or `,`.
 
 ## Fix
 
-Shows the corrected value and writes it on request. Guided: applied only after confirmation.
+For a name without its number whose winning definition is in a home file and reads `key: value` literally, `regolith-doctor fix` asks whether to insert `N:` (the workspace's number and a colon) at the start of the value, after its leading blanks; nothing else changes. Guided: applied only after confirmation. Otherwise, and for `;` and `,`, the finding is left to the user (`manual`).
 
 ## Sources
 

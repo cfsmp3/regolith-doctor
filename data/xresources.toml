@@ -1,0 +1,93 @@
+# Resource facts the resource checks use, beyond what the installed
+# window manager configuration and looks say.
+
+# Keys that programs read with xrescat, trawlcat or the session's resource
+# getter rather than through `set_from_resource`, in Regolith 3.5:
+#
+# - gtk.*, regolith.wallpaper.*, regolith.lockscreen.wallpaper.* and
+#   gnome.terminal.update: the look loader,
+#   /usr/share/regolith-look/default_loader.sh (regolith-look-default-loader)
+#   and regolith-ftue;
+# - regolith.look.path, regolith.look.loader: the session loader,
+#   /usr/lib/regolith/regolith-session-common.sh, regolith-session-x11,
+#   regolith-session-wayland and regolith-look;
+# - regolith.sway.unsupported_gpu: regolith-session-wayland;
+# - ilia.look-selector.icon: regolith-look-selector; ilia.stylesheet:
+#   regolith-ftue;
+# - regolith.compositor.*: /usr/share/regolith-compositor/init of
+#   regolith-compositor-picom-glx and regolith-compositor-compton-glx;
+# - rofi.search.*: /usr/share/rofi/modi/finder.sh (regolith-rofi-config);
+# - wm.clamshell.*, wm.lidclose.action.*, wm.program.hibernate,
+#   wm.program.lock_sway, wm.program.shutdown, wm.program.sleep:
+#   regolith-sway-clamshell.
+program_keys = [
+    "gnome.terminal.update",
+    "gtk.color_scheme",
+    "gtk.document_font_name",
+    "gtk.font_name",
+    "gtk.icon_theme_name",
+    "gtk.monospace_font_name",
+    "gtk.theme_name",
+    "ilia.look-selector.icon",
+    "ilia.stylesheet",
+    "regolith.compositor.compton.config",
+    "regolith.compositor.picom.config",
+    "regolith.compositor.picom.software_fallback",
+    "regolith.lockscreen.wallpaper.color.primary",
+    "regolith.lockscreen.wallpaper.color.secondary",
+    "regolith.lockscreen.wallpaper.color.shading.type",
+    "regolith.lockscreen.wallpaper.file",
+    "regolith.lockscreen.wallpaper.options",
+    "regolith.look.loader",
+    "regolith.look.path",
+    "regolith.sway.unsupported_gpu",
+    "regolith.wallpaper.color.primary",
+    "regolith.wallpaper.color.secondary",
+    "regolith.wallpaper.color.shading.type",
+    "regolith.wallpaper.file",
+    "regolith.wallpaper.options",
+    "rofi.search.help",
+    "rofi.search.limit",
+    "wm.clamshell.display",
+    "wm.clamshell.enabled",
+    "wm.lidclose.action.battery",
+    "wm.lidclose.action.power",
+    "wm.program.hibernate",
+    "wm.program.lock_sway",
+    "wm.program.shutdown",
+    "wm.program.sleep",
+]
+
+# Keys that were renamed. `old` ending in `.` renames every key that
+# starts with it (`i3-wm.<rest>` to `wm.<rest>`); otherwise the key itself.
+# Each entry names the change that made it.
+
+[[renames]]
+old = "i3-wm."
+new = ["wm."]
+release = "Regolith 3.0"
+source = "regolith-wm-config 1905f46 (2023-01-03)"
+
+[[renames]]
+old = "gnome.wallpaper"
+new = ["regolith.wallpaper.file"]
+release = "Regolith 2.0"
+source = "the Regolith 2.0 looks, which read regolith.wallpaper.* instead"
+
+[[renames]]
+old = "regolith.clamshell.display"
+new = ["wm.clamshell.display"]
+release = "2023-11"
+source = "regolith-wm-config 6bd920a (2023-11-07)"
+
+[[renames]]
+old = "regolith.clamshell.action"
+new = ["wm.lidclose.action.battery", "wm.lidclose.action.power"]
+release = "2024-06"
+source = "regolith-wm-config 30955c4 (2024-06-30)"
+
+[[renames]]
+old = "wm.program.lock"
+new = ["wm.program.lock_i3", "wm.program.lock_sway"]
+release = "2025-08"
+source = "regolith-wm-config fe8b80d (2025-08-14)"

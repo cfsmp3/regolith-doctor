@@ -1,0 +1,562 @@
+//! The checks about the keys the home's files set: keys nothing reads
+//! (XRES-001), renamed keys (XRES-002), values of the wrong type
+//! (XRES-005) and Regolith keys in `~/.Xresources` (XRES-008).
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use doctor_core::fix::{FileEdit, Proposal};
+use doctor_core::xres::cpp::{self, Layout, Options};
+use doctor_core::xres::db::{self, Definition, Grammar};
+use doctor_core::xres::lex::Source;
+use doctor_core::xres::session::{self, LOOK_ROOT};
+use doctor_core::xres::xrm;
+use doctor_core::{CheckError, Context, Finding, FixClass, Session, Severity};
+
+use super::{
+    Facts, RenamedKey, SESSIONS, UnknownKey, WrongType, XresourcesKeys, at, finding,
+    first_component, key_range, proposal, splice, text,
+};
+use crate::data::{self, Rename};
+
+/// First components of the keys XRES-001 judges.
+const JUDGED: &[&[u8]] = &[
+    b"wm",
+    b"regolith",
+    b"gtk",
+    b"gnome",
+    b"ilia",
+    b"sway",
+    b"rofi",
+    b"gtklock",
+];
+
+/// First components of the Regolith keys XRES-008 looks for.
+const REGOLITH: &[&[u8]] = &[b"wm", b"regolith", b"i3xrocks"];
+
+/// The keys something on the system reads or defines: XRES-001's known
+/// set, which XRES-004 also uses to judge patterns.
+pub(super) struct Known {
+    /// The catalogue of both sessions, every key a present look defines
+    /// and the keys programs read.
+    readable: BTreeSet<String>,
+}
+
+impl Known {
+    pub(super) fn gather(cx: &Context, facts: &Facts) -> Known {
+        let mut readable: BTreeSet<String> =
+            data::xresources().program_keys.iter().cloned().collect();
+        for session in SESSIONS {
+            readable.extend(facts.readers(cx, *session).into_iter().map(|r| r.key));
+        }
+        let mut folders = session::look_folders(&cx.fs, LOOK_ROOT);
+        if let Some(home) = &facts.home {
+            folders.extend(session::look_folders(&cx.fs, &home.looks()));
+        }
+        let options = Options {
+            layout: Layout::Logical,
+            include_dirs: facts.home.iter().map(|h| h.include_dir()).collect(),
+            defines: vec![("COLOR".into(), "1".into())],
+            stdin: false,
+        };
+        for folder in folders {
+            let root = format!("{folder}/root");
+            if let Some(output) = cpp::preprocess(&cx.fs, &root, &options) {
+                for def in db::parse(&output, Grammar::Xrdb).definitions {
+                    if let Ok(name) = String::from_utf8(def.name) {
+                        readable.insert(name);
+                    }
+                }
+            }
+        }
+        Known { readable }
+    }
+
+    /// Whether `key` is known: readable, or an old name of the rename
+    /// table (XRES-002 reports those).
+    fn contains(&self, key: &str) -> bool {
+        self.readable.contains(key) || rename_of(key).is_some()
+    }
+
+    /// Every known key that has a single spelling: the readable keys and
+    /// the rename table's exact old names. (The prefix rename's old names,
+    /// `i3-wm.<rest>`, have no first component XRES-004 judges.)
+    pub(super) fn keys(&self) -> impl Iterator<Item = &str> {
+        let old = data::xresources()
+            .renames
+            .iter()
+            .filter(|r| !r.old.ends_with('.'))
+            .map(|r| r.old.as_str());
+        self.readable.iter().map(String::as_str).chain(old)
+    }
+}
+
+/// The rename that covers `key`, with its new keys.
+fn rename_of(key: &str) -> Option<(&'static Rename, Vec<String>)> {
+    data::xresources()
+        .renames
+        .iter()
+        .find_map(|r| r.new_keys(key).map(|new| (r, new)))
+}
+
+/// The edit distance between two keys, counted in characters.
+fn levenshtein(a: &str, b: &str) -> usize {
+    let b: Vec<char> = b.chars().collect();
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for (i, ca) in a.chars().enumerate() {
+        let mut previous = row[0];
+        row[0] = i + 1;
+        for (j, cb) in b.iter().enumerate() {
+            let substitution = previous + usize::from(ca != *cb);
+            previous = row[j + 1];
+            row[j + 1] = substitution.min(row[j] + 1).min(row[j + 1] + 1);
+        }
+    }
+    row[b.len()]
+}
+
+/// The single readable key closest to `key`, at most two edits away.
+fn suggestion<'k>(known: &'k Known, key: &str) -> Option<&'k str> {
+    let mut best: Option<(usize, Vec<&str>)> = None;
+    for candidate in &known.readable {
+        let distance = levenshtein(key, candidate);
+        if distance > 2 {
+            continue;
+        }
+        match &mut best {
+            Some((d, list)) if *d == distance => list.push(candidate),
+            Some((d, _)) if *d < distance => {}
+            _ => best = Some((distance, vec![candidate])),
+        }
+    }
+    match best {
+        Some((_, list)) if list.len() == 1 => Some(list[0]),
+        _ => None,
+    }
+}
+
+/// A key a definition sets, when it is a plain dotted name.
+fn plain_key(def: &Definition) -> Option<&str> {
+    let key = std::str::from_utf8(&def.name).ok()?;
+    let plain = !key.is_empty()
+        && !xrm::is_pattern(key.as_bytes())
+        && key
+            .split('.')
+            .all(|c| !c.is_empty() && !c.contains(char::is_whitespace));
+    plain.then_some(key)
+}
+
+/// Whether the file of `def` also sets `key`.
+fn set_in_file(defs: &[&Definition], def: &Definition, key: &str) -> bool {
+    defs.iter()
+        .any(|d| d.path == def.path && d.name == key.as_bytes())
+}
+
+pub(super) fn run_unknown(cx: &Context) -> Result<Vec<Finding>, CheckError> {
+    Ok(unknown(cx)?.into_iter().map(|p| p.finding).collect())
+}
+
+/// XRES-001: keys in judged namespaces that nothing installed reads.
+pub(super) fn unknown(cx: &Context) -> Result<Vec<Proposal>, CheckError> {
+    let Some(facts) = Facts::gather(cx)? else {
+        return Ok(Vec::new());
+    };
+    let known = Known::gather(cx, &facts);
+    let sources = facts.home_sources();
+    let defs = facts.home_definitions(Session::I3);
+    let mut proposals = Vec::new();
+    for def in &defs {
+        let Some(key) = plain_key(def) else {
+            continue;
+        };
+        if !JUDGED.contains(&first_component(key.as_bytes())) || known.contains(key) {
+            continue;
+        }
+        let suggested = suggestion(&known, key);
+        let edits: Option<Vec<FileEdit>> = suggested
+            .filter(|s| !set_in_file(&defs, def, s))
+            .and_then(|s| {
+                let source = sources.get(&def.path)?;
+                let range = key_range(source, def.line, &def.name)?;
+                Some(vec![splice(
+                    &def.path,
+                    source,
+                    range,
+                    s.as_bytes().to_vec(),
+                )])
+            });
+        let message = match suggested {
+            Some(s) => format!(
+                "nothing installed reads `{key}`, so the setting is ignored; `{s}` is the closest key something reads"
+            ),
+            None => format!("nothing installed reads `{key}`, so the setting is ignored"),
+        };
+        let (class, fix) = match (suggested, &edits) {
+            (Some(s), Some(_)) => (FixClass::Guided, format!("Rename the key to `{s}`.")),
+            (Some(s), None) => (
+                FixClass::ReportOnly,
+                format!("Rename the key to `{s}` by hand, or remove the line; the file sets `{s}` already or the line cannot be edited safely."),
+            ),
+            (None, _) => (
+                FixClass::ReportOnly,
+                "Remove the line, or use a key the installed configuration reads (`regolith-doctor keys` lists them).".to_owned(),
+            ),
+        };
+        let found = finding(
+            UnknownKey::ID,
+            Severity::Warning,
+            SESSIONS,
+            message,
+            at(&def.path, def.line, key),
+            class,
+            fix,
+        );
+        proposals.push(proposal(found, edits));
+    }
+    Ok(proposals)
+}
+
+pub(super) fn run_renamed(cx: &Context) -> Result<Vec<Finding>, CheckError> {
+    Ok(renamed(cx)?.into_iter().map(|p| p.finding).collect())
+}
+
+/// XRES-002: keys whose name changed.
+pub(super) fn renamed(cx: &Context) -> Result<Vec<Proposal>, CheckError> {
+    let Some(facts) = Facts::gather(cx)? else {
+        return Ok(Vec::new());
+    };
+    let known = Known::gather(cx, &facts);
+    let sources = facts.home_sources();
+    let defs = facts.home_definitions(Session::I3);
+    let mut proposals = Vec::new();
+    for def in &defs {
+        let Some(key) = plain_key(def) else {
+            continue;
+        };
+        let Some((rename, new)) = rename_of(key) else {
+            continue;
+        };
+        if new.len() == 1 && !known.readable.contains(&new[0]) {
+            continue;
+        }
+        let taken = new.iter().any(|n| set_in_file(&defs, def, n));
+        let source = sources.get(&def.path);
+        let edits = if taken {
+            None
+        } else if new.len() == 1 {
+            source.and_then(|source| {
+                let range = key_range(source, def.line, &def.name)?;
+                Some(vec![splice(
+                    &def.path,
+                    source,
+                    range,
+                    new[0].as_bytes().to_vec(),
+                )])
+            })
+        } else {
+            source.and_then(|source| split_line(&def.path, source, def, &new))
+        };
+        let names = new
+            .iter()
+            .map(|n| format!("`{n}`"))
+            .collect::<Vec<_>>()
+            .join(" and ");
+        let message = format!(
+            "`{key}` was renamed to {names} in {}; the old name is ignored",
+            rename.release
+        );
+        let (class, fix) = match (&edits, new.len()) {
+            (Some(_), 1) => (FixClass::Auto, format!("Rename the key to {names}.")),
+            (Some(_), _) => (
+                FixClass::Guided,
+                format!("Replace the line with one line for each of {names}, with the same value."),
+            ),
+            (None, _) => (
+                FixClass::ReportOnly,
+                format!(
+                    "Move the value to {names} by hand: the file sets the new name already, or the line cannot be edited safely."
+                ),
+            ),
+        };
+        let found = finding(
+            RenamedKey::ID,
+            Severity::Warning,
+            SESSIONS,
+            message,
+            at(&def.path, def.line, key),
+            class,
+            fix,
+        );
+        proposals.push(proposal(found, edits));
+    }
+    Ok(proposals)
+}
+
+/// The edit that turns a `key: value` line into one line per new key, each
+/// with the line's own value and layout.
+fn split_line(
+    path: &str,
+    source: &Source,
+    def: &Definition,
+    new: &[String],
+) -> Option<Vec<FileEdit>> {
+    let key = key_range(source, def.line, &def.name)?;
+    let line = source.line_range(def.line);
+    let eol: &[u8] = if source.bytes[line.end..].starts_with(b"\r\n") {
+        b"\r\n"
+    } else {
+        b"\n"
+    };
+    let mut with = Vec::new();
+    for (index, name) in new.iter().enumerate() {
+        if index > 0 {
+            with.extend_from_slice(eol);
+        }
+        with.extend_from_slice(&source.bytes[line.start..key.start]);
+        with.extend_from_slice(name.as_bytes());
+        with.extend_from_slice(&source.bytes[key.end..line.end]);
+    }
+    Some(vec![splice(path, source, line, with)])
+}
+
+/// The type a reader's default implies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Type {
+    Colour,
+    Integer,
+    Boolean,
+}
+
+impl Type {
+    fn describe(self) -> &'static str {
+        match self {
+            Type::Colour => "a colour (`#` and 6 or 8 hexadecimal digits)",
+            Type::Integer => "a whole number",
+            Type::Boolean => "one of yes, no, true, false, on, off",
+        }
+    }
+
+    fn accepts(self, value: &str) -> bool {
+        match self {
+            Type::Colour => is_colour(unquote(value), &[6, 8]),
+            Type::Integer => !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()),
+            Type::Boolean => BOOLEANS.contains(&value.to_ascii_lowercase().as_str()),
+        }
+    }
+}
+
+const BOOLEANS: &[&str] = &["yes", "no", "true", "false", "on", "off"];
+
+/// A definition whose value does not have the type its readers expect.
+struct Mismatch {
+    value: String,
+    kind: Type,
+    sessions: Vec<Session>,
+}
+
+fn unquote(value: &str) -> &str {
+    value
+        .strip_prefix('"')
+        .and_then(|v| v.strip_suffix('"'))
+        .unwrap_or(value)
+}
+
+fn is_colour(value: &str, lengths: &[usize]) -> bool {
+    value.strip_prefix('#').is_some_and(|hex| {
+        lengths.contains(&hex.len()) && hex.bytes().all(|b| b.is_ascii_hexdigit())
+    })
+}
+
+/// The type of a default, when it has one.
+fn type_of(default: &str) -> Option<Type> {
+    if is_colour(unquote(default), &[6]) {
+        Some(Type::Colour)
+    } else if !default.is_empty() && default.bytes().all(|b| b.is_ascii_digit()) {
+        Some(Type::Integer)
+    } else if BOOLEANS.contains(&default) {
+        Some(Type::Boolean)
+    } else {
+        None
+    }
+}
+
+pub(super) fn run_wrong_type(cx: &Context) -> Result<Vec<Finding>, CheckError> {
+    let Some(facts) = Facts::gather(cx)? else {
+        return Ok(Vec::new());
+    };
+    // key → (type when every default agrees, a default) per session.
+    let mut types: BTreeMap<Session, BTreeMap<String, Option<Type>>> = BTreeMap::new();
+    let mut catalogue_defaults: BTreeMap<String, String> = BTreeMap::new();
+    for session in SESSIONS {
+        let mut by_key: BTreeMap<String, Option<Type>> = BTreeMap::new();
+        for reader in facts.readers(cx, *session) {
+            catalogue_defaults
+                .entry(reader.key.clone())
+                .or_insert_with(|| reader.default.clone());
+            let kind = type_of(&reader.default);
+            by_key
+                .entry(reader.key)
+                .and_modify(|t| {
+                    if *t != kind {
+                        *t = None;
+                    }
+                })
+                .or_insert(kind);
+        }
+        types.insert(*session, by_key);
+    }
+    // (path, line, key) → the value and the sessions that expect another type.
+    let mut wrong: BTreeMap<(String, u32, String), Mismatch> = BTreeMap::new();
+    let mut findings = Vec::new();
+    for session in SESSIONS {
+        for def in facts.home_definitions(*session) {
+            let Some(key) = plain_key(def) else {
+                continue;
+            };
+            let value = text(&def.value);
+            if value.is_empty() {
+                if *session == Session::I3 {
+                    if let Some(default) = catalogue_defaults.get(key) {
+                        findings.push(finding(
+                            WrongType::ID,
+                            Severity::Warning,
+                            &[Session::I3],
+                            format!(
+                                "`{key}` is set to an empty value: i3 uses it empty, while sway falls back to the default `{default}`"
+                            ),
+                            at(&def.path, def.line, key),
+                            FixClass::ReportOnly,
+                            "Give the key a value, or remove the line to use the default.",
+                        ));
+                    }
+                }
+                continue;
+            }
+            let Some(Some(kind)) = types[session].get(key).copied() else {
+                continue;
+            };
+            if !kind.accepts(&value) {
+                wrong
+                    .entry((def.path.clone(), def.line, key.to_owned()))
+                    .or_insert_with(|| Mismatch {
+                        value: value.clone(),
+                        kind,
+                        sessions: Vec::new(),
+                    })
+                    .sessions
+                    .push(*session);
+            }
+        }
+    }
+    for (
+        (path, line, key),
+        Mismatch {
+            value,
+            kind,
+            sessions,
+        },
+    ) in wrong
+    {
+        findings.push(finding(
+            WrongType::ID,
+            Severity::Warning,
+            &sessions,
+            format!("`{key}` expects {}, not `{value}`", kind.describe()),
+            at(&path, line, format!("{key}: {value}")),
+            FixClass::ReportOnly,
+            format!("Set `{key}` to {}.", kind.describe()),
+        ));
+    }
+    Ok(findings)
+}
+
+pub(super) fn run_in_xresources(cx: &Context) -> Result<Vec<Finding>, CheckError> {
+    let Some(facts) = Facts::gather(cx)? else {
+        return Ok(Vec::new());
+    };
+    let Some(home) = &facts.home else {
+        return Ok(Vec::new());
+    };
+    let path = home.xresources();
+    let user = home.tilde(&home.user_file());
+    let sway_defs = facts.home_definitions(Session::Sway);
+    let mut findings = Vec::new();
+    for def in facts.home_definitions(Session::I3) {
+        if def.path != path {
+            continue;
+        }
+        let Some(key) = plain_key(def) else {
+            continue;
+        };
+        if !REGOLITH.contains(&first_component(key.as_bytes())) {
+            continue;
+        }
+        let mut overridden = Vec::new();
+        let mut in_effect = Vec::new();
+        let mut later = None;
+        for session in SESSIONS {
+            let read = *session == Session::I3
+                || sway_defs
+                    .iter()
+                    .any(|d| d.path == def.path && d.line == def.line && d.name == def.name);
+            if !read {
+                continue;
+            }
+            let Some(entry) = facts.session(*session).db.get(&def.name) else {
+                continue;
+            };
+            let winner = &entry.definition;
+            if winner.path == def.path && winner.line == def.line {
+                in_effect.push(*session);
+            } else if winner.path != path {
+                overridden.push(*session);
+                later.get_or_insert_with(|| format!("{}:{}", winner.path, winner.line));
+            }
+        }
+        let fix = format!("Move the line to {user}, which is where Regolith settings belong.");
+        if let Some(later) = later {
+            findings.push(finding(
+                XresourcesKeys::ID,
+                Severity::Warning,
+                &overridden,
+                format!(
+                    "`{key}` in ~/.Xresources does nothing: {later} loads later and sets it again"
+                ),
+                at(&def.path, def.line, key),
+                FixClass::ReportOnly,
+                fix.clone(),
+            ));
+        }
+        if !in_effect.is_empty() {
+            findings.push(finding(
+                XresourcesKeys::ID,
+                Severity::Info,
+                &in_effect,
+                format!("`{key}` is set in ~/.Xresources, which loads first and is easy to forget"),
+                at(&def.path, def.line, key),
+                FixClass::ReportOnly,
+                fix,
+            ));
+        }
+    }
+    Ok(findings)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn edit_distance_and_types() {
+        assert_eq!(levenshtein("wm.gaps.innner.size", "wm.gaps.inner.size"), 1);
+        assert_eq!(levenshtein("abc", "acb"), 2);
+        assert_eq!(levenshtein("", "ab"), 2);
+        assert_eq!(type_of("\"#002b36\""), Some(Type::Colour));
+        assert_eq!(type_of("5"), Some(Type::Integer));
+        assert_eq!(type_of("yes"), Some(Type::Boolean));
+        assert_eq!(type_of("Mod4"), None);
+        assert!(Type::Colour.accepts("#11223344"));
+        assert!(!Type::Colour.accepts("#1234"));
+        assert!(Type::Boolean.accepts("TRUE"));
+        assert!(!Type::Integer.accepts("10px"));
+    }
+}

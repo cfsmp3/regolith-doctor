@@ -1,4 +1,4 @@
-# XRES-006: Selected look is not installed
+# XRES-006: Selected look cannot load
 
 | | |
 |---|---|
@@ -6,20 +6,28 @@
 | Sessions | i3 (X11) and sway (Wayland) |
 | Releases | Regolith 3.4, 3.5 |
 | Needs | files only |
-| Fix class | guided |
-| Status | planned |
+| Fix class | report-only |
+| Status | implemented |
 
 ## What it detects
 
-`regolith.look.path` names a look directory, or a `root` file inside it, that does not exist. The session then falls back to the newest installed look without saying so; older i3xrocks versions crashed with exit code 139.
+`regolith.look.path` selects a look that cannot load, so the session silently uses another look or none; or no look is installed at all. Older i3xrocks versions crashed with exit code 139 then.
 
 ## How it is detected
 
-Resolves the effective `regolith.look.path` (user files first, then the default-look rule), checks the directory and its `root` file under the root, and maps the directory name to a `regolith-look-<name>` package.
+The check runs when `regolith-session-common` is installed, with or without a home. It follows each session's look selection (see [cli.md](../cli.md#keys)): i3 finds the setting with the X resource manager's matching and reads the value as Xlib decodes it, with one pair of surrounding quotes removed; sway reads exactly `regolith.look.path`, as stored, in each of its two passes. Each of these is reported at the line of the setting, for the sessions it affects:
+
+- the path is not absolute, or is not an existing directory: the default look loads instead (warning);
+- the setting can be read only by i3, because the value is quoted or the entry is a loose pattern (`regolith*look.path`): sway loads the default look (warning; sessions: sway);
+- the path is a folder without a `root` file: no look loads at all (error).
+
+No look folder at all, neither under `/usr/share/regolith-look` nor under `~/.config/regolith3/looks`, is an error at `/usr/share/regolith-look` for the sessions that load no look.
+
+A fallback to the default look is a warning because the session still starts with a complete look: the session scripts merge the default look's `root` when `regolith.look.path` names no directory. A folder without `root`, or no look at all, leaves the window manager and the bar on their built-in defaults, which is an error.
 
 ## Fix
 
-Offers `apt install regolith-look-<name>` or `regolith-look set default`. Guided: shown, and run only after confirmation.
+The advice is `regolith-look set <name>`; for a folder of `/usr/share/regolith-look`, the finding also names the package that installs it, `regolith-look-<name>`. Report-only: the doctor changes nothing (`manual` in a fix plan).
 
 ## Sources
 

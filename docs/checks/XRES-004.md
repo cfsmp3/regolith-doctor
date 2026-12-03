@@ -6,20 +6,39 @@
 | Sessions | i3 (X11) and sway (Wayland) |
 | Releases | Regolith 3.4, 3.5 |
 | Needs | files only |
-| Fix class | auto for comment markers and `~` in includes; report-only otherwise |
-| Status | planned |
+| Fix class | auto |
+| Status | implemented |
 
 ## What it detects
 
-Lines that the C preprocessor or the resource parser read differently from what the user meant: `#` comments that look like directives (resource comments start with `!`), `~` or `$HOME` in an `#include` (not expanded), include targets that do not exist, lines without a colon, `bindsym` lines pasted into Xresources, values with unbalanced quotes.
+Lines of the home's resource files that the C preprocessor or a session's parser reads differently from what they say. Both sessions run every resource file through GCC's `cpp` (the i3 session with `-P`, through xrdb; the sway session without it, through trawld) and then read the lines with their own grammar.
 
 ## How it is detected
 
-A line-by-line lint that follows the rules of `regolith-xres-cpp` and xrdb: directive recognition, include resolution with the `-I` search path, the `name: value` grammar and continuation lines.
+The check runs when `regolith-session-common` is installed and there is a home directory, on `~/.Xresources`, `~/.config/regolith3/Xresources` and the files they include from inside the home. Each case is a warning, at the line it is about, for the sessions in which it happens:
+
+| Case | Sessions |
+|---|---|
+| A line whose first token is `#` and that is no directive (`# my settings`): the line is dropped | i3, sway |
+| A comment marker inside a value: `//`, or a `/* */` comment that spans lines | i3, sway |
+| An include target starting with `~/` or `$HOME/`, which the preprocessor does not expand | i3, sway |
+| Any other include target that does not exist: the preprocessor stops, and nothing after the line loads | i3, sway |
+| A macro (GCC's `unix` and `linux` too) changing a line; the finding gives the resulting text | i3, sway |
+| A line without `:`, which sets nothing | i3, sway |
+| A line continued with `\`: sway reads the continued text as a line of its own | sway |
+| Text after a comment spanning lines inside a value: a line of its own for sway | sway |
+| Preprocessed text that is not valid UTF-8: sway drops every setting of the file | sway |
+| An entry whose name sway's key rule (`[A-Za-z0-9._-]+`) rejects while i3 uses it for a judged key (a plain name, or a pattern that matches a known key: one XRES-001 counts as known) | sway |
 
 ## Fix
 
-Changes `#` comments to `!` and expands `~` in include paths; everything else is reported. Auto for those two mechanical edits, which are reversible; report-only for the rest.
+`regolith-doctor fix` makes three repairs itself, each changing only the bytes it is about. Auto: applied without asking, with a backup and undo.
+
+- A `#` line that is no directive, when `#` is the first non-blank character of the line: the `#` becomes `!`.
+- An include target starting with `~/` or `$HOME/`: the `~` or `$HOME` becomes the home directory as given with `--home` (or `$HOME`). When the file it names does not exist either, the next run reports the missing target.
+- A line continued with `\`: every backslash of the line and the line break after it are removed, joining the lines; blanks stay.
+
+Everything else is left to the user (`manual`). A repaired line can reveal a key that then shows up as unknown (XRES-001) or renamed (XRES-002) on the next run.
 
 ## Sources
 
