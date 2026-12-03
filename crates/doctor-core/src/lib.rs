@@ -61,6 +61,7 @@ pub mod markup;
 pub mod md5;
 pub mod openpgp;
 pub mod os_release;
+pub mod probe;
 pub mod registry;
 pub mod relation;
 pub mod report;
