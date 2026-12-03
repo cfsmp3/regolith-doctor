@@ -95,21 +95,21 @@ macro_rules! xres_checks {
 xres_checks! {
     /// XRES-001: keys in the home's resource files that nothing installed
     /// reads. See `docs/checks/XRES-001.md`.
-    UnknownKey = 1, Guided, "Unknown or misspelled resource key", keys::run_unknown;
+    UnknownKey = 1, Guided, "Unknown or misspelled resource key", keys::run_unknown, fixes: keys::unknown;
     /// XRES-002: keys that were renamed. See `docs/checks/XRES-002.md`.
-    RenamedKey = 2, Auto, "Renamed or removed resource key", keys::run_renamed;
+    RenamedKey = 2, Auto, "Renamed or removed resource key", keys::run_renamed, fixes: keys::renamed;
     /// XRES-003: resource files nothing loads. See `docs/checks/XRES-003.md`.
     NeverLoaded = 3, ReportOnly, "Resource file with the wrong name or in the wrong place", files::run;
     /// XRES-004: lines the preprocessor or a parser reads differently from
     /// what was meant. See `docs/checks/XRES-004.md`.
-    Mangled = 4, Auto, "Resource file the preprocessor or parser mangles", mangled::run;
+    Mangled = 4, Auto, "Resource file the preprocessor or parser mangles", mangled::run, fixes: mangled::fixes;
     /// XRES-005: values of the wrong type. See `docs/checks/XRES-005.md`.
     WrongType = 5, ReportOnly, "Resource value has the wrong type", keys::run_wrong_type;
     /// XRES-006: the look cannot load. See `docs/checks/XRES-006.md`.
     LookProblem = 6, ReportOnly, "Selected look cannot load", look::run;
     /// XRES-007: workspace names that break their workspace. See
     /// `docs/checks/XRES-007.md`.
-    WorkspaceName = 7, Guided, "Workspace names that break workspace keys", workspaces::run;
+    WorkspaceName = 7, Guided, "Workspace names that break workspace keys", workspaces::run, fixes: workspaces::fixes;
     /// XRES-008: Regolith keys in `~/.Xresources`. See
     /// `docs/checks/XRES-008.md`.
     XresourcesKeys = 8, ReportOnly, "`~/.Xresources` overrides Regolith settings the user forgot", keys::run_in_xresources;

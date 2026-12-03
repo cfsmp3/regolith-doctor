@@ -1,5 +1,5 @@
-//! End-to-end tests of the resource checks and `keys` on trees built at
-//! run time.
+//! End-to-end tests of the resource checks, `keys` and the resource fixes
+//! on trees built at run time.
 
 use std::io::Write;
 use std::path::PathBuf;
@@ -43,6 +43,10 @@ impl Tree {
         std::fs::create_dir_all(host.parent().unwrap()).unwrap();
         std::fs::write(host, text).unwrap();
         self
+    }
+
+    fn read(&self, path: &str) -> Vec<u8> {
+        std::fs::read(self.host(path)).unwrap()
     }
 
     fn doctor(&self, args: &[&str], answers: &str) -> Output {
@@ -141,6 +145,52 @@ fn keys_reports_values_and_origins_per_session() {
 }
 
 #[test]
+fn fixes_repair_home_files_with_a_home_transaction() {
+    let tree = Tree::new("fix");
+    let before = b"# my settings\ni3-wm.gaps.inner.size: 8\nwm.workspace.01.name: web\nwm.bar.font: a \\\n  b\n";
+    tree.file(USER_FILE, before);
+    let found = tree.findings();
+    let ids: Vec<&str> = found.iter().map(|f| f.0.as_str()).collect();
+    assert!(
+        ids.contains(&"XRES-002") && ids.contains(&"XRES-004") && ids.contains(&"XRES-007"),
+        "{found:?}"
+    );
+
+    let out = tree.doctor(&["fix", "--dry-run"], "");
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(tree.read(USER_FILE), before);
+    assert!(!tree.host("/home/user/.local").exists());
+    assert!(!tree.host("/var/lib/regolith-doctor").exists());
+
+    let out = tree.doctor(&["fix", "--yes"], "");
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert_eq!(
+        tree.read(USER_FILE),
+        b"! my settings\nwm.gaps.inner.size: 8\nwm.workspace.01.name: 1:web\nwm.bar.font: a   b\n"
+    );
+    assert!(
+        tree.host("/home/user/.local/state/regolith-doctor")
+            .is_dir()
+    );
+    assert!(!tree.host("/var/lib/regolith-doctor").exists());
+    assert!(tree.findings().is_empty(), "{:?}", tree.findings());
+
+    let again = tree.doctor(&["fix", "--yes"], "");
+    assert_eq!(again.status.code(), Some(0));
+    let (_, history) = tree.json(&["history"]);
+    assert_eq!(history["transactions"].as_array().unwrap().len(), 1);
+
+    let undo = tree.doctor(&["undo"], "");
+    assert_eq!(undo.status.code(), Some(0));
+    assert_eq!(tree.read(USER_FILE), before);
+}
+
+#[test]
 fn sway_drops_patterns_for_any_known_judged_key() {
     let tree = Tree::new("patterns");
     // `regolith.look` is known only from the look, `wm.program.lock` only
@@ -173,6 +223,10 @@ fn checks_report_nothing_without_the_session_package() {
     assert_eq!(json["keys"][0]["sessions"]["i3"]["value"], "8");
 }
 
+/// The session files that make a session installed.
+const X11_SESSION: &str = "/usr/share/xsessions/regolith-x11.desktop";
+const WAYLAND_SESSION: &str = "/usr/share/wayland-sessions/regolith-wayland.desktop";
+
 /// `(id, severity, sessions, line)` of every resource finding.
 fn graded(tree: &Tree) -> Vec<(String, String, String, u64)> {
     let (_, json) = tree.json(&["check", "--area", "xres"]);
@@ -189,6 +243,49 @@ fn graded(tree: &Tree) -> Vec<(String, String, String, u64)> {
             )
         })
         .collect()
+}
+
+#[test]
+fn findings_name_only_the_installed_sessions() {
+    // A look that is not installed (both sessions), a continued line (sway
+    // only) and an empty value for a key i3 reads (i3 only).
+    let text = "regolith.look.path: /usr/share/regolith-look/lascaille\nwm.bar.font: a \\\n  b\nwm.gaps.inner.size:\n";
+    let found = |label: &str, sessions: &[&str]| {
+        let tree = Tree::new(&format!("installed-{label}"));
+        tree.file(USER_FILE, text);
+        for path in sessions {
+            tree.file(path, "[Desktop Entry]\nName=Regolith\n");
+        }
+        let dry = tree.doctor(&["fix", "--dry-run"], "");
+        (graded(&tree), String::from_utf8(dry.stdout).unwrap())
+    };
+    let has = |list: &[(String, String, String, u64)], id: &str, sessions: &str, line: u64| {
+        list.iter()
+            .any(|f| f.0 == id && f.2 == sessions && f.3 == line)
+    };
+
+    let (both, both_patch) = found("both", &[X11_SESSION, WAYLAND_SESSION]);
+    assert!(has(&both, "XRES-006", r#"["i3","sway"]"#, 1), "{both:?}");
+    assert!(has(&both, "XRES-004", r#"["sway"]"#, 2), "{both:?}");
+    assert!(has(&both, "XRES-005", r#"["i3"]"#, 4), "{both:?}");
+    assert!(both_patch.contains("+wm.bar.font: a   b"), "{both_patch}");
+    // Neither session file: the findings keep the sessions the checks gave.
+    let (neither, _) = found("neither", &[]);
+    assert_eq!(neither, both);
+
+    let (sway, sway_patch) = found("sway", &[WAYLAND_SESSION]);
+    assert!(has(&sway, "XRES-006", r#"["sway"]"#, 1), "{sway:?}");
+    assert!(has(&sway, "XRES-004", r#"["sway"]"#, 2), "{sway:?}");
+    assert!(sway.iter().all(|f| f.2 == r#"["sway"]"#), "{sway:?}");
+    assert!(sway_patch.contains("+wm.bar.font: a   b"), "{sway_patch}");
+
+    // Without sway, nobody reads the continued line wrongly: no finding
+    // and no fix for it.
+    let (i3, i3_patch) = found("i3", &[X11_SESSION]);
+    assert!(has(&i3, "XRES-006", r#"["i3"]"#, 1), "{i3:?}");
+    assert!(has(&i3, "XRES-005", r#"["i3"]"#, 4), "{i3:?}");
+    assert!(i3.iter().all(|f| f.2 == r#"["i3"]"#), "{i3:?}");
+    assert!(!i3_patch.contains("wm.bar.font"), "{i3_patch}");
 }
 
 #[test]
@@ -247,6 +344,43 @@ fn of_check(tree: &Tree, id: &str) -> Vec<(String, u64, String)> {
         .collect()
 }
 
+fn graded_line(severity: &str, line: u64, class: &str) -> (String, u64, String) {
+    (severity.to_owned(), line, class.to_owned())
+}
+
+#[test]
+fn an_unknown_key_close_to_a_known_one_is_renamed_after_asking() {
+    let tree = Tree::new("unknown");
+    let before = "wm.gaps.innner.size: 8\nwm.nothing.reads.this: 1\nURxvt*font: x\nXft.dpi: 96\n";
+    tree.file(USER_FILE, before);
+    assert_eq!(
+        of_check(&tree, "XRES-001"),
+        [
+            graded_line("warning", 1, "guided"),
+            graded_line("warning", 2, "report-only")
+        ]
+    );
+    // Declined: nothing changes.
+    let out = tree.doctor(&["fix", "--id", "XRES-001"], "n\n");
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(tree.read(USER_FILE), before.as_bytes());
+    let out = tree.doctor(&["fix", "--id", "XRES-001"], "y\n");
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        tree.read(USER_FILE),
+        before.replace("innner", "inner").as_bytes()
+    );
+    assert_eq!(
+        of_check(&tree, "XRES-001"),
+        [graded_line("warning", 2, "report-only")]
+    );
+}
+
 #[test]
 fn resource_files_nothing_loads_are_named_with_where_they_belong() {
     let tree = Tree::new("misplaced");
@@ -299,6 +433,43 @@ fn resource_files_nothing_loads_are_named_with_where_they_belong() {
     // Report-only: a fix plan lists them and changes nothing.
     let out = tree.doctor(&["fix", "--dry-run", "--id", "XRES-003"], "");
     assert!(out.stdout.is_empty());
+}
+
+#[test]
+fn mangled_lines_are_reported_and_the_safe_ones_repaired() {
+    let tree = Tree::new("mangled");
+    tree.file("/home/user/.config/regolith3/extra", "! more\n");
+    tree.file(
+        USER_FILE,
+        "# my settings\nwm.bar.font: Sans // big\nwm.gaps.inner.size 3\n#include \"~/.config/regolith3/extra\"\n",
+    );
+    assert_eq!(
+        of_check(&tree, "XRES-004"),
+        [
+            graded_line("warning", 1, "auto"),
+            graded_line("warning", 2, "report-only"),
+            graded_line("warning", 3, "report-only"),
+            graded_line("warning", 4, "auto"),
+        ]
+    );
+    let out = tree.doctor(&["fix", "--yes"], "");
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(tree.read(USER_FILE)).unwrap(),
+        "! my settings\nwm.bar.font: Sans // big\nwm.gaps.inner.size 3\n#include \"/home/user/.config/regolith3/extra\"\n"
+    );
+    assert_eq!(
+        of_check(&tree, "XRES-004"),
+        [
+            graded_line("warning", 2, "report-only"),
+            graded_line("warning", 3, "report-only"),
+        ]
+    );
 }
 
 #[test]
@@ -361,5 +532,29 @@ fn regolith_keys_in_xresources_are_reported_overridden_or_in_effect() {
             ("warning".to_owned(), 1, r#"["i3","sway"]"#.to_owned()),
             ("info".to_owned(), 2, r#"["i3","sway"]"#.to_owned()),
         ]
+    );
+}
+
+#[test]
+fn a_workspace_name_without_its_number_gets_it_after_asking() {
+    let tree = Tree::new("workspaces");
+    tree.file(USER_FILE, "wm.workspace.01.name: web\n");
+    assert_eq!(
+        of_check(&tree, "XRES-007"),
+        [graded_line("warning", 1, "guided")]
+    );
+    let out = tree.doctor(&["fix"], "n\n");
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(tree.read(USER_FILE), b"wm.workspace.01.name: web\n");
+    let out = tree.doctor(&["fix"], "y\n");
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(tree.read(USER_FILE), b"wm.workspace.01.name: 1:web\n");
+    assert!(of_check(&tree, "XRES-007").is_empty());
+
+    // A character that ends the window manager command is left to the user.
+    tree.file(USER_FILE, "wm.workspace.01.name: 1: web; mail\n");
+    assert_eq!(
+        of_check(&tree, "XRES-007"),
+        [graded_line("warning", 1, "report-only")]
     );
 }
