@@ -209,9 +209,73 @@ pub fn packages() -> &'static Packages {
     &TABLE
 }
 
+/// `data/xresources.toml`: keys programs read and renamed keys.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Xresources {
+    /// Keys read by programs rather than by the window manager
+    /// configuration.
+    pub program_keys: Vec<String>,
+    /// Renamed keys.
+    pub renames: Vec<Rename>,
+}
+
+/// One rename.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Rename {
+    /// The old key, or, ending in `.`, the start of every old key.
+    pub old: String,
+    /// The new key or keys (the start of the new key for a prefix).
+    pub new: Vec<String>,
+    /// When it changed.
+    pub release: String,
+    /// The change that made it.
+    pub source: String,
+}
+
+impl Rename {
+    /// The new keys for `key`, when this rename covers it.
+    pub fn new_keys(&self, key: &str) -> Option<Vec<String>> {
+        if self.old.ends_with('.') {
+            let rest = key.strip_prefix(&self.old).filter(|r| !r.is_empty())?;
+            Some(self.new.iter().map(|n| format!("{n}{rest}")).collect())
+        } else {
+            (key == self.old).then(|| self.new.clone())
+        }
+    }
+}
+
+const XRESOURCES_TOML: &str = include_str!("../../../data/xresources.toml");
+
+/// The parsed resources table.
+pub fn xresources() -> &'static Xresources {
+    static TABLE: LazyLock<Xresources> = LazyLock::new(|| {
+        toml::from_str(XRESOURCES_TOML).expect("data/xresources.toml is valid (checked by tests)")
+    });
+    &TABLE
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn xresources_table_parses() {
+        let x = xresources();
+        assert_eq!(x.program_keys.len(), 35);
+        let mut sorted = x.program_keys.clone();
+        sorted.sort();
+        assert_eq!(sorted, x.program_keys);
+        assert_eq!(x.renames.len(), 5);
+        assert_eq!(
+            x.renames[0].new_keys("i3-wm.gaps.inner.size"),
+            Some(vec!["wm.gaps.inner.size".to_owned()])
+        );
+        assert_eq!(x.renames[0].new_keys("i3-wm."), None);
+        assert_eq!(x.renames[4].new_keys("wm.program.lock").unwrap().len(), 2);
+        assert_eq!(x.renames[4].new_keys("wm.program.lock_i3"), None);
+    }
 
     #[test]
     fn packages_table_parses_and_fixed_versions_are_outside_the_ranges() {

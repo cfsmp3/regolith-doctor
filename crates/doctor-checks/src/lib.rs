@@ -12,6 +12,7 @@ pub mod env;
 pub mod pkg;
 pub mod session;
 pub mod settings;
+pub mod xres;
 
 use doctor_core::Registry;
 
@@ -24,6 +25,7 @@ pub fn registry() -> Registry {
         .chain(pkg::checks())
         .chain(settings::checks())
         .chain(session::checks())
+        .chain(xres::checks())
     {
         registry.register(check);
     }
