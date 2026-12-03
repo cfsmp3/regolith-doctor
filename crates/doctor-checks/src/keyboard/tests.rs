@@ -288,6 +288,35 @@ fn sway_runs_the_raw_match_of_a_shared_press() {
 }
 
 #[test]
+fn a_key_above_255_is_pressed_in_sway_only() {
+    // xkeyboard-config names KEY_SHUFFLE <I418>; X11 stops at 255.
+    let tree = system(&[]);
+    tree.file(
+        "/usr/share/X11/xkb/keycodes/evdev",
+        KEYCODES.replace("};", "<I418> = 418; };"),
+    )
+    .file(
+        "/usr/share/X11/xkb/symbols/inet",
+        "xkb_symbols \"evdev\" { key <I232> {[ XF86MonBrightnessDown ]}; \
+         key <I233> {[ XF86MonBrightnessUp ]}; key <I418> {[ XF86AudioRandomPlay ]}; };",
+    )
+    .file(
+        &format!("{HOME}/.config/regolith3/common-wm/config.d/50_media"),
+        "bindsym XF86AudioRandomPlay exec lightctl shuffle\n",
+    );
+    let found = run(&tree, &UnreachableBindings);
+    assert_eq!(found.len(), 1, "{:#?}", messages(&found));
+    assert_eq!(found[0].sessions, [Session::I3]);
+    assert!(
+        found[0]
+            .message
+            .contains("XF86AudioRandomPlay cannot be pressed in the i3 session"),
+        "{}",
+        found[0].message
+    );
+}
+
+#[test]
 fn a_binding_whose_press_sway_matches_raw_for_another_is_reported() {
     let tree = system(&[(SOURCES, sources(&[("xkb", "fr")]))]);
     tree.file(

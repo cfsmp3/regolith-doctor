@@ -11,7 +11,10 @@
 //! - [`keysym`]: keysym names and values.
 //!
 //! For each layout of the request, taken as group index `g`, and for every
-//! keycode from 8 to 255, [`Keymap`] holds the keysyms of levels 1 and 2. A
+//! keycode from 8 up, [`Keymap`] holds the keysyms of levels 1 and 2 (the
+//! keycodes file of xkeyboard-config names keys above 255, such as
+//! `<I418>` for KEY_SHUFFLE; libxkbcommon keeps them, an X server stops at
+//! 255, so a reader for an X11 session leaves them out). A
 //! key with fewer groups than `g + 1` wraps around: its group is `g` modulo
 //! its group count; an empty group below the key's last one holds the
 //! key's first group, as the compilers fill such gaps (a `ru:4` key over a
@@ -234,7 +237,7 @@ pub fn compile(fs: &RootFs, rmlvo: &Rmlvo) -> Result<Keymap, XkbError> {
 /// groups.
 fn layout_keys(by_code: &BTreeMap<u32, &symbols::Key>, g: usize) -> BTreeMap<u32, Vec<u32>> {
     let mut out = BTreeMap::new();
-    for (&code, key) in by_code.range(8..=255) {
+    for (&code, key) in by_code.range(8..) {
         let count = key.group_count();
         if count == 0 {
             continue;

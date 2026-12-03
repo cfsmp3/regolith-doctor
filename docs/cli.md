@@ -569,6 +569,6 @@ The fix commands use these statuses:
 - `sessions` has a member per selected session, or the single member `explicit` for a `--layout` request, whose `origin` is `null`.
 - `origin.kind` is `gnome` (the GNOME input sources, with the database, override file or schema file their value comes from), `localed` (`/etc/default/keyboard`), `sway-type` (a `type:keyboard` input block), `sway-all` (an `input *` block), `environment` (`XKB_DEFAULT_*`) or `default` (`us`, with `path` and `line` `null`).
 - `rmlvo` has the defaults filled in; `kccgst` is what the rules turned it into.
-- Each layout has `keys`: every keycode from 8 to 255 the layout gives a symbol, in numeric order, to the keysyms of its levels 1 and 2, an empty level 2 left out (`0` for an empty level 1); a layout that cannot be compiled (no symbols file or section, or an empty name inside the list, as the first of `,us`) has `keys` `null` and an `error`, and the other layouts are still compiled.
+- Each layout has `keys`: every keycode from 8 up the layout gives a symbol, in numeric order (keycodes above 255, which xkeyboard-config names for newer keys such as KEY_SHUFFLE, exist for the sway session only: an X server stops at 255), to the keysyms of its levels 1 and 2, an empty level 2 left out (`0` for an empty level 1); a layout that cannot be compiled (no symbols file or section, or an empty name inside the list, as the first of `,us`) has `keys` `null` and an `error`, and the other layouts are still compiled.
 
 Other keys may be added to these documents.

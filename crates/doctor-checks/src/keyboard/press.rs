@@ -1,8 +1,9 @@
 //! Which key presses fire a binding, from the keysyms of levels 1 and 2.
 //!
-//! - **i3** presses `(K, M)` for every key `K` carrying the keysym on
-//!   level 1 or 2, whatever Shift does in `M`; a keypad keysym counts only
-//!   on the level `M` selects (2 with Shift or Mod2 alone, else 1).
+//! - **i3** presses `(K, M)` for every key `K` up to 255, the last X11
+//!   keycode, carrying the keysym on level 1 or 2, whatever Shift does in
+//!   `M`; a keypad keysym counts only on the level `M` selects (2 with
+//!   Shift or Mod2 alone, else 1). sway takes every keycode.
 //! - **sway** matches the raw and the translated keysyms: `(K, M)` for the
 //!   keysym on level 1 (a raw match), and with no Shift in `M`,
 //!   `(K, M+Shift)` for it on level 2 (a translated match, Shift consumed).
@@ -23,6 +24,9 @@ use crate::wm_view::{Binding, modifier};
 
 /// A keycode pressed with a modifier set.
 pub(crate) type Press = (u32, u8);
+
+/// The last keycode an X server has; libxkbcommon, and so sway, goes on.
+const X11_LAST_KEYCODE: u32 = 255;
 
 /// The keys whose level 1 is `sym`.
 fn level_one_keys(layout: &Layout, sym: u32) -> Vec<u32> {
@@ -78,6 +82,9 @@ pub(crate) fn matches(
     };
     let shift = mods & modifier::SHIFT != 0;
     for &code in keys.keys() {
+        if session != Session::Sway && code > X11_LAST_KEYCODE {
+            continue;
+        }
         let [one, two] = layout.levels(code);
         match session {
             Session::Sway => {
@@ -282,6 +289,23 @@ mod tests {
             matches(Session::Sway, &binding(0x2d, MOD4, true), &us(), &fr),
             BTreeMap::from([((20, MOD4), Match::Keycode)])
         );
+    }
+
+    #[test]
+    fn keys_above_255_count_on_sway_only() {
+        // xkeyboard-config's <I418> (KEY_SHUFFLE) types XF86AudioRandomPlay.
+        let keys = BTreeMap::from([(418, vec![0x1008ff99])]);
+        let inet = Layout {
+            layout: "us".into(),
+            variant: String::new(),
+            keys: Ok(keys),
+        };
+        let shuffle = binding(0x1008ff99, 0, false);
+        assert_eq!(
+            presses(Session::Sway, &shuffle, &inet, &inet),
+            set(&[(418, 0)])
+        );
+        assert!(presses(Session::I3, &shuffle, &inet, &inet).is_empty());
     }
 
     #[test]
