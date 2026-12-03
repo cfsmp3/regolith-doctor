@@ -988,3 +988,28 @@ fn an_accounts_service_file_only_root_may_read_fails_no_check() {
     assert_eq!(closed["findings"], serde_json::json!([]), "{closed}");
     assert_eq!(code, 0, "{closed}");
 }
+
+#[test]
+fn a_crash_report_of_another_user_fails_no_check() {
+    let tree = Tree::new("crash-closed");
+    let path = "/var/crash/_usr_bin_rofication-daemon.1001.crash";
+    tree.file(
+        path,
+        "ProblemType: Crash\nExecutablePath: /usr/bin/rofication-daemon\nPackage: regolith-rofication 1.6.0-1\n",
+    );
+    let (_, readable) = tree.json(&["check", "--id", "SES-009"]);
+    assert_eq!(readable["findings"][0]["id"], "SES-009", "{readable}");
+    // Apport makes a report readable by its user and the whoopsie group only.
+    let file = tree.host(path);
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let denied = std::fs::read(&file).is_err();
+    let (code, closed) = tree.json(&["check", "--id", "SES-009"]);
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+    if !denied {
+        // Run as root: the report can be read.
+        return;
+    }
+    assert!(closed.get("failures").is_none(), "{closed}");
+    assert_eq!(closed["findings"], serde_json::json!([]), "{closed}");
+    assert_eq!(code, 0, "{closed}");
+}

@@ -7,6 +7,8 @@
 //! space-indented base64 lines. `.upload` and `.uploaded` files next to a
 //! report mark it as queued for and done with uploading.
 
+use std::io::ErrorKind;
+
 use crate::rootfs::{FileKind, FsError, RootFs};
 
 /// Where reports live.
@@ -102,8 +104,15 @@ pub fn reports(fs: &RootFs) -> Result<Vec<Report>, FsError> {
             continue;
         };
         let path = format!("{CRASH_DIR}/{name}");
-        let Some(bytes) = fs.read(&path)? else {
-            continue;
+        // Apport makes a report readable by its user and the whoopsie group
+        // only, so another user's report is passed over.
+        let bytes = match fs.read(&path) {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => continue,
+            Err(FsError::Io { source, .. }) if source.kind() == ErrorKind::PermissionDenied => {
+                continue;
+            }
+            Err(e) => return Err(e),
         };
         let mut report = parse(&path, &bytes);
         let sibling = |suffix: &str| -> Result<bool, FsError> {
