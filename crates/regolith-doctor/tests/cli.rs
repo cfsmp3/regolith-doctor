@@ -505,8 +505,7 @@ fn explain_rejects_unknown_ids_and_defers_topics() {
 #[test]
 fn unimplemented_commands_exit_four() {
     for args in [
-        &["keys"][..],
-        &["config"],
+        &["config"][..],
         &["validate"],
         &["snapshot", "save", "/nonexistent"],
         &["report", "--redact"],

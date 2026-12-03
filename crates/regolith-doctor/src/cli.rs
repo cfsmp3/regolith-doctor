@@ -91,13 +91,14 @@ pub enum Command {
         #[arg(value_name = "VAR")]
         vars: Vec<String>,
     },
-    /// Show effective Xresources values and where each one was set (not implemented yet)
+    /// Show effective Xresources values and where each one was set
     Keys {
         /// Session to resolve for
         #[arg(long, value_enum, default_value_t = SessionArg::Both)]
         session: SessionArg,
-        /// Only this key
-        key: Option<String>,
+        /// Only these keys, in this order (plain names, no `*` or `?`)
+        #[arg(value_name = "KEY")]
+        keys: Vec<String>,
     },
     /// Show the effective GSettings values per session and where each one comes from
     Settings {
