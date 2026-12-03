@@ -29,6 +29,10 @@
 //!   the dconf profile and its databases, and the effective value of a
 //!   key in each session with its origin.
 //! - [`accel`]: GTK keyboard accelerators.
+//! - [`i3xrocks`]: the blocks of the X11 bar from its configuration
+//!   folders, read the way i3xrocks reads them; [`i3status_rs`]: the
+//!   configuration of the Wayland bar, located and judged the way
+//!   i3status-rs does.
 //! - [`fix`]: the fix engine: plans, transactions, undo and history.
 //! - [`edit`]: byte-preserving edits of apt sources, apt configuration and
 //!   `extended_states`; [`diff`]: unified diffs of the changes;
@@ -62,6 +66,8 @@ pub mod fix;
 pub mod gsettings;
 pub mod gvariant;
 pub mod gvdb;
+pub mod i3status_rs;
+pub mod i3xrocks;
 pub mod id;
 pub mod installed;
 pub mod markup;

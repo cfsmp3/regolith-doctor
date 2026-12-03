@@ -1,0 +1,527 @@
+//! The configuration of i3status-rs, the Wayland bar, located and judged
+//! the way i3status-rs 0.40.0 does at startup.
+//!
+//! - **Lookup.** An absolute name is tried as given. A relative one is tried
+//!   beneath `i3status-rust/` (plus `themes/` or `icons/` for those) in the
+//!   home's `.config`, then the home's `.local/share`, then `/usr/share`.
+//!   Each candidate without an extension is followed by the same path with
+//!   `.toml` appended. The first candidate that exists (links followed)
+//!   wins.
+//! - **Refusals.** The bar shows one error and no blocks when the file is
+//!   not UTF-8 text or not a file, is not TOML, has an unknown top-level
+//!   key, a `block` key that is not a list of tables, a block entry without
+//!   a string `block` or with a name i3status-rs does not know, an old
+//!   string-form `theme` or `icons`, an unknown key in the `theme` or
+//!   `icons` table, or names a theme or icon set that cannot be found or
+//!   is not TOML. A name that cannot be found at all is missing, not
+//!   refused.
+//!
+//! Block keys and their types are not checked: i3status-rs reports those
+//! inside the block alone.
+
+use std::collections::BTreeMap;
+use std::ops::Range;
+use std::path::Path;
+
+use serde::Deserialize;
+use toml::{Spanned, Table, Value};
+
+use crate::rootfs::{FileKind, FsError, RootFs};
+
+const BLOCK_NAMES: &str = include_str!("../../../data/i3status-rs-blocks.txt");
+
+/// The top-level keys i3status-rs knows.
+const TOP_LEVEL: [&str; 9] = [
+    "theme",
+    "icons",
+    "icons_format",
+    "invert_scrolling",
+    "geolocator",
+    "double_click_delay",
+    "error_format",
+    "error_fullscreen_format",
+    "block",
+];
+
+/// The keys of the `theme` table.
+const THEME_KEYS: [&str; 2] = ["theme", "overrides"];
+
+/// The keys of the `icons` table.
+const ICONS_KEYS: [&str; 2] = ["icons", "overrides"];
+
+/// Whether `name` is a block name of the released i3status-rs.
+pub fn is_block_name(name: &str) -> bool {
+    BLOCK_NAMES
+        .lines()
+        .map(str::trim)
+        .any(|line| !line.starts_with('#') && line == name)
+}
+
+/// The paths tried for `name`, in order: `subdir` is `themes` or `icons`,
+/// or `None` for the configuration itself.
+pub fn candidates(name: &str, subdir: Option<&str>, home: Option<&str>) -> Vec<String> {
+    let mut bases = Vec::new();
+    if name.starts_with('/') {
+        bases.push(name.to_owned());
+    } else {
+        let mut dirs = Vec::new();
+        if let Some(home) = home.map(|h| h.trim_end_matches('/')) {
+            dirs.push(format!("{home}/.config"));
+            dirs.push(format!("{home}/.local/share"));
+        }
+        dirs.push("/usr/share".to_owned());
+        for dir in dirs {
+            let mut base = format!("{dir}/i3status-rust/");
+            if let Some(subdir) = subdir {
+                base.push_str(subdir);
+                base.push('/');
+            }
+            base.push_str(name);
+            bases.push(base);
+        }
+    }
+    let mut out = Vec::new();
+    for base in bases {
+        let bare = Path::new(&base).extension().is_none();
+        let with_extension = bare.then(|| format!("{base}.toml"));
+        out.push(base);
+        out.extend(with_extension);
+    }
+    out
+}
+
+/// The first candidate for `name` that exists.
+pub fn find(
+    fs: &RootFs,
+    name: &str,
+    subdir: Option<&str>,
+    home: Option<&str>,
+) -> Result<Option<String>, FsError> {
+    for candidate in candidates(name, subdir, home) {
+        match fs.kind(&candidate) {
+            Ok(FileKind::Missing) | Err(FsError::TooManyLinks { .. }) => {}
+            Ok(_) => return Ok(Some(candidate)),
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(None)
+}
+
+/// How i3status-rs takes the configuration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    /// It runs its blocks.
+    Loaded,
+    /// It shows one error line.
+    Refused,
+    /// The name cannot be found.
+    Missing,
+}
+
+impl Outcome {
+    /// The outcome's word.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Outcome::Loaded => "loaded",
+            Outcome::Refused => "refused",
+            Outcome::Missing => "missing",
+        }
+    }
+}
+
+/// Why the configuration is refused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Refusal {
+    /// The file at fault: the configuration, or a theme or icon set.
+    pub path: String,
+    /// The line, when one is to blame.
+    pub line: Option<u32>,
+    /// What is wrong.
+    pub message: String,
+}
+
+/// One `[[block]]` entry.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Block {
+    /// The block name.
+    pub block: String,
+    /// Its position among the blocks, from 0.
+    pub index: usize,
+    /// The line of its `[[block]]` header, or of the `block` key when the
+    /// entry has no header of its own.
+    pub line: u32,
+    /// Its other settings.
+    pub settings: Table,
+    /// Where each setting's value lies in the file, as a byte range.
+    pub spans: BTreeMap<String, Range<usize>>,
+}
+
+impl Block {
+    /// A setting holding a string.
+    pub fn string(&self, key: &str) -> Option<&str> {
+        self.settings.get(key).and_then(Value::as_str)
+    }
+
+    /// The settings as JSON: TOML dates and times become their TOML text,
+    /// and floats JSON cannot hold (`nan`, `inf`) become `null`.
+    pub fn settings_json(&self) -> serde_json::Value {
+        json(&Value::Table(self.settings.clone()))
+    }
+}
+
+/// A TOML value as JSON.
+fn json(value: &Value) -> serde_json::Value {
+    match value {
+        Value::String(s) => s.clone().into(),
+        Value::Integer(i) => (*i).into(),
+        Value::Float(f) => {
+            serde_json::Number::from_f64(*f).map_or(serde_json::Value::Null, Into::into)
+        }
+        Value::Boolean(b) => (*b).into(),
+        Value::Datetime(d) => d.to_string().into(),
+        Value::Array(items) => items.iter().map(json).collect(),
+        Value::Table(table) => table.iter().map(|(k, v)| (k.clone(), json(v))).collect(),
+    }
+}
+
+/// The configuration as i3status-rs takes it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StatusConfig {
+    /// The name as configured, `~/` expanded.
+    pub name: String,
+    /// The file found.
+    pub path: Option<String>,
+    /// The outcome.
+    pub outcome: Outcome,
+    /// Why it is refused.
+    pub refusal: Option<Refusal>,
+    /// The blocks, in order; empty unless loaded.
+    pub blocks: Vec<Block>,
+}
+
+impl StatusConfig {
+    /// Locates and judges the configuration `name`.
+    pub fn load(fs: &RootFs, name: &str, home: Option<&str>) -> Result<StatusConfig, FsError> {
+        let mut config = StatusConfig {
+            name: name.to_owned(),
+            path: None,
+            outcome: Outcome::Missing,
+            refusal: None,
+            blocks: Vec::new(),
+        };
+        let Some(path) = find(fs, name, None, home)? else {
+            return Ok(config);
+        };
+        config.path = Some(path.clone());
+        match judge(fs, &path, home)? {
+            Ok(blocks) => {
+                config.outcome = Outcome::Loaded;
+                config.blocks = blocks;
+            }
+            Err(refusal) => {
+                config.outcome = Outcome::Refused;
+                config.refusal = Some(refusal);
+            }
+        }
+        Ok(config)
+    }
+}
+
+/// The text of a file i3status-rs reads; `None` when it cannot be read as
+/// UTF-8 text.
+fn read_text(fs: &RootFs, path: &str) -> Result<Option<String>, FsError> {
+    let bytes = match fs.read(path) {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) | Err(FsError::Io { .. }) => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    Ok(String::from_utf8(bytes).ok())
+}
+
+fn line_of(text: &str, offset: usize) -> u32 {
+    let count = text.as_bytes()[..offset.min(text.len())]
+        .iter()
+        .filter(|&&b| b == b'\n')
+        .count();
+    u32::try_from(count + 1).unwrap_or(u32::MAX)
+}
+
+/// A refusal builder for one file.
+struct Judge<'a> {
+    path: &'a str,
+    text: &'a str,
+}
+
+impl Judge<'_> {
+    fn refuse(&self, offset: Option<usize>, message: String) -> Refusal {
+        Refusal {
+            path: self.path.to_owned(),
+            line: offset.map(|o| line_of(self.text, o)),
+            message,
+        }
+    }
+
+    /// Parses the text as TOML into `T`.
+    fn parse<T: for<'de> Deserialize<'de>>(&self) -> Result<T, Refusal> {
+        toml::from_str(self.text).map_err(|err| {
+            let offset = err
+                .span()
+                .filter(|span| *span != (0..0))
+                .map(|span| span.start);
+            self.refuse(offset, err.message().to_owned())
+        })
+    }
+}
+
+type SpannedTable = BTreeMap<Spanned<String>, Spanned<Value>>;
+
+#[derive(Deserialize)]
+struct Blocks {
+    #[serde(default)]
+    block: Vec<Spanned<BTreeMap<Spanned<String>, Spanned<Value>>>>,
+}
+
+fn judge(
+    fs: &RootFs,
+    path: &str,
+    home: Option<&str>,
+) -> Result<Result<Vec<Block>, Refusal>, FsError> {
+    let Some(raw) = read_text(fs, path)? else {
+        return Ok(Err(Refusal {
+            path: path.to_owned(),
+            line: None,
+            message: format!("Failed to read file: {path}"),
+        }));
+    };
+    // i3status-rs trims the end of the text before parsing it.
+    let text = raw.trim_end();
+    let judge = Judge { path, text };
+    let top: SpannedTable = match judge.parse() {
+        Ok(top) => top,
+        Err(refusal) => return Ok(Err(refusal)),
+    };
+    for (key, value) in &top {
+        let start = Some(key.span().start);
+        match key.get_ref().as_str() {
+            name if !TOP_LEVEL.contains(&name) => {
+                return Ok(Err(judge.refuse(start, format!("unknown field `{name}`"))));
+            }
+            "block" => {
+                let tables = value
+                    .get_ref()
+                    .as_array()
+                    .is_some_and(|items| items.iter().all(Value::is_table));
+                if !tables {
+                    return Ok(Err(
+                        judge.refuse(start, "`block` must be a list of tables".into())
+                    ));
+                }
+            }
+            what @ ("theme" | "icons") => {
+                if let Err(refusal) = look_up(fs, &judge, what, value, home)? {
+                    return Ok(Err(refusal));
+                }
+            }
+            _ => {}
+        }
+    }
+    let entries = match judge.parse::<Blocks>() {
+        Ok(blocks) => blocks.block,
+        Err(refusal) => return Ok(Err(refusal)),
+    };
+    let mut blocks = Vec::new();
+    for (index, entry) in entries.into_iter().enumerate() {
+        let header = entry.span().start;
+        let mut name = None;
+        let mut settings = Table::new();
+        let mut spans = BTreeMap::new();
+        for (key, value) in entry.into_inner() {
+            if key.get_ref() == "block" {
+                name = Some(value);
+            } else {
+                spans.insert(key.get_ref().clone(), value.span());
+                settings.insert(key.into_inner(), value.into_inner());
+            }
+        }
+        let Some(name) = name else {
+            return Ok(Err(
+                judge.refuse(Some(header), "missing field `block`".into())
+            ));
+        };
+        let start = name.span().start;
+        let Some(block) = name.get_ref().as_str() else {
+            return Ok(Err(
+                judge.refuse(Some(start), "block must be a string".into())
+            ));
+        };
+        if !is_block_name(block) {
+            return Ok(Err(
+                judge.refuse(Some(start), format!("unknown block '{block}'"))
+            ));
+        }
+        blocks.push(Block {
+            block: block.to_owned(),
+            index,
+            line: line_of(text, header.min(start)),
+            settings,
+            spans,
+        });
+    }
+    Ok(Ok(blocks))
+}
+
+/// Checks the `theme` or `icons` table (`what`) and finds the file it
+/// names.
+fn look_up(
+    fs: &RootFs,
+    judge: &Judge<'_>,
+    what: &str,
+    value: &Spanned<Value>,
+    home: Option<&str>,
+) -> Result<Result<(), Refusal>, FsError> {
+    let (subdir, keys, default, label) = match what {
+        "theme" => ("themes", &THEME_KEYS, "plain", "Theme"),
+        _ => ("icons", &ICONS_KEYS, "none", "Icon set"),
+    };
+    let start = Some(value.span().start);
+    let Some(table) = value.get_ref().as_table() else {
+        let message = match value.get_ref() {
+            Value::String(name) => {
+                format!(
+                    "`{what} = \"{name}\"` is the old form; write `[{what}]` with `{what} = \"{name}\"`"
+                )
+            }
+            _ => format!("`{what}` must be a table"),
+        };
+        return Ok(Err(judge.refuse(start, message)));
+    };
+    if let Some(unknown) = table.keys().find(|k| !keys.contains(&k.as_str())) {
+        return Ok(Err(
+            judge.refuse(start, format!("unknown field `{unknown}` in `{what}`"))
+        ));
+    }
+    let name = match table.get(keys[0]) {
+        None => default,
+        Some(Value::String(name)) => name,
+        Some(_) => {
+            return Ok(Err(
+                judge.refuse(start, format!("`{what}.{}` must be a string", keys[0]))
+            ));
+        }
+    };
+    if what == "icons" && name == "none" {
+        return Ok(Ok(()));
+    }
+    let Some(file) = find(fs, name, Some(subdir), home)? else {
+        return Ok(Err(
+            judge.refuse(start, format!("{label} '{name}' not found"))
+        ));
+    };
+    let Some(text) = read_text(fs, &file)? else {
+        return Ok(Err(Refusal {
+            path: file.clone(),
+            line: None,
+            message: format!("Failed to read file: {file}"),
+        }));
+    };
+    let text = text.trim_end();
+    let inner = Judge { path: &file, text };
+    Ok(inner.parse::<Table>().map(drop))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testutil::TempTree;
+
+    #[test]
+    fn names_are_searched_like_i3status_rs() {
+        assert_eq!(
+            candidates("config", None, Some("/home/u")),
+            [
+                "/home/u/.config/i3status-rust/config",
+                "/home/u/.config/i3status-rust/config.toml",
+                "/home/u/.local/share/i3status-rust/config",
+                "/home/u/.local/share/i3status-rust/config.toml",
+                "/usr/share/i3status-rust/config",
+                "/usr/share/i3status-rust/config.toml",
+            ]
+        );
+        assert_eq!(candidates("/etc/a.toml", None, None), ["/etc/a.toml"]);
+        assert_eq!(
+            candidates("x/slick", Some("themes"), None),
+            [
+                "/usr/share/i3status-rust/themes/x/slick",
+                "/usr/share/i3status-rust/themes/x/slick.toml"
+            ]
+        );
+        assert_eq!(
+            candidates("a.", None, None),
+            ["/usr/share/i3status-rust/a."]
+        );
+    }
+
+    fn load(tree: &TempTree, text: &str) -> StatusConfig {
+        tree.file("/home/u/.config/i3status-rust/config.toml", text);
+        let fs = RootFs::new(tree.root()).unwrap();
+        StatusConfig::load(&fs, "config", Some("/home/u")).unwrap()
+    }
+
+    #[test]
+    fn configurations_load_or_are_refused() {
+        let tree = TempTree::new();
+        tree.file(
+            "/usr/share/i3status-rust/themes/plain.toml",
+            "idle_bg = \"#000000\"\n",
+        );
+        tree.file(
+            "/usr/share/i3status-rust/icons/awesome6.toml",
+            "bat = \"B\"\n",
+        );
+        let fs = RootFs::new(tree.root()).unwrap();
+        assert_eq!(
+            StatusConfig::load(&fs, "config", Some("/home/u"))
+                .unwrap()
+                .outcome,
+            Outcome::Missing
+        );
+
+        let config = load(&tree, "");
+        assert_eq!((config.outcome, config.blocks.len()), (Outcome::Loaded, 0));
+
+        let config = load(
+            &tree,
+            "[theme]\ntheme = \"plain\"\n[icons]\nicons = \"awesome6\"\n\n[[block]]\nblock = \"time\"\ninterval = 5\n\n[[block]]\nblock = \"battery\"\ndevice = \"BAT0\"\n",
+        );
+        assert_eq!(config.outcome, Outcome::Loaded);
+        assert_eq!(config.blocks[1].block, "battery");
+        assert_eq!((config.blocks[0].line, config.blocks[1].line), (6, 10));
+        assert_eq!(config.blocks[1].string("device"), Some("BAT0"));
+        let span = config.blocks[1].spans["device"].clone();
+        let text = std::fs::read_to_string(tree.path("/home/u/.config/i3status-rust/config.toml"))
+            .unwrap();
+        assert_eq!(&text[span], "\"BAT0\"");
+        assert_eq!(config.blocks[1].index, 1);
+
+        for (text, line) in [
+            ("[[block]\nblock = \"time\"\n", Some(1)),
+            ("[[block]]\nblock = \"nope\"\n", Some(2)),
+            ("[[block]]\ninterval = 1\n", Some(1)),
+            ("\nfoo = 1\n", Some(2)),
+            ("theme = \"plain\"\n", Some(1)),
+            ("icons = \"awesome6\"\n", Some(1)),
+            ("[theme]\ntheme = \"no-such-theme\"\n", Some(1)),
+            ("\n[icons]\nicons = \"awesome6\"\nextra = 1\n", Some(2)),
+            ("[[block]]\nblock = \"maildir\"\n", Some(2)),
+        ] {
+            let config = load(&tree, text);
+            assert_eq!(config.outcome, Outcome::Refused, "{text}");
+            assert_eq!(config.refusal.unwrap().line, line, "{text}");
+        }
+        // Block keys are not judged.
+        assert_eq!(
+            load(&tree, "[[block]]\nblock = \"time\"\nnope = []\n").outcome,
+            Outcome::Loaded
+        );
+    }
+}

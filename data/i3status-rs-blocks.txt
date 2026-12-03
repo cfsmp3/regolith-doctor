@@ -1,0 +1,49 @@
+# The block names i3status-rs 0.40.0 accepts in `block = "..."`.
+#
+# Source: the `define_blocks!` list in src/blocks.rs of i3status-rust 0.40.0
+# (https://github.com/greshake/i3status-rust/blob/v0.40.0/src/blocks.rs),
+# as built for Regolith 3.5 on Ubuntu 26.04. `maildir` and `notmuch` sit
+# behind cargo features that the package does not enable, so that build
+# refuses them like unknown names; they are left out.
+amd_gpu
+backlight
+battery
+bluetooth
+calendar
+cpu
+custom
+custom_dbus
+disk_iostats
+disk_space
+docker
+external_ip
+focused_window
+github
+hueshift
+kdeconnect
+load
+menu
+memory
+music
+net
+notify
+nvidia_gpu
+packages
+pomodoro
+privacy
+rofication
+service_status
+scratchpad
+sound
+speedtest
+keyboard_layout
+taskwarrior
+temperature
+time
+tea_timer
+toggle
+uptime
+vpn
+watson
+weather
+xrandr
