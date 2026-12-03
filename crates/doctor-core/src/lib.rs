@@ -29,6 +29,8 @@
 //!   the dconf profile and its databases, and the effective value of a
 //!   key in each session with its origin.
 //! - [`accel`]: GTK keyboard accelerators.
+//! - [`xkb`]: keyboard layouts from the XKB data: rules, keycodes, symbols
+//!   and keysyms, down to what every key types.
 //! - [`i3xrocks`]: the blocks of the X11 bar from its configuration
 //!   folders, read the way i3xrocks reads them; [`i3status_rs`]: the
 //!   configuration of the Wayland bar, located and judged the way
@@ -86,6 +88,7 @@ pub mod sha256;
 pub mod sources;
 pub mod version;
 pub mod wm;
+pub mod xkb;
 pub mod xres;
 
 #[cfg(any(test, feature = "testing"))]
