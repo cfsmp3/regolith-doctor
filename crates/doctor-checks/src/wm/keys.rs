@@ -1,0 +1,409 @@
+//! CFG-001, CFG-012 and KBD-004: bindings and the resources they read.
+//!
+//! - CFG-001: a user binding on a key a loaded shipped partial binds, by
+//!   the session's rule (`same_as` in `config`).
+//! - CFG-012: a change that reaches one session only: a resource default
+//!   that disagrees with the shipped one, a key bound in one session's
+//!   folder only, and `common-wm` lines i3 misreads.
+//! - KBD-004: user bindings that spell `Mod1` or `Mod4` out while the
+//!   modifier resources are swapped.
+
+use doctor_core::fix::{Edit, FileEdit, Proposal};
+use doctor_core::wm::bind::{BindKind, sway_only};
+use doctor_core::wm::lines::split_args;
+use doctor_core::wm::partials::Folder;
+use doctor_core::wm::{Binding, Config, Role, VarKind, Wm};
+use doctor_core::xres::session::resolve;
+use doctor_core::{Context, Evidence, Finding, FixClass, Session, Severity};
+
+use super::{
+    DuplicateBinding, Facts, LiteralModifiers, OneSession, combo, is_home, line_evidence, proposal,
+    session_name, shipped_line,
+};
+
+/// The binding of a loaded shipped file that `binding` (at `at`) hits:
+/// for i3 the first, which keeps the key; for sway the latest before it,
+/// which it overwrites, or else the first after it.
+fn shipped_twin(config: &Config, at: usize, wm: Wm) -> Option<usize> {
+    let binding = &config.bindings[at];
+    let twin = |index: &usize| {
+        let a = &config.bindings[*index];
+        config.files[a.file].kind == Role::Shipped && a.same_key(binding, wm)
+    };
+    match wm {
+        Wm::I3 => (0..config.bindings.len()).find(twin),
+        Wm::Sway => (0..at)
+            .rev()
+            .find(twin)
+            .or_else(|| (at + 1..config.bindings.len()).find(twin)),
+    }
+}
+
+/// The edit that inserts ` --no-warn` right after the `bindsym` or
+/// `bindcode` keyword of a binding's line.
+fn no_warn(config: &Config, binding: &Binding) -> Option<FileEdit> {
+    let file = &config.files[binding.file];
+    let line = &file.lines[binding.line];
+    let bytes = &file.bytes[line.range.clone()];
+    let start = bytes.iter().position(|&b| b != b' ' && b != b'\t')?;
+    let length = bytes[start..]
+        .iter()
+        .position(|&b| b == b' ' || b == b'\t' || b == b'\n')
+        .unwrap_or(bytes.len() - start);
+    let keyword = std::str::from_utf8(&bytes[start..start + length]).ok()?;
+    if !keyword.eq_ignore_ascii_case("bindsym") && !keyword.eq_ignore_ascii_case("bindcode") {
+        return None;
+    }
+    let at = line.range.start + start + length;
+    Some(FileEdit {
+        path: file.path.clone(),
+        edit: Edit::Splice {
+            range: at..at,
+            expect: Vec::new(),
+            with: b" --no-warn".to_vec(),
+        },
+    })
+}
+
+pub(super) fn duplicates(_cx: &Context, facts: &Facts) -> Vec<Proposal> {
+    let mut proposals = Vec::new();
+    for config in &facts.configs {
+        let wm = Wm::of(config.session);
+        let covered = super::files::same_name_files(config);
+        for (at, binding) in config.bindings.iter().enumerate() {
+            let file = &config.files[binding.file];
+            // A sway user binding carrying `--no-warn` is a deliberate
+            // override and draws no finding.
+            if !is_home(config, file)
+                || covered.contains(&binding.file)
+                || binding.kind == BindKind::Bindswitch
+                || (wm == Wm::I3 && binding.mode != "default")
+                || (wm == Wm::Sway && binding.has_flag("--no-warn"))
+            {
+                continue;
+            }
+            let Some(twin_at) = shipped_twin(config, at, wm) else {
+                continue;
+            };
+            let twin = &config.bindings[twin_at];
+            let keys = combo(binding);
+            let here = format!("{}:{}", binding.origin.path, binding.origin.line);
+            let there = format!("{}:{}", twin.origin.path, twin.origin.line);
+            let (severity, message) = match wm {
+                Wm::I3 => {
+                    let first = if twin_at < at { &there } else { &here };
+                    (
+                        Severity::Error,
+                        format!(
+                            "{keys} at {here} is bound again by the shipped {there}: i3 reports a configuration error (Duplicate keybinding) and shows its nagbar at every login, and the binding read first ({first}) keeps the key"
+                        ),
+                    )
+                }
+                Wm::Sway => (
+                    Severity::Warning,
+                    format!(
+                        "{keys} at {here} overwrites the shipped binding at {there}, and sway shows a swaynag warning about it at every login"
+                    ),
+                ),
+            };
+            let finding = Finding::new(DuplicateBinding::ID, severity, message)
+                .with_sessions(&[config.session])
+                .with_evidence(line_evidence(config, binding.file, binding.line))
+                .with_evidence(shipped_line(config, twin.file, twin.line));
+            // `--no-warn` only goes where i3 never reads it: i3 would take
+            // the flag for the keysym.
+            let sway_only_file = match file.folder {
+                Some(Folder::UserSession) => true,
+                Some(Folder::UserCommon) => !facts.world.is_installed(Session::I3),
+                _ => false,
+            };
+            let edit = (wm == Wm::Sway && sway_only_file)
+                .then(|| no_warn(config, binding))
+                .flatten();
+            let finding = match (&edit, wm) {
+                (Some(_), _) => finding.with_fix(
+                    FixClass::Guided,
+                    "Add --no-warn to the user binding: it wins under sway anyway, and the flag silences the swaynag warning.",
+                ),
+                (None, Wm::I3) => finding.with_fix(
+                    FixClass::ReportOnly,
+                    "In i3 the earlier binding keeps the key: remove the user binding or bind it to another key.",
+                ),
+                (None, _) => finding.with_fix(
+                    FixClass::ReportOnly,
+                    "In i3, which reads this file too, the earlier binding keeps the key: remove the user binding or bind it to another key.",
+                ),
+            };
+            proposals.push(proposal(finding, edit.map(|e| vec![e])));
+        }
+    }
+    proposals
+}
+
+/// Whether two bindings of different window managers bind the same key:
+/// same mode and type, the same canonical modifiers, keys equal ignoring
+/// case.
+fn binds_same(a: &Binding, b: &Binding) -> bool {
+    a.mode == b.mode
+        && a.kind == b.kind
+        && a.modifiers == b.modifiers
+        && a.key.eq_ignore_ascii_case(&b.key)
+}
+
+pub(super) fn one_session(_cx: &Context, facts: &Facts) -> Vec<Proposal> {
+    let mut findings = Vec::new();
+    let pair = (facts.config(Session::I3), facts.config(Session::Sway));
+    if let (Some(i3), Some(sway)) = pair {
+        // A user default that disagrees with the shipped one, once per line
+        // and session.
+        for (config, other) in [(i3, sway), (sway, i3)] {
+            for var in &config.variables {
+                let (Some(resource), Some(default)) = (&var.resource, &var.default) else {
+                    continue;
+                };
+                let file = &config.files[var.file];
+                if var.kind != VarKind::SetFromResource || !is_home(config, file) {
+                    continue;
+                }
+                // The shipped declaration of the key: the session's own,
+                // else the other session's.
+                let shipped = [config, other].into_iter().find_map(|c| {
+                    c.variables.iter().find(|v| {
+                        c.files[v.file].kind == Role::Shipped
+                            && v.resource.as_ref().is_some_and(|r| r.key == resource.key)
+                    })
+                });
+                let Some(twin) = shipped.filter(|t| t.default.as_ref() != Some(default)) else {
+                    continue;
+                };
+                let key = &resource.key;
+                let theirs = twin.default.as_deref().unwrap_or_default();
+                findings.push(
+                    Finding::new(
+                        OneSession::ID,
+                        Severity::Warning,
+                        format!(
+                            "{}:{} gives {key} the default `{default}` while the shipped {}:{} declares `{theirs}`; a set_from_resource default reaches only the configuration holding the line, whereas the Xresources line `{key}: {default}` would serve both sessions",
+                            var.origin.path, var.origin.line, twin.origin.path, twin.origin.line
+                        ),
+                    )
+                    .with_sessions(&[config.session])
+                    .with_evidence(Evidence::file(var.origin.path.clone()).at_line(var.origin.line))
+                    .with_evidence(Evidence::file(twin.origin.path.clone()).at_line(twin.origin.line))
+                    .with_fix(
+                        FixClass::ReportOnly,
+                        format!("Put `{key}: {default}` into ~/.config/regolith3/Xresources instead."),
+                    ),
+                );
+            }
+        }
+        // A key bound in one session's folder only.
+        for (config, other) in [(i3, sway), (sway, i3)] {
+            for binding in &config.bindings {
+                let file = &config.files[binding.file];
+                if file.folder != Some(Folder::UserSession)
+                    || !is_home(config, file)
+                    || binding.kind == BindKind::Bindswitch
+                {
+                    continue;
+                }
+                if other.bindings.iter().any(|b| binds_same(b, binding)) {
+                    continue;
+                }
+                findings.push(
+                    Finding::new(
+                        OneSession::ID,
+                        Severity::Warning,
+                        format!(
+                            "{} at {}:{} sits in the {} folder, and nothing binds that key in the {} session",
+                            combo(binding),
+                            binding.origin.path,
+                            binding.origin.line,
+                            session_name(config.session),
+                            session_name(other.session)
+                        ),
+                    )
+                    .with_sessions(&[config.session])
+                    .with_evidence(line_evidence(config, binding.file, binding.line))
+                    .with_fix(
+                        FixClass::ReportOnly,
+                        "Move the binding to ~/.config/regolith3/common-wm/config.d if it is meant for both sessions.",
+                    ),
+                );
+            }
+        }
+    }
+    // `common-wm` lines that i3 misreads.
+    if let Some(i3) = facts.config(Session::I3) {
+        for statement in &i3.statements {
+            let file = &i3.files[statement.file];
+            if file.folder != Some(Folder::UserCommon) || !is_home(i3, file) {
+                continue;
+            }
+            let why = match statement.keyword.as_str() {
+                "input" | "output" if !statement.in_block => Some(format!(
+                    "`{}` is a sway directive, and i3 reports a configuration error for it",
+                    statement.keyword
+                )),
+                "bindswitch" => Some(
+                    "i3 reads `bindswitch` as a `bind` line whose key it cannot parse, so the binding never takes effect"
+                        .to_owned(),
+                ),
+                "bindsym" | "bindcode" => {
+                    let only = sway_only(&statement.text);
+                    (!only.is_empty()).then(|| {
+                        format!(
+                            "{} only sway understands; i3 merges unknown words into the keysym, so the binding never fires there",
+                            only.join(", ")
+                        )
+                    })
+                }
+                _ => None,
+            };
+            let Some(why) = why else {
+                continue;
+            };
+            let origin = i3.origin(statement.file, statement.line);
+            // One finding per session that reads the file: i3, and sway
+            // when it is judged and loads the same file.
+            let mut sessions = vec![Session::I3];
+            if facts
+                .config(Session::Sway)
+                .is_some_and(|sway| sway.files.iter().any(|f| f.path == file.path))
+            {
+                sessions.push(Session::Sway);
+            }
+            for session in sessions {
+                findings.push(
+                    Finding::new(
+                        OneSession::ID,
+                        Severity::Warning,
+                        format!(
+                            "{}:{} is read by both sessions, but {why}",
+                            origin.path, origin.line
+                        ),
+                    )
+                    .with_sessions(&[session])
+                    .with_evidence(line_evidence(i3, statement.file, statement.line))
+                    .with_fix(
+                        FixClass::ReportOnly,
+                        "Move the line to ~/.config/regolith3/sway/config.d.",
+                    ),
+                );
+            }
+        }
+    }
+    findings.into_iter().map(Proposal::manual).collect()
+}
+
+/// The modifiers a binding line spells out, before variables are
+/// replaced, among `Mod1` and `Mod4`.
+fn spelled_modifiers(raw: &str) -> Vec<String> {
+    let args = split_args(raw);
+    let combo = args
+        .iter()
+        .skip(1)
+        .find(|a| !a.starts_with("--"))
+        .map(String::as_str)
+        .unwrap_or_default();
+    let mut found: Vec<String> = Vec::new();
+    for part in combo.split('+') {
+        for name in ["Mod1", "Mod4"] {
+            if part.eq_ignore_ascii_case(name) && !found.iter().any(|f| f == name) {
+                found.push(name.to_owned());
+            }
+        }
+    }
+    found
+}
+
+pub(super) fn literal_modifiers(cx: &Context, facts: &Facts) -> Vec<Proposal> {
+    let mut findings = Vec::new();
+    for config in &facts.configs {
+        let resolved = resolve(&cx.fs, facts.world.home(), config.session);
+        // The resources that hold another value than the default layout's.
+        let mut swapped = Vec::new();
+        for (key, expected) in [("wm.mod", "Mod4"), ("wm.alt", "Mod1")] {
+            let Some(var) = config
+                .variables
+                .iter()
+                .rev()
+                .find(|v| v.resource.as_ref().is_some_and(|r| r.key == key))
+            else {
+                continue;
+            };
+            let value = var.value.trim();
+            if value.eq_ignore_ascii_case(expected) {
+                continue;
+            }
+            let uses_default = var.resource.as_ref().is_none_or(|r| r.uses_default);
+            let evidence = match resolved.lookup(key.as_bytes()) {
+                Some(entry) if !uses_default => Evidence::file(entry.definition.path.clone())
+                    .at_line(entry.definition.line)
+                    .with_note(format!("{key}: {value}")),
+                _ => Evidence {
+                    note: Some(format!(
+                        "{key} is {value}, the default of {}:{}",
+                        var.origin.path, var.origin.line
+                    )),
+                    ..Evidence::default()
+                },
+            };
+            swapped.push((key, value.to_owned(), evidence));
+        }
+        if swapped.is_empty() {
+            continue;
+        }
+        let values: Vec<String> = swapped
+            .iter()
+            .map(|(key, value, _)| format!("{key} is {value}"))
+            .collect();
+        for binding in &config.bindings {
+            let file = &config.files[binding.file];
+            if !is_home(config, file) || binding.kind == BindKind::Bindswitch {
+                continue;
+            }
+            let spelled = spelled_modifiers(config.raw(binding.file, binding.line));
+            if spelled.is_empty() {
+                continue;
+            }
+            let mut finding = Finding::new(
+                LiteralModifiers::ID,
+                Severity::Warning,
+                format!(
+                    "{} at {}:{} spells out {} while {}, so it lands on another key than the bindings written with $mod and $alt",
+                    combo(binding),
+                    binding.origin.path,
+                    binding.origin.line,
+                    spelled.join(" and "),
+                    values.join(" and ")
+                ),
+            )
+            .with_sessions(&[config.session])
+            .with_evidence(line_evidence(config, binding.file, binding.line));
+            for (_, _, evidence) in &swapped {
+                finding = finding.with_evidence(evidence.clone());
+            }
+            findings.push(finding.with_fix(
+                FixClass::ReportOnly,
+                "Write $mod or $alt instead of the literal modifier.",
+            ));
+        }
+    }
+    findings.into_iter().map(Proposal::manual).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn literal_modifiers_come_from_the_key_combination() {
+        assert_eq!(
+            spelled_modifiers("bindsym --release mod4+Shift+x exec Mod1"),
+            ["Mod4"]
+        );
+        assert_eq!(spelled_modifiers("bindsym $mod+Mod1+x nop"), ["Mod1"]);
+        assert!(spelled_modifiers("bindsym $mod+x exec Mod4").is_empty());
+    }
+}

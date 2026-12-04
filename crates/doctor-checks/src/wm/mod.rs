@@ -1,0 +1,249 @@
+//! The checks that read the window manager configuration: CFG, and the
+//! lid switch (PWR-001) and modifier (KBD-004) checks.
+//!
+//! Each session's configuration is worked out from the files by
+//! [`doctor_core::wm`]. Only the sessions dpkg's status marks installed
+//! are judged, a session without a root configuration has nothing to
+//! judge, and home files count only when the run has a home. Every finding
+//! names exactly one session: a file both sessions load, such as a
+//! `common-wm` partial, draws one finding per session.
+//!
+//! Every fix writes inside the home only: a partial is turned off by a
+//! move into the `disabled/` sibling of its `config.d` folder, which
+//! nothing loads, and lines are changed by edits.
+
+mod bars;
+mod files;
+mod keys;
+mod lid;
+mod names;
+
+use std::path::Path;
+
+use doctor_core::fix::{Edit, FileEdit, Proposal, Repair};
+use doctor_core::wm::lines::Line;
+use doctor_core::wm::partials::Folder;
+use doctor_core::wm::{Binding, Config, File, Role, Wm, World};
+use doctor_core::{
+    Area, Check, CheckError, CheckId, CheckInfo, Context, Evidence, Finding, FixClass, Session,
+};
+
+/// Sessions most checks are about.
+const BOTH: &[Session] = &[Session::I3, Session::Sway];
+
+/// The sway session alone.
+const SWAY: &[Session] = &[Session::Sway];
+
+macro_rules! wm_checks {
+    ($($(#[$doc:meta])* $name:ident = $area:ident $number:literal, $class:ident, $sessions:ident, $files:literal, $title:literal, $eval:path;)*) => {
+        $(
+            $(#[$doc])*
+            #[derive(Debug, Clone, Copy, Default)]
+            pub struct $name;
+
+            impl $name {
+                /// The check's id.
+                pub const ID: CheckId = CheckId::new(Area::$area, $number);
+                /// The most the doctor may do to fix its findings.
+                pub const FIX_CLASS: FixClass = FixClass::$class;
+            }
+
+            impl Check for $name {
+                fn info(&self) -> CheckInfo {
+                    CheckInfo {
+                        id: Self::ID,
+                        title: $title,
+                        sessions: $sessions,
+                        fix_class: Self::FIX_CLASS,
+                    }
+                }
+
+                fn run(&self, cx: &Context) -> Result<Vec<Finding>, CheckError> {
+                    Ok(self.fixes(cx)?.into_iter().map(|p| p.finding).collect())
+                }
+
+                fn has_file_fixes(&self) -> bool {
+                    $files
+                }
+
+                fn fixes(&self, cx: &Context) -> Result<Vec<Proposal>, CheckError> {
+                    Ok($eval(cx, &Facts::gather(cx)))
+                }
+            }
+        )*
+
+        /// Every check of this module, boxed for the registry.
+        pub fn checks() -> Vec<Box<dyn Check>> {
+            vec![$(Box::new($name)),*]
+        }
+    };
+}
+
+wm_checks! {
+    /// CFG-001: a user binding on a key a shipped partial binds. See
+    /// `docs/checks/CFG-001.md`.
+    DuplicateBinding = Cfg 1, Guided, BOTH, true, "User partial binds a key the shipped config already binds", keys::duplicates;
+    /// CFG-002: a user partial named like a shipped one. See
+    /// `docs/checks/CFG-002.md`.
+    SameName = Cfg 2, Guided, BOTH, true, "User partial with a shipped partial's name: adds or replaces", files::same_name;
+    /// CFG-004: configuration Regolith never reads. See
+    /// `docs/checks/CFG-004.md`.
+    NeverRead = Cfg 4, ReportOnly, BOTH, false, "WM config in a place Regolith does not read, or a root config that hides the shipped partials", files::never_read;
+    /// CFG-005: more than one bar. See `docs/checks/CFG-005.md`.
+    SecondBar = Cfg 5, Guided, BOTH, true, "More than one bar", bars::second_bar;
+    /// CFG-006: a daemon started twice. See `docs/checks/CFG-006.md`.
+    DoubleExec = Cfg 6, Guided, BOTH, true, "The same daemon is started twice", bars::double_exec;
+    /// CFG-007: Regolith 2 names and variables nothing defines. See
+    /// `docs/checks/CFG-007.md`.
+    UndefinedVariable = Cfg 7, Guided, BOTH, true, "Regolith 2 names in user partials, or variables that are never defined", names::undefined;
+    /// CFG-012: a change that reaches one session only. See
+    /// `docs/checks/CFG-012.md`.
+    OneSession = Cfg 12, ReportOnly, BOTH, false, "Session parity: a change made for one session only", keys::one_session;
+    /// CFG-014: editor and package-manager leftovers that load. See
+    /// `docs/checks/CFG-014.md`.
+    Leftovers = Cfg 14, Auto, BOTH, true, "Editor and package-manager leftovers load as partials", files::leftovers;
+    /// KBD-004: literal modifiers against swapped modifier resources. See
+    /// `docs/checks/KBD-004.md`.
+    LiteralModifiers = Kbd 4, ReportOnly, BOTH, false, "Swapped modifiers break user bindings", keys::literal_modifiers;
+    /// PWR-001: the lid switch. See `docs/checks/PWR-001.md`.
+    LidSwitch = Pwr 1, Guided, SWAY, true, "Lid switch overwritten by a user binding, or handled by nothing that suspends", lid::lid_switch;
+}
+
+/// What the checks look at: the installed set and the configuration of
+/// every installed session that has one.
+pub(crate) struct Facts {
+    pub world: World,
+    /// The judged configurations, i3 first.
+    pub configs: Vec<Config>,
+}
+
+impl Facts {
+    pub fn gather(cx: &Context) -> Facts {
+        let home = cx.home.as_deref().and_then(Path::to_str);
+        let world = World::read(&cx.fs, home);
+        let configs = BOTH
+            .iter()
+            .filter(|s| world.is_installed(**s))
+            .map(|s| world.config(&cx.fs, *s))
+            .filter(|c| c.root.is_some())
+            .collect();
+        Facts { world, configs }
+    }
+
+    /// The configuration of a session, when it is judged.
+    pub fn config(&self, session: Session) -> Option<&Config> {
+        self.configs.iter().find(|c| c.session == session)
+    }
+
+    /// Where a user partial goes to be turned off:
+    /// `~/.config/regolith3/<common-wm|i3|sway>/disabled/<name>`.
+    pub fn disabled(&self, file: &File, wm: Wm) -> Option<String> {
+        let folder = match file.folder? {
+            Folder::UserCommon => "common-wm",
+            Folder::UserSession => wm.name(),
+            Folder::ShippedCommon | Folder::ShippedSession => return None,
+        };
+        self.world
+            .user_path(&format!("{folder}/disabled/{}", file.name()))
+    }
+
+    /// The move that turns a user partial off, when it sits in a user
+    /// folder inside the home.
+    pub fn move_aside(&self, file: &File, wm: Wm) -> Option<FileEdit> {
+        if !self.world.in_home(&file.entry) {
+            return None;
+        }
+        Some(FileEdit {
+            path: file.entry.clone(),
+            edit: Edit::Move {
+                to: self.disabled(file, wm)?,
+            },
+        })
+    }
+}
+
+/// Whether a file of `config` lives in the home: a user partial, or a
+/// root configuration in the home.
+pub(crate) fn is_home(config: &Config, file: &File) -> bool {
+    file.kind == Role::User
+        || (file.kind == Role::Root && config.root.as_ref().is_some_and(|r| r.user))
+}
+
+/// Whether a file sits in one of the user's `config.d` folders.
+pub(crate) fn is_user_partial(file: &File) -> bool {
+    matches!(file.folder, Some(Folder::UserCommon | Folder::UserSession))
+}
+
+/// The file and line of a logical line of `config`, as evidence.
+pub(crate) fn line_evidence(config: &Config, file: usize, line: usize) -> Evidence {
+    let origin = config.origin(file, line);
+    Evidence::file(origin.path).at_line(origin.line)
+}
+
+/// The same, with the file's package.
+pub(crate) fn shipped_line(config: &Config, file: usize, line: usize) -> Evidence {
+    let mut evidence = line_evidence(config, file, line);
+    evidence.package = config.files[file].package.clone();
+    evidence
+}
+
+/// A file, path only, with its package.
+pub(crate) fn file_evidence(file: &File) -> Evidence {
+    let mut evidence = Evidence::file(file.path.clone());
+    evidence.package = file.package.clone();
+    evidence
+}
+
+/// A binding as people write it: flags, modifiers and key.
+pub(crate) fn combo(binding: &Binding) -> String {
+    let mut parts = binding.modifiers.clone();
+    parts.push(binding.key.clone());
+    let keys = parts.join("+");
+    let mode = if binding.mode == "default" {
+        String::new()
+    } else {
+        format!(" in mode \"{}\"", binding.mode)
+    };
+    format!("{} {keys}{mode}", binding.kind.as_str())
+}
+
+/// The session's name for people.
+pub(crate) fn session_name(session: Session) -> &'static str {
+    match session {
+        Session::Sway => "sway",
+        _ => "i3",
+    }
+}
+
+/// An edit that turns every physical line of a logical line into a
+/// comment, so that neither window manager joins it with the next.
+pub(crate) fn comment_out(file: &File, line: &Line) -> FileEdit {
+    let bytes = &file.bytes[line.range.clone()];
+    let mut with = Vec::with_capacity(bytes.len() + 4);
+    for (index, physical) in bytes.split(|&b| b == b'\n').enumerate() {
+        if index > 0 {
+            with.push(b'\n');
+        }
+        with.extend_from_slice(b"# ");
+        with.extend_from_slice(physical);
+    }
+    FileEdit {
+        path: file.path.clone(),
+        edit: Edit::Splice {
+            range: line.range.clone(),
+            expect: bytes.to_vec(),
+            with,
+        },
+    }
+}
+
+/// A proposal: the finding and its edits, or none.
+pub(crate) fn proposal(finding: Finding, edits: Option<Vec<FileEdit>>) -> Proposal {
+    Proposal {
+        finding,
+        repair: edits.map_or(Repair::None, Repair::Edits),
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -284,7 +284,7 @@ fn a_state_path_that_is_not_a_directory_is_refused() {
 fn fix_ids_exit_like_check_ids() {
     let tree = Tree::ubuntu("ids");
     assert_eq!(
-        tree.doctor(&["fix", "--id", "CFG-001"], "").status.code(),
+        tree.doctor(&["fix", "--id", "CFG-003"], "").status.code(),
         Some(4)
     );
     assert_eq!(

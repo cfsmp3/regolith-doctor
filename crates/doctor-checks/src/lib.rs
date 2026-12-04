@@ -13,6 +13,7 @@ pub mod live;
 pub mod pkg;
 pub mod session;
 pub mod settings;
+pub mod wm;
 pub mod xres;
 
 use doctor_core::Registry;
@@ -28,6 +29,7 @@ pub fn registry() -> Registry {
         .chain(session::checks())
         .chain(live::checks())
         .chain(xres::checks())
+        .chain(wm::checks())
     {
         registry.register(check);
     }
