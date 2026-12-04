@@ -23,13 +23,15 @@ Global options may come before or after the command.
 
 | Command | Does | State |
 |---|---|---|
-| `check [--area A]... [--id ID]... [--session i3\|sway\|both]` | Run checks and print findings. | works; ENV-001, APT-001 to APT-010, the package checks, LOOK-001, LOOK-003, KBD-001, SES-007, PWR-002 and DISP-002, the session checks, the resource checks, the window manager configuration checks (CFG-001, CFG-002, CFG-004, CFG-005, CFG-006, CFG-007, CFG-012, CFG-014, PWR-001 and KBD-004) and the live checks CFG-015, XRES-009, DISP-003, DISP-004, BAR-004, COMP-004, PORT-002 and NOTIF-002 so far |
+| `check [--area A]... [--id ID]... [--session i3\|sway\|both]` | Run checks and print findings. | works; ENV-001, APT-001 to APT-010, the package checks, LOOK-001, LOOK-003, KBD-001, SES-007, PWR-002 and DISP-002, the session checks, the resource checks, the window manager configuration checks (CFG-001, CFG-002, CFG-004, CFG-005, CFG-006, CFG-007, CFG-012, CFG-014, PWR-001 and KBD-004), the live checks CFG-015, XRES-009, DISP-003, DISP-004, BAR-004, COMP-004, PORT-002 and NOTIF-002, and BAR-001, BAR-002, BAR-003, BAR-005, DISP-001, KBD-002, KBD-003 and PWR-003 so far |
 | `explain <ID or topic>` | Print a check's documentation. Topics ("how do I change the bar font") are planned. | works for check ids |
 | `session [--session i3\|sway\|both] [VAR]...` | How each Regolith session is put together: its environment with the origin of every value, its autostart entries, portal backends and notification owners (see [Session](#session)). | works |
 | `keys [--session S] [KEY]...` | Effective Xresources values per session, with the file and line that set each one (see [Keys](#keys)). | works |
 | `settings [--session i3\|sway\|both] [SCHEMA[:PATH] [KEY]]` | Effective GSettings values per session, with the layer each one comes from (see [Settings](#settings)). | works |
+| `bar [--session i3\|sway\|both]` | What each session's bar loads and where each entry comes from (see [Bar](#bar)). | works |
+| `keyboard [--session i3\|sway\|both] [--layout L [--variant V] [--options O] [--model M]]` | The keyboard layouts each session settles on, and what every key types (see [Keyboard](#keyboard)). | works |
 | `config [--session i3\|sway\|both]` | The window manager configuration of each session: the files read with their owning packages, the variables, every binding with its origin, the bars and the execs (see [Window manager configuration](#window-manager-configuration)). | works |
-| `fix [--dry-run] [--id ID]... [--yes] [--plan FILE]` | Apply file fixes and actions in the running session, or show them as a patch (see [Fixes](#fixes)). | works; the apt-source fixes, the fix for autoremove, the session fixes, the resource fixes, the window manager configuration fixes, BAR-004's fix and the reload and restart-unit actions |
+| `fix [--dry-run] [--id ID]... [--yes] [--plan FILE]` | Apply file fixes and actions in the running session, or show them as a patch (see [Fixes](#fixes)). | works; the apt-source fixes, the fix for autoremove, the session fixes, the resource fixes, the window manager configuration fixes, BAR-004's fix, the bar and monitor-profile fixes, and the reload and restart-unit actions |
 | `undo [TXID]` | Undo a fix transaction, the newest applied one by default. | works |
 | `history` | List fix transactions. | works |
 | `validate [--session S]` | Run `i3 -C` and `sway -C -d` on the configuration and map every message to a file and line. | planned |
@@ -270,6 +272,23 @@ The document:
 | `journal` | The entries as `journalctl` printed them, parsed, oldest first. |
 
 `--snapshot DIR` replays the document for any command. A probe missing from it counts as `unavailable`; files still come from `--root`, so CFG-015, XRES-009 and DISP-003 compare the recorded session with the replay root's files. A missing or unreadable `snapshot.json`, invalid JSON, an unknown `schema_version`, or an unknown session or status word is a usage error (exit 3). Events are never recorded; they are used only to confirm a reload.
+## Bar
+
+`bar` prints what each selected session's bar loads, read from files only, the way the bar program would read them (see [architecture.md](architecture.md#bars)). It never writes anything and exits 0, or 3 on a usage error.
+
+- `--session` picks the session (`i3`, `sway`, or `both`, the default). Both sessions are shown whether they are installed or not.
+- **i3** (X11): the effective `wm.bar.status_command` resource (default `i3xrocks -u ~/.config/regolith3/i3xrocks/conf.d -d /usr/share/i3xrocks/conf.d`). Only the form `i3xrocks -u DIR -d DIR` is modelled, `~/` at the start of a folder standing for the home; any other command shows the session as not modelled.
+- **sway** (Wayland): the configuration named by the effective `wm.bar.status_config` resource (default `/etc/regolith/i3status-rust/config.toml`), located and judged as i3status-rs 0.40.0 does.
+- The text form lists the folders read, each file with its outcome, and each block with its properties; for sway, the configuration, its outcome and its blocks.
+
+## Keyboard
+
+`keyboard` prints the keyboard layouts and what every key types, worked out from the XKB data under `/usr/share/X11/xkb` in the root (see [architecture.md](architecture.md#keyboards)). It never writes anything.
+
+- Without `--layout` it answers for each selected session (`--session`, default `both`, installed or not), with the layouts that session settles on and where they come from.
+- With `--layout L` it answers for that request alone, whatever the sessions say: comma-separated layouts, with `--variant` (variants by position), `--options` (comma-separated) and `--model` as `xkbcli compile-keymap` takes them. The rules are always `evdev`; the model defaults to `pc105`. `--variant`, `--options` and `--model` need `--layout`.
+- A layout or variant without a symbols file or section is not an error of the command: that layout shows an error and the others are still compiled.
+- Exit status 0; 3 on a usage error (or when the rules file is missing).
 
 ## Window manager configuration
 
@@ -333,8 +352,8 @@ The document:
 - The doctor changes a file only when it can replace it, with its own rights, by a file with the same owner, group and mode. Otherwise the change is skipped, the other changes still apply, and the output names the command that would work: `sudo regolith-doctor [--root DIR] fix --id <ID>`. A dry run cannot know about rights; it reports only what file metadata shows.
 - A file with more than one hard link is not changed (`hardlinked`); a deb822 stanza that also holds another archive's URI is not changed when the fix would rewrite that archive's entries too (`shared-stanza`); a source fix after which two entries would configure one URI and suite with different `Signed-By` values is left to you (`conflicting-signed-by`), since apt would then refuse to read any source (of two such fixes, the first in the report's order is made). When the values agree the fix is made, and `fix` names the entries to merge, which apt would otherwise warn about.
 - A fix may create a file (the `create` change). The new file gets mode 0644 and the directories missing above it are made with mode 0755; the transaction records which directories it made. The doctor creates no file through a symbolic link: when a directory on the path is a link (for example `~/.config/regolith3` linked into a dotfiles checkout), the file is not created and every fix that writes it is skipped with `through-link`; when something already sits at the path (of any type, a link that leads nowhere included) or a directory above it is not a directory, they are skipped with `occupied`. The other fixes still apply, and `fix` exits with 2. The output says what is in the way and what to do by hand: make the change yourself (`fix --dry-run --id <ID>` shows it), or, for `occupied`, move the thing aside and run `fix` again. Once the file exists, a fix that adds lines to it edits it through the link, as it does any existing file. In the dry-run patch a created file has a `--- /dev/null` and `+++ b/<path>` header pair, so that `patch -p1` makes it.
-- A fix may move a file (the `move` change): one regular file is renamed, unchanged, inside the home, and the directories missing above its destination are made with mode 0755. The window manager configuration fixes turn a partial off this way, moving it from `~/.config/regolith3/<common-wm|i3|sway>/config.d` to the `disabled/` folder next to it, which nothing loads. A file with a link on its path is not moved (`through-link`); a destination something already sits at when the plan is made leaves the fix to you (`destination-exists`). A file is moved only when, just before, its bytes and mode are still the planned ones, nothing at all sits at the destination (a link that leads nowhere included) and no component of either path has become a link; otherwise the run refuses with `changed`. In the dry-run patch a move is a pure git rename (`diff --git a/<src> b/<dst>`, `similarity index 100%`, `rename from`, `rename to`), which `patch -p1` from the root makes, creating the directories; once a plan holds a move, every other change also opens with a `diff --git` line, so that `patch` does not read an edit after a rename as part of it. A file a fix moves takes no other change: when fixes of several findings touch it, the first move in the report's order wins and the others are left to you (`file-moved`).
-- Each transaction keeps backups and a journal in a transaction store. Changes to files outside the home use the root's store, `/var/lib/regolith-doctor/` inside the root; changes to files inside the home (the session, resource and window manager configuration fixes) use the home's store, `<home>/.local/state/regolith-doctor/`, so that a user can fix and undo their own files without root. A run with changes of both kinds writes two transactions, the system's first, each with its own id. A store is created with mode 0700 (missing parents with 0755) only when a transaction is written to it: never by a dry run, nor for a change that is skipped or declined; the rights probe next to the file comes first. A write that fails rolls every file of the transaction back; a transaction interrupted by a crash is rolled back by the next `fix`, `undo` or `history` before it does anything else. `check`, `session`, `keys`, `config` and `explain` never write and never recover. A file whose bytes, owner, group or mode changed while `fix` waited for answers is not replaced (`changed`). Writes and restores follow no link: a file whose directory has become a link since the plan or the transaction was made, or that names a path outside the root, is not touched.
+- A fix may move a file (the `move` change): one regular file is renamed, unchanged, inside the home, and the directories missing above its destination are made with mode 0755. The window manager configuration fixes turn a partial off this way, moving it from `~/.config/regolith3/<common-wm|i3|sway>/config.d` to the `disabled/` folder next to it, which nothing loads. The bar fixes move a user leftover from `~/.config/regolith3/i3xrocks/conf.d` to `~/.config/regolith3/i3xrocks/disabled/`, and the monitor-profile fixes move a refused kanshi profile from `profiles/` to `invalid-profiles/` next to it. A file with a link on its path is not moved (`through-link`); a destination something already sits at when the plan is made leaves the fix to you (`destination-exists`). A file is moved only when, just before, its bytes and mode are still the planned ones, nothing at all sits at the destination (a link that leads nowhere included) and no component of either path has become a link; otherwise the run refuses with `changed`. In the dry-run patch a move is a pure git rename (`diff --git a/<src> b/<dst>`, `similarity index 100%`, `rename from`, `rename to`), which `patch -p1` from the root makes, creating the directories; once a plan holds a move, every other change also opens with a `diff --git` line, so that `patch` does not read an edit after a rename as part of it. A file a fix moves takes no other change: when fixes of several findings touch it, the first move in the report's order wins and the others are left to you (`file-moved`).
+- Each transaction keeps backups and a journal in a transaction store. Changes to files outside the home use the root's store, `/var/lib/regolith-doctor/` inside the root; changes to files inside the home (the session, resource and window manager configuration fixes, and the bar and monitor-profile fixes) use the home's store, `<home>/.local/state/regolith-doctor/`, so that a user can fix and undo their own files without root. A run with changes of both kinds writes two transactions, the system's first, each with its own id. A store is created with mode 0700 (missing parents with 0755) only when a transaction is written to it: never by a dry run, nor for a change that is skipped or declined; the rights probe next to the file comes first. A write that fails rolls every file of the transaction back; a transaction interrupted by a crash is rolled back by the next `fix`, `undo` or `history` before it does anything else. `check`, `session`, `keys`, `config` and `explain` never write and never recover. A file whose bytes, owner, group or mode changed while `fix` waited for answers is not replaced (`changed`). Writes and restores follow no link: a file whose directory has become a link since the plan or the transaction was made, or that names a path outside the root, is not touched.
 - `undo [TXID]` restores the files of a transaction (the newest `applied` one of either store without an id), in reverse order, with their bytes, owner, group and mode; files the transaction removed come back. A file the transaction created is removed only while its bytes and mode are still the ones it was created with, and then the directories the transaction made, deepest first, while they are empty. A moved file goes back only while its destination holds exactly the bytes and mode the move left and nothing sits at its old place; then the directories the move made are removed, deepest first, while they are empty. It refuses with `changed`, writing nothing, when a file is no longer as the transaction left it, when the transaction's journal or backups do not verify, or when the transaction does not exist or is not `applied`.
 - `history` lists the transactions of both stores, oldest first by id, with their id, state (`applied`, `undone` or `rolled-back`), the checks whose fixes they carry and the files they touched.
 - The home store is found through the home of the run (`--home`, or `$HOME` when the root is `/`), so `undo` and `history` see a home's transactions only with that home.
@@ -349,6 +368,8 @@ The GSettings checks with guided fixes (LOOK-001, LOOK-003, KBD-001 and SES-007)
 - A finding with no such command keeps reason `manual`; a key the user cannot change, because the administrator's database locks it or the profile has no user database first, has reason `locked` and no command.
 - `fix --dry-run` prints no patch for these items, so standard output stays empty when the plan has no file changes; the items and their commands go to standard error. `fix` applies nothing for them and exits as for any manual item.
 - With a `--root` other than `/`, the commands are for a session of the system at that root, and the text output says so.
+
+KBD-003's guided fix works the same way: its manual item carries the `gsettings set org.gnome.desktop.input-sources sources …` command storing the layouts the conflicting settings asked for, when they all asked for the same, with its `undo_command`; the item names the conflicting lines, which the user deletes. BAR-005's manual item carries `resources` instead: the `wm.bar.*` lines (`name: value`) to add to `~/.config/regolith3/Xresources` in place of a copied bar block.
 
 XRES-009 and NOTIF-002 have command items of the same kind, with an `undo_command` of `null`: XRES-009's carries `regolith-look refresh`, NOTIF-002's `kill` with the process ids of every queued rofication daemon but the newest, in the queue's order. BAR-004's fix is an ordinary guided file fix of the user's Xresources file through the home transaction; `fix` and `undo` write only that file, the directories its creation makes and the home store.
 
@@ -394,7 +415,7 @@ XRES-009 and NOTIF-002 have command items of the same kind, with an `undo_comman
 | 3 | Usage error, internal error, or a check that failed to run. |
 | 4 | The command or option is not implemented yet. |
 
-`settings` exits with 0, or with 3 for a usage error (unknown schema or key, missing or malformed path).
+`settings` exits with 0, or with 3 for a usage error (unknown schema or key, missing or malformed path). `bar` and `keyboard` exit with 0, or with 3 for a usage error; a layout or variant `keyboard` cannot find is not one.
 
 `live` exits with 0, or with 3 for a usage error. `snapshot save` exits with 0, with no session as well, or with 3 when `DIR` is refused, with a root other than `/`, or with `--snapshot`. Any command given an unreadable or invalid snapshot exits with 3. Skipped live checks do not change the status of `check`. The planned commands `keys`, `config`, `validate` and `report` exit with 4.
 
@@ -463,7 +484,7 @@ The fix commands use these statuses:
 
 - `root` is the root the plan was made for, as an absolute path; `ids` are the checks it was made from.
 - Each change has the file's `path` inside the root (links resolved; for `create`, the path as the fix names it), its `action` (`edit`, `remove`, `create` or `move`), the checks whose fixes it carries (`ids`), the SHA-256 of its current bytes (`before_sha256`, `null` for `create`) and of its new bytes (`after_sha256`, `null` for `remove`). A `create` change also lists in `dirs` the directories it will make, outermost first, when there are any. A `move` change has equal `before_sha256` and `after_sha256`, and also `kind` (`move` again), `source` (the file, as `path`), `destination` (where it lands, links resolved), `directories` (those it will make, outermost first) and `mode` (the file's permission bits in octal, such as `"0644"`).
-- Each manual item has the finding's check, path, line, reason and message, and `command` and `undo_command`: the commands of a finding fixed by running one (see [Fixes](#fixes)), `null` for every other item.
+- Each manual item has the finding's check, path, line, reason and message, and `command` and `undo_command`: the commands of a finding fixed by running one (see [Fixes](#fixes)), `null` for every other item. An item fixed by adding resources (BAR-005) also has `resources`, its lines.
 - `actions` lists the actions to perform, one per check, kind and target: `{ "id", "session", "kind", "target", "message", "socket" }`, where `kind` is `reload` or `restart-unit`, `target` is the IPC socket path of a reload and the unit name of a restart, and `socket` is the IPC socket of the session the action was planned in (used by `fix --plan` to tell whether that session still answers).
 
 `fix --json` prints `{ "schema_version", "root", "transaction", "transactions", "applied", "skipped", "manual", "actions" }`: the transaction id (`null` when nothing was written; the system's when a run wrote two), every transaction id written, in order, the changes written (as in the plan), the fixes not applied (`{ "id", "path", "reason", "command", "detail", "message" }`, `command` only for rights, `detail` only for a file that was not created: what is in the way and what to do by hand), the manual items, and the actions performed: the plan's entries with `outcome` (`done`, `failed` or `timeout`) and `detail` (the window manager's error text, the job result, or what still differs; `null` when done). A refusal or a rolled-back failure prints `{ "error": { "reason", "paths", "message" } }`, with `transaction` for a rolled-back one.
@@ -501,5 +522,53 @@ The fix commands use these statuses:
 - `value` is the exact text `gsettings get` prints for the value in that session.
 - `origin` is `{ "kind": "user", "path" }` (the user's writable database), `{ "kind": "database", "path", "locked" }` (another database; `locked` says the key is locked), `{ "kind": "override", "path", "line", "desktop" }` (an override file, its `key=` line, and the section's desktop or `null` for the generic section) or `{ "kind": "default", "path", "line" }` (the schema file and the line of its `<default>` tag).
 - `ignored` lists the database values that did not count, as `{ "path", "value", "reason" }`, with `reason` one of `type`, `range` and `choices` (invalid for the key) or `locked` (a database further down locks the key).
+
+`bar --json` prints one document, with a member for each selected session:
+
+```json
+{
+  "schema_version": 1,
+  "i3": {
+    "command": "i3xrocks -u ~/.config/regolith3/i3xrocks/conf.d -d /usr/share/i3xrocks/conf.d",
+    "user_dir": "/home/user/.config/regolith3/i3xrocks/conf.d",
+    "package_dir": "/usr/share/i3xrocks/conf.d",
+    "read": ["/usr/share/i3xrocks/conf.d"],
+    "files": [{ "path": "/usr/share/i3xrocks/conf.d/01_setup", "outcome": "loaded", "error": null }],
+    "blocks": [{ "name": "time", "path": "/usr/share/i3xrocks/conf.d/80_time", "line": 3, "properties": { "command": "…", "interval": "1" } }],
+    "dropped": [],
+    "fatal": false
+  },
+  "sway": {
+    "config": "/etc/regolith/i3status-rust/config.toml",
+    "outcome": "loaded",
+    "error": null,
+    "blocks": [{ "block": "time", "index": 0, "line": 12, "settings": { "block": "time", "interval": 5 } }]
+  }
+}
+```
+
+- `i3` is `null` when the status command is not the modelled i3xrocks form. `read` lists the folders read, in order; `files` every entry of both folders, the user folder's first, each in byte order, with `outcome` one of `loaded`, `not-read` (a user file after one that broke, or any file of a folder that is not read) and `failed`, and then `error` `{ "line", "reason" }` (`line` is `null` for a file that cannot be read at all; `reason` one of `syntax`, `trailing-characters`, `missing-equals`, `line-too-long`, `not-a-file` and `unreadable`). `blocks` are the blocks the bar shows, in its order, each with its last properties; `dropped` the last lines lost for want of a newline; `fatal` says the bar shows i3xrocks' single error entry.
+- `sway.config` is the file i3status-rs reads (the name as given when it cannot be found); `outcome` is `loaded`, `refused` (the bar shows one error line; `error` is `{ "path", "line", "message" }`, with the theme or icon file at fault as `path` when it is one of them) or `missing`. Each block has its `block` name, its position, the line of its `[[block]]` header and its settings as JSON (dates as strings).
+
+`keyboard --json` prints one document:
+
+```json
+{
+  "schema_version": 1,
+  "sessions": {
+    "i3": {
+      "origin": { "kind": "localed", "path": "/etc/default/keyboard", "line": 6 },
+      "rmlvo": { "rules": "evdev", "model": "pc105", "layout": "fr", "variant": "", "options": "" },
+      "kccgst": { "keycodes": "evdev+aliases(azerty)", "types": "complete", "compat": "complete", "symbols": "pc+fr+inet(evdev)", "geometry": "pc(pc105)" },
+      "layouts": [{ "layout": "fr", "variant": "", "keys": { "10": [38, 49] } }]
+    }
+  }
+}
+```
+
+- `sessions` has a member per selected session, or the single member `explicit` for a `--layout` request, whose `origin` is `null`.
+- `origin.kind` is `gnome` (the GNOME input sources, with the database, override file or schema file their value comes from), `localed` (`/etc/default/keyboard`), `sway-type` (a `type:keyboard` input block), `sway-all` (an `input *` block), `environment` (`XKB_DEFAULT_*`) or `default` (`us`, with `path` and `line` `null`).
+- `rmlvo` has the defaults filled in; `kccgst` is what the rules turned it into.
+- Each layout has `keys`: every keycode from 8 to 255 the layout gives a symbol, in numeric order, to the keysyms of its levels 1 and 2, an empty level 2 left out (`0` for an empty level 1); a layout that cannot be compiled (no symbols file or section, or an empty name inside the list, as the first of `,us`) has `keys` `null` and an `error`, and the other layouts are still compiled.
 
 Other keys may be added to these documents.
