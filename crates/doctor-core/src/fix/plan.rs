@@ -75,6 +75,9 @@ pub struct Item {
     pub outcome: Outcome,
     /// The command that fixes it, for a finding fixed by a command.
     pub command: Option<Command>,
+    /// The resource lines that fix it, for a finding fixed by adding
+    /// resources.
+    pub resources: Option<Vec<String>>,
 }
 
 /// What fixing a finding takes.
@@ -296,6 +299,10 @@ pub struct ManualDoc {
     /// The command that undoes `command`.
     #[serde(default)]
     pub undo_command: Option<String>,
+    /// The resource lines (`name: value`) that fix the finding, when it is
+    /// fixed by adding resources.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resources: Option<Vec<String>>,
 }
 
 /// A fix that was not applied.
@@ -382,6 +389,7 @@ impl Plan {
         };
         for proposal in proposals {
             let mut command = None;
+            let mut resources = None;
             let outcome = match proposal.repair {
                 Repair::None => Outcome::Manual(Reason::Manual),
                 Repair::Refused(reason) => Outcome::Manual(reason),
@@ -393,12 +401,17 @@ impl Plan {
                 // now; a replayed session cannot be acted on.
                 Repair::Action(action) if cx.probes.is_live() => Outcome::Action(action),
                 Repair::Action(_) => Outcome::Manual(Reason::NeedsSession),
+                Repair::Resources(lines) => {
+                    resources = Some(lines);
+                    Outcome::Manual(Reason::Manual)
+                }
                 Repair::Edits(edits) => plan.resolve(cx, &proposal.finding, edits)?,
             };
             plan.items.push(Item {
                 finding: proposal.finding,
                 outcome,
                 command,
+                resources,
             });
         }
         plan.settle_moves();
@@ -951,6 +964,7 @@ impl Plan {
                         message: item.finding.message.clone(),
                         command: item.command.as_ref().map(|c| c.command.clone()),
                         undo_command: item.command.as_ref().and_then(|c| c.undo.clone()),
+                        resources: item.resources.clone(),
                     })
                 }
                 Outcome::Edits(_) | Outcome::Action(_) => None,
@@ -977,6 +991,7 @@ impl Plan {
             message: action.message.clone(),
             command: None,
             undo_command: None,
+            resources: None,
         });
     }
 
@@ -1314,6 +1329,7 @@ fn render(bytes: &[u8], absent: bool, edits: &[&Edit]) -> Result<Option<Vec<u8>>
                     appended.push(line);
                 }
             }
+            Edit::EndWithNewline => {}
             Edit::Move { .. } => return Err(EditError::MovedAndEdited),
         }
     }
@@ -1360,6 +1376,12 @@ fn render(bytes: &[u8], absent: bool, edits: &[&Edit]) -> Result<Option<Vec<u8>>
             after.push(b'\n');
         }
         after.extend_from_slice(line);
+    }
+    if edits.iter().any(|e| matches!(e, Edit::EndWithNewline))
+        && !after.is_empty()
+        && !after.ends_with(b"\n")
+    {
+        after.push(b'\n');
     }
     Ok(Some(after))
 }
@@ -1413,5 +1435,16 @@ mod tests {
         let text = format!("{stanza}Enabled: no\n");
         let after = render(text.as_bytes(), false, &[&enable]).unwrap();
         assert_eq!(after.as_deref(), Some(stanza.as_bytes()));
+    }
+
+    #[test]
+    fn a_last_line_gets_its_newline_once() {
+        let end = Edit::EndWithNewline;
+        let after = render(b"[time]\ninterval=1", false, &[&end]).unwrap();
+        assert_eq!(after.as_deref(), Some(&b"[time]\ninterval=1\n"[..]));
+        let after = render(b"[time]\n", false, &[&end, &end]).unwrap();
+        assert_eq!(after.as_deref(), Some(&b"[time]\n"[..]));
+        let after = render(b"", false, &[&end]).unwrap();
+        assert_eq!(after.as_deref(), Some(&b""[..]));
     }
 }

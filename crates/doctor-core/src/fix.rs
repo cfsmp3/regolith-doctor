@@ -150,6 +150,8 @@ pub enum Edit {
         /// The line, its newline included.
         line: Vec<u8>,
     },
+    /// Adds a newline at the end of a file whose last byte is not one.
+    EndWithNewline,
 }
 
 /// An edit of one file, given as a path inside the root (the path the
@@ -177,6 +179,9 @@ pub enum Repair {
     /// It has no file fix; the doctor performs this action in the running
     /// session.
     Action(SessionAction),
+    /// It has no file fix; the user adds these resource lines (`name:
+    /// value`) to their Xresources file to fix it.
+    Resources(Vec<String>),
 }
 
 /// A finding with its repair.

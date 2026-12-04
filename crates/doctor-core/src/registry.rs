@@ -80,7 +80,8 @@ pub trait Check: Send + Sync {
     }
 
     /// Whether [`Check::fixes`] can propose commands for the user to run
-    /// ([`Repair::Command`](crate::fix::Repair::Command)).
+    /// ([`Repair::Command`](crate::fix::Repair::Command)) or resource lines
+    /// for the user to add ([`Repair::Resources`](crate::fix::Repair::Resources)).
     fn has_commands(&self) -> bool {
         false
     }
