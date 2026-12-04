@@ -29,6 +29,8 @@
 //!   the dconf profile and its databases, and the effective value of a
 //!   key in each session with its origin.
 //! - [`accel`]: GTK keyboard accelerators.
+//! - [`resources`]: resource values and XKB environment variables, read
+//!   literally from the user's files.
 //! - [`xkb`]: keyboard layouts from the XKB data: rules, keycodes, symbols
 //!   and keysyms, down to what every key types.
 //! - [`i3xrocks`]: the blocks of the X11 bar from its configuration
@@ -36,6 +38,7 @@
 //!   configuration of the Wayland bar, located and judged the way
 //!   i3status-rs does.
 //! - [`kanshi`]: monitor profiles, judged the way kanshi reads them.
+//! - [`program`]: the program a command line starts, found inside the root.
 //! - [`fix`]: the fix engine: plans, transactions, undo and history.
 //! - [`edit`]: byte-preserving edits of apt sources, apt configuration and
 //!   `extended_states`; [`diff`]: unified diffs of the changes;
@@ -79,9 +82,11 @@ pub mod md5;
 pub mod openpgp;
 pub mod os_release;
 pub mod probe;
+pub mod program;
 pub mod registry;
 pub mod relation;
 pub mod report;
+pub mod resources;
 pub mod rootfs;
 pub mod session;
 pub mod sha256;
