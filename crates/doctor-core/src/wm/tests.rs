@@ -1,0 +1,311 @@
+use super::*;
+use crate::testutil::TempTree;
+
+const HOME: &str = "/home/u";
+const STATUS: &str = "\
+Package: regolith-session-flashback
+Status: install ok installed
+Architecture: all
+Version: 1
+
+Package: regolith-wm-config
+Status: install ok installed
+Architecture: all
+Version: 1
+";
+
+fn tree() -> TempTree {
+    let t = TempTree::new();
+    t.file("/var/lib/dpkg/status", STATUS).file(
+        "/var/lib/dpkg/info/regolith-wm-config.list",
+        "/.\n/usr\n/usr/share\n/usr/share/regolith\n/usr/share/regolith/common\n\
+         /usr/share/regolith/common/config.d\n/usr/share/regolith/common/config.d/10_a\n",
+    );
+    t
+}
+
+fn config(t: &TempTree, session: Session) -> Config {
+    let fs = RootFs::new(t.root()).unwrap();
+    World::read(&fs, Some(HOME)).config(&fs, session)
+}
+
+fn paths(c: &Config) -> Vec<&str> {
+    c.files.iter().map(|f| f.path.as_str()).collect()
+}
+
+fn skipped(c: &Config) -> Vec<(&str, SkipReason)> {
+    c.skipped
+        .iter()
+        .map(|s| (s.path.as_str(), s.reason))
+        .collect()
+}
+
+const ROOT: &str = "\
+include /usr/share/regolith/common/config.d/*
+include /usr/share/regolith/i3/config.d/*
+include $HOME/.config/regolith3/common-wm/config.d/*
+include ~/.config/regolith3/i3/config.d/*
+";
+
+#[test]
+fn includes_expand_like_the_window_managers() {
+    let t = tree();
+    t.file("/etc/regolith/i3/config", ROOT)
+        .file(
+            "/usr/share/regolith/common/config.d/10_a",
+            "include ../../i3/extra\n",
+        )
+        .file("/usr/share/regolith/common/config.d/.hidden", "x\n")
+        .file(
+            "/usr/share/regolith/i3/extra",
+            "include /etc/regolith/i3/config\n",
+        )
+        .file("/usr/share/regolith/i3/config.d/20_b", "")
+        .dir("/usr/share/regolith/i3/config.d/30_dir")
+        .link("/usr/share/regolith/i3/config.d/40_link", "20_b")
+        .file(
+            "/home/u/.config/regolith3/common-wm/config.d/50_c",
+            "bar {\n  include /usr/share/regolith/i3/never\n}\n",
+        )
+        .file("/usr/share/regolith/i3/never", "");
+    let c = config(&t, Session::I3);
+    assert_eq!(c.model, Some(Model::Additive));
+    assert_eq!(
+        paths(&c),
+        [
+            "/etc/regolith/i3/config",
+            "/usr/share/regolith/common/config.d/10_a",
+            "/usr/share/regolith/i3/extra",
+            "/usr/share/regolith/i3/config.d/20_b",
+            "/home/u/.config/regolith3/common-wm/config.d/50_c",
+        ]
+    );
+    assert_eq!(
+        skipped(&c),
+        [
+            ("/etc/regolith/i3/config", SkipReason::AlreadyRead),
+            (
+                "/usr/share/regolith/i3/config.d/30_dir",
+                SkipReason::Directory
+            ),
+            (
+                "/usr/share/regolith/i3/config.d/20_b",
+                SkipReason::AlreadyRead
+            ),
+        ]
+    );
+    let kinds: Vec<Role> = c.files.iter().map(|f| f.kind).collect();
+    assert_eq!(
+        kinds,
+        [
+            Role::Root,
+            Role::Shipped,
+            Role::Shipped,
+            Role::Shipped,
+            Role::User
+        ]
+    );
+    assert_eq!(c.files[1].package.as_deref(), Some("regolith-wm-config"));
+    assert_eq!(c.files[0].package, None);
+    assert_eq!(
+        c.files[2].included_from,
+        Some(Origin {
+            path: "/usr/share/regolith/common/config.d/10_a".into(),
+            line: 1
+        })
+    );
+    assert!(c.installed);
+    assert!(!config(&t, Session::Sway).installed);
+}
+
+#[test]
+fn a_session_without_a_root_has_no_configuration() {
+    let t = tree();
+    let c = config(&t, Session::Sway);
+    assert_eq!((c.root.clone(), c.model, c.files.len()), (None, None, 0));
+    // The user's root wins for i3 when it exists.
+    t.file("/home/u/.config/regolith3/i3/config", "set $a b\n")
+        .file("/etc/regolith/i3/config", ROOT);
+    let c = config(&t, Session::I3);
+    assert_eq!(
+        c.root,
+        Some(RootConfig {
+            path: "/home/u/.config/regolith3/i3/config".into(),
+            user: true
+        })
+    );
+}
+
+#[test]
+fn i3_variables_are_gathered_per_file() {
+    let t = tree();
+    t.file(
+        "/etc/regolith/i3/config",
+        "bindsym $Mod+a exec early $late\nset $mod Mod4\ninclude /etc/regolith/i3/p\nbindsym $mod+b exec root $late\n",
+    )
+    .file(
+        "/etc/regolith/i3/p",
+        "bindsym $mod+c exec p $late\nset $late two   words  \nset $b $late\n",
+    );
+    let c = config(&t, Session::I3);
+    let commands: Vec<(&str, &[String], &str)> = c
+        .bindings
+        .iter()
+        .map(|b| (b.key.as_str(), b.modifiers.as_slice(), b.command.as_str()))
+        .collect();
+    assert_eq!(
+        commands[0],
+        ("a", &["Mod4".to_owned()][..], "exec early $late")
+    );
+    // The included file's lines come before the root's later ones.
+    assert_eq!(commands[1].2, "exec p two   words");
+    assert_eq!(commands[2].2, "exec root $late");
+    let values: Vec<(&str, &str)> = c
+        .variables
+        .iter()
+        .map(|v| (v.name.as_str(), v.value.as_str()))
+        .collect();
+    assert_eq!(
+        values,
+        [("mod", "Mod4"), ("late", "two   words  "), ("b", "$late")]
+    );
+}
+
+#[test]
+fn sway_variables_are_read_line_by_line() {
+    let t = tree();
+    t.file(
+        "/etc/regolith/sway/config",
+        "bindsym $mod+a exec early\nset $mod Mod4\nset $b  $mod  x\ninclude p\nbindsym $mod+b exec $late\n",
+    )
+    .file("/etc/regolith/sway/p", "set $late two   words\nset $Mod nope\n");
+    let c = config(&t, Session::Sway);
+    let values: Vec<(&str, &str)> = c
+        .variables
+        .iter()
+        .map(|v| (v.name.as_str(), v.value.as_str()))
+        .collect();
+    assert_eq!(
+        values,
+        [
+            ("mod", "Mod4"),
+            ("b", "Mod4 x"),
+            ("late", "two words"),
+            ("Mod", "nope")
+        ]
+    );
+    assert_eq!(c.bindings.len(), 2);
+    assert_eq!(c.bindings[0].key, "$mod+a");
+    assert_eq!(c.bindings[1].command, "exec two words");
+}
+
+#[test]
+fn bars_execs_and_same_keys() {
+    let t = tree();
+    t.file(
+        "/etc/regolith/sway/config",
+        "bar {\n  id mine\n}\nbar\n{\n  status_command  i3status   -c x\n  bindsym button4 nop\n}\n\
+         exec --no-startup-id env A=1 B=2 systemd-run --user --scope /usr/bin/foo --x\n\
+         exec_always \"/usr/bin/bar\"\nbindsym Mod4+x nop 1\nmode \"resize\" {\n  bindsym Mod4+x nop 2\n}\n\
+         bindsym --no-warn mod4+X nop 3\nbindsym --to-code Mod4+x nop 4\nbindsym --to-code Mod4+x nop 5\n\
+         exec systemctl --user import-environment A\nexec /usr/bin/systemctl --user  import-environment A\n\
+         exec systemctl --user start b.service\nexec_always /opt/foo --y\nbar {\n  id bar-1\n}\n",
+    );
+    let c = config(&t, Session::Sway);
+    let bars: Vec<(&str, Option<&str>, u32)> = c
+        .bars
+        .iter()
+        .map(|b| (b.id.as_str(), b.status_command.as_deref(), b.origin.line))
+        .collect();
+    assert_eq!(
+        bars,
+        [
+            ("mine", None, 1),
+            ("bar-1", Some("i3status -c x"), 4),
+            ("bar-2", None, 22)
+        ]
+    );
+    let programs: Vec<&str> = c.execs.iter().map(|e| e.program.as_str()).collect();
+    assert_eq!(
+        programs,
+        ["foo", "bar", "systemctl", "systemctl", "systemctl", "foo"]
+    );
+    assert_eq!(c.execs[1].kind, ExecKind::ExecAlways);
+    // A generic launcher starts the same program only with the same rest
+    // of the command; any other program by its name alone.
+    assert!(c.execs[2].same_program(&c.execs[3]));
+    assert!(!c.execs[2].same_program(&c.execs[4]));
+    assert!(c.execs[0].same_program(&c.execs[5]));
+    assert_eq!(c.bindings.len(), 5);
+    assert_eq!(c.bindings[1].mode, "resize");
+    assert_eq!(c.bindings[1].same_as, None);
+    assert_eq!(c.bindings[2].same_as.as_ref().map(|o| o.line), Some(11));
+    // A `--to-code` binding is a different key from the plain one, but the
+    // later of two `--to-code` bindings of one key overwrites the earlier.
+    assert_eq!(c.bindings[3].same_as, None);
+    assert_eq!(c.bindings[4].same_as.as_ref().map(|o| o.line), Some(16));
+}
+
+#[test]
+fn a_colliding_bar_id_is_shared_in_i3_and_refused_in_sway() {
+    let t = tree();
+    let text = "bar {\n  id mine\n}\nbar {\n}\nbar {\n  id bar-1\n}\nbar {\n  id mine\n}\n";
+    t.file("/etc/regolith/i3/config", text)
+        .file("/etc/regolith/sway/config", text);
+    let ids =
+        |session| -> Vec<String> { config(&t, session).bars.into_iter().map(|b| b.id).collect() };
+    assert_eq!(ids(Session::I3), ["mine", "bar-1", "bar-1", "mine"]);
+    assert_eq!(ids(Session::Sway), ["mine", "bar-1", "bar-2", "bar-3"]);
+}
+
+#[test]
+fn the_replacement_model_follows_the_helper() {
+    let t = tree();
+    t.file(
+        "/etc/regolith/i3/config",
+        "include $(/usr/bin/regolith-wm-partials i3)\ninclude $XDG_RUNTIME_DIR/regolith3/wm-partials/i3\n",
+    )
+    .file("/usr/share/regolith/common/config.d/10_a", "bindsym x exec $late\n")
+    .file("/usr/share/regolith/i3/config.d/20_b", "set $b B\n")
+    .file("/usr/share/regolith/i3/config.d/30_c~", "")
+    .file("/home/u/.config/regolith3/i3/config.d/20_b", "set $late L\n")
+    .file("/home/u/.config/regolith3/i3/config.d/90_z", "");
+    let c = config(&t, Session::I3);
+    assert_eq!(c.model, Some(Model::Replacement));
+    assert_eq!(
+        paths(&c),
+        [
+            "/etc/regolith/i3/config",
+            "/usr/share/regolith/common/config.d/10_a",
+            "/home/u/.config/regolith3/i3/config.d/20_b",
+        ]
+    );
+    assert_eq!(
+        c.files[2].replaces,
+        ["/usr/share/regolith/i3/config.d/20_b"]
+    );
+    // i3 reads the partials as one file: the later definition reaches.
+    assert_eq!(c.bindings[0].command, "exec L");
+    assert_eq!(
+        skipped(&c),
+        [
+            ("/usr/share/regolith/i3/config.d/20_b", SkipReason::Replaced),
+            (
+                "/usr/share/regolith/i3/config.d/30_c~",
+                SkipReason::IgnoredName
+            ),
+        ]
+    );
+    assert!(c.skipped.iter().all(|s| s.included_from.line == 1));
+}
+
+#[test]
+fn programs_are_normalised() {
+    assert_eq!(
+        program("--no-startup-id /usr/bin/rofication-daemon"),
+        "rofication-daemon"
+    );
+    assert_eq!(program("env FOO=1 \"/opt/x y/z\" a"), "z");
+    assert_eq!(program("systemd-run --user --scope -- foo"), "--");
+    assert_eq!(program(""), "");
+}

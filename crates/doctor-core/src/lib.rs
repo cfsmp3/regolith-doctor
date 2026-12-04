@@ -42,6 +42,8 @@
 //! - [`xres`]: X resources as each Regolith session builds them: the
 //!   preprocessor, the line grammars, the load order and look selection,
 //!   and the key catalogue.
+//! - [`wm`]: the window manager configuration of each session: the files
+//!   i3 and sway read, their variables, bindings, bars and execs.
 //!
 //! Checks never read the system's files directly; they go through
 //! [`rootfs::RootFs`] so that the same code runs against `/` and against a
@@ -75,6 +77,7 @@ pub mod session;
 pub mod sha256;
 pub mod sources;
 pub mod version;
+pub mod wm;
 pub mod xres;
 
 #[cfg(any(test, feature = "testing"))]

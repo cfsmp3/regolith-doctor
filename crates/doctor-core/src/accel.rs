@@ -19,7 +19,7 @@ use std::sync::LazyLock;
 const KEYSYMS: &str = include_str!("../../../data/keysyms.txt");
 
 /// The keysym table: name to value.
-fn keysyms() -> &'static HashMap<&'static str, u32> {
+pub(crate) fn keysyms() -> &'static HashMap<&'static str, u32> {
     static TABLE: LazyLock<HashMap<&'static str, u32>> = LazyLock::new(|| {
         KEYSYMS
             .lines()

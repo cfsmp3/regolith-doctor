@@ -253,6 +253,31 @@ impl RootFs {
         }
     }
 
+    /// The target of the symbolic link at the path, exactly as stored, or
+    /// `None` when the path is not a link. Links in the directories leading
+    /// to it are followed; the last component is not.
+    pub fn link_target(&self, path: impl AsRef<Path>) -> Result<Option<PathBuf>, FsError> {
+        let path = path.as_ref();
+        let mut parts = caller_parts(path)?;
+        let Some(name) = parts.pop() else {
+            return Ok(None);
+        };
+        let Some(parent) = self.resolve(path, parts)? else {
+            return Ok(None);
+        };
+        if !parent.meta.is_dir() {
+            return Ok(None);
+        }
+        match fs::read_link(parent.host.join(name)) {
+            Ok(target) => Ok(Some(target)),
+            Err(e) if is_absent(&e) || e.kind() == io::ErrorKind::InvalidInput => Ok(None),
+            Err(source) => Err(FsError::Io {
+                path: path.to_owned(),
+                source,
+            }),
+        }
+    }
+
     /// Reads a text file like [`RootFs::read`]. Invalid UTF-8 is replaced
     /// rather than rejected, because config files in the wild are not always
     /// clean.
