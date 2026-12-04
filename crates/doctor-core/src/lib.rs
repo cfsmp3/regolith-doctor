@@ -64,6 +64,8 @@
 pub mod accel;
 pub mod apt_conf;
 pub mod apt_state;
+pub mod archive;
+pub mod deflate;
 pub mod diff;
 pub mod dpkg;
 pub mod edit;
