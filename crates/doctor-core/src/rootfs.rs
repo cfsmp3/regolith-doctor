@@ -32,7 +32,7 @@
 use std::ffi::OsString;
 use std::fs::{self, Metadata};
 use std::io::{self, Read};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 
 /// Most symbolic links followed during one lookup, as on Linux.
@@ -99,6 +99,33 @@ impl Stat {
     /// Whether this is a regular file somebody may execute.
     pub fn is_executable_file(&self) -> bool {
         self.kind == FileKind::File && self.mode & 0o111 != 0
+    }
+}
+
+/// One directory entry as [`RootFs::entries`] lists it, the entry itself
+/// not followed when it is a link.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Entry {
+    /// The entry's name.
+    pub name: String,
+    /// `st_mode`: the file type and the permission bits.
+    pub mode: u32,
+    /// The owner's id.
+    pub uid: u32,
+    /// The group's id.
+    pub gid: u32,
+    /// The size in bytes.
+    pub size: u64,
+    /// Last modification, in seconds since the Unix epoch.
+    pub mtime: i64,
+    /// Where a symbolic link points, as written in the link.
+    pub target: Option<String>,
+}
+
+impl Entry {
+    /// Whether the entry is a directory (not a link to one).
+    pub fn is_dir(&self) -> bool {
+        self.mode & 0o170_000 == 0o040_000
     }
 }
 
@@ -334,6 +361,54 @@ impl RootFs {
         }
         names.sort_unstable();
         Ok(names)
+    }
+
+    /// The entries of a directory, each as `lstat` sees it: links on the
+    /// way to the directory are followed, an entry that is a link is not.
+    /// Sorted bytewise by name; names that are not valid UTF-8 are left
+    /// out. `None` when the path leads to no directory.
+    pub fn entries(&self, path: impl AsRef<Path>) -> Result<Option<Vec<Entry>>, FsError> {
+        let path = path.as_ref();
+        let parts = caller_parts(path)?;
+        let Some(resolved) = self.resolve(path, parts)? else {
+            return Ok(None);
+        };
+        if !resolved.meta.is_dir() {
+            return Ok(None);
+        }
+        let io_error = |source| FsError::Io {
+            path: path.to_owned(),
+            source,
+        };
+        let mut entries = Vec::new();
+        for entry in fs::read_dir(&resolved.host).map_err(io_error)? {
+            let Ok(name) = entry.map_err(io_error)?.file_name().into_string() else {
+                continue;
+            };
+            let host = resolved.host.join(&name);
+            let meta = fs::symlink_metadata(&host).map_err(io_error)?;
+            let target = if meta.file_type().is_symlink() {
+                Some(
+                    fs::read_link(&host)
+                        .map_err(io_error)?
+                        .to_string_lossy()
+                        .into_owned(),
+                )
+            } else {
+                None
+            };
+            entries.push(Entry {
+                name,
+                mode: meta.mode(),
+                uid: meta.uid(),
+                gid: meta.gid(),
+                size: meta.size(),
+                mtime: meta.mtime(),
+                target,
+            });
+        }
+        entries.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+        Ok(Some(entries))
     }
 
     /// Resolves `parts` (the components of `logical`, possibly with `..`)
@@ -711,5 +786,25 @@ mod tests {
         assert_eq!(fs.read_dir("/d").unwrap(), ["C", "a", "a.list", "b"]);
         assert!(fs.read_dir("/missing").unwrap().is_empty());
         assert!(fs.read_dir("/d/a").unwrap().is_empty());
+    }
+
+    #[test]
+    fn entries_are_not_followed() {
+        let tree = TempTree::new();
+        tree.file("root/real/b.conf", "12345");
+        tree.dir("root/real/sub");
+        tree.link("root/real/a-link", "../elsewhere");
+        tree.link("root/via", "/real");
+        let fs = RootFs::new(tree.path("root")).unwrap();
+        let entries = fs.entries("/via").unwrap().unwrap();
+        let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["a-link", "b.conf", "sub"]);
+        assert_eq!(entries[0].target.as_deref(), Some("../elsewhere"));
+        assert_eq!(entries[0].mode & 0o170_000, 0o120_000);
+        assert_eq!(entries[1].size, 5);
+        assert_eq!(entries[1].target, None);
+        assert!(entries[2].is_dir() && !entries[0].is_dir());
+        assert_eq!(fs.entries("/missing").unwrap(), None);
+        assert_eq!(fs.entries("/real/b.conf").unwrap(), None);
     }
 }

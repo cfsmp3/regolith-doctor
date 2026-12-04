@@ -104,4 +104,4 @@ pub use finding::{Evidence, Finding, FixClass, FixProposal, Session, Severity};
 pub use id::{Area, CheckId, ParseIdError};
 pub use registry::{Check, CheckError, CheckInfo, Context, Registry, Selection};
 pub use report::{ExitStatus, Report};
-pub use rootfs::{FileKind, FsError, RootFs, Stat};
+pub use rootfs::{Entry, FileKind, FsError, RootFs, Stat};
