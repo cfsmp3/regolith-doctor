@@ -110,9 +110,9 @@ pub enum Command {
         /// Only this key of the schema
         key: Option<String>,
     },
-    /// Show the effective window manager partials and bindings (not implemented yet)
+    /// Show the files, variables, bindings, bars and execs each window manager reads
     Config {
-        /// Session to resolve for
+        /// Session to show
         #[arg(long, value_enum, default_value_t = SessionArg::Both)]
         session: SessionArg,
     },

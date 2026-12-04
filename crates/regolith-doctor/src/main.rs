@@ -4,6 +4,7 @@
 //! types live in the `doctor-checks` and `doctor-core` crates.
 
 mod cli;
+mod config;
 mod fix;
 mod keys;
 mod live;
@@ -125,6 +126,7 @@ fn run(cli: &Cli) -> Result<ExitStatus, Failure> {
             key,
         } => settings::settings(global, *session, schema.as_deref(), key.as_deref()),
         Command::Undo { txid } => fix::undo(global, txid.as_deref()),
+        Command::Config { session } => config::config(global, *session),
         Command::History => fix::history(global),
         other => Err(Failure::NotImplemented(format!("`{}`", other.name()))),
     }

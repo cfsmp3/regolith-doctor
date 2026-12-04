@@ -543,7 +543,7 @@ fn explain_rejects_unknown_ids_and_defers_topics() {
 
 #[test]
 fn unimplemented_commands_exit_four() {
-    for args in [&["config"][..], &["validate"], &["report", "--redact"]] {
+    for args in [&["validate"][..], &["report", "--redact"]] {
         let out = doctor(args);
         assert_eq!(out.status.code(), Some(4), "{args:?}");
         assert!(
