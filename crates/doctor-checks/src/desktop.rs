@@ -1,0 +1,268 @@
+//! What the bar, display and keyboard checks read about a system: the
+//! sessions, the resources, the installed set with the files it owns, and
+//! each session's window manager configuration, loaded once per check run.
+
+use std::cell::OnceCell;
+use std::collections::{BTreeMap, BTreeSet};
+
+use doctor_core::dpkg::{self, Package};
+use doctor_core::gsettings::{SessionInfo, Settings, sessions};
+use doctor_core::installed::InstalledSet;
+use doctor_core::relation;
+use doctor_core::resources::Resources;
+use doctor_core::wm::World;
+use doctor_core::{CheckError, Context, Evidence, Finding, FixClass, Session, Severity};
+
+use crate::wm_view::WmConfig;
+
+/// Declares checks evaluated over a [`Desktop`]: name, area and number, fix
+/// class, sessions, whether it proposes file edits, whether it proposes
+/// commands or resource lines, title and the function computing its
+/// proposals.
+macro_rules! desktop_checks {
+    ($($(#[$doc:meta])* $name:ident = $area:ident $number:literal, $class:ident, $sessions:expr, files: $files:literal, commands: $commands:literal, $title:literal, $eval:path;)*) => {
+        $(
+            $(#[$doc])*
+            #[derive(Debug, Clone, Copy, Default)]
+            pub struct $name;
+
+            impl $name {
+                /// The check's id.
+                pub const ID: doctor_core::CheckId = doctor_core::CheckId::new(doctor_core::Area::$area, $number);
+            }
+
+            impl doctor_core::Check for $name {
+                fn info(&self) -> doctor_core::CheckInfo {
+                    doctor_core::CheckInfo {
+                        id: Self::ID,
+                        title: $title,
+                        sessions: $sessions,
+                        fix_class: doctor_core::FixClass::$class,
+                    }
+                }
+
+                fn run(&self, cx: &doctor_core::Context) -> Result<Vec<doctor_core::Finding>, doctor_core::CheckError> {
+                    Ok(self.fixes(cx)?.into_iter().map(|p| p.finding).collect())
+                }
+
+                fn has_file_fixes(&self) -> bool {
+                    $files
+                }
+
+                fn has_commands(&self) -> bool {
+                    $commands
+                }
+
+                fn fixes(&self, cx: &doctor_core::Context) -> Result<Vec<doctor_core::fix::Proposal>, doctor_core::CheckError> {
+                    let mut desktop = $crate::desktop::Desktop::load(cx)?;
+                    $eval(&mut desktop)
+                }
+            }
+        )*
+
+        /// Every check of this module, boxed for the registry.
+        pub fn checks() -> Vec<Box<dyn doctor_core::Check>> {
+            vec![$(Box::new($name)),*]
+        }
+    };
+}
+
+pub(crate) use desktop_checks;
+
+/// A finding with its evidence, sessions and fix text.
+pub(crate) fn finding(
+    id: doctor_core::CheckId,
+    severity: Severity,
+    class: FixClass,
+    sessions: &[Session],
+    message: String,
+    evidence: Vec<Evidence>,
+    fix: impl Into<String>,
+) -> Finding {
+    evidence
+        .into_iter()
+        .fold(Finding::new(id, severity, message), Finding::with_evidence)
+        .with_sessions(sessions)
+        .with_fix(class, fix)
+}
+
+/// Evidence for a file, at a line when there is one.
+pub(crate) fn at(path: &str, line: Option<u32>, note: impl Into<String>) -> Evidence {
+    let evidence = Evidence::file(path).with_note(note);
+    match line {
+        Some(line) => evidence.at_line(line),
+        None => evidence,
+    }
+}
+
+/// Everything one run of a check reads, loaded as it is needed.
+pub(crate) struct Desktop<'a> {
+    pub cx: &'a Context,
+    /// The home directory inside the root, if there is one.
+    pub home: Option<String>,
+    /// The resource values of the home.
+    pub resources: Resources,
+    /// Both sessions, i3 first.
+    pub sessions: Vec<SessionInfo>,
+    /// dpkg's status, read when first needed, so that a system without a
+    /// Regolith session never depends on it.
+    status: OnceCell<Vec<Package>>,
+    owners: Option<BTreeMap<String, usize>>,
+    world: OnceCell<World>,
+    wm: BTreeMap<&'static str, WmConfig>,
+    settings: Option<Settings>,
+}
+
+impl<'a> Desktop<'a> {
+    pub(crate) fn load(cx: &'a Context) -> Result<Desktop<'a>, CheckError> {
+        let home = cx
+            .home
+            .as_ref()
+            .map(|h| h.to_string_lossy().trim_end_matches('/').to_owned());
+        Ok(Desktop {
+            cx,
+            resources: Resources::load(&cx.fs, home.as_deref())?,
+            sessions: sessions(&cx.fs)?,
+            status: OnceCell::new(),
+            owners: None,
+            world: OnceCell::new(),
+            wm: BTreeMap::new(),
+            settings: None,
+            home,
+        })
+    }
+
+    /// The GSettings model, read once.
+    pub(crate) fn settings(&mut self) -> Result<&Settings, CheckError> {
+        if self.settings.is_none() {
+            self.settings = Some(Settings::load(&self.cx.fs, self.home.as_deref())?);
+        }
+        Ok(self.settings.as_ref().expect("just loaded"))
+    }
+
+    pub(crate) fn home(&self) -> Option<&str> {
+        self.home.as_deref()
+    }
+
+    /// Whether a session is installed.
+    pub(crate) fn installed(&self, session: Session) -> bool {
+        self.sessions
+            .iter()
+            .any(|s| s.session == session && s.installed)
+    }
+
+    /// The session's information.
+    pub(crate) fn session(&self, session: Session) -> Option<&SessionInfo> {
+        self.sessions.iter().find(|s| s.session == session)
+    }
+
+    /// The installed set.
+    pub(crate) fn set(&self) -> Result<InstalledSet<'_>, CheckError> {
+        let status = match self.status.get() {
+            Some(status) => status,
+            None => {
+                let read = dpkg::read_status(&self.cx.fs)?.unwrap_or_default();
+                self.status.get_or_init(|| read)
+            }
+        };
+        Ok(InstalledSet::new(status))
+    }
+
+    /// Whether a (native) package is installed.
+    pub(crate) fn has_package(&self, name: &str) -> Result<bool, CheckError> {
+        Ok(self
+            .set()?
+            .packages()
+            .iter()
+            .any(|p| !p.foreign && p.name() == name))
+    }
+
+    /// The window manager configuration of a session, as
+    /// [`doctor_core::wm`] reads it, read once.
+    pub(crate) fn wm(&mut self, session: Session) -> Result<&WmConfig, CheckError> {
+        let key = crate::wm_view::wm_name(session);
+        if !self.wm.contains_key(key) {
+            let world = self
+                .world
+                .get_or_init(|| World::read(&self.cx.fs, self.home.as_deref()));
+            let config = WmConfig::new(&world.config(&self.cx.fs, session));
+            self.wm.insert(key, config);
+        }
+        Ok(&self.wm[key])
+    }
+
+    /// The installed package owning a file, by the path on disk (after
+    /// diversions), as given or once links are resolved.
+    pub(crate) fn owner(&mut self, path: &str) -> Result<Option<String>, CheckError> {
+        if self.owners.is_none() {
+            let set = self.set()?;
+            let files = set.files(&self.cx.fs, |_| true)?;
+            let mut owners = BTreeMap::new();
+            for (index, package) in set.packages().iter().enumerate() {
+                for listed in files.of(index) {
+                    let on_disk = files.diversions().locate(listed, package.name());
+                    owners.entry(on_disk.to_owned()).or_insert(index);
+                }
+            }
+            self.owners = Some(owners);
+        }
+        let owners = self.owners.as_ref().expect("just built");
+        let canonical = self
+            .cx
+            .fs
+            .canonical(path)?
+            .map(|p| p.to_string_lossy().into_owned());
+        let index = owners
+            .get(path)
+            .or_else(|| canonical.as_ref().and_then(|c| owners.get(c)));
+        let Some(&index) = index else {
+            return Ok(None);
+        };
+        Ok(Some(self.set()?.packages()[index].name().to_owned()))
+    }
+
+    /// Whether the installed set ships a file.
+    pub(crate) fn shipped(&mut self, path: &str) -> Result<bool, CheckError> {
+        Ok(self.owner(path)?.is_some())
+    }
+
+    /// The `Depends` of an installed package that the installed set does
+    /// not satisfy: the first alternative of each such group.
+    pub(crate) fn unmet_depends(&self, package: &str) -> Result<Vec<String>, CheckError> {
+        let set = self.set()?;
+        let Some(installed) = set.packages().iter().find(|p| p.name() == package) else {
+            return Ok(Vec::new());
+        };
+        let Some(depends) = installed.stanza.field("Depends") else {
+            return Ok(Vec::new());
+        };
+        let mut missing = BTreeSet::new();
+        let mut out = Vec::new();
+        for group in relation::parse(depends) {
+            if group.iter().all(|alt| set.satisfiers(alt).is_empty()) {
+                if let Some(first) = group.first() {
+                    if missing.insert(first.name.clone()) {
+                        out.push(first.name.clone());
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// `~/` at the start of a path expanded to the home.
+    pub(crate) fn expand_home(&self, path: &str) -> String {
+        match (path.strip_prefix("~/"), self.home()) {
+            (Some(rest), Some(home)) => format!("{home}/{rest}"),
+            _ => path.to_owned(),
+        }
+    }
+
+    /// Whether a path inside the root lies in the home.
+    pub(crate) fn in_home(&self, path: &str) -> bool {
+        self.home().is_some_and(|home| {
+            path.strip_prefix(home)
+                .is_some_and(|rest| rest.starts_with('/'))
+        })
+    }
+}

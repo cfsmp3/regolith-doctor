@@ -266,8 +266,18 @@ pub(crate) fn reset_command(schema: &Schema, path: &str, key: &str) -> String {
 /// now: `gsettings set` with that value, or `gsettings reset` when it
 /// holds none (or holds a value `gsettings set` would refuse).
 pub(crate) fn undo_command(world: &World<'_>, schema: &Schema, path: &str, key: &Key) -> String {
+    restore_command(&world.settings, schema, path, key)
+}
+
+/// [`undo_command`] for a settings model of its own.
+pub(crate) fn restore_command(
+    settings: &Settings,
+    schema: &Schema,
+    path: &str,
+    key: &Key,
+) -> String {
     let full = format!("{path}{}", key.name);
-    match world.settings.user_value(&full) {
+    match settings.user_value(&full) {
         Some(value) if key.check_strict(&value).is_ok() => {
             set_command(schema, path, &key.name, &value)
         }

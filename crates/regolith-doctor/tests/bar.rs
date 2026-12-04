@@ -1,0 +1,312 @@
+//! End-to-end tests of the bar checks' home fixes that move files, on
+//! trees built at run time.
+
+use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
+use std::process::{Command, Output};
+
+const HOME: &str = "/home/user";
+const CONF_D: &str = "/home/user/.config/regolith3/i3xrocks/conf.d";
+const DISABLED: &str = "/home/user/.config/regolith3/i3xrocks/disabled";
+const STORE: &str = "home/user/.local/state/regolith-doctor";
+
+/// A system tree with the i3 session installed, removed on drop.
+struct Tree(PathBuf);
+
+impl Tree {
+    fn new(name: &str) -> Self {
+        let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+            .join(format!("bar-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let tree = Tree(dir);
+        tree.file(
+            "/etc/os-release",
+            "ID=ubuntu\nVERSION_ID=\"26.04\"\nVERSION_CODENAME=resolute\n",
+        )
+        .file(
+            "/usr/share/xsessions/regolith-x11.desktop",
+            "[Desktop Entry]\nName=Regolith on X11\nDesktopNames=Regolith;GNOME-Flashback;GNOME\n",
+        )
+        .file(
+            "/usr/share/i3xrocks/conf.d/01_setup",
+            "command=/usr/share/i3xrocks/scripts/$BLOCK_NAME\n",
+        )
+        .file("/usr/share/i3xrocks/conf.d/80_time", "[time]\ninterval=1\n");
+        tree
+    }
+
+    fn host(&self, path: &str) -> PathBuf {
+        self.0.join(path.trim_start_matches('/'))
+    }
+
+    fn file(&self, path: &str, text: impl AsRef<[u8]>) -> &Self {
+        let host = self.host(path);
+        std::fs::create_dir_all(host.parent().unwrap()).unwrap();
+        std::fs::write(host, text).unwrap();
+        self
+    }
+
+    fn read(&self, path: &str) -> Vec<u8> {
+        std::fs::read(self.host(path)).unwrap()
+    }
+
+    fn mode(&self, path: &str) -> u32 {
+        std::fs::metadata(self.host(path))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o7777
+    }
+
+    fn exists(&self, path: &str) -> bool {
+        self.host(path).symlink_metadata().is_ok()
+    }
+
+    fn doctor(&self, args: &[&str]) -> Output {
+        Command::new(env!("CARGO_BIN_EXE_regolith-doctor"))
+            .arg("--root")
+            .arg(&self.0)
+            .args(["--home", HOME])
+            .args(args)
+            .env_clear()
+            .output()
+            .unwrap()
+    }
+
+    fn json(&self, args: &[&str]) -> serde_json::Value {
+        let out = self.doctor(&[&["--json"], args].concat());
+        serde_json::from_slice(&out.stdout).expect("valid JSON on stdout")
+    }
+}
+
+impl Drop for Tree {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn leftovers_move_aside_and_undo_brings_them_back() {
+    let tree = Tree::new("move");
+    tree.file(&format!("{CONF_D}/10_time"), "[time]\ninterval=5")
+        .file(&format!("{CONF_D}/.10_time.swp"), [0u8, 1, 2, 255])
+        .file(&format!("{CONF_D}/20_x~"), "[x]\n");
+    std::fs::set_permissions(
+        tree.host(&format!("{CONF_D}/.10_time.swp")),
+        std::fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+    let swap = format!("{CONF_D}/.10_time.swp");
+
+    let out = tree.doctor(&["fix", "--dry-run", "--id", "BAR-001"]);
+    assert_eq!(out.status.code(), Some(1));
+    let diff = String::from_utf8(out.stdout).unwrap();
+    let rel = |p: &str| p.trim_start_matches('/').to_owned();
+    assert!(diff.starts_with(&format!(
+        "diff --git a/{} b/{DISABLED_REL}/.10_time.swp\nsimilarity index 100%\nrename from {}\nrename to {DISABLED_REL}/.10_time.swp\n",
+        rel(&swap),
+        rel(&swap),
+        DISABLED_REL = rel(DISABLED)
+    )), "{diff}");
+    // An edit after a rename carries git's header, or patch would take it
+    // as part of the rename.
+    assert!(
+        diff.contains(&format!(
+            "diff --git a/{0}/10_time b/{0}/10_time\n--- a/",
+            rel(CONF_D)
+        )),
+        "{diff}"
+    );
+    assert!(!tree.exists(STORE), "a dry run makes no store");
+
+    let plan = tree.json(&["fix", "--dry-run", "--id", "BAR-001"]);
+    let moves: Vec<&serde_json::Value> = plan["changes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|c| c["action"] == "move")
+        .collect();
+    assert_eq!(moves.len(), 2);
+    assert_eq!(moves[0]["path"], swap.as_str());
+    assert_eq!(moves[0]["destination"], format!("{DISABLED}/.10_time.swp"));
+    assert_eq!(moves[0]["directories"], serde_json::json!([DISABLED]));
+    assert_eq!(moves[0]["mode"], "0600");
+
+    let out = tree.doctor(&["fix", "--yes", "--id", "BAR-001"]);
+    // The info finding about the hidden shipped blocks stays.
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!tree.exists(&swap));
+    assert_eq!(
+        tree.read(&format!("{DISABLED}/.10_time.swp")),
+        [0u8, 1, 2, 255]
+    );
+    assert_eq!(tree.mode(&format!("{DISABLED}/.10_time.swp")), 0o600);
+    assert_eq!(tree.mode(DISABLED), 0o755);
+    assert_eq!(
+        tree.read(&format!("{CONF_D}/10_time")),
+        b"[time]\ninterval=5\n"
+    );
+    assert_eq!(tree.mode(STORE), 0o700);
+    let left = tree.json(&["check", "--id", "BAR-001"]);
+    let severities: Vec<&str> = left["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["severity"].as_str().unwrap())
+        .collect();
+    assert_eq!(severities, ["info"]);
+
+    // Fixing again changes nothing and writes no transaction.
+    let before = tree.json(&["history"])["transactions"]
+        .as_array()
+        .unwrap()
+        .len();
+    tree.doctor(&["fix", "--yes", "--id", "BAR-001"]);
+    assert_eq!(
+        tree.json(&["history"])["transactions"]
+            .as_array()
+            .unwrap()
+            .len(),
+        before
+    );
+
+    let out = tree.doctor(&["undo"]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(tree.read(&swap), [0u8, 1, 2, 255]);
+    assert_eq!(tree.mode(&swap), 0o600);
+    assert!(
+        !tree.exists(DISABLED),
+        "undo removes the directory the move made"
+    );
+    assert_eq!(
+        tree.read(&format!("{CONF_D}/10_time")),
+        b"[time]\ninterval=5"
+    );
+    let history = tree.json(&["history"]);
+    assert_eq!(history["transactions"][0]["state"], "undone");
+}
+
+#[test]
+fn a_stored_move_plan_refuses_a_source_whose_mode_changed() {
+    let tree = Tree::new("plan-mode");
+    let source = format!("{CONF_D}/20_x~");
+    tree.file(&source, "[x]\n");
+    std::fs::set_permissions(tree.host(&source), std::fs::Permissions::from_mode(0o644)).unwrap();
+    let plan = tree.json(&["fix", "--dry-run", "--id", "BAR-001"]);
+    assert_eq!(plan["changes"][0]["action"], "move");
+    assert_eq!(plan["changes"][0]["mode"], "0644");
+    let stored = tree.0.with_extension("plan.json");
+    std::fs::write(&stored, serde_json::to_vec(&plan).unwrap()).unwrap();
+    std::fs::set_permissions(tree.host(&source), std::fs::Permissions::from_mode(0o600)).unwrap();
+    let out = tree.doctor(&["--json", "fix", "--plan", stored.to_str().unwrap(), "--yes"]);
+    let _ = std::fs::remove_file(&stored);
+    assert_eq!(out.status.code(), Some(3));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("changed"));
+    assert_eq!(tree.read(&source), b"[x]\n");
+    assert_eq!(tree.mode(&source), 0o600);
+    assert!(!tree.exists(DISABLED) && !tree.exists(STORE));
+}
+
+#[test]
+fn an_empty_user_folder_warns_and_tells_what_it_hides() {
+    let tree = Tree::new("empty");
+    std::fs::create_dir_all(tree.host(CONF_D)).unwrap();
+    let report = tree.json(&["check", "--id", "BAR-001"]);
+    let severities: Vec<&str> = report["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["severity"].as_str().unwrap())
+        .collect();
+    assert_eq!(severities, ["warning", "info"]);
+    // With no shipped block there is nothing hidden.
+    std::fs::remove_file(tree.host("/usr/share/i3xrocks/conf.d/80_time")).unwrap();
+    let report = tree.json(&["check", "--id", "BAR-001"]);
+    assert_eq!(report["findings"].as_array().unwrap().len(), 1);
+    assert_eq!(report["findings"][0]["severity"], "warning");
+}
+
+#[test]
+fn a_taken_destination_leaves_only_that_move_to_the_user() {
+    let tree = Tree::new("taken");
+    tree.file(&format!("{CONF_D}/10_time"), "[time]\ninterval=5")
+        .file(&format!("{CONF_D}/20_x~"), "[x]\n")
+        .file(&format!("{DISABLED}/20_x~"), "older\n");
+    let out = tree.doctor(&["--json", "fix", "--yes", "--id", "BAR-001"]);
+    assert_eq!(out.status.code(), Some(1));
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let taken: Vec<&serde_json::Value> = report["manual"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m["reason"] == "destination-exists")
+        .collect();
+    assert_eq!(taken.len(), 1, "{report}");
+    assert_eq!(taken[0]["path"], format!("{CONF_D}/20_x~"));
+    assert_eq!(report["skipped"], serde_json::json!([]));
+    // Nothing is replaced; the newline fix still applies.
+    assert_eq!(tree.read(&format!("{CONF_D}/20_x~")), b"[x]\n");
+    assert_eq!(tree.read(&format!("{DISABLED}/20_x~")), b"older\n");
+    assert_eq!(
+        tree.read(&format!("{CONF_D}/10_time")),
+        b"[time]\ninterval=5\n"
+    );
+}
+
+#[test]
+fn a_move_through_a_linked_folder_is_left_to_the_user() {
+    let tree = Tree::new("linked");
+    // ~/.config/regolith3 is a link into a dotfiles checkout.
+    let checkout = "/home/user/dotfiles/regolith3";
+    tree.file(
+        &format!("{checkout}/i3xrocks/conf.d/10_time"),
+        "[time]\ninterval=5",
+    )
+    .file(&format!("{checkout}/i3xrocks/conf.d/20_x~"), "[x]\n");
+    std::fs::create_dir_all(tree.host("/home/user/.config")).unwrap();
+    std::os::unix::fs::symlink(
+        "../dotfiles/regolith3",
+        tree.host("/home/user/.config/regolith3"),
+    )
+    .unwrap();
+    let out = tree.doctor(&["--json", "fix", "--yes", "--id", "BAR-001"]);
+    assert_eq!(out.status.code(), Some(1));
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let linked: Vec<&serde_json::Value> = report["manual"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m["reason"] == "through-link")
+        .collect();
+    assert_eq!(linked.len(), 1, "{report}");
+    assert_eq!(
+        linked[0]["path"],
+        "/home/user/.config/regolith3/i3xrocks/conf.d/20_x~"
+    );
+    // The text names the reason; running again leaves it again.
+    let out = tree.doctor(&["fix", "--yes", "--id", "BAR-001"]);
+    assert_eq!(out.status.code(), Some(1));
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(text.contains("20_x~ (through-link)"), "{text}");
+    // The leftover stays; the existing file is edited in the checkout.
+    assert_eq!(
+        tree.read(&format!("{checkout}/i3xrocks/conf.d/20_x~")),
+        b"[x]\n"
+    );
+    assert!(!tree.exists(&format!("{checkout}/i3xrocks/disabled")));
+    assert_eq!(
+        tree.read(&format!("{checkout}/i3xrocks/conf.d/10_time")),
+        b"[time]\ninterval=5\n"
+    );
+}

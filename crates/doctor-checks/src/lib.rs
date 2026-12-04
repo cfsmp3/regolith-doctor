@@ -4,16 +4,25 @@
 //! [`doctor_core::Check`]. [`registry`] returns every implemented check.
 //! [`docs`] holds the text of `docs/checks/<ID>.md` for every catalogued
 //! check, implemented or not, for the `explain` command.
+//!
+//! The bar, display and keyboard checks read one model of the desktop,
+//! loaded once per check run; [`bar`] and [`keyboard`] also give the `bar`
+//! and `keyboard` commands what they show.
 
 pub mod apt;
+pub mod bar;
 pub mod data;
+mod desktop;
+pub mod display;
 pub mod docs;
 pub mod env;
+pub mod keyboard;
 pub mod live;
 pub mod pkg;
 pub mod session;
 pub mod settings;
 pub mod wm;
+mod wm_view;
 pub mod xres;
 
 use doctor_core::Registry;
@@ -30,6 +39,9 @@ pub fn registry() -> Registry {
         .chain(live::checks())
         .chain(xres::checks())
         .chain(wm::checks())
+        .chain(bar::checks())
+        .chain(display::checks())
+        .chain(keyboard::checks())
     {
         registry.register(check);
     }

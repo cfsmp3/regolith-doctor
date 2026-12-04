@@ -1,0 +1,540 @@
+//! What the bar, keyboard and lock checks read from a session's window
+//! manager configuration, taken from [`doctor_core::wm::Config`].
+//!
+//! The files, includes, variables, modes and bar blocks are the
+//! configuration model's. On top of it this view keeps:
+//!
+//! - **Key presses.** Each `bindsym` binding's combo (as written and with
+//!   variables replaced) parsed into modifier bits and a keysym:
+//!   `Mod1`–`Mod5`, `Shift` and `Control`/`Ctrl` on both window managers,
+//!   and `Alt`, `Super` and `Lock` on sway, in any letter case; the last
+//!   `+`-separated part names the keysym, matched case-insensitively by
+//!   sway (preferring the lower-case keysym) and exactly by i3. A combo
+//!   with an unknown modifier or keysym has no keysym and can never be
+//!   pressed. Mouse buttons (`buttonN`) are not keys and are skipped, and
+//!   so is a binding with a flag the press model does not know (such as
+//!   `--input-device`).
+//! - **Keyboard settings.** sway's `input IDENTIFIER xkb_* VALUE` lines,
+//!   also when written as a block (`input type:keyboard { xkb_layout fr }`),
+//!   whose inner lines take the block's opening words in front.
+//! - **Bar settings.** The top-level setting lines of each `bar { … }`
+//!   block (nested blocks such as `colors` left out).
+//! - **Exec lines** with `--no-startup-id` dropped.
+
+use std::collections::HashMap;
+
+use doctor_core::Session;
+use doctor_core::wm::{Config, Role, Statement};
+use doctor_core::xkb::keysym;
+
+pub(crate) use doctor_core::program::split_words;
+
+/// The modifier bits of a binding, in X's order.
+pub mod modifier {
+    /// Shift.
+    pub const SHIFT: u8 = 1;
+    /// Lock.
+    pub const LOCK: u8 = 1 << 1;
+    /// Control.
+    pub const CONTROL: u8 = 1 << 2;
+    /// Mod1 (Alt).
+    pub const MOD1: u8 = 1 << 3;
+    /// Mod2.
+    pub const MOD2: u8 = 1 << 4;
+    /// Mod3.
+    pub const MOD3: u8 = 1 << 5;
+    /// Mod4 (Super).
+    pub const MOD4: u8 = 1 << 6;
+    /// Mod5.
+    pub const MOD5: u8 = 1 << 7;
+}
+
+/// The folder name of a session's partials (`i3` or `sway`).
+pub fn wm_name(session: Session) -> &'static str {
+    doctor_core::wm::Wm::of(session).name()
+}
+
+/// Where a line comes from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Place {
+    /// The file, as a path inside the root.
+    pub path: String,
+    /// The first line of the (possibly joined) line, counted from 1.
+    pub line: u32,
+    /// Whether the file lives in the home.
+    pub user: bool,
+}
+
+/// A `bindsym` binding.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Binding {
+    /// Where it is defined.
+    pub place: Place,
+    /// Its mode; `None` for the default mode.
+    pub mode: Option<String>,
+    /// The combo as written, variables not replaced.
+    pub written: String,
+    /// The combo with variables replaced.
+    pub combo: String,
+    /// The keysym; `None` when the combo has an unknown modifier or keysym.
+    pub keysym: Option<u32>,
+    /// The modifiers ([`modifier`] bits).
+    pub mods: u8,
+    /// `--release`.
+    pub release: bool,
+    /// `--locked`.
+    pub locked: bool,
+    /// `--to-code`.
+    pub to_code: bool,
+    /// The command, variables replaced.
+    pub command: String,
+}
+
+/// An `input IDENTIFIER xkb_*` setting (sway).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InputSetting {
+    /// Where it is set.
+    pub place: Place,
+    /// The input identifier: `type:keyboard`, `*` or a device identifier.
+    pub identifier: String,
+    /// The setting: `xkb_layout`, `xkb_variant`, `xkb_options` or
+    /// `xkb_model`.
+    pub key: String,
+    /// Its value, quotes removed.
+    pub value: String,
+}
+
+/// An `exec` or `exec_always` line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Exec {
+    /// Where it is.
+    pub place: Place,
+    /// The command after `exec`, `exec_always` and `--no-startup-id`,
+    /// variables replaced.
+    pub command: String,
+}
+
+/// One setting line of a `bar { … }` block.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BarSetting {
+    /// Its line.
+    pub line: u32,
+    /// The first word.
+    pub keyword: String,
+    /// The rest of the line, variables replaced.
+    pub value: String,
+}
+
+/// A `bar { … }` block.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Bar {
+    /// Where it opens.
+    pub place: Place,
+    /// Its top-level setting lines, in order (nested blocks such as
+    /// `colors` are left out).
+    pub settings: Vec<BarSetting>,
+}
+
+impl Bar {
+    /// The value of a setting, the last line naming it.
+    pub fn get(&self, keyword: &str) -> Option<&BarSetting> {
+        self.settings.iter().rev().find(|s| s.keyword == keyword)
+    }
+}
+
+/// A session's configuration as the bar and keyboard checks read it.
+#[derive(Debug, Clone, Default)]
+pub struct WmConfig {
+    /// The `bindsym` bindings, in reading order.
+    pub bindings: Vec<Binding>,
+    /// The `input … xkb_*` settings, in reading order.
+    pub inputs: Vec<InputSetting>,
+    /// The `exec` and `exec_always` lines, in reading order.
+    pub execs: Vec<Exec>,
+    /// The `bar` blocks, in reading order.
+    pub bars: Vec<Bar>,
+    /// The variables as defined: names without `$`, values, and where.
+    variables: Vec<(String, String, Place)>,
+}
+
+impl WmConfig {
+    /// The view of a session's configuration.
+    pub fn new(config: &Config) -> WmConfig {
+        let session = config.session;
+        let root_user = config.root.as_ref().is_some_and(|r| r.user);
+        let user: Vec<bool> = config
+            .files
+            .iter()
+            .map(|f| f.kind == Role::User || (f.kind == Role::Root && root_user))
+            .collect();
+        let place = |file: usize, line: usize| {
+            let origin = config.origin(file, line);
+            Place {
+                path: origin.path,
+                line: origin.line,
+                user: user[file],
+            }
+        };
+        let statements: HashMap<(usize, usize), &Statement> = config
+            .statements
+            .iter()
+            .map(|s| ((s.file, s.line), s))
+            .collect();
+        let mut view = WmConfig::default();
+        for b in &config.bindings {
+            if b.kind != doctor_core::wm::bind::BindKind::Bindsym {
+                continue;
+            }
+            let Some(statement) = statements.get(&(b.file, b.line)) else {
+                continue;
+            };
+            let mode = (b.mode != "default").then(|| b.mode.clone());
+            let written = written_combo(config.raw(b.file, b.line));
+            if let Some(binding) = binding(
+                session,
+                &statement.text,
+                written,
+                place(b.file, b.line),
+                mode,
+            ) {
+                view.bindings.push(binding);
+            }
+        }
+        if session == Session::Sway {
+            let mut opener: Option<String> = None;
+            for s in &config.statements {
+                let line = if !s.in_block {
+                    opener = s.opens.then(|| {
+                        s.text
+                            .trim_end()
+                            .trim_end_matches('{')
+                            .trim_end()
+                            .to_owned()
+                    });
+                    (!s.opens).then(|| s.text.clone())
+                } else {
+                    match &opener {
+                        Some(open) if !s.opens => Some(format!("{open} {}", s.text)),
+                        _ => None,
+                    }
+                };
+                if let Some(input) = line.and_then(|l| input(&l, place(s.file, s.line))) {
+                    view.inputs.push(input);
+                }
+            }
+        }
+        for e in &config.execs {
+            let command = e.command.trim_start();
+            let command = match first_word(command) {
+                ("--no-startup-id", rest) => rest,
+                _ => command,
+            };
+            view.execs.push(Exec {
+                place: place(e.file, e.line),
+                command: command.to_owned(),
+            });
+        }
+        for bar in &config.bars {
+            let file = &config.files[bar.file];
+            let Some(open) = file.lines.iter().position(|l| l.first == bar.origin.line) else {
+                continue;
+            };
+            let mut settings = Vec::new();
+            let mut depth = usize::from(file.lines[open].text.trim_end().ends_with('{'));
+            for (index, line) in file.lines.iter().enumerate().skip(open + 1) {
+                let raw = line.text.trim();
+                if line.comment || raw.is_empty() {
+                    continue;
+                }
+                if raw == "}" {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        break;
+                    }
+                    continue;
+                }
+                if raw == "{" || raw.ends_with('{') {
+                    depth += 1;
+                    continue;
+                }
+                if depth == 1 {
+                    let text = statements
+                        .get(&(bar.file, index))
+                        .map_or(raw, |s| s.text.as_str());
+                    let (keyword, value) = first_word(text);
+                    settings.push(BarSetting {
+                        line: line.first,
+                        keyword: keyword.to_owned(),
+                        value: value.to_owned(),
+                    });
+                }
+            }
+            view.bars.push(Bar {
+                place: place(bar.file, open),
+                settings,
+            });
+        }
+        view.variables = config
+            .variables
+            .iter()
+            .map(|v| {
+                let place = Place {
+                    path: v.origin.path.clone(),
+                    line: v.origin.line,
+                    user: user[v.file],
+                };
+                (v.name.clone(), v.value.clone(), place)
+            })
+            .collect();
+        view
+    }
+
+    /// A variable's value, by its name without `$`, in any letter case:
+    /// the last definition read.
+    pub fn variable(&self, name: &str) -> Option<&str> {
+        self.variables
+            .iter()
+            .rev()
+            .find(|(n, _, _)| n.eq_ignore_ascii_case(name))
+            .map(|(_, v, _)| v.as_str())
+    }
+
+    /// Where the definition [`WmConfig::variable`] reads is.
+    pub fn definition(&self, name: &str) -> Option<&Place> {
+        self.variables
+            .iter()
+            .rev()
+            .find(|(n, _, _)| n.eq_ignore_ascii_case(name))
+            .map(|(_, _, place)| place)
+    }
+}
+
+/// The first word of a line and the rest after the blanks that follow it.
+fn first_word(line: &str) -> (&str, &str) {
+    let line = line.trim_start_matches([' ', '\t']);
+    match line.find([' ', '\t']) {
+        Some(end) => (&line[..end], line[end..].trim_start_matches([' ', '\t'])),
+        None => (line, ""),
+    }
+}
+
+/// The words of a binding line after its keyword: the flags, then the
+/// combo and the command. `None` for a flag the press model does not know.
+fn split_binding(line: &str) -> Option<(Vec<&str>, &str, &str)> {
+    let (_, mut rest) = first_word(line);
+    let mut flags = Vec::new();
+    loop {
+        let (word, after) = first_word(rest);
+        match word {
+            "--release" | "--locked" | "--to-code" | "--whole-window" | "--border"
+            | "--exclude-titlebar" | "--no-warn" | "--no-repeat" | "--inhibited" => {
+                flags.push(word)
+            }
+            w if w.starts_with("--") => return None,
+            _ => break,
+        }
+        rest = after;
+    }
+    let (combo, command) = first_word(rest);
+    (!combo.is_empty()).then_some((flags, combo, command))
+}
+
+/// The combo of a binding line as written.
+fn written_combo(raw: &str) -> String {
+    split_binding(raw.trim()).map_or_else(String::new, |(_, combo, _)| combo.to_owned())
+}
+
+/// A binding from its line with variables replaced.
+fn binding(
+    session: Session,
+    text: &str,
+    written: String,
+    place: Place,
+    mode: Option<String>,
+) -> Option<Binding> {
+    let (flags, combo, command) = split_binding(text.trim())?;
+    let combo = combo.trim_matches('"').to_owned();
+    let (keysym, mods) = match parse_combo(session, &combo) {
+        Combo::Key { keysym, mods } => (keysym, mods),
+        Combo::Mouse => return None,
+    };
+    Some(Binding {
+        place,
+        mode,
+        written,
+        combo,
+        keysym,
+        mods,
+        release: flags.contains(&"--release"),
+        locked: flags.contains(&"--locked"),
+        to_code: flags.contains(&"--to-code"),
+        command: command.to_owned(),
+    })
+}
+
+/// An `input IDENTIFIER xkb_* VALUE` line.
+fn input(line: &str, place: Place) -> Option<InputSetting> {
+    let (keyword, rest) = first_word(line);
+    if !keyword.eq_ignore_ascii_case("input") {
+        return None;
+    }
+    let words = split_words(rest);
+    let [identifier, key, value, ..] = words.as_slice() else {
+        return None;
+    };
+    matches!(
+        key.as_str(),
+        "xkb_layout" | "xkb_variant" | "xkb_options" | "xkb_model"
+    )
+    .then(|| InputSetting {
+        place,
+        identifier: identifier.clone(),
+        key: key.clone(),
+        value: value.clone(),
+    })
+}
+
+/// What a combo names.
+enum Combo {
+    /// A key: its keysym (`None` when unknown) and modifiers.
+    Key { keysym: Option<u32>, mods: u8 },
+    /// A mouse button.
+    Mouse,
+}
+
+/// The modifier bit of a name in a session; `None` for no modifier.
+fn modifier_bit(session: Session, name: &str) -> Option<u8> {
+    use modifier::*;
+    let lower = name.to_ascii_lowercase();
+    let bit = match lower.as_str() {
+        "shift" => SHIFT,
+        "control" | "ctrl" => CONTROL,
+        "mod1" => MOD1,
+        "mod2" => MOD2,
+        "mod3" => MOD3,
+        "mod4" => MOD4,
+        "mod5" => MOD5,
+        "alt" if session == Session::Sway => MOD1,
+        "super" if session == Session::Sway => MOD4,
+        "lock" if session == Session::Sway => LOCK,
+        _ => return None,
+    };
+    Some(bit)
+}
+
+fn parse_combo(session: Session, combo: &str) -> Combo {
+    let parts: Vec<&str> = combo.split('+').collect();
+    let (key, mods) = parts.split_last().expect("split gives one part");
+    let lower = key.to_ascii_lowercase();
+    if lower
+        .strip_prefix("button")
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return Combo::Mouse;
+    }
+    let mut bits = 0;
+    for name in mods {
+        match modifier_bit(session, name) {
+            Some(bit) => bits |= bit,
+            None => {
+                return Combo::Key {
+                    keysym: None,
+                    mods: bits,
+                };
+            }
+        }
+    }
+    let keysym = match session {
+        Session::Sway => keysym::from_name_case_insensitive(key),
+        _ => keysym::from_name(key),
+    };
+    Combo::Key { keysym, mods: bits }
+}
+
+/// The workspace number a combo's `$wsN_key` variable reference names, as
+/// the two digits of its `wm.workspace.NN.key` resource.
+pub fn workspace_key(written: &str) -> Option<String> {
+    let lower = written.to_ascii_lowercase();
+    let mut rest = lower.as_str();
+    while let Some(at) = rest.find("$ws") {
+        let after = &rest[at + 3..];
+        let digits: String = after.chars().take_while(char::is_ascii_digit).collect();
+        if !digits.is_empty() && after[digits.len()..].starts_with("_key") {
+            let number: u32 = digits.parse().ok()?;
+            return Some(format!("{number:02}"));
+        }
+        rest = after;
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use doctor_core::RootFs;
+    use doctor_core::testutil::TempTree;
+    use doctor_core::wm::World;
+
+    use super::*;
+
+    #[test]
+    fn combos_follow_each_window_manager() {
+        let Combo::Key { keysym, mods } = parse_combo(Session::Sway, "Super+Shift+A") else {
+            panic!()
+        };
+        assert_eq!(
+            (keysym, mods),
+            (Some(0x61), modifier::MOD4 | modifier::SHIFT)
+        );
+        let Combo::Key { keysym, .. } = parse_combo(Session::I3, "Mod4+A") else {
+            panic!()
+        };
+        assert_eq!(keysym, Some(0x41));
+        let Combo::Key { keysym, .. } = parse_combo(Session::I3, "Alt+a") else {
+            panic!()
+        };
+        assert_eq!(keysym, None);
+        let Combo::Key { keysym, mods } = parse_combo(Session::I3, "ctrl+mod1+Return") else {
+            panic!()
+        };
+        assert_eq!(
+            (keysym, mods),
+            (Some(0xff0d), modifier::CONTROL | modifier::MOD1)
+        );
+        assert!(matches!(parse_combo(Session::I3, "button4"), Combo::Mouse));
+        assert_eq!(workspace_key("$mod+$ws10_key"), Some("10".into()));
+        assert_eq!(workspace_key("$mod+Shift+$WS3_KEY"), Some("03".into()));
+        assert_eq!(workspace_key("$mod+$ws1"), None);
+    }
+
+    #[test]
+    fn the_view_reads_bindings_modes_bars_and_inputs() {
+        let tree = TempTree::new();
+        tree.file(
+            "/etc/regolith/sway/config",
+            "set $mod Mod4\nset $alt Mod1\nset $back $alt+BackSpace\n\
+             bindsym $mod+$back \\\n  exec x\nmode \"resize\" {\n  bindsym --release h resize\n}\n\
+             bar {\n  font pango:Sans\n  bindsym button4 nop\n  colors {\n    background #000\n  }\n}\n\
+             input type:keyboard {\n  xkb_layout de\n}\ninput * xkb_variant ''\nexec_always --no-startup-id setxkbmap us\n",
+        );
+        let fs = RootFs::new(tree.root()).unwrap();
+        let world = World::read(&fs, Some("/home/u"));
+        let c = WmConfig::new(&world.config(&fs, Session::Sway));
+        assert_eq!(c.bindings.len(), 2);
+        assert_eq!(c.bindings[0].combo, "Mod4+Mod1+BackSpace");
+        assert_eq!(c.bindings[0].written, "$mod+$back");
+        assert_eq!(c.bindings[0].command, "exec x");
+        assert_eq!(c.bindings[0].place.line, 4);
+        assert_eq!(c.bindings[1].mode.as_deref(), Some("resize"));
+        assert!(c.bindings[1].release);
+        assert_eq!(c.bars.len(), 1);
+        assert_eq!(c.bars[0].settings.len(), 2);
+        assert_eq!(c.bars[0].get("font").unwrap().value, "pango:Sans");
+        assert_eq!(c.inputs.len(), 2);
+        assert_eq!(c.inputs[0].identifier, "type:keyboard");
+        assert_eq!(c.inputs[0].value, "de");
+        assert_eq!(c.inputs[1].value, "");
+        assert_eq!(c.execs[0].command, "setxkbmap us");
+        assert_eq!(c.variable("BACK"), Some("Mod1+BackSpace"));
+        assert_eq!(c.definition("mod").map(|p| p.line), Some(1));
+    }
+}
