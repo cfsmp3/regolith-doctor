@@ -561,16 +561,13 @@ fn explain_rejects_unknown_ids_and_defers_topics() {
 
 #[test]
 fn unimplemented_commands_exit_four() {
-    for args in [&["validate"][..], &["report", "--redact"]] {
-        let out = doctor(args);
-        assert_eq!(out.status.code(), Some(4), "{args:?}");
-        assert!(
-            String::from_utf8(out.stderr)
-                .unwrap()
-                .contains("not implemented yet"),
-            "{args:?}"
-        );
-    }
+    let out = doctor(&["validate"]);
+    assert_eq!(out.status.code(), Some(4));
+    assert!(
+        String::from_utf8(out.stderr)
+            .unwrap()
+            .contains("not implemented yet")
+    );
 }
 
 #[test]

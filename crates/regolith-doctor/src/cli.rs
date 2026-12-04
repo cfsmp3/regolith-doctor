@@ -180,12 +180,18 @@ pub enum Command {
         #[command(subcommand)]
         action: SnapshotAction,
     },
-    /// Write a support bundle for bug reports (not implemented yet)
+    /// Print a support report for bug reports: what regolith-diagnostic prints, then the findings, with private data replaced
     Report {
-        /// Remove user names, home paths, host names and similar data
+        /// Sessions to report; by default the running session's type, else the installed sessions
+        #[arg(long, value_enum)]
+        session: Option<SessionArg>,
+        /// Keep user names, home paths, host names, addresses and secrets
+        #[arg(long, conflicts_with = "redact")]
+        no_redact: bool,
+        /// Replace user names, home paths, host names, addresses and secrets (the default)
         #[arg(long)]
         redact: bool,
-        /// Write to FILE instead of standard output
+        /// Write the report as a gzip-compressed tar bundle to FILE, which must not exist
         #[arg(short, long, value_name = "FILE")]
         output: Option<PathBuf>,
     },

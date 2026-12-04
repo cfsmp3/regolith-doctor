@@ -10,6 +10,7 @@ mod fix;
 mod keyboard;
 mod keys;
 mod live;
+mod report;
 mod session;
 mod settings;
 mod snapshot;
@@ -96,7 +97,7 @@ fn run(cli: &Cli) -> Result<ExitStatus, Failure> {
             if global.json {
                 print_json(&report)?;
             } else {
-                print_text(&report);
+                print!("{}", findings_text(&report));
             }
             Ok(report.exit_status())
         }
@@ -144,6 +145,20 @@ fn run(cli: &Cli) -> Result<ExitStatus, Failure> {
                 model: model.as_deref(),
             }),
         ),
+        Command::Report {
+            session,
+            no_redact,
+            redact: _,
+            output,
+        } => report::report(
+            global,
+            probes,
+            &report::ReportArgs {
+                session: *session,
+                redact: !no_redact,
+                output: output.as_deref(),
+            },
+        ),
         Command::Undo { txid } => fix::undo(global, txid.as_deref()),
         Command::Config { session } => config::config(global, *session),
         Command::History => fix::history(global),
@@ -160,7 +175,8 @@ pub(crate) fn is_live_root(global: &Global) -> bool {
 /// command (an unusable recording is a usage error). Otherwise the running
 /// session, for the commands that judge it and only for the root `/`;
 /// the journal is read only by the commands that report it (`check`,
-/// `live` and `snapshot save`, never `fix`). Every other run asks nothing.
+/// `live`, `snapshot save` and `report`, never `fix`). Every other run
+/// asks nothing.
 fn probes(global: &Global, command: &Command) -> Result<Arc<Probes>, Failure> {
     if let Some(dir) = &global.snapshot {
         let recording =
@@ -168,7 +184,10 @@ fn probes(global: &Global, command: &Command) -> Result<Arc<Probes>, Failure> {
         return Ok(Arc::new(Probes::replay(recording)));
     }
     let journal = match command {
-        Command::Check { .. } | Command::Live { .. } | Command::Snapshot { .. } => true,
+        Command::Check { .. }
+        | Command::Live { .. }
+        | Command::Snapshot { .. }
+        | Command::Report { .. } => true,
         Command::Fix { .. } => false,
         _ => return Ok(Arc::new(Probes::off())),
     };
@@ -249,10 +268,15 @@ pub(crate) fn print_json<T: Serialize>(value: &T) -> Result<(), Failure> {
     writeln!(out).map_err(|e| Failure::Error(format!("cannot write output: {e}")))
 }
 
-fn print_text(report: &Report) {
+/// The text form of a `check` report, summary line included.
+pub(crate) fn findings_text(report: &Report) -> String {
+    use std::fmt::Write as _;
+    // Writing to a String cannot fail, so the results are ignored.
+    let mut out = String::new();
     for finding in &report.findings {
         let sessions: Vec<String> = finding.sessions.iter().map(ToString::to_string).collect();
-        println!(
+        let _ = writeln!(
+            out,
             "{} {} [{}]: {}",
             finding.id,
             finding.severity,
@@ -261,31 +285,33 @@ fn print_text(report: &Report) {
         );
         for evidence in &finding.evidence {
             if let Some(path) = &evidence.path {
-                match evidence.line {
-                    Some(line) => println!("  at {path}:{line}"),
-                    None => println!("  at {path}"),
-                }
+                let _ = match evidence.line {
+                    Some(line) => writeln!(out, "  at {path}:{line}"),
+                    None => writeln!(out, "  at {path}"),
+                };
             }
             if let Some(note) = &evidence.note {
-                println!("  found: {note}");
+                let _ = writeln!(out, "  found: {note}");
             }
         }
         for fix in &finding.fixes {
-            println!("  fix ({}): {}", fix.class, fix.summary);
+            let _ = writeln!(out, "  fix ({}): {}", fix.class, fix.summary);
         }
     }
     for failure in &report.failures {
-        println!("{} failed to run: {}", failure.id, failure.message);
+        let _ = writeln!(out, "{} failed to run: {}", failure.id, failure.message);
     }
     if !report.skipped.is_empty() {
         let ids: Vec<String> = report.skipped.iter().map(|s| s.id.to_string()).collect();
-        println!(
+        let _ = writeln!(
+            out,
             "skipped, no running session and no snapshot: {}",
             ids.join(", ")
         );
     }
     let plural = |n: usize, word: &str| format!("{n} {word}{}", if n == 1 { "" } else { "s" });
-    println!(
+    let _ = writeln!(
+        out,
         "{} run: {}, {}, {} info{}",
         plural(report.checks.len(), "check"),
         plural(report.count(Severity::Error), "error"),
@@ -297,4 +323,5 @@ fn print_text(report: &Report) {
             format!(", {} failed", report.failures.len())
         }
     );
+    out
 }
