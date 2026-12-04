@@ -31,6 +31,7 @@ fn context(tree: &TempTree, session: Option<Session>, probes: &[(&str, Value)]) 
     cx.probes = Arc::new(Probes::replay(Recording {
         session,
         socket: Some("/run/user/1000/wm.sock".to_owned()),
+        recorded_at: None,
         probes: probes
             .iter()
             .map(|(n, d)| ((*n).to_owned(), Answer::ok(d.clone())))

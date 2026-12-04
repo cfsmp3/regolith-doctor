@@ -2,9 +2,11 @@
 //! `--snapshot`.
 
 use std::path::Path;
+use std::time::SystemTime;
 
 use doctor_core::ExitStatus;
 use doctor_core::probe::{Probes, snapshot};
+use doctor_core::utc::Utc;
 use serde::Serialize;
 
 use crate::Failure;
@@ -22,7 +24,9 @@ pub fn save(global: &Global, probes: &Probes, dir: &Path) -> Result<ExitStatus, 
             global.root.display()
         )));
     }
-    let recording = probes.record();
+    let recorded_at = Utc::from_system(SystemTime::now()).rfc3339();
+    let mut recording = probes.record();
+    recording.recorded_at = Some(recorded_at);
     let path =
         snapshot::save(dir, &recording.to_json()).map_err(|e| Failure::Error(e.to_string()))?;
     if global.json {

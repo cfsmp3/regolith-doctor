@@ -91,6 +91,7 @@ pub mod rootfs;
 pub mod session;
 pub mod sha256;
 pub mod sources;
+pub mod utc;
 pub mod version;
 pub mod wm;
 pub mod xkb;

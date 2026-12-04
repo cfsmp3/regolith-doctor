@@ -5,8 +5,9 @@
 //! replay. The reader is lenient about what it can do without (a missing
 //! `session` is `null`, a missing `probes` is empty, a missing `error` or
 //! `data` is `null`) and strict about the rest: an unknown schema
-//! version, a session other than `i3` or `sway`, or a probe whose status
-//! is not one of the four words makes the document unusable.
+//! version, a session other than `i3` or `sway`, a `socket` or
+//! `recorded_at` that is neither a string nor `null`, or a probe whose
+//! status is not one of the four words makes the document unusable.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -51,13 +52,21 @@ pub enum SnapshotError {
 
 /// Reads `DIR/snapshot.json`.
 pub fn load(dir: &Path) -> Result<Recording, SnapshotError> {
+    load_document(dir).map(|(_, recording)| recording)
+}
+
+/// Reads `DIR/snapshot.json`, giving the document as written and the
+/// recording it holds.
+pub fn load_document(dir: &Path) -> Result<(Value, Recording), SnapshotError> {
     let path = dir.join(FILE_NAME);
     let bytes = fs::read(&path)
         .map_err(|e| SnapshotError::Invalid(format!("cannot read {}: {e}", path.display())))?;
     let doc: Value = serde_json::from_slice(&bytes).map_err(|e| {
         SnapshotError::Invalid(format!("{} is not valid JSON: {e}", path.display()))
     })?;
-    parse(&doc).map_err(|why| SnapshotError::Invalid(format!("{}: {why}", path.display())))
+    let recording =
+        parse(&doc).map_err(|why| SnapshotError::Invalid(format!("{}: {why}", path.display())))?;
+    Ok((doc, recording))
 }
 
 /// The recording a snapshot document holds.
@@ -79,6 +88,11 @@ pub fn parse(doc: &Value) -> Result<Recording, String> {
         Some(Value::String(s)) => Some(s.clone()),
         Some(other) => return Err(format!("socket {other} is not a string")),
     };
+    let recorded_at = match object.get("recorded_at") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(s.clone()),
+        Some(other) => return Err(format!("recorded_at {other} is not a string")),
+    };
     let mut probes = BTreeMap::new();
     match object.get("probes") {
         None | Some(Value::Null) => {}
@@ -93,6 +107,7 @@ pub fn parse(doc: &Value) -> Result<Recording, String> {
     Ok(Recording {
         session,
         socket,
+        recorded_at,
         probes,
     })
 }
@@ -210,6 +225,7 @@ mod tests {
         let recording = Recording {
             session: Some(Session::I3),
             socket: Some("/run/user/1000/i3/ipc-socket.1".to_owned()),
+            recorded_at: Some("2026-11-15T09:30:00Z".to_owned()),
             probes: BTreeMap::from([
                 (super::super::WM_OUTPUTS.to_owned(), Answer::ok(json!([]))),
                 (super::super::JOURNAL.to_owned(), Answer::error("line 2")),
@@ -258,6 +274,7 @@ mod tests {
     fn reads_leniently_but_refuses_what_it_cannot_judge() {
         let minimal = parse(&json!({"schema_version": 1})).unwrap();
         assert_eq!(minimal.session, None);
+        assert_eq!(minimal.recorded_at, None);
         assert!(minimal.probes.is_empty());
         let recorded = parse(&json!({
             "schema_version": 1,
@@ -280,6 +297,7 @@ mod tests {
             json!({"schema_version": 2}),
             json!({"schema_version": "1"}),
             json!({"schema_version": 1, "session": "gnome"}),
+            json!({"schema_version": 1, "recorded_at": 5}),
             json!({"schema_version": 1, "probes": []}),
             json!({"schema_version": 1, "probes": {"x": {"status": "fine"}}}),
             json!({"schema_version": 1, "probes": {"x": {}}}),

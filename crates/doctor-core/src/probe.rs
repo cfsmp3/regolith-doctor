@@ -74,9 +74,16 @@ pub const SYSTEMD_UNITS: &str = "systemd.units";
 pub const SYSTEMD_ENVIRONMENT: &str = "systemd.environment";
 /// The compositor's journal entries.
 pub const JOURNAL: &str = "journal";
+/// The session's `XDG_SESSION_TYPE` and `DESKTOP_SESSION`.
+pub const SESSION_ENVIRONMENT: &str = "session.environment";
+/// The running kernel's identity, as `uname -snrvm` prints it.
+pub const SYSTEM_UNAME: &str = "system.uname";
+
+/// Where the running kernel publishes its identity.
+pub const KERNEL_DIR: &str = "/proc/sys/kernel";
 
 /// Every probe, in the order a snapshot lists them.
-pub const ALL: [&str; 14] = [
+pub const ALL: [&str; 16] = [
     WM_VERSION,
     WM_OUTPUTS,
     WM_WORKSPACES,
@@ -91,6 +98,8 @@ pub const ALL: [&str; 14] = [
     SYSTEMD_UNITS,
     SYSTEMD_ENVIRONMENT,
     JOURNAL,
+    SESSION_ENVIRONMENT,
+    SYSTEM_UNAME,
 ];
 
 /// Regolith's compositor unit (picom).
@@ -224,6 +233,10 @@ pub struct LiveEnv {
     pub runtime_dir: Option<OsString>,
     /// `HOME`.
     pub home: Option<OsString>,
+    /// `XDG_SESSION_TYPE`, for the `session.environment` probe.
+    pub session_type: Option<OsString>,
+    /// `DESKTOP_SESSION`, for the `session.environment` probe.
+    pub desktop_session: Option<OsString>,
 }
 
 impl LiveEnv {
@@ -238,6 +251,8 @@ impl LiveEnv {
             xauthority: var("XAUTHORITY"),
             runtime_dir: var("XDG_RUNTIME_DIR"),
             home: var("HOME"),
+            session_type: var("XDG_SESSION_TYPE"),
+            desktop_session: var("DESKTOP_SESSION"),
         }
     }
 
@@ -266,6 +281,8 @@ pub struct Recording {
     pub session: Option<Session>,
     /// The IPC socket that answered, when there was one.
     pub socket: Option<String>,
+    /// When it was recorded, RFC 3339 UTC to the second, when known.
+    pub recorded_at: Option<String>,
     /// Answers by probe name.
     pub probes: BTreeMap<String, Answer>,
 }
@@ -287,6 +304,7 @@ impl Recording {
             "schema_version": snapshot::SCHEMA_VERSION,
             "session": self.session,
             "socket": self.socket,
+            "recorded_at": self.recorded_at,
             "probes": probes,
         })
     }
@@ -360,6 +378,8 @@ impl Probes {
                 bus: OnceLock::new(),
                 systemd: OnceLock::new(),
                 journal_answer: OnceLock::new(),
+                environment: OnceLock::new(),
+                uname: OnceLock::new(),
             })),
         }
     }
@@ -428,11 +448,13 @@ impl Probes {
         self.answer(name).data()
     }
 
-    /// Every probe's answer, asking each one now when live.
+    /// Every probe's answer, asking each one now when live. The time of
+    /// the recording is left for the caller to set.
     pub fn record(&self) -> Recording {
         Recording {
             session: self.session(),
             socket: self.socket().map(str::to_owned),
+            recorded_at: None,
             probes: ALL
                 .iter()
                 .map(|name| ((*name).to_owned(), self.answer(name).clone()))
@@ -460,6 +482,8 @@ struct Live {
     bus: OnceLock<[Answer; 2]>,
     systemd: OnceLock<[Answer; 2]>,
     journal_answer: OnceLock<Answer>,
+    environment: OnceLock<Answer>,
+    uname: OnceLock<Answer>,
 }
 
 impl Live {
@@ -512,9 +536,48 @@ impl Live {
                     journal::Outcome::Malformed(why) => Answer::error(why),
                 }
             }),
+            SESSION_ENVIRONMENT => self
+                .environment
+                .get_or_init(|| session_environment(&self.env)),
+            SYSTEM_UNAME => self.uname.get_or_init(|| uname(Path::new(KERNEL_DIR))),
             _ => &UNAVAILABLE,
         }
     }
+}
+
+/// The two session variables, each a string or `null`.
+fn session_environment(env: &LiveEnv) -> Answer {
+    let text = |v: &Option<OsString>| v.as_ref().map(|v| v.to_string_lossy().into_owned());
+    Answer::ok(json!({
+        "XDG_SESSION_TYPE": text(&env.session_type),
+        "DESKTOP_SESSION": text(&env.desktop_session),
+    }))
+}
+
+/// The kernel identity from `ostype`, `hostname`, `osrelease`, `version`
+/// and `arch` in `dir` (`/proc/sys/kernel` when live), each without its
+/// final newline: `uname -snrvm`'s five fields. An error when any of them
+/// cannot be read.
+pub fn uname(dir: &Path) -> Answer {
+    let mut data = serde_json::Map::new();
+    for (field, file) in [
+        ("sysname", "ostype"),
+        ("nodename", "hostname"),
+        ("release", "osrelease"),
+        ("version", "version"),
+        ("machine", "arch"),
+    ] {
+        let path = dir.join(file);
+        match std::fs::read(&path) {
+            Ok(bytes) => {
+                let text = String::from_utf8_lossy(&bytes);
+                let value = text.strip_suffix('\n').unwrap_or(&text);
+                data.insert(field.to_owned(), Value::String(value.to_owned()));
+            }
+            Err(e) => return Answer::error(format!("cannot read {}: {e}", path.display())),
+        }
+    }
+    Answer::ok(Value::Object(data))
 }
 
 /// An IPC failure as an answer.
@@ -1017,14 +1080,63 @@ mod tests {
         assert_eq!(probes.source(), None);
         let recording = probes.record();
         assert_eq!(recording.session, None);
+        assert_eq!(recording.recorded_at, None);
         for name in ALL {
+            // The session variables and the kernel need no session.
+            if name == SESSION_ENVIRONMENT || name == SYSTEM_UNAME {
+                continue;
+            }
             assert_eq!(recording.probes[name].status, Status::Unavailable, "{name}");
         }
+        assert_eq!(
+            recording.probes[SESSION_ENVIRONMENT].data(),
+            Some(&json!({ "XDG_SESSION_TYPE": null, "DESKTOP_SESSION": null }))
+        );
         let doc = recording.to_json();
         assert_eq!(doc["schema_version"], 1);
         assert_eq!(doc["session"], Value::Null);
         assert_eq!(doc["probes"]["journal"]["status"], "unavailable");
         assert_eq!(doc["probes"]["journal"]["error"], Value::Null);
+        assert_eq!(doc["recorded_at"], Value::Null);
+    }
+
+    #[test]
+    fn the_session_variables_and_the_kernel_identity() {
+        let env = LiveEnv {
+            session_type: Some("wayland".into()),
+            ..LiveEnv::default()
+        };
+        let probes = Probes::live(env, None, false);
+        assert_eq!(
+            probes.data(SESSION_ENVIRONMENT),
+            Some(&json!({ "XDG_SESSION_TYPE": "wayland", "DESKTOP_SESSION": null }))
+        );
+        let dir = crate::testutil::TempTree::new();
+        dir.file("/ostype", "Linux\n")
+            .file("/hostname", "box.example.org\n")
+            .file("/osrelease", "6.12.0-21-generic\n")
+            .file(
+                "/version",
+                "#1 SMP PREEMPT_DYNAMIC Tue Nov 11 10:22:41 UTC 2026\n",
+            )
+            .file("/arch", "x86_64\n\n");
+        assert_eq!(
+            uname(dir.root()).data(),
+            Some(&json!({
+                "sysname": "Linux",
+                "nodename": "box.example.org",
+                "release": "6.12.0-21-generic",
+                "version": "#1 SMP PREEMPT_DYNAMIC Tue Nov 11 10:22:41 UTC 2026",
+                "machine": "x86_64\n",
+            }))
+        );
+        std::fs::remove_file(dir.path("/arch")).unwrap();
+        assert_eq!(uname(dir.root()).status, Status::Error);
+        // Under another root nothing is asked.
+        assert_eq!(
+            Probes::off().answer(SYSTEM_UNAME).status,
+            Status::Unavailable
+        );
     }
 
     #[test]
@@ -1055,6 +1167,7 @@ mod tests {
         let replay = Probes::replay(Recording {
             session: Some(Session::Sway),
             socket: None,
+            recorded_at: None,
             probes,
         });
         assert!(replay.has_session_data());

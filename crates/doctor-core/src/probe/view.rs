@@ -508,6 +508,7 @@ mod tests {
         Probes::replay(Recording {
             session: Some(session),
             socket: None,
+            recorded_at: None,
             probes: probes
                 .iter()
                 .map(|(n, d)| ((*n).to_owned(), Answer::ok(d.clone())))
