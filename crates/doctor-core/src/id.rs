@@ -23,6 +23,8 @@ pub enum Area {
     Comp,
     /// Displays and outputs.
     Disp,
+    /// Dnf repositories.
+    Dnf,
     /// The platform Regolith runs on.
     Env,
     /// Pointer and touchpad input.
@@ -49,12 +51,13 @@ pub enum Area {
 
 impl Area {
     /// Every area, in sort order.
-    pub const ALL: [Area; 16] = [
+    pub const ALL: [Area; 17] = [
         Area::Apt,
         Area::Bar,
         Area::Cfg,
         Area::Comp,
         Area::Disp,
+        Area::Dnf,
         Area::Env,
         Area::Input,
         Area::Kbd,
@@ -76,6 +79,7 @@ impl Area {
             Area::Cfg => "CFG",
             Area::Comp => "COMP",
             Area::Disp => "DISP",
+            Area::Dnf => "DNF",
             Area::Env => "ENV",
             Area::Input => "INPUT",
             Area::Kbd => "KBD",
