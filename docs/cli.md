@@ -12,7 +12,7 @@ Commands marked *planned* parse their arguments but exit with status 4 and the m
 |---|---|
 | `--root <DIR>` | Inspect the system rooted at DIR (default `/`). Every file is read relative to it. |
 | `--home <DIR>` | The user's home directory, as a path inside the root. Without it, the home is `$HOME` when the root is `/`; with another root there is no home, and nothing in a home is read or reported. |
-| `--user <NAME>` | The user whose configuration is inspected; the home directory comes from the root's passwd file (planned). |
+| `--user <NAME>` | The user whose configuration is inspected; the home directory comes from the root's passwd file (planned: the option is accepted but has no effect yet, and does not exit with 4). |
 | `--snapshot <DIR>` | Judge the session recorded with `snapshot save DIR` instead of the running one: every probe reads its answer from `DIR/snapshot.json` (see [Snapshots](#snapshots)). |
 | `--json` | Machine-readable output. |
 | `--no-color` | No colour in text output. |
@@ -37,7 +37,7 @@ Global options may come before or after the command.
 | `validate [--session S]` | Run `i3 -C` and `sway -C -d` on the configuration and map every message to a file and line. | planned |
 | `live [--session i3\|sway\|both]` | What the running session (or a snapshot) reports: configuration, outputs, workspaces, bars, resources, bus, units and journal (see [Live](#live)). | works |
 | `snapshot save <DIR>` | Record every probe's answer for replay with `--snapshot` (see [Snapshots](#snapshots)). | works |
-| `report [--redact] [-o FILE]` | Support bundle for bug reports. | planned |
+| `report [--session i3\|sway\|both] [--no-redact \| --redact] [-o FILE]` | A support report for bug reports: what `regolith-diagnostic` prints, then the findings, with private data replaced; `-o` writes it as one bundle file (see [Report](#report)). | works |
 
 `check --id` with a catalogued but not yet implemented id exits with status 4; an id that is not in the catalog exits with status 3.
 
@@ -160,7 +160,7 @@ For each key and session the doctor reports the `value` the session's lookup fin
 
 ## The running session
 
-`check`, `live`, `snapshot save` and `fix` ask the running session itself, but only for the root `/` and only without `--snapshot`. Under another root or with `--snapshot` nothing live is read: no variable below is consulted, no socket is opened and no program is started.
+`check`, `live`, `snapshot save`, `report` and `fix` ask the running session itself, but only for the root `/` and only without `--snapshot`. Under another root or with `--snapshot` nothing live is read: no variable below is consulted, no socket is opened and no program is started.
 
 Asking live, the doctor reads these environment variables and no others:
 
@@ -173,6 +173,7 @@ Asking live, the doctor reads these environment variables and no others:
 | `XAUTHORITY` | X11 authority file; when unset, `<home>/.Xauthority`. |
 | `XDG_RUNTIME_DIR` | The bus address `unix:path=<XDG_RUNTIME_DIR>/bus` when `DBUS_SESSION_BUS_ADDRESS` gives none, and the journal call's environment. |
 | `HOME` | The journal call's environment. |
+| `XDG_SESSION_TYPE`, `DESKTOP_SESSION` | The `session.environment` probe; only `report` and `snapshot save` consult them. |
 
 Every other command reads no environment variable except `$HOME` for the home when the root is `/`.
 
@@ -191,8 +192,12 @@ Each question is a *probe*, recorded with a status: `ok`; `unavailable` when it 
 | `systemd.units` | The systemd user manager's state of `regolith-compositor-picom.service`. |
 | `systemd.environment` | The systemd user manager's `Environment`. |
 | `journal` | The compositor unit's entries in the user journal. |
+| `session.environment` | The doctor's own `XDG_SESSION_TYPE` and `DESKTOP_SESSION`. |
+| `system.uname` | The running kernel's identity, from `/proc/sys/kernel/{ostype,hostname,osrelease,version,arch}`: `error` when any of them cannot be read. |
 
-The one program the doctor may start is the journal reader, and only while asking live for `check`, `live` and `snapshot save`: `/usr/bin/journalctl --user --boot --output=json --no-pager --quiet --lines=200 --user-unit=regolith-compositor-picom.service`, with an environment holding only `HOME` and `XDG_RUNTIME_DIR`, standard input from `/dev/null`, killed after 10 s. A missing `journalctl`, a non-zero exit or a timeout makes the journal probe `unavailable`; the run goes on. Every other command, `fix` included, starts no program at all.
+`report` and `snapshot save` ask every probe; the other commands ask only the ones their checks need, and never `session.environment` or `system.uname`.
+
+The one program the doctor may start is the journal reader, and only while asking live for `check`, `live`, `snapshot save` and `report`: `/usr/bin/journalctl --user --boot --output=json --no-pager --quiet --lines=200 --user-unit=regolith-compositor-picom.service`, with an environment holding only `HOME` and `XDG_RUNTIME_DIR`, standard input from `/dev/null`, killed after 10 s. A missing `journalctl`, a non-zero exit or a timeout makes the journal probe `unavailable`; the run goes on. Every other command, `fix` included, starts no program at all.
 
 [Architecture](architecture.md#reading-the-system) describes the protocols and where i3 and sway answer differently.
 
@@ -248,6 +253,7 @@ The document:
   "schema_version": 1,
   "session": "sway",
   "socket": "/run/user/1000/sway-ipc.1000.1234.sock",
+  "recorded_at": "2026-11-15T09:30:00Z",
   "probes": {
     "wm.version": { "status": "ok", "error": null, "data": { "variant": "sway", "human_readable": "1.11" } },
     "x11.resources": { "status": "unavailable", "error": null, "data": null }
@@ -256,6 +262,7 @@ The document:
 ```
 
 - `session` is `i3`, `sway` or `null`; `socket` is the socket that answered, or `null`.
+- `recorded_at` is the recording time, RFC 3339 UTC to the second. Documents written before it existed lack the key, and load all the same.
 - `probes` holds every probe by name with `status`, `error` (the text when the status is `error`, otherwise `null`) and `data` (`null` unless the status is `ok`):
 
 | Probe | `data` |
@@ -270,6 +277,8 @@ The document:
 | `systemd.units` | `[{ "unit", "load_state", "active_state", "sub_state", "result", "n_restarts" }]`; a unit the manager has not loaded is shown `inactive`/`dead`. |
 | `systemd.environment` | The manager's `Environment` strings, in its order. |
 | `journal` | The entries as `journalctl` printed them, parsed, oldest first. |
+| `session.environment` | `{ "XDG_SESSION_TYPE", "DESKTOP_SESSION" }`, each a string or `null` when unset. |
+| `system.uname` | `{ "sysname", "nodename", "release", "version", "machine" }`: the five files' contents, each without its final newline, as `uname -snrvm` prints them. |
 
 `--snapshot DIR` replays the document for any command. A probe missing from it counts as `unavailable`; files still come from `--root`, so CFG-015, XRES-009 and DISP-003 compare the recorded session with the replay root's files. A missing or unreadable `snapshot.json`, invalid JSON, an unknown `schema_version`, or an unknown session or status word is a usage error (exit 3). Events are never recorded; they are used only to confirm a reload.
 ## Bar
@@ -341,6 +350,79 @@ The document:
 - `skipped` lists, in reading order, what an include touched but did not load: `path`, `reason` (`already-read`, `directory`, and in the replacement model `replaced`, `switched-off`, `ignored-name` and `passed-over`) and `included_from`.
 - `variables` has one record per definition, as read: the `name` without `$`, the `value` the session stores, the `origin` (file and first physical line), the `kind` (`set` or `set_from_resource`) and, for `set_from_resource`, the `resource` read with `uses_default`; `null` for `set`.
 - `bindings`, `bars` and `execs` are in reading order, as described above.
+
+## Report
+
+```
+regolith-doctor [GLOBAL OPTIONS] report [--session i3|sway|both] [--no-redact | --redact] [-o FILE]
+```
+
+`report` prints what `regolith-diagnostic` prints, section by section and in its order, then the findings, built from the doctor's own models rather than from running programs. It starts nothing but the journal call (live only) and writes nothing but the `-o` bundle.
+
+- Sessions: `--session` when given; otherwise `XDG_SESSION_TYPE` from the `session.environment` probe, live or recorded (`wayland` reports sway, `x11` i3); otherwise every session whose session file exists; otherwise i3. Sway comes before i3 wherever both appear. The findings are those `check --session` prints for the reported sessions.
+- Without `-o`, the text report goes to standard output, or the JSON report with `--json`. With `-o FILE`, the bundle is written and standard output gets `wrote FILE`, or with `--json` one line `{"schema_version":1,"bundle":"FILE","size":N,"sha256":"..."}`, `FILE` as given.
+- The time shown is the current time live, the snapshot's `recorded_at` under `--snapshot`, and unknown otherwise (also for a snapshot without `recorded_at`).
+
+### Sections
+
+| Section | Text | JSON (`sections`) |
+|---|---|---|
+| header | `--- Regolith Diagnostic - <time>`, the time in RFC 3339 or `unknown` | (`generated_at`) |
+| version | Dump of `/etc/regolith/version` | `version` |
+| session | `XDG_SESSION_TYPE=`, `DESKTOP_SESSION=`, `Installed sessions:` with ` regolith-x11` and ` regolith-wayland` for each session file, or ` none` | `session` |
+| System Info | `--- System Info`, then `uname -snrvm`'s line from `system.uname`, or `--- [kernel identity <status>]` | `system` |
+| lsb-release | Dump of `/etc/lsb-release` | `lsb_release` |
+| Distribution | `--- Distribution`, `Name:`, `Version:`, `Codename:`, `ID:`, `ID-like:` from the first readable of `/etc/os-release` and `/usr/lib/os-release` (an empty value counts as unset), then a dump of that file | `distribution` |
+| Regolith packages | `--- Regolith packages`, `dpkg:`, then `name[:arch] version[ (state)]` for each listed package of the dpkg database matching `*regolith*`, `i3xrocks*`, `i3-next-workspace`, `ilia`, `remontoire`, `trawl*`, `libtrawl*` or `xrescat`, by name then architecture; `[no Regolith packages installed]`; `[no dpkg database]` instead of `dpkg:` | `packages` |
+| Regolith package sources | `--- Regolith package sources`, then `--- <path>:` and the lines but blank and comment lines of each source file that names Regolith before a `#` or `;`; or `--- [no Regolith package sources found]` | `sources` |
+| Xresources | `--- Xresources`, dumps of `~/.Xresources`, `~/.config/regolith3/Xresources` and `~/.cache/regolith3/Xresources-generated` (or `--- [no home]`), then each reported session's loaded resources (`trawl.resources` for sway, `x11.resources` for i3), `--- [no loaded resources]` or `--- [loaded resources <status>]` | `xresources` |
+| sway, i3 | For each reported session: `--- sway` or `--- i3`, `installed: <package> <version>` (the package whose file list has `/usr/bin/sway` or `/usr/bin/i3`) or `installed: not installed`, `running: <version>` or `running: not running`, dumps of `/etc/regolith/<wm>/config` and `~/.config/regolith3/<wm>/config` (or `--- [no home]`), and a listing of `/usr/share/regolith/<wm>/config.d` | `wm` |
+| i3xrocks config | `--- i3xrocks config` and every path from `/usr/share/i3xrocks` down, links not followed, in byte order; or `--- [/usr/share/i3xrocks does not exist]` | `i3xrocks` |
+| dconf | `--- dconf`, then per reported session `[sway]` or `[i3]` and `<schema> <key> <value>` lines, values as `gsettings get` prints them, for `org.gnome.desktop.interface`, `org.gnome.desktop.background`, `org.gnome.gnome-flashback` (i3 only), `org.regolith-linux.ilia`, `org.gnome.desktop.wm.keybindings`, `org.gnome.settings-daemon.plugins.media-keys` and `org.gnome.desktop.wm.preferences`; `--- [schema <name> is not installed]` | `dconf` |
+| Findings | `--- Findings`, then what `check` prints | (`findings`) |
+
+A dump of a path is `--- <path>:` and the file, with a final newline added when missing, for a readable regular UTF-8 file of at most 1 MiB without NUL bytes; otherwise `--- [<path> does not exist]`, `--- [<path> cannot be read]`, `--- [<path> is larger than 1 MiB]` or `--- [<path> is not UTF-8 text]`. A listing prints `<mode> <owner> <group> <size> <YYYY-MM-DD HH:MM> <name>[ -> <target>]` per entry not starting with a dot, by name, with names from the root's `passwd` and `group` and the time in UTC; `--- [<path> does not exist]` or `--- [<path> cannot be read]` otherwise. Paths are always the paths inside the root.
+
+`report --json` prints one object; the bundle stores the same object:
+
+```json
+{
+  "schema_version": 1,
+  "generated_at": "2026-12-03T14:22:10Z",
+  "source": "live",
+  "redacted": true,
+  "redactions": { "user": 1, "home": 1, "hostname": 1, "mac": 0, "email": 0, "secret": 0 },
+  "sessions": ["sway", "i3"],
+  "sections": { "version": { "path": "/etc/regolith/version", "state": "ok", "text": "3.5\n" } },
+  "findings": { "schema_version": 1 }
+}
+```
+
+- `generated_at` is the time shown, or `null`. `source` is `live`, `snapshot`, or `null` without session data. `redactions` counts the distinct values replaced per kind, all zeros with `--no-redact`. `findings` is the `check --json` document.
+- A dump is `{ "path", "state", "text" }`, `state` one of `ok`, `missing`, `unreadable`, `not-text`, `too-large`, and `text` the contents when `ok`. `session` is `{ "xdg_session_type", "desktop_session", "installed" }`; `system` is `system.uname`'s data or `null`; `distribution` is `{ "name", "version", "codename", "id", "id_like", "file" }`; `packages` is `{ "dpkg" }`, a list of `{ "name", "arch", "version", "state" }` or `null`; `sources` lists `{ "path", "lines" }`; `xresources` is `{ "files", "loaded" }`, `loaded` keyed by session with `{ "probe", "status", "text" }`; `wm` is keyed by session with `{ "installed", "running", "config", "user_config", "partials" }`, `installed` `{ "package", "version" }` or `null`, `user_config` `null` without a home, `partials` a list of `{ "name", "mode", "owner", "group", "size", "mtime", "target" }` or `null`; `i3xrocks` lists the paths or is `null`; `dconf` is keyed by session, each schema mapping key to printed value, or `null` when not installed.
+
+### Redaction
+
+Unless `--no-redact` is given (`--redact` is the default, and giving both is a usage error), the text, the JSON strings (keys and values) and every bundle member have these replaced, one kind after the other in this order, never touching what an earlier replacement wrote:
+
+1. Secrets, as `<redacted>`: a URL's userinfo (`scheme://userinfo@`); the value of a key naming `token`, `secret`, `password`, `passwd`, `api_key`, `api-key`, `apikey`, `access_key`, `access-key`, `private_key` or `private-key`, followed by `=` or `:`, to the end of the line or string; GitHub (`ghp_`, `gho_`, `ghu_`, `ghs_`, `ghr_`, `github_pat_`), GitLab (`glpat-`), Slack (`xoxa-`, `xoxb-`, `xoxp-`, `xoxr-`, `xoxs-`) and AWS (`AKIA`) tokens; the root's machine id, as `<machine-id>`; a D-Bus address's `guid=`.
+2. E-mail addresses, as `<email-N>`. Systemd unit instance names such as `user@1000.service` are not addresses: a match whose last label is a unit type (`service`, `socket`, `target`, `timer`, `path`, `mount`, `automount`, `swap`, `slice`, `scope` or `device`, in any letter case) stays.
+3. The home directories of the users below, as `<home-N>`.
+4. MAC addresses (`:` or `-` separated, except all zeros and all `ff`), as `<mac-N>`.
+5. The host names of `/etc/hostname` and `system.uname`, and their first labels, ignoring case, as `<hostname>` (`localhost` and `localhost.localdomain` stay, and so does a name that is one of the words user names are spared for below, so a machine called `ubuntu` or `sway` changes nothing).
+6. User names, as `<user-N>`: the root's `passwd` logins with uids 1000 to 59999, the owner of the inspected home, and the home's last component when no login owns it. Names shorter than three characters, and names that are a word of the distribution's `ID`, `ID_LIKE` or `VERSION_CODENAME` or an installed package's name, stay (their homes are still replaced).
+
+E-mail and MAC numbers follow the sorted distinct values, user and home numbers the logins' uids (a home no login owns comes last), so the same system always gives the same tokens; text, JSON and snapshot share one numbering. Numeric ids, `/run/user/<uid>` paths, package names and versions, output names, monitor strings and IP addresses are left as they are.
+
+### Bundle
+
+`-o FILE` writes a gzip-compressed POSIX ustar archive. `FILE` is a path on the machine the doctor runs on (not inside `--root`); it must not exist and its parent must be a directory, or the command is a usage error and writes nothing. The archive is written to a temporary file next to `FILE` with mode 0600 and renamed into place; nothing is left behind on failure.
+
+- Members, in order, all regular files: `regolith-report/report.txt`, `regolith-report/report.json` and `regolith-report/snapshot.json`.
+- Every header has mode 0644, uid and gid 0 without names, modification time 0 and type `0`; the archive ends with two zero blocks and is padded to 10240 bytes. The gzip member has no name, no time, XFL 0 and OS 3. The same `--root`, `--home` and `--snapshot` give the same bytes, apart from the time a live report shows.
+- `snapshot.json` is the replayed document under `--snapshot`, the recording taken during the run when live (as `snapshot save` would write it), and otherwise `{ "schema_version": 1, "session": null, "socket": null, "recorded_at": null, "probes": {} }`. Journal entries keep only `_SYSTEMD_USER_UNIT`, `UNIT`, `PRIORITY`, `MESSAGE` and `__REALTIME_TIMESTAMP`. It loads with `--snapshot`; a `--no-redact` bundle replays to the findings the report shows.
+
+`report` exits with 0 whenever the report was printed or the bundle written, whatever the findings, and with 3 for a usage error (an `-o` refusal included), an unreadable or invalid snapshot, or a write error.
 
 ## Fixes
 
@@ -417,7 +499,7 @@ XRES-009 and NOTIF-002 have command items of the same kind, with an `undo_comman
 
 `settings` exits with 0, or with 3 for a usage error (unknown schema or key, missing or malformed path). `bar` and `keyboard` exit with 0, or with 3 for a usage error; a layout or variant `keyboard` cannot find is not one.
 
-`live` exits with 0, or with 3 for a usage error. `snapshot save` exits with 0, with no session as well, or with 3 when `DIR` is refused, with a root other than `/`, or with `--snapshot`. Any command given an unreadable or invalid snapshot exits with 3. Skipped live checks do not change the status of `check`. The planned commands `keys`, `config`, `validate` and `report` exit with 4.
+`live` exits with 0, or with 3 for a usage error. `snapshot save` exits with 0, with no session as well, or with 3 when `DIR` is refused, with a root other than `/`, or with `--snapshot`. Any command given an unreadable or invalid snapshot exits with 3. Skipped live checks do not change the status of `check`. `report` exits with 0, or with 3 for a usage error or a write error (see [Report](#report)). The planned commands `config` and `validate` exit with 4; `keys` works; the planned `--user` option is accepted without effect.
 
 The fix commands use these statuses:
 

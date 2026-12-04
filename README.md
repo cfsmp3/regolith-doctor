@@ -14,6 +14,8 @@ Early development. The workspace, the command-line skeleton, the core types, the
 
 The doctor also asks the session you sit in: i3 or sway over their IPC socket, the session bus (notification daemons, the desktop portal, the systemd user manager), the X11 resource database and the compositor's journal. `live` prints what the running session reports in one shape for both window managers, and eight live checks judge it: a running configuration older than the files (CFG-015), loaded resources that differ from the Xresources file (XRES-009), workspace rules naming missing outputs (DISP-003), phantom outputs (DISP-004), a tray that shows on no output (BAR-004), a dead or crash-looping compositor (COMP-004), a portal that does not answer (PORT-002) and two notification daemons at once (NOTIF-002). `snapshot save DIR` records every answer, and `--snapshot DIR` judges the recording later, for any command, with the same verdicts; without a session or a snapshot the live checks are listed as skipped.
 
+`report` is the safe replacement for pasting `regolith-diagnostic` into a bug report: it prints the same sections in the same order, built from the files and the session's answers instead of by running programs, then the findings, with login names, home paths, host names, MAC and e-mail addresses and secrets replaced by tokens that are the same on every run. `report -o FILE` writes it as one reproducible `.tar.gz` attachment holding the text, a JSON form and a snapshot that replays with `--snapshot`.
+
 `fix`, `undo` and `history` work, with the apt-source fixes, the fix for autoremove, the session fixes, the resource fixes, the window manager configuration fixes, BAR-004's tray fix and mechanical fixes of bar and monitor-profile files in the home (a missing newline, a leftover file moved aside, a refused profile set apart); in a running session `fix` also reloads the window manager (CFG-015) and restarts the compositor unit (COMP-004). A fix shows its change as a patch first (`fix --dry-run`), touches only the broken part of a file, keeps each file's owner, group and mode, is written as one transaction that a failure or a crash rolls back, and can be undone later byte for byte. Fixes of files in the home keep their transactions in the home, so a user can fix their own files. When the doctor may not change a file, it says which command to run instead.
 
 - [docs/architecture.md](docs/architecture.md): how it is meant to work.
@@ -45,6 +47,7 @@ target/release/regolith-doctor live
 target/release/regolith-doctor snapshot save ~/doctor-snapshot
 target/release/regolith-doctor --snapshot ~/doctor-snapshot check
 target/release/regolith-doctor keys wm.gaps.inner.size regolith.look.path
+target/release/regolith-doctor report -o ~/regolith-report.tar.gz
 ```
 
 `--root` makes the doctor read another system tree instead of `/`, which is how the tests run checks against the fixtures in `tests/fixtures/`.
