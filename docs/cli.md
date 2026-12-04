@@ -525,9 +525,9 @@ The fix commands use these statuses:
       "id": "ENV-001",
       "severity": "error",
       "sessions": ["i3", "sway"],
-      "message": "Arch Linux is not Ubuntu or Debian and not derived from them",
+      "message": "Arch Linux is not Ubuntu, Debian or Fedora and not derived from them",
       "evidence": [{ "path": "/etc/os-release", "note": "ID=arch" }],
-      "fixes": [{ "class": "report-only", "summary": "Regolith publishes packages only for ubuntu and debian; use one of those or a derivative of them." }]
+      "fixes": [{ "class": "report-only", "summary": "Regolith publishes packages for Ubuntu, Debian and Fedora; use one of those or a derivative of them." }]
     }
   ]
 }
