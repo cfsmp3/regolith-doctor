@@ -54,6 +54,9 @@
 //!   and the key catalogue.
 //! - [`wm`]: the window manager configuration of each session: the files
 //!   i3 and sway read, their variables, bindings, bars and execs.
+//! - [`redact`]: the replacement of private data in the support report;
+//!   [`archive`]: its bundle, a ustar archive in a gzip member, compressed
+//!   by [`deflate`]; [`utc`]: calendar times.
 //!
 //! Checks never read the system's files directly; they go through
 //! [`rootfs::RootFs`] so that the same code runs against `/` and against a
@@ -85,6 +88,7 @@ pub mod openpgp;
 pub mod os_release;
 pub mod probe;
 pub mod program;
+pub mod redact;
 pub mod registry;
 pub mod relation;
 pub mod report;
