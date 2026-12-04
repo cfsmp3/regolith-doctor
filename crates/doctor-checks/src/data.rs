@@ -16,6 +16,12 @@ pub struct Platforms {
     pub distributions: Vec<String>,
     /// Supported architectures.
     pub architectures: Vec<Architecture>,
+    /// Fedora releases Regolith builds COPR packages for.
+    pub fedora_releases: Vec<String>,
+    /// Fedora development releases.
+    pub fedora_development: Vec<String>,
+    /// `os-release` IDs of the RHEL family.
+    pub rhel_family: Vec<String>,
 }
 
 /// One supported architecture.
@@ -127,8 +133,48 @@ pub struct Key {
     pub expires: String,
 }
 
+/// `data/copr.toml`: Regolith's COPR repositories on Fedora.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Copr {
+    /// The hosts and path prefixes the projects are served from.
+    pub hosts: Vec<CoprHost>,
+    /// The projects.
+    pub projects: Vec<CoprProject>,
+}
+
+/// One host and path prefix a COPR project is served from.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CoprHost {
+    /// The host, compared case-insensitively.
+    pub host: String,
+    /// The path prefix, ending in `/`; compared as written.
+    pub prefix: String,
+}
+
+/// One COPR project of the `@regolith` group.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CoprProject {
+    /// The project name.
+    pub name: String,
+    /// The channel it is: `unstable`, `testing` or `stable`.
+    pub channel: String,
+    /// The chroots the project builds, `fedora-<release>-<arch>`.
+    pub chroots: Vec<String>,
+}
+
+impl Copr {
+    /// The project with this name.
+    pub fn project(&self, name: &str) -> Option<&CoprProject> {
+        self.projects.iter().find(|p| p.name == name)
+    }
+}
+
 const ARCHIVE_TOML: &str = include_str!("../../../data/archive.toml");
 const KEYS_TOML: &str = include_str!("../../../data/keys.toml");
+const COPR_TOML: &str = include_str!("../../../data/copr.toml");
 
 /// The parsed archive table.
 pub fn archive() -> &'static Archive {
@@ -142,6 +188,14 @@ pub fn archive() -> &'static Archive {
 pub fn keys() -> &'static Keys {
     static TABLE: LazyLock<Keys> = LazyLock::new(|| {
         toml::from_str(KEYS_TOML).expect("data/keys.toml is valid (checked by tests)")
+    });
+    &TABLE
+}
+
+/// The parsed COPR table.
+pub fn copr() -> &'static Copr {
+    static TABLE: LazyLock<Copr> = LazyLock::new(|| {
+        toml::from_str(COPR_TOML).expect("data/copr.toml is valid (checked by tests)")
     });
     &TABLE
 }
@@ -311,6 +365,32 @@ mod tests {
         assert_eq!(p.distributions, ["ubuntu", "debian"]);
         let debian: Vec<&str> = p.architectures.iter().map(|a| a.debian.as_str()).collect();
         assert_eq!(debian, ["amd64", "arm64"]);
+        assert_eq!(p.fedora_releases, ["44", "45"]);
+        assert_eq!(p.fedora_development, ["rawhide"]);
+        assert_eq!(p.rhel_family, ["rhel", "centos", "almalinux", "rocky"]);
+    }
+
+    #[test]
+    fn copr_table_parses_and_covers_the_channels() {
+        let c = copr();
+        assert_eq!(c.hosts.len(), 2);
+        let channels: Vec<(&str, &str)> = c
+            .projects
+            .iter()
+            .map(|p| (p.name.as_str(), p.channel.as_str()))
+            .collect();
+        assert_eq!(
+            channels,
+            [
+                ("regolith-unstable", "unstable"),
+                ("regolith-testing", "testing"),
+                ("regolith", "stable"),
+            ]
+        );
+        for project in &c.projects {
+            assert_eq!(project.chroots.len(), 8, "{}", project.name);
+            assert!(project.chroots.contains(&"fedora-45-x86_64".to_owned()));
+        }
     }
 
     #[test]

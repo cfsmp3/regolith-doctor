@@ -12,6 +12,19 @@
 # APT-007, not ENV-001.
 distributions = ["ubuntu", "debian"]
 
+# Fedora releases Regolith supports, and its development release: the
+# releases Fedora maintains that the @regolith COPR projects build (see
+# data/copr.toml). Source: https://bodhi.fedoraproject.org/releases/,
+# checked on 2026-12-04: Fedora 44 and 45 are current, 46 is rawhide, and
+# 43 is archived (end of life), although COPR still keeps its chroots.
+# The list is maintained by hand, not computed from the calendar.
+fedora_releases = ["44", "45"]
+fedora_development = ["rawhide"]
+
+# os-release IDs of the RHEL family: related to Fedora but not a platform
+# Regolith supports.
+rhel_family = ["rhel", "centos", "almalinux", "rocky"]
+
 # Kernel machine names (as in /proc/sys/kernel/arch or `uname -m`) and the
 # Debian architecture the archive builds for each.
 [[architectures]]

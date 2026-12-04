@@ -7,12 +7,14 @@ use doctor_core::{
 };
 
 use crate::data;
+use crate::dnf::{self, model::Platform};
 
 /// ENV-001: platform Regolith does not support.
 ///
-/// Reports a distribution that is not Ubuntu or Debian based, Windows
-/// Subsystem for Linux, and a CPU architecture the archive does not build.
-/// See `docs/checks/ENV-001.md`.
+/// Reports a distribution that is not Ubuntu, Debian or Fedora based,
+/// Windows Subsystem for Linux, a Fedora release Regolith does not build
+/// for, and a CPU architecture the archive does not build. See
+/// `docs/checks/ENV-001.md`.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct UnsupportedPlatform;
 
@@ -52,7 +54,7 @@ impl Check for UnsupportedPlatform {
                 Severity::Info,
                 "no os-release file; cannot tell which distribution this is".to_owned(),
                 Evidence::file(os_release::PATHS[0]),
-                "Check that the system is Ubuntu or Debian; Regolith publishes packages only for those."
+                "Check that the system is Ubuntu, Debian or Fedora; Regolith publishes packages only for those."
                     .to_owned(),
             )),
             Some(osr) => {
@@ -60,18 +62,73 @@ impl Check for UnsupportedPlatform {
                 let supported = std::iter::once(&id)
                     .chain(osr.id_like().iter())
                     .any(|d| table.distributions.contains(d));
-                if !supported {
+                let platform = dnf::model::platform(&osr);
+                let rhel = std::iter::once(&id)
+                    .chain(osr.id_like().iter())
+                    .any(|d| table.rhel_family.contains(d));
+                if platform == Platform::Fedora {
+                    // Fedora itself takes the release rules, whatever
+                    // ID_LIKE says.
+                    let (release, _vars_file) = dnf::model::release(&cx.fs, &osr)?;
+                    let release = release.unwrap_or_default();
+                    if table.fedora_releases.contains(&release) {
+                        // A Fedora release Regolith supports: clean.
+                    } else if table.fedora_development.contains(&release) {
+                        findings.push(finding(
+                            Severity::Info,
+                            format!(
+                                "{} is a development release of Fedora",
+                                osr.display_name()
+                            ),
+                            Evidence::file(osr.path).with_note(format!("release={release}")),
+                            "Regolith builds COPR packages for rawhide as a canary; expect breakage."
+                                .to_owned(),
+                        ));
+                    } else {
+                        findings.push(finding(
+                            Severity::Error,
+                            format!("Regolith does not support Fedora release {release}"),
+                            Evidence::file(osr.path).with_note(format!("release={release}")),
+                            format!(
+                                "Regolith supports Fedora {}; upgrade to one of those releases.",
+                                table.fedora_releases.join(" and ")
+                            ),
+                        ));
+                    }
+                } else if supported {
+                    // Ubuntu, Debian and their derivatives: clean.
+                } else if platform == Platform::Derivative {
                     findings.push(finding(
-                        Severity::Error,
+                        Severity::Warning,
                         format!(
-                            "{} is not Ubuntu or Debian and not derived from them",
+                            "{} is derived from Fedora, which Regolith supports only as Fedora itself",
                             osr.display_name()
                         ),
                         Evidence::file(osr.path).with_note(format!("ID={id}")),
+                        "Regolith's COPR packages are built for Fedora releases; a derivative may differ in ways the packages do not expect."
+                            .to_owned(),
+                    ));
+                } else if rhel {
+                    findings.push(finding(
+                        Severity::Error,
                         format!(
-                            "Regolith publishes packages only for {}; use one of those or a derivative of them.",
-                            table.distributions.join(" and ")
+                            "{} is in the RHEL family, which Regolith does not support",
+                            osr.display_name()
                         ),
+                        Evidence::file(osr.path).with_note(format!("ID={id}")),
+                        "Regolith publishes packages for Ubuntu, Debian and Fedora; use one of those or a derivative of them."
+                            .to_owned(),
+                    ));
+                } else {
+                    findings.push(finding(
+                        Severity::Error,
+                        format!(
+                            "{} is not Ubuntu, Debian or Fedora and not derived from them",
+                            osr.display_name()
+                        ),
+                        Evidence::file(osr.path).with_note(format!("ID={id}")),
+                        "Regolith publishes packages for Ubuntu, Debian and Fedora; use one of those or a derivative of them."
+                            .to_owned(),
                     ));
                 }
             }
@@ -196,6 +253,110 @@ mod tests {
         assert_eq!(
             summary(&run("empty")),
             [(Severity::Info, Some("/etc/os-release"))]
+        );
+    }
+
+    fn run_tree(tree: &doctor_core::testutil::TempTree) -> Vec<Finding> {
+        let cx = Context::new(RootFs::new(tree.path("root")).unwrap());
+        UnsupportedPlatform.run(&cx).unwrap()
+    }
+
+    fn fedora_tree(tree: &doctor_core::testutil::TempTree, os_release: &str) {
+        tree.file("root/etc/os-release", os_release);
+        tree.file("root/proc/sys/kernel/arch", "x86_64\n");
+    }
+
+    #[test]
+    fn fedora_supported_release_is_clean() {
+        let tree = doctor_core::testutil::TempTree::new();
+        fedora_tree(&tree, "ID=fedora\nVERSION_ID=45\n");
+        assert!(run_tree(&tree).is_empty());
+    }
+
+    #[test]
+    fn fedora_rawhide_is_info() {
+        let tree = doctor_core::testutil::TempTree::new();
+        fedora_tree(
+            &tree,
+            "ID=fedora\nVERSION_ID=46\nREDHAT_SUPPORT_PRODUCT_VERSION=rawhide\n",
+        );
+        let findings = run_tree(&tree);
+        assert_eq!(
+            summary(&findings),
+            [(Severity::Info, Some("/etc/os-release"))]
+        );
+        assert_eq!(
+            findings[0].evidence[0].note.as_deref(),
+            Some("release=rawhide")
+        );
+    }
+
+    #[test]
+    fn fedora_unbuilt_release_is_an_error() {
+        let tree = doctor_core::testutil::TempTree::new();
+        fedora_tree(&tree, "ID=fedora\nVERSION_ID=43\n");
+        let findings = run_tree(&tree);
+        assert_eq!(
+            summary(&findings),
+            [(Severity::Error, Some("/etc/os-release"))]
+        );
+        assert_eq!(findings[0].evidence[0].note.as_deref(), Some("release=43"));
+        assert_eq!(
+            findings[0].message,
+            "Regolith does not support Fedora release 43"
+        );
+    }
+
+    #[test]
+    fn fedora_release_comes_from_a_variables_file_first() {
+        let tree = doctor_core::testutil::TempTree::new();
+        fedora_tree(&tree, "ID=fedora\nVERSION_ID=43\n");
+        tree.file("root/etc/dnf/vars/releasever", "45\n");
+        assert!(run_tree(&tree).is_empty());
+    }
+
+    #[test]
+    fn fedora_id_takes_the_release_rules_before_id_like() {
+        let tree = doctor_core::testutil::TempTree::new();
+        fedora_tree(&tree, "ID=fedora\nID_LIKE=debian\nVERSION_ID=43\n");
+        let findings = run_tree(&tree);
+        assert_eq!(
+            summary(&findings),
+            [(Severity::Error, Some("/etc/os-release"))]
+        );
+        assert_eq!(findings[0].evidence[0].note.as_deref(), Some("release=43"));
+        let tree = doctor_core::testutil::TempTree::new();
+        fedora_tree(&tree, "ID=fedora\nID_LIKE=\"debian\"\nVERSION_ID=45\n");
+        assert!(run_tree(&tree).is_empty());
+    }
+
+    #[test]
+    fn fedora_derivative_is_a_warning_and_rhel_an_error() {
+        let tree = doctor_core::testutil::TempTree::new();
+        fedora_tree(&tree, "ID=nobara\nID_LIKE=fedora\nVERSION_ID=40\n");
+        let findings = run_tree(&tree);
+        assert_eq!(
+            summary(&findings),
+            [(Severity::Warning, Some("/etc/os-release"))]
+        );
+        let tree = doctor_core::testutil::TempTree::new();
+        fedora_tree(
+            &tree,
+            "ID=almalinux\nID_LIKE=\"rhel centos fedora\"\nVERSION_ID=9\n",
+        );
+        let findings = run_tree(&tree);
+        assert_eq!(
+            summary(&findings),
+            [(Severity::Error, Some("/etc/os-release"))]
+        );
+        assert_eq!(
+            findings[0].evidence[0].note.as_deref(),
+            Some("ID=almalinux")
+        );
+        assert!(
+            findings[0].message.contains("RHEL family"),
+            "{}",
+            findings[0].message
         );
     }
 

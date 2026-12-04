@@ -62,6 +62,11 @@ fn clean_system_exits_zero_with_an_empty_report() {
             "DISP-002",
             "DISP-003",
             "DISP-004",
+            "DNF-001",
+            "DNF-002",
+            "DNF-003",
+            "DNF-004",
+            "DNF-005",
             "ENV-001",
             "INPUT-001",
             "KBD-001",
@@ -165,7 +170,7 @@ fn text_output_names_the_check_and_the_file() {
     assert!(text.contains("ENV-001 error [i3, sway]:"), "{text}");
     assert!(text.contains("at /proc/sys/kernel/arch"), "{text}");
     assert!(
-        text.contains("77 checks run: 1 error, 0 warnings, 0 info"),
+        text.contains("82 checks run: 1 error, 0 warnings, 0 info"),
         "{text}"
     );
 }
@@ -205,7 +210,7 @@ fn apt_checks_can_be_selected_by_id_and_session() {
     assert_eq!(json["checks"], serde_json::json!(["APT-001", "APT-010"]));
     // Seven checks concern one session only: SES-003, PWR-001 and DISP-001
     // sway, COMP-003, COMP-004, INPUT-001 and BAR-001 i3.
-    for (session, count) in [("i3", 74), ("sway", 73)] {
+    for (session, count) in [("i3", 79), ("sway", 78)] {
         let out = doctor(&["--json", "check", "--root", root, "--session", session]);
         let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
         assert_eq!(json["checks"].as_array().unwrap().len(), count, "{session}");
@@ -460,7 +465,7 @@ fn link_loops_fail_only_the_checks_that_need_the_file() {
             "SES-010"
         ]
     );
-    assert_eq!(json["checks"].as_array().unwrap().len(), 77);
+    assert_eq!(json["checks"].as_array().unwrap().len(), 82);
     assert_eq!(json["findings"][0]["id"], "APT-002");
 }
 
@@ -616,4 +621,49 @@ fn findings_name_only_the_installed_sessions() {
     let text =
         String::from_utf8(doctor(&["--root", root, "check", "--session", "i3"]).stdout).unwrap();
     assert!(text.contains("0 errors, 0 warnings, 0 info"), "{text}");
+}
+
+const DNF_IDS: [&str; 5] = ["DNF-001", "DNF-002", "DNF-003", "DNF-004", "DNF-005"];
+
+#[test]
+fn dnf_checks_can_be_selected_and_explained() {
+    let root = fixture("ubuntu-noble");
+    let root = root.to_str().unwrap();
+    let out = doctor(&["--json", "check", "--root", root, "--area", "dNf"]);
+    assert_eq!(out.status.code(), Some(0));
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(json["checks"], serde_json::json!(DNF_IDS));
+    for id in DNF_IDS {
+        let out = doctor(&["explain", &id.to_lowercase()]);
+        assert_eq!(out.status.code(), Some(0), "{id}");
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert!(text.starts_with(&format!("# {id}: ")), "{id}");
+        assert!(text.contains("| Area | DNF |"), "{id}");
+        assert!(text.contains("| Status | implemented |"), "{id}");
+        assert!(!text.contains("does not run this check yet"), "{id}");
+        let out = doctor(&["--json", "explain", id]);
+        let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(json["implemented"], true, "{id}");
+    }
+}
+
+#[test]
+fn a_broken_repo_file_is_reported_and_does_not_stop_other_checks() {
+    let tree = Tree::new("dnf-broken");
+    tree.file("/etc/os-release", "ID=fedora\nVERSION_ID=44\n")
+        .file("/proc/sys/kernel/arch", "x86_64\n")
+        .file("/etc/yum.repos.d/broken.repo", "stray line\n[x]\ny=1\n");
+    let (code, out) = tree.check();
+    assert_eq!(code, 2);
+    let json: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(
+        tuples(&json),
+        [(
+            "DNF-005".into(),
+            "error".into(),
+            "/etc/yum.repos.d/broken.repo".into(),
+            1
+        )]
+    );
+    assert!(json.get("failures").is_none());
 }

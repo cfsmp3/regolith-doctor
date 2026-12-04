@@ -14,6 +14,7 @@ pub mod bar;
 pub mod data;
 mod desktop;
 pub mod display;
+pub mod dnf;
 pub mod docs;
 pub mod env;
 pub mod keyboard;
@@ -33,6 +34,7 @@ pub fn registry() -> Registry {
     registry.register(Box::new(env::UnsupportedPlatform));
     for check in apt::checks()
         .into_iter()
+        .chain(dnf::checks())
         .chain(pkg::checks())
         .chain(settings::checks())
         .chain(session::checks())

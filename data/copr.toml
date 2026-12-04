@@ -1,0 +1,63 @@
+# Regolith's COPR repositories on Fedora: the hosts and paths they are
+# served from, and the projects with their channels and chroots.
+#
+# Source: the COPR API of each project,
+# https://copr.fedorainfracloud.org/api_3/project?ownername=%40regolith&projectname=<project>,
+# checked on 2026-12-04: @regolith/regolith-unstable carries packages,
+# @regolith/regolith-testing and @regolith/regolith are empty today, and
+# each lists the chroots fedora-{43,44,45,rawhide}-{x86_64,aarch64}.
+# @regolith/regolith-stable does not exist; the stable channel's project
+# is `regolith`. The packages.redhat.com prefix is the host COPR redirects
+# repository downloads to, observed the same day.
+#
+# Used by DNF-001 to DNF-005.
+
+[[hosts]]
+host = "download.copr.fedorainfracloud.org"
+prefix = "/results/@regolith/"
+
+[[hosts]]
+host = "packages.redhat.com"
+prefix = "/api/pulp-content/public-copr/@regolith/"
+
+[[projects]]
+name = "regolith-unstable"
+channel = "unstable"
+chroots = [
+    "fedora-43-x86_64",
+    "fedora-43-aarch64",
+    "fedora-44-x86_64",
+    "fedora-44-aarch64",
+    "fedora-45-x86_64",
+    "fedora-45-aarch64",
+    "fedora-rawhide-x86_64",
+    "fedora-rawhide-aarch64",
+]
+
+[[projects]]
+name = "regolith-testing"
+channel = "testing"
+chroots = [
+    "fedora-43-x86_64",
+    "fedora-43-aarch64",
+    "fedora-44-x86_64",
+    "fedora-44-aarch64",
+    "fedora-45-x86_64",
+    "fedora-45-aarch64",
+    "fedora-rawhide-x86_64",
+    "fedora-rawhide-aarch64",
+]
+
+[[projects]]
+name = "regolith"
+channel = "stable"
+chroots = [
+    "fedora-43-x86_64",
+    "fedora-43-aarch64",
+    "fedora-44-x86_64",
+    "fedora-44-aarch64",
+    "fedora-45-x86_64",
+    "fedora-45-aarch64",
+    "fedora-rawhide-x86_64",
+    "fedora-rawhide-aarch64",
+]
