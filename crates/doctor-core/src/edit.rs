@@ -69,6 +69,9 @@ pub enum EditError {
     /// The bytes an edit replaces are not the ones it was made for.
     #[error("the text the fix is about is no longer there")]
     Moved,
+    /// A file that a fix moves aside is also edited, or moved elsewhere.
+    #[error("a file that is moved aside cannot also be edited")]
+    MovedAndEdited,
 }
 
 /// Applies splices to `bytes`. Overlapping deletions merge into one; any

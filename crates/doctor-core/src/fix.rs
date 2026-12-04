@@ -30,6 +30,16 @@
 //! group and mode is skipped, with a [`Reason`] and the command that would
 //! work. Nothing is written outside the root.
 //!
+//! A change may also move a file aside ([`Action::Move`]): the file is
+//! renamed, unchanged, both ends inside the home; the directories missing
+//! above its new path are made with mode 0755 and recorded in the journal.
+//! Nothing may sit at the new path, and no component of either path may
+//! be a link. `undo` carries the file back while it is as the move left it
+//! and its old place is free, then removes those directories, deepest
+//! first, while they are empty. A file a fix moves takes no other edit:
+//! the other fixes of that file are left to the user
+//! ([`Reason::FileMoved`]).
+//!
 //! A change may also create a file ([`Action::Create`]): it is written
 //! with mode 0644, the directories missing above it are made with mode
 //! 0755 and recorded in the journal, and `undo` removes the file (while it
@@ -125,6 +135,13 @@ pub enum Edit {
     Create {
         /// The new file's bytes.
         bytes: Vec<u8>,
+    },
+    /// Moves the file, unchanged, to `to`, a path inside the root, making
+    /// the directories missing above it (see [`Action::Move`]). A move
+    /// combines with identical moves of the same file only.
+    Move {
+        /// Where the file goes.
+        to: String,
     },
     /// Appends a line to the file, first ending its last line with a
     /// newline when it lacks one; creates the file when it does not
@@ -228,6 +245,12 @@ pub enum Reason {
     /// to act on: the findings come from a snapshot or another root, or
     /// the session is gone.
     NeedsSession,
+    /// Something already sits where a move would put its file (a link
+    /// that leads nowhere included), so nothing is moved.
+    DestinationExists,
+    /// Another fix moves the file away, leaving nothing for this fix to
+    /// edit.
+    FileMoved,
 }
 
 impl Reason {
@@ -249,6 +272,8 @@ impl Reason {
             Reason::ThroughLink => "through-link",
             Reason::Occupied => "occupied",
             Reason::NeedsSession => "needs-session",
+            Reason::DestinationExists => "destination-exists",
+            Reason::FileMoved => "file-moved",
         }
     }
 }

@@ -100,10 +100,14 @@ struct Step {
     /// are `undo/<index>`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     undo: Option<Snapshot>,
-    /// For a created file: the directories the transaction made above it,
-    /// outermost first.
+    /// For a created file: the directories the transaction made above it;
+    /// for a moved one, those it made above its destination; outermost
+    /// first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     dirs: Vec<String>,
+    /// For a moved file: where the transaction moved it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    destination: Option<String>,
 }
 
 /// The journal of a transaction.
@@ -134,7 +138,11 @@ impl From<&Record> for Transaction {
             txid: record.txid.clone(),
             state: record.state,
             ids: record.ids.clone(),
-            paths: record.steps.iter().map(|s| s.path.clone()).collect(),
+            paths: record
+                .steps
+                .iter()
+                .flat_map(|s| std::iter::once(s.path.clone()).chain(s.destination.clone()))
+                .collect(),
         }
     }
 }
@@ -447,11 +455,12 @@ impl State {
                     before: Snapshot::of(&c.before, c.owner),
                     after_sha256: c.after_sha256(),
                     undo: None,
-                    dirs: if c.action == Action::Create {
-                        self.missing_dirs(&c.path)
-                    } else {
-                        Vec::new()
+                    dirs: match (c.action, &c.destination) {
+                        (Action::Create, _) => self.missing_dirs(&c.path),
+                        (Action::Move, Some(to)) => self.missing_dirs(to),
+                        _ => Vec::new(),
                     },
+                    destination: c.destination.clone().filter(|_| c.action == Action::Move),
                 })
                 .collect(),
         };
@@ -503,6 +512,12 @@ impl State {
         }
         sync_dir(&backups);
         for (change, step) in changes.iter().zip(&record.steps) {
+            if let Some(to) = &step.destination {
+                self.make_dirs(&step.dirs)
+                    .and_then(|()| move_file(&self.host(&change.path)?, &self.host(to)?))
+                    .map_err(|e| (change.path.clone(), e))?;
+                continue;
+            }
             // The directories a creation needs exist before its path is
             // checked: `host` wants every directory of the path to resolve.
             let made = match change.action {
@@ -680,10 +695,75 @@ impl State {
         Err(Reason::NotPermitted)
     }
 
+    /// Why `path` cannot be moved to `to`, if it cannot: the file must be a
+    /// regular file with no link on its path, and `to` a free path with no
+    /// link on the way (`destination-exists` when something sits there).
+    pub(crate) fn check_move(&self, path: &str, to: &str) -> Result<(), (Reason, String)> {
+        let source = self
+            .host(path)
+            .map_err(|e| (Reason::ThroughLink, e.to_string()))?;
+        if !is_regular(&source) {
+            return Err((Reason::Manual, format!("{path} is not a regular file")));
+        }
+        self.check_create(to).map_err(|(reason, detail)| {
+            let there = reason == Reason::Occupied && (self.fs.entry_exists(to).unwrap_or(false));
+            (
+                if there {
+                    Reason::DestinationExists
+                } else {
+                    reason
+                },
+                detail,
+            )
+        })
+    }
+
+    /// Whether the doctor can take `path` out of its directory and make
+    /// `to`, found out as for a creation in both places.
+    pub(crate) fn probe_move(&self, path: &str, to: &str, txid: &str) -> Result<(), Reason> {
+        self.probe_create(path, txid)
+            .and_then(|()| self.probe_create(to, txid))
+    }
+
+    /// Moves a file of a transaction from `from` to `to`, paths inside the
+    /// root, when it is still where `from` says: put back by a roll back or
+    /// an undo. Nothing at `to` is replaced.
+    fn move_back(&self, from: &str, to: &str, sha256: &str) -> io::Result<()> {
+        let Ok(source) = self.host(from) else {
+            return Ok(());
+        };
+        let target = self.host(to)?;
+        match fs::symlink_metadata(&target) {
+            // Both names lead to the file when a move stopped between
+            // making the new name and removing the old one.
+            Ok(meta)
+                if fs::symlink_metadata(&source)
+                    .is_ok_and(|s| s.ino() == meta.ino() && s.dev() == meta.dev()) =>
+            {
+                fs::remove_file(&source)?;
+                sync_parent(&source);
+                Ok(())
+            }
+            Ok(_) => Ok(()),
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                if is_regular(&source) && digest(&source)?.as_deref() == Some(sha256) {
+                    move_file(&source, &target)?;
+                }
+                Ok(())
+            }
+            Err(e) => Err(e),
+        }
+    }
+
     /// Puts back every file of an `applying` transaction that it changed,
     /// and removes its temporary files.
     fn roll_back_apply(&self, tx_dir: &Path, record: &Record) -> io::Result<()> {
         for (index, step) in record.steps.iter().enumerate().rev() {
+            if let Some(to) = &step.destination {
+                self.move_back(to, &step.path, &step.before.sha256)?;
+                self.remove_dirs(&step.dirs);
+                continue;
+            }
             let target = self.host(&step.path)?;
             let temp = temp_path(&target, &record.txid, "new");
             remove_if_exists(&temp)?;
@@ -697,7 +777,7 @@ impl State {
             }
             let changed = match step.action {
                 Action::Edit => digest(&target)? == step.after_sha256,
-                Action::Remove | Action::Create => digest(&target)?.is_none(),
+                Action::Remove | Action::Create | Action::Move => digest(&target)?.is_none(),
             };
             if changed {
                 let backup =
@@ -712,6 +792,17 @@ impl State {
     /// removes its temporary files.
     fn roll_back_undo(&self, tx_dir: &Path, record: &Record) -> io::Result<()> {
         for (index, step) in record.steps.iter().enumerate() {
+            if let Some(to) = &step.destination {
+                // The undo moved the file back: move it aside again.
+                if self
+                    .host(&step.path)
+                    .is_ok_and(|source| is_regular(&source))
+                {
+                    self.make_dirs(&step.dirs)?;
+                    self.move_back(&step.path, to, &step.before.sha256)?;
+                }
+                continue;
+            }
             let target = self.host(&step.path)?;
             let temp = temp_path(&target, &record.txid, "old");
             remove_if_exists(&temp)?;
@@ -736,7 +827,7 @@ impl State {
                     fs::remove_file(&target)?;
                     sync_parent(&target);
                 }
-                (Action::Edit | Action::Create, _) => {}
+                (Action::Edit | Action::Create | Action::Move, _) => {}
             }
         }
         Ok(())
@@ -856,7 +947,20 @@ impl State {
             let backup = read_verified(&tx_dir.join(BACKUP).join(index.to_string()), &step.before);
             let target = self.host(&step.path).ok();
             let current = target.as_deref().map(digest);
+            // A moved file is as the transaction left it when it sits at its
+            // destination, unchanged, and nothing took its old name.
+            let moved_aside = step.destination.as_deref().is_some_and(|to| {
+                let left = self.host(to).ok();
+                matches!(current, Some(Ok(None)))
+                    && left.as_deref().is_some_and(|left| {
+                        is_regular(left)
+                            && digest(left).ok().flatten() == step.after_sha256
+                            && fs::metadata(left)
+                                .is_ok_and(|m| m.mode() & 0o7777 == step.before.mode)
+                    })
+            });
             let as_left = match (step.action, current) {
+                (Action::Move, _) => moved_aside,
                 (Action::Edit, Some(Ok(digest))) => digest == step.after_sha256,
                 (Action::Remove, Some(Ok(digest))) => digest.is_none(),
                 (Action::Create, Some(Ok(digest))) => {
@@ -892,7 +996,9 @@ impl State {
         let mut denied = Vec::new();
         let mut reason = Reason::NotPermitted;
         for step in &record.steps {
-            let probed = if step.action == Action::Create {
+            let probed = if let Some(to) = &step.destination {
+                self.probe_move(to, &step.path, &record.txid)
+            } else if step.action == Action::Create {
                 self.probe_create(&step.path, &record.txid)
             } else {
                 self.probe(&step.path, step.before.owner(), &record.txid)
@@ -931,6 +1037,12 @@ impl State {
             .zip(&backups)
             .rev()
             .try_for_each(|(step, backup)| {
+                if let Some(to) = &step.destination {
+                    move_file(&self.host(to)?, &self.host(&step.path)?)
+                        .map_err(|e| io::Error::new(e.kind(), format!("{to}: {e}")))?;
+                    self.remove_dirs(&step.dirs);
+                    return Ok(());
+                }
                 let target = self.host(&step.path)?;
                 if step.action == Action::Create {
                     fs::remove_file(&target)
@@ -987,7 +1099,8 @@ impl State {
                 continue;
             }
             let saved = (|| {
-                let target = self.host(&step.path)?;
+                // A moved file is kept from where the transaction put it.
+                let target = self.host(step.destination.as_deref().unwrap_or(&step.path))?;
                 let meta = fs::metadata(&target)?;
                 let bytes = fs::read(&target)?;
                 write_new(&undo_dir.join(index.to_string()), &bytes)?;
@@ -1157,6 +1270,31 @@ fn is_regular(path: &Path) -> bool {
 /// Creates `target`, which must not exist, holding `bytes` with mode
 /// 0644: the bytes go to `temp` first, which is then linked into place
 /// (failing when something appeared at `target`) and removed.
+/// Moves the file `from` to `to` without replacing anything at `to`: a new
+/// name is made for it, then the old one removed. Where the file system
+/// has no hard links, it is renamed, after checking that `to` is free.
+fn move_file(from: &Path, to: &Path) -> io::Result<()> {
+    match fs::hard_link(from, to) {
+        Ok(()) => {
+            sync_parent(to);
+            fs::remove_file(from)?;
+        }
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => return Err(e),
+        Err(_) => {
+            if fs::symlink_metadata(to).is_ok() {
+                return Err(io::Error::new(
+                    ErrorKind::AlreadyExists,
+                    format!("{} is already there", to.display()),
+                ));
+            }
+            fs::rename(from, to)?;
+            sync_parent(to);
+        }
+    }
+    sync_parent(from);
+    Ok(())
+}
+
 fn create_file(target: &Path, temp: &Path, bytes: &[u8]) -> io::Result<()> {
     let result = (|| {
         let mut file = OpenOptions::new()
@@ -1261,6 +1399,7 @@ mod tests {
             before: before.into(),
             after: after.map(Into::into),
             dirs: Vec::new(),
+            destination: None,
             owner: Owner {
                 mode: meta.mode() & 0o7777,
                 uid: meta.uid(),
@@ -1339,6 +1478,7 @@ mod tests {
             before: Vec::new(),
             after: Some(after.into()),
             dirs: Vec::new(),
+            destination: None,
             owner: Owner {
                 mode: CREATED_MODE,
                 uid: 0,
@@ -1563,5 +1703,68 @@ mod tests {
         owner.mode = 0o644;
         replace_file(&target, &temp, b"x", owner).unwrap();
         assert_eq!(fs::read(&target).unwrap(), b"x");
+    }
+
+    /// A change that moves `path`, holding `bytes`, to `to`.
+    fn moving(tree: &TempTree, path: &str, bytes: &str, to: &str) -> Change {
+        let mut change = change(tree, path, bytes, Some(bytes));
+        change.action = Action::Move;
+        change.destination = Some(to.to_owned());
+        change
+    }
+
+    #[test]
+    fn a_moved_file_is_rolled_back_and_undone() {
+        let tree = TempTree::new();
+        let from = "/home/u/.config/regolith3/sway/config.d/40_bar";
+        let to = "/home/u/.config/regolith3/sway/disabled/40_bar";
+        let changes = vec![moving(&tree, from, "bar {}\n", to)];
+        let state = state_of(&tree);
+        assert_eq!(state.check_move(from, to), Ok(()));
+        state.commit("T1", &[], &changes).unwrap();
+        assert!(!tree.path(from).exists());
+        assert_eq!(fs::read(tree.path(to)).unwrap(), b"bar {}\n");
+        assert!(matches!(
+            state.check_move(from, to),
+            Err((Reason::Manual, _))
+        ));
+        let (history, _) = state.history().unwrap();
+        assert_eq!(history[0].paths, [from, to]);
+
+        // Interrupted between the new name and the removal of the old one.
+        let tx_dir = tree.path("/var/lib/regolith-doctor/T1");
+        let mut record = read_record(&tx_dir).unwrap();
+        record.state = TxState::Applying;
+        write_record(&tx_dir, &record).unwrap();
+        fs::hard_link(tree.path(to), tree.path(from)).unwrap();
+        assert_eq!(state.recover().unwrap(), ["T1"]);
+        assert_eq!(fs::read(tree.path(from)).unwrap(), b"bar {}\n");
+        assert!(
+            !tree
+                .path("/home/u/.config/regolith3/sway/disabled")
+                .exists()
+        );
+
+        // Something at the destination stops the move.
+        tree.file(to, "mine\n");
+        assert!(matches!(
+            state.check_move(from, to),
+            Err((Reason::DestinationExists, _))
+        ));
+        fs::remove_file(tree.path(to)).unwrap();
+        fs::remove_dir(tree.path("/home/u/.config/regolith3/sway/disabled")).unwrap();
+
+        state.commit("T2", &[], &changes).unwrap();
+        // A file that took the old name blocks undo.
+        tree.file(from, "new\n");
+        assert!(matches!(state.undo(None), Err(FixError::Changed { .. })));
+        fs::remove_file(tree.path(from)).unwrap();
+        state.undo(None).unwrap();
+        assert_eq!(fs::read(tree.path(from)).unwrap(), b"bar {}\n");
+        assert!(
+            !tree
+                .path("/home/u/.config/regolith3/sway/disabled")
+                .exists()
+        );
     }
 }

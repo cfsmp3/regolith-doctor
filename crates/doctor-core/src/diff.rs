@@ -48,6 +48,37 @@ pub fn created(path: &[u8], new: &[u8]) -> Vec<u8> {
     out
 }
 
+/// Git's `diff --git a/<path> b/<path>` line for a file changed in place,
+/// which marks where its patch starts.
+pub fn git_header(path: &[u8]) -> Vec<u8> {
+    let mut out = git_line(path, path);
+    out.push(b'\n');
+    out
+}
+
+/// `diff --git a/<from> b/<to>`, without the newline.
+fn git_line(from: &[u8], to: &[u8]) -> Vec<u8> {
+    let mut out = b"diff --git ".to_vec();
+    out.extend_from_slice(&quote(b"a/", from));
+    out.push(b' ');
+    out.extend_from_slice(&quote(b"b/", to));
+    out
+}
+
+/// The diff that renames the file `from` to `to`, unchanged, in git's
+/// form: `diff --git`, `similarity index 100%`, `rename from`, `rename to`.
+/// GNU `patch -p1` applies it, making the directories `to` needs. Both
+/// paths are relative to the root, without a leading `/`.
+pub fn renamed(from: &[u8], to: &[u8]) -> Vec<u8> {
+    let mut out = git_line(from, to);
+    out.extend_from_slice(b"\nsimilarity index 100%\nrename from ");
+    out.extend_from_slice(&quote(b"", from));
+    out.extend_from_slice(b"\nrename to ");
+    out.extend_from_slice(&quote(b"", to));
+    out.push(b'\n');
+    out
+}
+
 /// The lines of a file, each with its newline when it has one.
 fn split_lines(bytes: &[u8]) -> Vec<&[u8]> {
     bytes.split_inclusive(|&b| b == b'\n').collect()
@@ -258,6 +289,16 @@ mod tests {
 
     fn diff(old: &str, new: Option<&str>) -> String {
         String::from_utf8(unified(b"etc/x", old.as_bytes(), new.map(str::as_bytes))).unwrap()
+    }
+
+    #[test]
+    fn a_rename_is_a_git_rename() {
+        assert_eq!(
+            String::from_utf8(renamed(b"home/u/a b", b"home/u/disabled/c")).unwrap(),
+            "diff --git \"a/home/u/a b\" b/home/u/disabled/c\nsimilarity index 100%\n\
+             rename from \"home/u/a b\"\nrename to home/u/disabled/c\n"
+        );
+        assert_eq!(git_header(b"etc/x"), b"diff --git a/etc/x b/etc/x\n");
     }
 
     #[test]

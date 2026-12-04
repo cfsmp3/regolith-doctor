@@ -486,8 +486,12 @@ impl ApplyReport {
                 doctor_core::fix::Action::Edit => "changed",
                 doctor_core::fix::Action::Remove => "removed",
                 doctor_core::fix::Action::Create => "created",
+                doctor_core::fix::Action::Move => "moved",
             };
-            println!("{verb} {} ({})", change.path, ids(&change.ids));
+            match &change.destination {
+                Some(to) => println!("{verb} {} to {to} ({})", change.path, ids(&change.ids)),
+                None => println!("{verb} {} ({})", change.path, ids(&change.ids)),
+            }
         }
         for txid in &self.transactions {
             println!(

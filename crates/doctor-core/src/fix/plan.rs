@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::os::unix::fs::MetadataExt;
+use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
@@ -32,6 +33,11 @@ pub enum Action {
     /// a link. It gets mode [`CREATED_MODE`]; the directories missing above
     /// it are made with mode [`CREATED_DIR_MODE`].
     Create,
+    /// The file is renamed, unchanged: nothing may sit at its destination
+    /// and no component of either path may be a link. The directories
+    /// missing above the destination are made with mode
+    /// [`CREATED_DIR_MODE`].
+    Move,
 }
 
 /// The mode of a file a fix creates.
@@ -134,9 +140,13 @@ pub struct Change {
     pub before: Vec<u8>,
     /// Its new bytes; `None` when it is removed.
     pub after: Option<Vec<u8>>,
-    /// For a created file, the directories missing above it, outermost
-    /// first, when the plan was made.
+    /// For a created file, the directories missing above it; for a moved
+    /// one, those missing above its destination; outermost first, when the
+    /// plan was made.
     pub dirs: Vec<String>,
+    /// For a moved file, where it goes, as a path inside the root with
+    /// every link resolved.
+    pub destination: Option<String>,
     pub(crate) owner: Owner,
 }
 
@@ -151,24 +161,34 @@ impl Change {
         self.after.as_deref().map(sha256::hex)
     }
 
-    /// The unified diff of the change, relative to the root.
+    /// The diff of the change, relative to the root: a unified diff, or a
+    /// git rename for a move.
     pub fn diff(&self) -> Vec<u8> {
         let relative = self.path.trim_start_matches('/');
-        match (self.action, &self.after) {
-            (Action::Create, Some(after)) => diff::created(relative.as_bytes(), after),
+        match (self.action, &self.after, &self.destination) {
+            (Action::Move, _, Some(to)) => {
+                diff::renamed(relative.as_bytes(), to.trim_start_matches('/').as_bytes())
+            }
+            (Action::Create, Some(after), _) => diff::created(relative.as_bytes(), after),
             _ => diff::unified(relative.as_bytes(), &self.before, self.after.as_deref()),
         }
     }
 
     /// The change as it appears in a plan document.
     pub fn doc(&self) -> ChangeDoc {
+        let moved = self.action == Action::Move;
         ChangeDoc {
             path: self.path.clone(),
             action: self.action,
             ids: self.ids.clone(),
             before_sha256: self.before_sha256(),
             after_sha256: self.after_sha256(),
-            dirs: self.dirs.clone(),
+            dirs: if moved { Vec::new() } else { self.dirs.clone() },
+            kind: moved.then_some(Action::Move),
+            source: moved.then(|| self.path.clone()),
+            destination: self.destination.clone().filter(|_| moved),
+            directories: moved.then(|| self.dirs.clone()),
+            mode: moved.then(|| format!("{:04o}", self.owner.mode)),
         }
     }
 }
@@ -239,6 +259,21 @@ pub struct ChangeDoc {
     /// For `create`: the directories it makes, outermost first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dirs: Vec<String>,
+    /// For `move`: the action again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<Action>,
+    /// For `move`: the file moved, as `path`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    /// For `move`: where it goes, links resolved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub destination: Option<String>,
+    /// For `move`: the directories it makes, outermost first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub directories: Option<Vec<String>>,
+    /// For `move`: the file's permission bits, in octal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
 }
 
 /// A finding a plan leaves to the user.
@@ -298,6 +333,9 @@ pub struct Plan {
     ids: Vec<CheckId>,
     items: Vec<Item>,
     files: BTreeMap<String, Original>,
+    /// The destination of each file a fix moves, with the directories
+    /// missing above it.
+    moves: BTreeMap<String, (String, Vec<String>)>,
     warnings: Vec<String>,
     /// Actions of a stored plan that this plan does not have.
     stale_actions: Vec<ActionDoc>,
@@ -337,6 +375,7 @@ impl Plan {
             ids: selected,
             items: Vec::new(),
             files: BTreeMap::new(),
+            moves: BTreeMap::new(),
             warnings: Vec::new(),
             stale_actions: Vec::new(),
             manual_actions: Vec::new(),
@@ -362,9 +401,94 @@ impl Plan {
                 command,
             });
         }
+        plan.settle_moves();
         plan.drop_failing_edits();
         plan.check_sources(cx)?;
         Ok(plan)
+    }
+
+    /// One change per file: a file that a fix moves takes no other edit,
+    /// and no other move. The first move of a file, in the order of the
+    /// report, wins; every other fix that touches the file is left to the
+    /// user (`file-moved`).
+    fn settle_moves(&mut self) {
+        let mut moved: BTreeMap<String, String> = BTreeMap::new();
+        for item in &self.items {
+            if let Outcome::Edits(list) = &item.outcome {
+                for (path, edit) in list {
+                    if let Edit::Move { to } = edit {
+                        moved.entry(path.clone()).or_insert_with(|| to.clone());
+                    }
+                }
+            }
+        }
+        let mut first: BTreeSet<String> = BTreeSet::new();
+        for item in &mut self.items {
+            let Outcome::Edits(list) = &item.outcome else {
+                continue;
+            };
+            let conflict = list
+                .iter()
+                .any(|(path, edit)| match (moved.get(path), edit) {
+                    (Some(to), Edit::Move { to: mine }) => to != mine,
+                    (Some(_), _) => true,
+                    (None, _) => false,
+                });
+            if conflict {
+                item.outcome = Outcome::Manual(Reason::FileMoved);
+            } else {
+                for (path, edit) in list {
+                    if matches!(edit, Edit::Move { .. }) {
+                        first.insert(path.clone());
+                    }
+                }
+            }
+        }
+        self.moves.retain(|path, _| first.contains(path));
+    }
+
+    /// Where a move to `to` lands: the path with the links of its existing
+    /// directories resolved, and the directories missing above it,
+    /// outermost first. `destination-exists` when anything sits there (a
+    /// link that leads nowhere included), `occupied` when something other
+    /// than a directory is in the way of the directories.
+    fn destination(
+        cx: &Context,
+        to: &str,
+    ) -> Result<Result<(String, Vec<String>), Reason>, FixError> {
+        let error = |e: crate::FsError| FixError::Plan(e.to_string());
+        let to = lexical(to);
+        if cx.fs.entry_exists(&to).map_err(error)? {
+            return Ok(Err(Reason::DestinationExists));
+        }
+        let parts: Vec<&str> = to.split('/').filter(|p| !p.is_empty()).collect();
+        let Some((name, dirs)) = parts.split_last() else {
+            return Ok(Err(Reason::DestinationExists));
+        };
+        let join = |parts: &[&str]| format!("/{}", parts.join("/"));
+        let mut existing = dirs.len();
+        while existing > 0 && !cx.fs.entry_exists(join(&dirs[..existing])).map_err(error)? {
+            existing -= 1;
+        }
+        let base = join(&dirs[..existing]);
+        let resolved = match cx.fs.canonical(&base).map_err(error)? {
+            Some(resolved) if cx.fs.kind(&resolved).map_err(error)? == crate::FileKind::Dir => {
+                resolved
+            }
+            _ => return Ok(Err(Reason::Occupied)),
+        };
+        let mut at = resolved;
+        let mut missing = Vec::new();
+        for part in &dirs[existing..] {
+            at.push(part);
+            missing.push(at.to_string_lossy().into_owned());
+        }
+        at.push(name);
+        let destination = at.to_string_lossy().into_owned();
+        if destination != to && cx.fs.entry_exists(&destination).map_err(error)? {
+            return Ok(Err(Reason::DestinationExists));
+        }
+        Ok(Ok((destination, missing)))
     }
 
     /// Resolves the files of a fix and reads each one once.
@@ -375,8 +499,27 @@ impl Plan {
         edits: Vec<super::FileEdit>,
     ) -> Result<Outcome, FixError> {
         let mut resolved = Vec::new();
-        for edit in edits {
+        for mut edit in edits {
             let error = |e: &dyn std::fmt::Display| FixError::Plan(e.to_string());
+            if let Edit::Move { to } = &edit.edit {
+                // A move renames the file itself: no link on its path.
+                let path = lexical(&edit.path);
+                let canonical = cx.fs.canonical(&path).map_err(|e| error(&e))?;
+                if canonical.as_deref() != Some(Path::new(&path)) {
+                    return Ok(Outcome::Manual(if canonical.is_some() {
+                        Reason::ThroughLink
+                    } else {
+                        Reason::Manual
+                    }));
+                }
+                match Plan::destination(cx, to)? {
+                    Ok((destination, dirs)) => {
+                        self.moves.insert(path, (destination.clone(), dirs));
+                        edit.edit = Edit::Move { to: destination };
+                    }
+                    Err(reason) => return Ok(Outcome::Manual(reason)),
+                }
+            }
             // A file to create is named by its path as given: what sits
             // there, if anything, is looked at when the plan is applied.
             let canonical = match edit.edit {
@@ -635,9 +778,32 @@ impl Plan {
     pub fn changes(&self, accepted: &[bool]) -> Result<Vec<Change>, EditError> {
         let mut changes = Vec::new();
         for (path, original) in &self.files {
-            let Some(Rendered { after, ids }) = self.render_file(path, accepted)? else {
+            let Some(Rendered {
+                after,
+                ids,
+                destination,
+            }) = self.render_file(path, accepted)?
+            else {
                 continue;
             };
+            if let Some(destination) = destination {
+                let dirs = self
+                    .moves
+                    .get(path)
+                    .map(|(_, dirs)| dirs.clone())
+                    .unwrap_or_default();
+                changes.push(Change {
+                    path: path.clone(),
+                    action: Action::Move,
+                    ids,
+                    before: original.bytes.clone(),
+                    after,
+                    dirs,
+                    destination: Some(destination),
+                    owner: original.owner,
+                });
+                continue;
+            }
             if after.as_deref() == Some(original.bytes.as_slice()) {
                 continue;
             }
@@ -652,6 +818,7 @@ impl Plan {
                 before: original.bytes.clone(),
                 after,
                 dirs: original.dirs.clone(),
+                destination: None,
                 owner: original.owner,
             });
         }
@@ -679,13 +846,46 @@ impl Plan {
         ids.sort_unstable();
         ids.dedup();
         let original = &self.files[path];
+        let moves: Vec<&String> = edits
+            .iter()
+            .filter_map(|edit| match edit {
+                Edit::Move { to } => Some(to),
+                _ => None,
+            })
+            .collect();
+        if let Some(first) = moves.first() {
+            if moves.len() != edits.len() || moves.iter().any(|to| to != first) {
+                return Err(EditError::MovedAndEdited);
+            }
+            return Ok(Some(Rendered {
+                after: Some(original.bytes.clone()),
+                ids,
+                destination: Some((*first).clone()),
+            }));
+        }
         let after = render(&original.bytes, original.absent, &edits)?;
-        Ok(Some(Rendered { after, ids }))
+        Ok(Some(Rendered {
+            after,
+            ids,
+            destination: None,
+        }))
     }
 
-    /// The unified diff of `changes`.
+    /// The patch of `changes`. Once a move is among them, every change
+    /// opens with a `diff --git` line, so that `patch` does not read an
+    /// edit after a rename as part of it.
     pub fn diff(changes: &[Change]) -> Vec<u8> {
-        changes.iter().flat_map(Change::diff).collect()
+        let git = changes.iter().any(|c| c.action == Action::Move);
+        let mut out = Vec::new();
+        for change in changes {
+            if git && change.action != Action::Move {
+                out.extend(diff::git_header(
+                    change.path.trim_start_matches('/').as_bytes(),
+                ));
+            }
+            out.extend(change.diff());
+        }
+        out
     }
 
     /// The plan document for `changes`.
@@ -869,7 +1069,16 @@ impl Plan {
             let mut blocked = false;
             for change in &changes {
                 let verdict = verdicts.entry(change.path.clone()).or_insert_with(|| {
-                    if change.action == Action::Create {
+                    if let (Action::Move, Some(to)) = (change.action, &change.destination) {
+                        state
+                            .check_move(&change.path, to)
+                            .map_err(|(reason, detail)| (reason, Some(detail)))
+                            .and_then(|()| {
+                                state
+                                    .probe_move(&change.path, to, &txid)
+                                    .map_err(|reason| (reason, None))
+                            })
+                    } else if change.action == Action::Create {
                         state
                             .check_create(&change.path)
                             .map_err(|(reason, detail)| (reason, Some(detail)))
@@ -914,12 +1123,17 @@ impl Plan {
         }
         // Answers can take a while: a file whose bytes, owner, group or mode
         // changed meanwhile is not replaced with what the plan saw.
+        // A move also needs its destination free and no link on either
+        // path.
         let moved: Vec<String> = changes
             .iter()
             .filter(|c| c.action != Action::Create)
             .filter(|c| {
                 state.read(&c.path).ok().flatten().as_deref() != Some(c.before.as_slice())
                     || state.owner(&c.path).ok().flatten() != Some(c.owner)
+                    || c.destination
+                        .as_deref()
+                        .is_some_and(|to| state.check_move(&c.path, to).is_err())
             })
             .map(|c| c.path.clone())
             .collect();
@@ -1019,6 +1233,8 @@ struct Rendered {
     after: Option<Vec<u8>>,
     /// The checks whose fixes touch it, sorted.
     ids: Vec<CheckId>,
+    /// Where it is moved, when it is.
+    destination: Option<String>,
 }
 
 /// A path given by a check, with repeated and trailing `/` removed.
@@ -1098,6 +1314,7 @@ fn render(bytes: &[u8], absent: bool, edits: &[&Edit]) -> Result<Option<Vec<u8>>
                     appended.push(line);
                 }
             }
+            Edit::Move { .. } => return Err(EditError::MovedAndEdited),
         }
     }
     for (format, line, ops) in &entries {
