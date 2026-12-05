@@ -183,6 +183,77 @@ fn load(cx: &Context) -> Result<Option<Model>, CheckError> {
     Ok(Model::load(cx, Need::Expanded)?)
 }
 
+/// One repository as dnf5 reads it: its effective values once the
+/// override files apply. `baseurl` and `gpgkey` are as written, variables
+/// not expanded: the architecture comes from `/proc`, which a copy of a
+/// root does not have.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Repository {
+    /// The repository id.
+    pub id: String,
+    /// Whether dnf uses it.
+    pub enabled: bool,
+    /// The `baseurl` items, as written.
+    pub baseurl: Vec<String>,
+    /// Whether dnf checks package signatures: `pkg_gpgcheck` (or
+    /// `gpgcheck`), the main value when the repository sets none.
+    pub gpgcheck: bool,
+    /// The `gpgkey` items, as written.
+    pub gpgkey: Vec<String>,
+    /// Whether dnf checks the server's certificate: `sslverify`, the main
+    /// value when the repository sets none.
+    pub sslverify: bool,
+    /// Whether a `baseurl` item is a Regolith COPR repository's, by the
+    /// rule of DNF-001 to DNF-004.
+    pub regolith: bool,
+}
+
+/// Whether the root is a system whose dnf configuration the DNF checks
+/// read: Fedora, or a Fedora derivative outside the RHEL family.
+pub fn reads_repositories(fs: &doctor_core::RootFs) -> Result<bool, doctor_core::FsError> {
+    Ok(doctor_core::os_release::read(fs)?
+        .is_some_and(|osr| model::platform(&osr) != model::Platform::Other))
+}
+
+/// The repositories dnf5 reads, in the order of their winning
+/// definitions; `None` where [`reads_repositories`] says no. When a file
+/// dnf refuses to read exists (DNF-005), dnf loads no repository at all,
+/// and there are none.
+pub fn repositories(cx: &Context) -> Result<Option<Vec<Repository>>, doctor_core::FsError> {
+    let Some(model) = Model::load(cx, Need::Expanded)? else {
+        return Ok(None);
+    };
+    if !model.parse_errors.is_empty() {
+        return Ok(Some(Vec::new()));
+    }
+    let main_gpgcheck = model.main.pkg_gpgcheck.as_ref().map(|(v, _)| *v);
+    let main_sslverify = model.main.sslverify.as_ref().map(|(v, _)| *v);
+    let repositories = model
+        .repos
+        .iter()
+        .map(|repo| Repository {
+            id: repo.id.clone(),
+            enabled: repo.enabled.value,
+            baseurl: model::split_list(&repo.baseurl.value),
+            gpgcheck: repo
+                .gpgcheck
+                .as_ref()
+                .map(|e| e.value)
+                .or(main_gpgcheck)
+                .unwrap_or(false),
+            gpgkey: model::split_list(&repo.gpgkey.value),
+            sslverify: repo
+                .sslverify
+                .as_ref()
+                .map(|e| e.value)
+                .or(main_sslverify)
+                .unwrap_or(true),
+            regolith: !repo.regolith_items(&model.vars, data::copr()).is_empty(),
+        })
+        .collect();
+    Ok(Some(repositories))
+}
+
 /// The project table entry of a Regolith item.
 fn project<'a>(name: &str) -> &'a CoprProject {
     data::copr()

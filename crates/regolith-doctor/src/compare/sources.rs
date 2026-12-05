@@ -1,5 +1,7 @@
 //! The `sources` area: apt source entries as apt reads them, one per type,
-//! URI and suite, whatever file or format they are written in.
+//! URI and suite, whatever file or format they are written in; on an rpm
+//! system, the repositories dnf5 reads, one per id, as the DNF checks read
+//! them.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -136,6 +138,81 @@ fn state_and_value(target: &Target) -> Value {
     object.insert("state".into(), json!(state));
     object.extend(target.value.clone());
     Value::Object(object)
+}
+
+/// The repositories of an rpm side, by id: the state and the value object
+/// (`baseurl`, `gpgcheck`, `gpgkey`, `sslverify`), and whether it is a
+/// Regolith COPR repository.
+#[derive(Debug, Clone, Default)]
+pub struct Repositories {
+    repos: BTreeMap<String, Target>,
+}
+
+/// The members of a repository's value object, all of which `options`
+/// reports.
+const REPOSITORY_OPTIONS: [&str; 4] = ["baseurl", "gpgcheck", "gpgkey", "sslverify"];
+
+/// Reads the repositories dnf5 reads on an rpm side, as the DNF checks
+/// read them.
+pub fn read_dnf(cx: &Context) -> Result<Repositories, String> {
+    let repositories = doctor_checks::dnf::repositories(cx)
+        .map_err(|e| e.to_string())?
+        .unwrap_or_default();
+    let repos = repositories
+        .into_iter()
+        .map(|repo| {
+            let mut value = Map::new();
+            value.insert("baseurl".into(), json!(repo.baseurl));
+            value.insert("gpgcheck".into(), json!(repo.gpgcheck));
+            value.insert("gpgkey".into(), json!(repo.gpgkey));
+            value.insert("sslverify".into(), json!(repo.sslverify));
+            let target = Target {
+                enabled: repo.enabled,
+                value,
+                regolith: repo.regolith,
+            };
+            (repo.id, target)
+        })
+        .collect();
+    Ok(Repositories { repos })
+}
+
+/// The changes between two sides' repositories; without `all`, only for
+/// the Regolith COPR repositories of either side.
+pub fn diff_dnf(before: &Repositories, after: &Repositories, all: bool) -> Vec<Change> {
+    let ids: BTreeSet<&String> = before.repos.keys().chain(after.repos.keys()).collect();
+    let mut changes = Vec::new();
+    for id in ids {
+        let (a, b) = (before.repos.get(id), after.repos.get(id));
+        if !all && ![a, b].iter().flatten().any(|t| t.regolith) {
+            continue;
+        }
+        let change = |kind, before, after| {
+            Change::new(CompareArea::Sources, kind, id.clone(), before, after)
+        };
+        match (a, b) {
+            (Some(a), None) => changes.push(change("removed", state_and_value(a), Value::Null)),
+            (None, Some(b)) => changes.push(change("added", Value::Null, state_and_value(b))),
+            (Some(a), Some(b)) => {
+                if a.enabled != b.enabled {
+                    let kind = if b.enabled { "enabled" } else { "disabled" };
+                    changes.push(change(kind, json!(a.enabled), json!(b.enabled)));
+                }
+                let (mut old, mut new) = (Map::new(), Map::new());
+                for member in REPOSITORY_OPTIONS {
+                    if a.value[member] != b.value[member] {
+                        old.insert(member.into(), a.value[member].clone());
+                        new.insert(member.into(), b.value[member].clone());
+                    }
+                }
+                if !old.is_empty() {
+                    changes.push(change("options", Value::Object(old), Value::Object(new)));
+                }
+            }
+            (None, None) => {}
+        }
+    }
+    changes
 }
 
 /// The changes between two sides' entries; without `all`, only for entries
@@ -283,5 +360,80 @@ mod tests {
             "deb [trusted=true] https://archive.regolith-desktop.com/ubuntu/stable noble v3.4\n",
         );
         assert!(diff(&a, &b, false).is_empty());
+    }
+
+    const COPR: &str = "copr:copr.fedorainfracloud.org:group_regolith:regolith-unstable";
+
+    /// A Fedora side with the Regolith COPR repository, the `fedora`
+    /// repository and `extra` in `/etc/yum.repos.d`.
+    fn fedora(
+        release: &str,
+        extra: &[(&str, &str)],
+    ) -> (doctor_core::testutil::TempTree, Repositories) {
+        let tree = doctor_core::testutil::TempTree::new();
+        tree.file(
+            "/etc/os-release",
+            format!("ID=fedora\nVERSION_ID={release}\n"),
+        )
+        .file(
+            &format!("/etc/yum.repos.d/_{COPR}.repo"),
+            format!("[{COPR}]\nbaseurl=https://download.copr.fedorainfracloud.org/results/@regolith/regolith-unstable/fedora-$releasever-$basearch/\ngpgcheck=1\ngpgkey=https://download.copr.fedorainfracloud.org/results/@regolith/regolith-unstable/pubkey.gpg\nenabled=1\n"),
+        )
+        .file(
+            "/etc/yum.repos.d/fedora.repo",
+            "[fedora]\nmetalink=https://mirrors.fedoraproject.org/metalink?repo=fedora-$releasever&arch=$basearch\nenabled=1\ngpgcheck=1\n",
+        );
+        for (path, text) in extra {
+            tree.file(path, *text);
+        }
+        let cx = Context::new(doctor_core::RootFs::new(tree.root()).unwrap());
+        let repositories = read_dnf(&cx).unwrap();
+        (tree, repositories)
+    }
+
+    #[test]
+    fn dnf_repositories_states_options_and_filters() {
+        // A copy of the root, without `/proc`, against a running system on
+        // the next release: URLs are compared as written, so neither the
+        // release nor the architecture `/proc` tells makes a change.
+        let (_a, a) = fedora("43", &[]);
+        let (_b, b) = fedora(
+            "44",
+            &[
+                ("/proc/sys/kernel/arch", "x86_64\n"),
+                (
+                    "/etc/dnf/repos.override.d/99-config_manager.repo",
+                    &format!("[{COPR}]\nenabled=0\nsslverify=0\n"),
+                ),
+                (
+                    "/etc/yum.repos.d/rpmfusion.repo",
+                    "[rpmfusion-free]\nbaseurl=https://download1.rpmfusion.org/free/fedora/$releasever/$basearch/\n",
+                ),
+            ],
+        );
+        let changes = diff_dnf(&a, &b, false);
+        assert_eq!(kinds(&changes), [("disabled", COPR), ("options", COPR)]);
+        assert_eq!(
+            (&changes[0].before, &changes[0].after),
+            (&json!(true), &json!(false))
+        );
+        assert_eq!(changes[1].before, json!({ "sslverify": true }));
+        assert_eq!(changes[1].after, json!({ "sslverify": false }));
+        // Every repository with `all`; `fedora`, known by a metalink, did
+        // not change.
+        let all = diff_dnf(&a, &b, true);
+        assert_eq!(
+            kinds(&all),
+            [
+                ("disabled", COPR),
+                ("options", COPR),
+                ("added", "rpmfusion-free")
+            ]
+        );
+        assert_eq!(
+            all[2].after,
+            json!({ "state": "enabled", "baseurl": ["https://download1.rpmfusion.org/free/fedora/$releasever/$basearch/"], "gpgcheck": false, "gpgkey": [], "sslverify": true })
+        );
+        assert!(diff_dnf(&a, &a, true).is_empty());
     }
 }
