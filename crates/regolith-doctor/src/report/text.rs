@@ -64,10 +64,14 @@ pub fn render(time: Option<&str>, sections: &Sections, findings: &str) -> String
     }
 
     out.push_str("--- Regolith packages\n");
-    match &sections.packages.dpkg {
-        None => out.push_str("[no dpkg database]\n"),
+    let packages = &sections.packages;
+    let system = packages.system.as_str();
+    match packages.dpkg.as_ref().or(packages.rpm.as_ref()) {
+        None => {
+            let _ = writeln!(out, "[no {system} database]");
+        }
         Some(lines) => {
-            out.push_str("dpkg:\n");
+            let _ = writeln!(out, "{system}:");
             if lines.is_empty() {
                 out.push_str("[no Regolith packages installed]\n");
             }
