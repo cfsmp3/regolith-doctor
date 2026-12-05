@@ -213,18 +213,35 @@ impl Roots<'_> {
         Ok([system(&self.from)?, system(&self.to)?])
     }
 
+    /// Whether both sides keep their packages with rpm.
+    fn both_rpm(&self) -> Result<bool, Failure> {
+        Ok(self.package_systems()? == [PackageSystem::Rpm; 2])
+    }
+
     /// Why an area that reads files cannot be compared between these two
-    /// roots: `packages` and `sources` read dpkg's and apt's files, which
-    /// an rpm system does not keep (`needs-dpkg`, the reason `check` gives
+    /// roots: `packages` and `sources` compare one package system's
+    /// records, so the sides must keep their packages with the same one
+    /// (`package-systems-differ`); `sources` reads apt's files, which an
+    /// rpm system does not keep (`needs-dpkg`, the reason `check` gives
     /// for the APT checks there).
     fn unmet(&self, area: CompareArea) -> Result<Option<&'static str>, Failure> {
         if !matches!(area, CompareArea::Packages | CompareArea::Sources) {
             return Ok(None);
         }
-        let rpm = self.package_systems()?.contains(&PackageSystem::Rpm);
-        Ok(rpm.then_some(doctor_core::report::Skipped::NEEDS_DPKG))
+        Ok(match self.package_systems()? {
+            [PackageSystem::Dpkg, PackageSystem::Dpkg] => None,
+            [PackageSystem::Rpm, PackageSystem::Rpm] if area == CompareArea::Packages => None,
+            [PackageSystem::Rpm, PackageSystem::Rpm] => {
+                Some(doctor_core::report::Skipped::NEEDS_DPKG)
+            }
+            _ => Some(PACKAGE_SYSTEMS_DIFFER),
+        })
     }
 }
+
+/// The reason for skipping `packages` and `sources` when one side keeps
+/// its packages with dpkg and the other with rpm.
+const PACKAGE_SYSTEMS_DIFFER: &str = "package-systems-differ";
 
 fn context(side: &Side, fs: &RootFs, home: Option<&Path>) -> Context {
     Context {
@@ -250,11 +267,14 @@ fn compare_roots(
             &side(a_side, system::read(a))?,
             &side(b_side, system::read(b))?,
         ),
-        CompareArea::Packages => packages::diff(
-            &side(a_side, packages::read(a))?,
-            &side(b_side, packages::read(b))?,
-            all,
-        ),
+        CompareArea::Packages => {
+            let read = if roots.both_rpm()? {
+                packages::read_rpm
+            } else {
+                packages::read
+            };
+            packages::diff(&side(a_side, read(a))?, &side(b_side, read(b))?, all)
+        }
         CompareArea::Sources => sources::diff(
             &side(a_side, sources::read(a))?,
             &side(b_side, sources::read(b))?,
@@ -407,8 +427,8 @@ fn explain(skipped: &Skipped) -> Option<&'static str> {
         (None, "no-home") => "the home is not a directory in every root side",
         (Some(_), "needs-root") => "a snapshot side has no files",
         (Some(_), "needs-session") => "a side has no session data",
-        (Some(CompareArea::Packages), "needs-dpkg") => {
-            "a side keeps its packages with rpm, and rpm packages are not compared yet"
+        (Some(_), PACKAGE_SYSTEMS_DIFFER) => {
+            "one side keeps its packages with dpkg, the other with rpm"
         }
         (Some(CompareArea::Sources), "needs-dpkg") => {
             "a side keeps its packages with rpm, and dnf repositories are not compared yet"
@@ -529,7 +549,7 @@ mod tests {
         let doc = document(
             &[],
             vec![
-                Skipped::area(Some(CompareArea::Packages), "needs-dpkg"),
+                Skipped::area(Some(CompareArea::Packages), PACKAGE_SYSTEMS_DIFFER),
                 Skipped::area(Some(CompareArea::Sources), "needs-dpkg"),
             ],
             Vec::new(),
@@ -540,7 +560,7 @@ mod tests {
         );
         assert_eq!(
             explain(&doc.skipped[0]),
-            Some("a side keeps its packages with rpm, and rpm packages are not compared yet")
+            Some("one side keeps its packages with dpkg, the other with rpm")
         );
         assert_eq!(
             explain(&doc.skipped[1]),
@@ -567,14 +587,14 @@ mod tests {
             &[CompareArea::System, CompareArea::Findings],
             vec![
                 Skipped::area(None, "no-home"),
-                Skipped::area(Some(CompareArea::Packages), "needs-dpkg"),
+                Skipped::area(Some(CompareArea::Sources), "needs-dpkg"),
                 check.clone(),
             ],
             vec![change],
         );
         assert_eq!(
             summary_line(&doc),
-            "1 change (system: changed 1), 2 findings persisting; skipped: packages"
+            "1 change (system: changed 1), 2 findings persisting; skipped: sources"
         );
         assert_eq!(explain(&check), None);
         assert_eq!(

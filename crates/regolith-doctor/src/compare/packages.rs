@@ -1,12 +1,14 @@
 //! The `packages` area: the installed package set, identified by name and
-//! architecture, with versions in Debian order, dpkg states, holds and
-//! apt's automatic marks.
+//! architecture. On a dpkg system: versions in Debian order, dpkg states,
+//! holds and apt's automatic marks. On an rpm system: rpm's database with
+//! versions in rpm's order, dnf's versionlock as the hold and dnf5's
+//! install reasons as the automatic mark.
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
 use doctor_core::version::Version;
-use doctor_core::{Context, apt_state, dpkg};
+use doctor_core::{Context, apt_state, dpkg, installed as installed_set, rpmdb};
 use serde_json::{Value, json};
 
 use super::change::{Change, CompareArea};
@@ -14,27 +16,33 @@ use super::change::{Change, CompareArea};
 /// One installed package.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Installed {
-    /// `Version:`, when there is one.
+    /// `Version:`, when there is one; rpm's `[epoch:]version-release`.
     version: Option<String>,
-    /// The last word of `Status:`.
+    /// The last word of `Status:`; `installed` for every rpm package.
     state: String,
-    /// Whether the selection is `hold`.
+    /// Whether the selection is `hold`, or dnf's versionlock names it.
     held: bool,
-    /// Whether `extended_states` marks it `Auto-Installed: 1`.
+    /// Whether `extended_states` marks it `Auto-Installed: 1`, or dnf5
+    /// installed it as a dependency.
     auto: bool,
 }
 
 /// The installed packages of one side.
 #[derive(Debug, Clone, Default)]
 pub struct Packages {
-    /// The native architecture, from the installed `dpkg` package.
+    /// The native architecture, from the installed `dpkg` (or `rpm`)
+    /// package.
     native: Option<String>,
-    /// Installed packages by name and architecture, `all` read as native.
+    /// Installed packages by name and architecture, `all` (`noarch`) read
+    /// as native.
     installed: BTreeMap<(String, String), Installed>,
     /// Names that concern Regolith: the Regolith packages, every name their
-    /// `Depends` and `Pre-Depends` name in any alternative, and the
-    /// installed packages that provide one of those names.
+    /// `Depends` and `Pre-Depends` (`Requires`) name in any alternative,
+    /// and the installed packages that provide one of those names.
     regolith: BTreeSet<String>,
+    /// Whether the set is rpm's: versions in rpm's order, and a foreign
+    /// architecture written `name.arch`.
+    rpm: bool,
 }
 
 /// The architecture a stanza is identified by: `all` (or none) is the
@@ -107,14 +115,83 @@ pub fn read(cx: &Context) -> Result<Packages, String> {
         native: native.map(str::to_owned),
         installed,
         regolith,
+        rpm: false,
     })
 }
 
-/// Debian version order between two version texts. Texts dpkg's syntax
-/// rejects compare byte by byte; a missing version compares equal to
-/// anything, so that it makes no change.
-fn order(before: Option<&str>, after: Option<&str>) -> Ordering {
+/// The name rpm gives the pseudo-packages of imported signing keys.
+const GPG_PUBKEY: &str = "gpg-pubkey";
+
+/// Reads the installed set of an rpm side: rpm's database, dnf's
+/// versionlock and dnf5's install reasons.
+pub fn read_rpm(cx: &Context) -> Result<Packages, String> {
+    let packages = installed_set::rpm_packages(&cx.fs)
+        .map_err(|e| e.to_string())?
+        .unwrap_or_default();
+    let locked = doctor_checks::pkg::rpm_locked(&cx.fs).map_err(|e| e.to_string())?;
+    let dependencies = doctor_checks::pkg::rpm_dependencies(&cx.fs)
+        .map_err(|e| e.to_string())?
+        .unwrap_or_default();
+    let present: Vec<&rpmdb::RpmPackage> =
+        packages.iter().filter(|p| p.name != GPG_PUBKEY).collect();
+    let native = present
+        .iter()
+        .find(|p| p.name == "rpm")
+        .and_then(|p| p.arch.clone());
+    let mut installed: BTreeMap<(String, String), Installed> = BTreeMap::new();
+    let mut wanted = BTreeSet::new();
+    let mut regolith = BTreeSet::new();
+    for package in &present {
+        let arch = match package.arch.as_deref() {
+            None | Some("noarch") => native.clone().or_else(|| package.arch.clone()),
+            Some(arch) => Some(arch.to_owned()),
+        };
+        let identity = (package.name.clone(), arch.unwrap_or_default());
+        let entry = Installed {
+            version: Some(package.evr()),
+            state: "installed".to_owned(),
+            held: locked.contains(&package.name),
+            auto: dependencies.contains(&package.name_arch()),
+        };
+        // Of several installed versions (an install-only package such as
+        // the kernel), the newest counts.
+        let newer = installed.get(&identity).is_none_or(|old| {
+            rpmdb::evrcmp(old.version.as_deref().unwrap_or_default(), &package.evr())
+                == Ordering::Less
+        });
+        if newer {
+            installed.insert(identity, entry);
+        }
+        if doctor_checks::pkg::is_regolith_rpm(package) {
+            regolith.insert(package.name.clone());
+            for requirement in &package.requires {
+                let names = doctor_checks::pkg::rpm_dependency_names(requirement);
+                wanted.extend(names.into_iter().map(str::to_owned));
+            }
+        }
+    }
+    for package in &present {
+        let provides = package.provides.iter().map(|(name, _)| name);
+        if provides.chain(&package.files).any(|n| wanted.contains(n)) {
+            regolith.insert(package.name.clone());
+        }
+    }
+    regolith.extend(wanted);
+    Ok(Packages {
+        native,
+        installed,
+        regolith,
+        rpm: true,
+    })
+}
+
+/// Version order between two version texts: rpm's order on an rpm side,
+/// else Debian's, where texts dpkg's syntax rejects compare byte by byte;
+/// a missing version compares equal to anything, so that it makes no
+/// change.
+fn order(before: Option<&str>, after: Option<&str>, rpm: bool) -> Ordering {
     match (before, after) {
+        (Some(a), Some(b)) if rpm => rpmdb::evrcmp(a, b),
         (Some(a), Some(b)) => match (Version::parse(a), Version::parse(b)) {
             (Ok(a), Ok(b)) => a.cmp(&b),
             _ => a.as_bytes().cmp(b.as_bytes()),
@@ -135,6 +212,7 @@ pub fn diff(before: &Packages, after: &Packages, all: bool) -> Vec<Change> {
         .keys()
         .chain(after.installed.keys())
         .collect();
+    let rpm = before.rpm || after.rpm;
     let mut changes = Vec::new();
     for identity in identities {
         let (name, arch) = identity;
@@ -154,7 +232,7 @@ pub fn diff(before: &Packages, after: &Packages, all: bool) -> Vec<Change> {
         let key = if native || arch.is_empty() {
             name.clone()
         } else {
-            format!("{name}:{arch}")
+            format!("{name}{}{arch}", if rpm { "." } else { ":" })
         };
         let change = |kind, before, after| {
             Change::new(CompareArea::Packages, kind, key.clone(), before, after)
@@ -168,7 +246,7 @@ pub fn diff(before: &Packages, after: &Packages, all: bool) -> Vec<Change> {
             }
             (Some(a), Some(b)) => {
                 let versions = (text(a.version.as_deref()), text(b.version.as_deref()));
-                match order(a.version.as_deref(), b.version.as_deref()) {
+                match order(a.version.as_deref(), b.version.as_deref(), rpm) {
                     Ordering::Less => changes.push(change("upgraded", versions.0, versions.1)),
                     Ordering::Greater => changes.push(change("downgraded", versions.0, versions.1)),
                     Ordering::Equal => {}
@@ -193,7 +271,7 @@ pub fn diff(before: &Packages, after: &Packages, all: bool) -> Vec<Change> {
 mod tests {
     use super::*;
     use doctor_core::RootFs;
-    use doctor_core::testutil::TempTree;
+    use doctor_core::testutil::{Rpm, RpmFile, TempTree, rpm_database};
 
     fn side(status: &str, extended: Option<&str>) -> (TempTree, Packages) {
         let tree = TempTree::new();
@@ -345,6 +423,191 @@ mod tests {
         assert_eq!(
             tuples(&changes),
             [("added", "libc6:i386", "null".into(), "\"2.39\"".into())]
+        );
+    }
+
+    /// An rpm side: rpm's database, and dnf's versionlock and dnf5's
+    /// install reasons when given.
+    fn rpm_side(
+        packages: &[Rpm],
+        locks: &[&str],
+        reasons: &[(&str, &str)],
+    ) -> (TempTree, Packages) {
+        let tree = TempTree::new();
+        tree.file("/etc/os-release", "ID=fedora\nVERSION_ID=44\n")
+            .file(rpmdb::PATHS[0], rpm_database(packages));
+        if !locks.is_empty() {
+            let entries: Vec<String> = locks
+                .iter()
+                .map(|name| format!("[[packages]]\nname = \"{name}\"\n\n[[packages.conditions]]\nkey = \"evr\"\ncomparator = \"=\"\nvalue = \"1.0-1.fc44\"\n"))
+                .collect();
+            tree.file(
+                "/etc/dnf/versionlock.toml",
+                format!("version = \"1.0\"\n\n{}", entries.join("\n")),
+            );
+        }
+        if !reasons.is_empty() {
+            let mut state = "version = \"1.0\"\n\n[packages]\n".to_owned();
+            for (name_arch, reason) in reasons {
+                state.push_str(&format!("\"{name_arch}\" = {{reason = \"{reason}\"}}\n"));
+            }
+            tree.file("/usr/lib/sysimage/libdnf5/packages.toml", state);
+        }
+        let cx = Context::new(RootFs::new(tree.root()).unwrap());
+        let packages = read_rpm(&cx).unwrap();
+        (tree, packages)
+    }
+
+    fn rpm(name: &str, version: &str, release: &str, arch: &str) -> Rpm {
+        Rpm {
+            version: version.into(),
+            release: release.into(),
+            arch: Some(arch.into()),
+            ..Rpm::new(name)
+        }
+    }
+
+    /// A package of the Regolith COPR.
+    fn regolith(name: &str, version: &str, requires: &[&str]) -> Rpm {
+        Rpm {
+            requires: requires.iter().map(|r| (*r).to_owned()).collect(),
+            vendor: Rpm::regolith(name).vendor,
+            ..rpm(name, version, "1.fc44", "noarch")
+        }
+    }
+
+    #[test]
+    fn rpm_versions_locks_and_reasons() {
+        // `sway-regolith` concerns Regolith through the path it owns,
+        // `picom` through the name it provides.
+        let sway = RpmFile::regular("/usr/bin/sway", "");
+        let mut picom = rpm("picom", "12.5", "1.fc44", "x86_64");
+        picom.provides = vec!["regolith-compositor".into()];
+        let before = [
+            rpm("rpm", "6.0.2", "1.fc44", "x86_64"),
+            regolith(
+                "regolith-desktop",
+                "4.10.0",
+                &[
+                    "(i3xrocks or i3status-rs)",
+                    "regolith-compositor",
+                    "/usr/bin/sway",
+                ],
+            ),
+            regolith("i3xrocks-battery", "6.0.1", &[]),
+            rpm("i3status-rs", "0.32.3", "1.fc44", "x86_64"),
+            picom.clone(),
+            rpm("sway-regolith", "1.11~rc2", "1.fc44", "x86_64").with_files(vec![sway.clone()]),
+            rpm("bash", "5.3.0", "2.fc44", "x86_64"),
+            rpm("kernel-core", "6.17.1", "300.fc44", "x86_64"),
+            rpm("kernel-core", "6.17.2", "300.fc44", "x86_64"),
+            rpm("gpg-pubkey", "5323552a", "6112bcdc", "x86_64"),
+        ];
+        let after = [
+            rpm("rpm", "6.0.2", "1.fc44", "x86_64"),
+            regolith(
+                "regolith-desktop",
+                "4.11.0",
+                &[
+                    "(i3xrocks or i3status-rs)",
+                    "regolith-compositor",
+                    "/usr/bin/sway",
+                ],
+            ),
+            rpm("i3status-rs", "0.32.3", "1.fc44", "x86_64"),
+            picom,
+            rpm("sway-regolith", "1.11", "1.fc44", "x86_64").with_files(vec![sway]),
+            rpm("bash", "5.2.37", "2.fc44", "x86_64"),
+            rpm("glibc", "2.42", "3.fc44", "i686"),
+            rpm("kernel-core", "6.17.2", "300.fc44", "x86_64"),
+            rpm("kernel-core", "6.17.10", "300.fc44", "x86_64"),
+        ];
+        let (_a, a) = rpm_side(&before, &[], &[]);
+        let (_b, b) = rpm_side(
+            &after,
+            &["picom"],
+            &[
+                ("i3status-rs.x86_64", "Dependency"),
+                ("bash.x86_64", "User"),
+            ],
+        );
+        assert_eq!(
+            tuples(&diff(&a, &b, false)),
+            [
+                ("auto", "i3status-rs", "false".into(), "true".into()),
+                (
+                    "removed",
+                    "i3xrocks-battery",
+                    "\"6.0.1-1.fc44\"".into(),
+                    "null".into()
+                ),
+                ("hold", "picom", "false".into(), "true".into()),
+                (
+                    "upgraded",
+                    "regolith-desktop",
+                    "\"4.10.0-1.fc44\"".into(),
+                    "\"4.11.0-1.fc44\"".into()
+                ),
+                (
+                    "upgraded",
+                    "sway-regolith",
+                    "\"1.11~rc2-1.fc44\"".into(),
+                    "\"1.11-1.fc44\"".into()
+                ),
+            ]
+        );
+        // Every package with `all`: the newest kernel counts, a foreign
+        // architecture is written `name.arch`, a key is no package.
+        let changes = diff(&a, &b, true);
+        let all = tuples(&changes);
+        assert!(all.contains(&(
+            "downgraded",
+            "bash",
+            "\"5.3.0-2.fc44\"".into(),
+            "\"5.2.37-2.fc44\"".into()
+        )));
+        assert!(all.contains(&(
+            "added",
+            "glibc.i686",
+            "null".into(),
+            "\"2.42-3.fc44\"".into()
+        )));
+        assert!(all.contains(&(
+            "upgraded",
+            "kernel-core",
+            "\"6.17.2-300.fc44\"".into(),
+            "\"6.17.10-300.fc44\"".into()
+        )));
+        assert!(!all.iter().any(|c| c.1 == "gpg-pubkey"), "{all:?}");
+        assert!(!all.iter().any(|c| c.0 == "state"), "{all:?}");
+    }
+
+    #[test]
+    fn noarch_is_the_native_architecture() {
+        let (_a, a) = rpm_side(
+            &[
+                rpm("rpm", "6.0.2", "1.fc44", "x86_64"),
+                rpm("tool", "1.0", "1.fc44", "noarch"),
+            ],
+            &[],
+            &[],
+        );
+        let (_b, b) = rpm_side(
+            &[
+                rpm("rpm", "6.0.2", "1.fc44", "x86_64"),
+                rpm("tool", "1.1", "1.fc44", "x86_64"),
+            ],
+            &[],
+            &[],
+        );
+        assert_eq!(
+            tuples(&diff(&a, &b, true)),
+            [(
+                "upgraded",
+                "tool",
+                "\"1.0-1.fc44\"".into(),
+                "\"1.1-1.fc44\"".into()
+            )]
         );
     }
 }

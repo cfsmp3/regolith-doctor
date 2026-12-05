@@ -23,11 +23,14 @@ mod tables;
 mod upgrade;
 mod verify;
 
+use std::collections::BTreeSet;
+
 use doctor_core::fix::Proposal;
 use doctor_core::installed::PackageSystem;
+use doctor_core::rpmdb::RpmPackage;
 use doctor_core::{
-    Area, Check, CheckError, CheckId, CheckInfo, Context, Evidence, Finding, FixClass, Session,
-    Severity, dpkg,
+    Area, Check, CheckError, CheckId, CheckInfo, Context, Evidence, Finding, FixClass, RootFs,
+    Session, Severity, dpkg,
 };
 
 /// Sessions every PKG check and finding concerns.
@@ -159,6 +162,31 @@ fn regolith_codename(package: &dpkg::Package) -> Option<&str> {
 /// PKG-001 documents.
 pub fn is_regolith(package: &dpkg::Package) -> bool {
     regolith_codename(package).is_some()
+}
+
+/// Whether an rpm package is a Regolith package: the Regolith COPR built
+/// it, by its vendor, the rule of the rpm counterparts of the checks.
+pub fn is_regolith_rpm(package: &RpmPackage) -> bool {
+    rpm::is_regolith(package)
+}
+
+/// The names an rpm dependency can be satisfied by: the name or path
+/// itself, or every name of a rich dependency such as `(a or b)`.
+pub fn rpm_dependency_names(dependency: &str) -> Vec<&str> {
+    rpm::autoremove::dependency_names(dependency)
+}
+
+/// The `name.arch` of each package dnf5's state records as installed as a
+/// dependency or a weak dependency, the counterpart of apt's automatic
+/// mark; `None` without dnf5's state file.
+pub fn rpm_dependencies(fs: &RootFs) -> Result<Option<BTreeSet<String>>, CheckError> {
+    rpm::autoremove::dependencies(fs)
+}
+
+/// The package names dnf's versionlock has an entry for, whatever its
+/// conditions, the counterpart of a hold; none without the file.
+pub fn rpm_locked(fs: &RootFs) -> Result<BTreeSet<String>, CheckError> {
+    rpm::lock::locked(fs)
 }
 
 /// Reads the status file; an absent one has no packages.

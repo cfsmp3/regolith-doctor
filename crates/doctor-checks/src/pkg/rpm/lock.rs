@@ -8,8 +8,10 @@
 //! upgrade` then installs only versions that meet the conditions. Every
 //! entry naming an installed Regolith package is reported.
 
+use std::collections::BTreeSet;
+
 use doctor_core::installed;
-use doctor_core::{CheckError, Context, Evidence, Finding, Severity};
+use doctor_core::{CheckError, Context, Evidence, Finding, RootFs, Severity};
 
 use super::super::{KeptBack, finding, of_package};
 use super::is_regolith;
@@ -42,12 +44,37 @@ fn name_lines(text: &str) -> Vec<Option<u32>> {
     out
 }
 
-pub(in crate::pkg) fn run(cx: &Context) -> Result<Vec<Finding>, CheckError> {
-    let Some(text) = cx.fs.read_to_string(VERSIONLOCK)? else {
-        return Ok(Vec::new());
+/// The versionlock configuration as a table; `None` when it does not
+/// exist.
+fn read_table(fs: &RootFs) -> Result<Option<(String, toml::Table)>, CheckError> {
+    let Some(text) = fs.read_to_string(VERSIONLOCK)? else {
+        return Ok(None);
     };
     let table: toml::Table = toml::from_str(&text)
         .map_err(|e| CheckError::Other(format!("{VERSIONLOCK} is not valid TOML: {e}")))?;
+    Ok(Some((text, table)))
+}
+
+/// The names of the `[[packages]]` entries of the versionlock
+/// configuration, whatever their conditions; none without the file.
+pub(in crate::pkg) fn locked(fs: &RootFs) -> Result<BTreeSet<String>, CheckError> {
+    let Some((_, table)) = read_table(fs)? else {
+        return Ok(BTreeSet::new());
+    };
+    Ok(table
+        .get("packages")
+        .and_then(|p| p.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| entry.get("name").and_then(|n| n.as_str()))
+        .map(str::to_owned)
+        .collect())
+}
+
+pub(in crate::pkg) fn run(cx: &Context) -> Result<Vec<Finding>, CheckError> {
+    let Some((text, table)) = read_table(&cx.fs)? else {
+        return Ok(Vec::new());
+    };
     let Some(packages) = installed::rpm_packages(&cx.fs)? else {
         return Ok(Vec::new());
     };
@@ -184,5 +211,24 @@ mod tests {
         tree.file(VERSIONLOCK, LOCKS)
             .file("/etc/os-release", "ID=ubuntu\n");
         assert!(run(&tree).is_empty());
+    }
+
+    #[test]
+    fn every_locked_name_whatever_its_conditions() {
+        let tree = fedora();
+        let fs = RootFs::new(tree.root()).unwrap();
+        assert!(locked(&fs).unwrap().is_empty());
+        tree.file(VERSIONLOCK, LOCKS);
+        assert_eq!(
+            locked(&fs).unwrap().into_iter().collect::<Vec<_>>(),
+            [
+                "i3",
+                "regolith-not-installed",
+                "regolith-powerd",
+                "regolith-wm-config"
+            ]
+        );
+        tree.file(VERSIONLOCK, "[[packages\n");
+        assert!(locked(&fs).is_err());
     }
 }

@@ -76,6 +76,19 @@ fn read_reasons(fs: &RootFs) -> Result<Option<Reasons>, CheckError> {
     Ok(Some(reasons))
 }
 
+/// The `name.arch` of each package dnf5 records as installed as a
+/// dependency or a weak dependency; `None` when the state file does not
+/// exist.
+pub(in crate::pkg) fn dependencies(fs: &RootFs) -> Result<Option<BTreeSet<String>>, CheckError> {
+    Ok(read_reasons(fs)?.map(|reasons| {
+        reasons
+            .into_iter()
+            .filter(|(_, (reason, _))| matches!(reason.as_str(), DEPENDENCY | WEAK_DEPENDENCY))
+            .map(|(name_arch, _)| name_arch)
+            .collect()
+    }))
+}
+
 /// The names of dnf5's default `protected_packages`: dnf5 itself and the
 /// names listed in the files of [`PROTECTED_DIR`].
 fn read_protected(fs: &RootFs) -> Result<BTreeSet<String>, CheckError> {
@@ -99,7 +112,7 @@ fn read_protected(fs: &RootFs) -> Result<BTreeSet<String>, CheckError> {
 
 /// The names a dependency can be satisfied by: the name or path itself,
 /// or every name of a rich dependency such as `(a or b)`.
-fn dependency_names(dependency: &str) -> Vec<&str> {
+pub(in crate::pkg) fn dependency_names(dependency: &str) -> Vec<&str> {
     if !dependency.starts_with('(') {
         return vec![dependency];
     }
@@ -412,5 +425,26 @@ mod tests {
             ["sway-regolith", "i3", "xorg-x11-server-Xorg"]
         );
         assert_eq!(dependency_names("(pkg with pkg < 2.0)"), ["pkg", "pkg"]);
+    }
+
+    #[test]
+    fn packages_installed_as_dependencies() {
+        let reasons = [
+            ("regolith-desktop.noarch", WEAK_DEPENDENCY),
+            ("sway-regolith.x86_64", DEPENDENCY),
+            ("bash.x86_64", USER),
+        ];
+        let tree = tree(&system(vec![]), &reasons);
+        let fs = RootFs::new(tree.root()).unwrap();
+        assert_eq!(
+            dependencies(&fs)
+                .unwrap()
+                .unwrap()
+                .into_iter()
+                .collect::<Vec<_>>(),
+            ["regolith-desktop.noarch", "sway-regolith.x86_64"]
+        );
+        std::fs::remove_file(tree.path(PACKAGES_TOML)).unwrap();
+        assert_eq!(dependencies(&fs).unwrap(), None);
     }
 }
