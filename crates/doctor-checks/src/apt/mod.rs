@@ -54,6 +54,10 @@ macro_rules! apt_checks {
                     }
                 }
 
+                fn package_system(&self) -> Option<doctor_core::installed::PackageSystem> {
+                    Some(doctor_core::installed::PackageSystem::Dpkg)
+                }
+
                 fn run(&self, cx: &Context) -> Result<Vec<Finding>, CheckError> {
                     $run(cx)
                 }

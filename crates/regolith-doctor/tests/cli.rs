@@ -117,18 +117,25 @@ fn clean_system_exits_zero_with_an_empty_report() {
     );
     assert_eq!(json["findings"], serde_json::json!([]));
     assert!(json.get("failures").is_none());
-    // Another root has no session to ask: the live checks are skipped.
-    let skipped: Vec<&str> = json["skipped"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|s| {
-            assert_eq!(s["reason"], "needs-session");
-            s["id"].as_str().unwrap()
-        })
-        .collect();
+    // Another root has no session to ask: the live checks are skipped. An
+    // Ubuntu system keeps its packages with dpkg: the DNF checks are
+    // skipped too.
+    let skipped = |reason: &str| -> Vec<&str> {
+        json["skipped"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|s| s["reason"] == reason)
+            .map(|s| s["id"].as_str().unwrap())
+            .collect()
+    };
+    assert_eq!(json["skipped"].as_array().unwrap().len(), 13);
     assert_eq!(
-        skipped,
+        skipped("needs-rpm"),
+        ["DNF-001", "DNF-002", "DNF-003", "DNF-004", "DNF-005"]
+    );
+    assert_eq!(
+        skipped("needs-session"),
         [
             "BAR-004",
             "CFG-015",

@@ -49,6 +49,10 @@ impl Skipped {
     /// at all: no snapshot, and no running session found (or another
     /// root).
     pub const NEEDS_SESSION: &'static str = "needs-session";
+    /// The check reads dpkg and apt, and the root's packages are rpm's.
+    pub const NEEDS_DPKG: &'static str = "needs-dpkg";
+    /// The check reads rpm and dnf, and the root's packages are dpkg's.
+    pub const NEEDS_RPM: &'static str = "needs-rpm";
 }
 
 impl Default for Report {

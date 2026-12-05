@@ -22,6 +22,7 @@ use std::sync::Arc;
 
 use clap::Parser;
 use doctor_core::probe::{LiveEnv, Probes};
+use doctor_core::report::Skipped;
 use doctor_core::{CheckId, Context, ExitStatus, Report, RootFs, Selection, Severity};
 use serde::Serialize;
 
@@ -301,13 +302,20 @@ pub(crate) fn findings_text(report: &Report) -> String {
     for failure in &report.failures {
         let _ = writeln!(out, "{} failed to run: {}", failure.id, failure.message);
     }
-    if !report.skipped.is_empty() {
-        let ids: Vec<String> = report.skipped.iter().map(|s| s.id.to_string()).collect();
-        let _ = writeln!(
-            out,
-            "skipped, no running session and no snapshot: {}",
-            ids.join(", ")
-        );
+    for (reason, why) in [
+        (Skipped::NEEDS_SESSION, "no running session and no snapshot"),
+        (Skipped::NEEDS_DPKG, "not a dpkg system"),
+        (Skipped::NEEDS_RPM, "not an rpm system"),
+    ] {
+        let ids: Vec<String> = report
+            .skipped
+            .iter()
+            .filter(|s| s.reason == reason)
+            .map(|s| s.id.to_string())
+            .collect();
+        if !ids.is_empty() {
+            let _ = writeln!(out, "skipped, {why}: {}", ids.join(", "));
+        }
     }
     let plural = |n: usize, word: &str| format!("{n} {word}{}", if n == 1 { "" } else { "s" });
     let _ = writeln!(
