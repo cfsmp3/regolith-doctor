@@ -180,6 +180,21 @@ pub fn parse(field: &str) -> Vec<Group> {
         .collect()
 }
 
+/// Parses a dependency field like [`parse`], keeping each alternative's
+/// text as written in the field (trimmed), such as `libfoo (>= 1.2)`.
+pub fn parse_written(field: &str) -> Vec<Vec<(Alternative, &str)>> {
+    field
+        .split(',')
+        .map(|group| {
+            group
+                .split('|')
+                .filter_map(|text| Some((parse_alternative(text)?, text.trim())))
+                .collect()
+        })
+        .filter(|group: &Vec<_>| !group.is_empty())
+        .collect()
+}
+
 /// Parses a field whose groups have a single alternative each, such as
 /// `Provides`, into a flat list.
 pub fn parse_flat(field: &str) -> Vec<Alternative> {
@@ -258,6 +273,29 @@ mod tests {
             ]
         );
         assert_eq!(groups[2][0].to_string(), "python3:any (>= 3.12~)");
+    }
+
+    #[test]
+    fn written_text_is_kept_per_alternative() {
+        let field = "a (>=1.0) | b:any,\n c (<< 1:51) [amd64], d (>= ), , e";
+        let groups = parse_written(field);
+        let texts: Vec<Vec<&str>> = groups
+            .iter()
+            .map(|g| g.iter().map(|(_, text)| *text).collect())
+            .collect();
+        assert_eq!(
+            texts,
+            vec![
+                vec!["a (>=1.0)", "b:any"],
+                vec!["c (<< 1:51) [amd64]"],
+                vec!["e"]
+            ]
+        );
+        let parsed: Vec<Vec<Alternative>> = groups
+            .into_iter()
+            .map(|g| g.into_iter().map(|(a, _)| a).collect())
+            .collect();
+        assert_eq!(parsed, parse(field));
     }
 
     #[test]
