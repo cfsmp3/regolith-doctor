@@ -25,7 +25,15 @@ use doctor_core::{
 use origin::{Layout, Origin, classify, is_regolith_host};
 
 pub(crate) use chain::current_sources;
+pub use series::installed_series;
 pub(crate) use system::System;
+
+/// Whether a source URI is a Regolith entry by APT-001's host rule: http or
+/// https on the current archive host or a retired Regolith endpoint (the
+/// old Launchpad PPA included).
+pub fn is_regolith_uri(uri: &str) -> bool {
+    classify(uri).is_some()
+}
 
 /// Sessions every APT check and finding concerns.
 const SESSIONS: &[Session] = &[Session::I3, Session::Sway];
