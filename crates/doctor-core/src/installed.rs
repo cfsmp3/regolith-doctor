@@ -13,7 +13,7 @@ use crate::dpkg::{self, Diversions, Package};
 use crate::os_release;
 use crate::relation::{Alternative, Offer};
 use crate::rootfs::{FileKind, FsError, RootFs};
-use crate::rpmdb;
+use crate::rpmdb::{self, RpmPackage};
 use crate::version::Version;
 
 /// The package manager that keeps the root's installed set.
@@ -55,20 +55,29 @@ impl PackageSystem {
 pub fn read_database(fs: &RootFs) -> Result<Option<Vec<Package>>, FsError> {
     match PackageSystem::of(fs)? {
         PackageSystem::Dpkg => dpkg::read_status(fs),
-        PackageSystem::Rpm => Ok(rpm_database(fs)?.map(|packages| packages.as_ref().clone())),
+        PackageSystem::Rpm => Ok(rpm_database(fs)?.map(|(_, packages)| packages.as_ref().clone())),
     }
+}
+
+/// The packages of rpm's database as rpm records them, whatever the
+/// root's package system; `None` when the root has no rpm database.
+pub fn rpm_packages(fs: &RootFs) -> Result<Option<Arc<Vec<RpmPackage>>>, FsError> {
+    Ok(rpm_database(fs)?.map(|(packages, _)| packages))
 }
 
 /// What identifies one state of an rpm database: the files' places on
 /// the host and their modification times.
 type RpmKey = (std::path::PathBuf, Option<SystemTime>, Option<SystemTime>);
 
+/// An rpm database's packages, as rpm records them and as status stanzas.
+type RpmSets = (Arc<Vec<RpmPackage>>, Arc<Vec<Package>>);
+
 /// The rpm database, parsed once per run: every check that asks which
 /// packages are installed reads it, and parsing a desktop's database (tens
 /// of MiB) takes a tenth of a second. It is read again when the database
 /// or its write-ahead log has changed since.
-fn rpm_database(fs: &RootFs) -> Result<Option<Arc<Vec<Package>>>, FsError> {
-    static CACHE: Mutex<Option<(RpmKey, Arc<Vec<Package>>)>> = Mutex::new(None);
+fn rpm_database(fs: &RootFs) -> Result<Option<RpmSets>, FsError> {
+    static CACHE: Mutex<Option<(RpmKey, RpmSets)>> = Mutex::new(None);
     let Some(path) = rpmdb::locate(fs)? else {
         return Ok(None);
     };
@@ -81,17 +90,18 @@ fn rpm_database(fs: &RootFs) -> Result<Option<Arc<Vec<Package>>>, FsError> {
         modified(&format!("{path}-wal"))?,
     );
     let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((cached, packages)) = cache.as_ref() {
+    if let Some((cached, sets)) = cache.as_ref() {
         if *cached == key && key.1.is_some() {
-            return Ok(Some(Arc::clone(packages)));
+            return Ok(Some(sets.clone()));
         }
     }
     let Some(packages) = rpmdb::read(fs)? else {
         return Ok(None);
     };
-    let packages = Arc::new(packages.iter().map(Package::from_rpm).collect::<Vec<_>>());
-    *cache = Some((key, Arc::clone(&packages)));
-    Ok(Some(packages))
+    let stanzas = Arc::new(packages.iter().map(Package::from_rpm).collect::<Vec<_>>());
+    let sets = (Arc::new(packages), stanzas);
+    *cache = Some((key, sets.clone()));
+    Ok(Some(sets))
 }
 
 /// One installed package.
