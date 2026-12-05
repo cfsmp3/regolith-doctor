@@ -888,17 +888,27 @@ impl Plan {
     /// opens with a `diff --git` line, so that `patch` does not read an
     /// edit after a rename as part of it.
     pub fn diff(changes: &[Change]) -> Vec<u8> {
+        Self::file_diffs(changes).concat()
+    }
+
+    /// The patch of `changes` cut into each change's part, in order: what
+    /// [`Plan::diff`] prints for that file, from its header lines to the
+    /// next file's.
+    pub fn file_diffs(changes: &[Change]) -> Vec<Vec<u8>> {
         let git = changes.iter().any(|c| c.action == Action::Move);
-        let mut out = Vec::new();
-        for change in changes {
-            if git && change.action != Action::Move {
-                out.extend(diff::git_header(
-                    change.path.trim_start_matches('/').as_bytes(),
-                ));
-            }
-            out.extend(change.diff());
-        }
-        out
+        changes
+            .iter()
+            .map(|change| {
+                let mut out = Vec::new();
+                if git && change.action != Action::Move {
+                    out.extend(diff::git_header(
+                        change.path.trim_start_matches('/').as_bytes(),
+                    ));
+                }
+                out.extend(change.diff());
+                out
+            })
+            .collect()
     }
 
     /// The plan document for `changes`.
