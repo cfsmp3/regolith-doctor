@@ -73,7 +73,7 @@ The **session scope** (the user manager, the session leader, autostart entries, 
 
 **Portals** (`session::portal`) follow xdg-desktop-portal: backends from `.portal` files in the user's, `/usr/local/share` and `/usr/share` portal directories; one configuration file per configuration directory (the first of `<desktop>-portals.conf` per desktop and `portals.conf`), every one consulted in directory order; per interface the interface's key or `default`, `none` and `*`; `Settings` from every file; the `UseIn` and `gtk` fallbacks when no file serves an interface.
 
-**Notifications, crash reports.** D-Bus service files (`session::dbus`), the owners of `org.freedesktop.Notifications` (`session::notify`) and apport's reports in `/var/crash` (`session::apport`).
+**Notifications, crash reports.** D-Bus service files (`session::dbus`), the owners of `org.freedesktop.Notifications` (`session::notify`), apport's reports in `/var/crash` (`session::apport`), and on Fedora ABRT's problem directories in `/var/spool/abrt` (`session::abrt`) and systemd-coredump's entries in the journal files (`session::coredump`, read by `journal`).
 
 The `session` command prints the model; the session checks judge it.
 

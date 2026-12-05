@@ -12,15 +12,19 @@
 //!   [`apps`]: what a session starts and lists.
 //! - [`portal`]: portal configuration search and backend choice.
 //! - [`dbus`]: D-Bus service files; [`notify`]: who can own the
-//!   notification name; [`apport`]: crash reports.
+//!   notification name; [`apport`]: Debian's and Ubuntu's crash reports;
+//!   [`coredump`]: systemd-coredump's records in the journal;
+//!   [`abrt`]: Fedora's crash reports.
 //! - [`programs`]: finding a program on a `PATH` inside the root, and the
 //!   programs window manager partials start.
 //!
 //! Nothing here runs a program or asks a live session anything.
 
+pub mod abrt;
 pub mod apport;
 pub mod apps;
 pub mod autostart;
+pub mod coredump;
 pub mod dbus;
 pub mod desktop;
 pub mod env;

@@ -1,11 +1,14 @@
 //! SES: the session itself (its files and programs, NVIDIA on sway, the
 //! polkit agent, AccountsService, linked state, crash reports, oomd).
 
+use std::collections::BTreeMap;
 use std::io::ErrorKind;
 
+use doctor_core::installed::{self, PackageSystem};
 use doctor_core::session::desktop::{KeyFile, exec_program, unescape};
 use doctor_core::session::programs::{self, Resolution};
-use doctor_core::session::{SessionType, apport, join, pam};
+use doctor_core::session::{SessionType, abrt, apport, coredump, join, pam};
+use doctor_core::utc::Utc;
 use doctor_core::{CheckError, Evidence, FileKind, Finding, FsError, Session, Severity};
 
 use super::{
@@ -567,13 +570,20 @@ const COMPONENTS: [&str; 7] = [
     "regolith-rofication",
 ];
 
-fn is_component(package: &str) -> bool {
-    package.starts_with("regolith-") || COMPONENTS.contains(&package)
+/// Fedora's names of components Debian names otherwise: Fedora's i3
+/// package is `i3` (on Debian a metapackage that ships no program).
+const FEDORA_COMPONENTS: [&str; 1] = ["i3"];
+
+fn is_component(package: &str, system: PackageSystem) -> bool {
+    package.starts_with("regolith-")
+        || COMPONENTS.contains(&package)
+        || (system == PackageSystem::Rpm && FEDORA_COMPONENTS.contains(&package))
 }
 
 /// SES-009.
 pub(super) fn crashes(world: &World) -> Result<Vec<Finding>, CheckError> {
     let sessions: Vec<Session> = world.models.iter().map(|m| m.spec.session).collect();
+    let system = world.inputs.system;
     let mut out = Vec::new();
     for report in apport::reports(&world.inputs.fs)? {
         let owner = match &report.executable {
@@ -583,7 +593,7 @@ pub(super) fn crashes(world: &World) -> Result<Vec<Finding>, CheckError> {
         let Some(package) = owner.or_else(|| report.package_name().map(str::to_owned)) else {
             continue;
         };
-        if !is_component(&package) {
+        if !is_component(&package, system) {
             continue;
         }
         let what = report.executable.clone().unwrap_or_else(|| package.clone());
@@ -624,7 +634,184 @@ pub(super) fn crashes(world: &World) -> Result<Vec<Finding>, CheckError> {
             format!("Read the report with `apport-cli {}` and report the crash upstream if it recurs on the installed version; remove the report once handled.", report.path),
         ));
     }
+    if system == PackageSystem::Rpm {
+        let problems = abrt::problems(&world.inputs.fs)?;
+        abrt_reports(world, &sessions, &problems, &mut out)?;
+        coredumps(world, &sessions, &problems, &mut out)?;
+    }
     Ok(out)
+}
+
+/// The package that crashed: the installed package owning the executable,
+/// else the one the record names.
+fn crashed_package(
+    world: &World,
+    executable: Option<&str>,
+    named: Option<&str>,
+) -> Result<Option<String>, CheckError> {
+    let owner = match executable {
+        Some(exe) => world.inputs.owner(exe)?,
+        None => None,
+    };
+    Ok(owner.or_else(|| named.map(str::to_owned)))
+}
+
+/// A Unix time in seconds as the messages print it.
+fn date(seconds: i64) -> String {
+    Utc::from_unix(seconds).rfc3339()
+}
+
+/// SES-009 on rpm systems: ABRT's problem directories.
+fn abrt_reports(
+    world: &World,
+    sessions: &[Session],
+    problems: &[abrt::Problem],
+    out: &mut Vec<Finding>,
+) -> Result<(), CheckError> {
+    for problem in problems {
+        let Some(package) = crashed_package(
+            world,
+            problem.executable.as_deref(),
+            problem.package.as_deref(),
+        )?
+        else {
+            continue;
+        };
+        if !is_component(&package, PackageSystem::Rpm) {
+            continue;
+        }
+        let what = problem
+            .executable
+            .clone()
+            .unwrap_or_else(|| package.clone());
+        let recorded = problem.version.as_deref().unwrap_or("unknown");
+        let installed = world
+            .inputs
+            .installed
+            .get(&package)
+            .map_or("not installed", String::as_str);
+        let mut message = format!(
+            "{what} ({package}) left an ABRT {} report",
+            problem.kind.as_deref().unwrap_or("crash")
+        );
+        if let Some(time) = problem.last_occurrence.or(problem.time) {
+            match problem.count {
+                Some(count) if count > 1 => {
+                    message.push_str(&format!(", {count} times, last on {}", date(time)))
+                }
+                _ => message.push_str(&format!(" on {}", date(time))),
+            }
+        }
+        if let Some(reason) = &problem.reason {
+            message.push_str(&format!(" ({reason})"));
+        }
+        message.push_str(&format!(
+            "; the report records version {recorded}, installed is {installed}"
+        ));
+        let mut evidence = Evidence::file(&problem.dir)
+            .with_note(format!("recorded {recorded}, installed {installed}"));
+        evidence.package = Some(package.clone());
+        out.push(finding(
+            CrashReports::ID,
+            Severity::Warning,
+            sessions,
+            message,
+            vec![evidence],
+            CrashReports::FIX_CLASS,
+            format!(
+                "Read the report with `abrt info {0}` and report the crash upstream if it recurs on the installed version; remove the report with `abrt remove {0}` once handled.",
+                problem.dir
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// SES-009 on rpm systems: systemd-coredump's records of crashes of the
+/// installed versions, one finding per component and executable. A crash
+/// from before the package's installation was of an earlier version; one
+/// ABRT made a report of is reported as that report.
+fn coredumps(
+    world: &World,
+    sessions: &[Session],
+    problems: &[abrt::Problem],
+    out: &mut Vec<Finding>,
+) -> Result<(), CheckError> {
+    let fs = &world.inputs.fs;
+    let installed_at: BTreeMap<String, i64> = installed::rpm_packages(fs)?
+        .map(|packages| {
+            packages
+                .iter()
+                .filter_map(|p| Some((p.name.clone(), p.install_time?)))
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut groups: BTreeMap<(String, String), Vec<coredump::Coredump>> = BTreeMap::new();
+    for dump in coredump::coredumps(fs)? {
+        let Some(package) = crashed_package(
+            world,
+            dump.executable.as_deref(),
+            dump.package_name.as_deref(),
+        )?
+        else {
+            continue;
+        };
+        if !is_component(&package, PackageSystem::Rpm) {
+            continue;
+        }
+        let reported = problems
+            .iter()
+            .any(|p| p.pid.is_some() && p.pid == dump.pid && p.executable == dump.executable);
+        let earlier = installed_at
+            .get(&package)
+            .is_some_and(|&since| (dump.time / 1_000_000) < since.max(0) as u64);
+        if reported || earlier {
+            continue;
+        }
+        let what = dump.executable.clone().unwrap_or_else(|| package.clone());
+        groups.entry((package, what)).or_default().push(dump);
+    }
+    for ((package, what), dumps) in groups {
+        let last = dumps.last().expect("a group has a crash");
+        let recorded = last.package_version.as_deref().unwrap_or("unknown");
+        let installed = world
+            .inputs
+            .installed
+            .get(&package)
+            .map_or("not installed", String::as_str);
+        let when = date((last.time / 1_000_000) as i64);
+        let mut message = if dumps.len() > 1 {
+            format!(
+                "{what} ({package}) crashed {} times, last on {when}",
+                dumps.len()
+            )
+        } else {
+            format!("{what} ({package}) crashed on {when}")
+        };
+        if let Some(signal) = &last.signal {
+            message.push_str(&format!(" (signal {signal})"));
+        }
+        message.push_str(&format!(
+            "; systemd-coredump records version {recorded}, installed is {installed}"
+        ));
+        let pid = last.pid.as_deref().unwrap_or("?");
+        let mut evidence = Evidence::file(&last.journal).with_note(format!(
+            "COREDUMP_PID={pid}, recorded {recorded}, installed {installed}"
+        ));
+        evidence.package = Some(package.clone());
+        out.push(finding(
+            CrashReports::ID,
+            Severity::Warning,
+            sessions,
+            message,
+            vec![evidence],
+            CrashReports::FIX_CLASS,
+            format!(
+                "Read the last crash with `coredumpctl info {pid}` (`coredumpctl list {what}` lists them all) and report it upstream if it recurs on the installed version."
+            ),
+        ));
+    }
+    Ok(())
 }
 
 /// The link that enables systemd-oomd.
