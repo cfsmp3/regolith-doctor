@@ -654,3 +654,27 @@ The fix commands use these statuses:
 - Each layout has `keys`: every keycode from 8 up the layout gives a symbol, in numeric order (keycodes above 255, which xkeyboard-config names for newer keys such as KEY_SHUFFLE, exist for the sway session only: an X server stops at 255), to the keysyms of its levels 1 and 2, an empty level 2 left out (`0` for an empty level 1); a layout that cannot be compiled (no symbols file or section, or an empty name inside the list, as the first of `,us`) has `keys` `null` and an `error`, and the other layouts are still compiled.
 
 Other keys may be added to these documents.
+
+## The window
+
+```
+regolith-doctor-gtk [--root DIR] [--home DIR] [--snapshot DIR] [--session i3|sway|both]
+```
+
+`regolith-doctor-gtk` is a GTK 4 window over the same core as `regolith-doctor`: every finding, plan, transaction and explanation it shows comes from the core, in process, and it holds no check logic of its own. `regolith-doctor` itself does not link against GTK, so it keeps working when the graphical stack is what is broken. The window follows the desktop's GTK theme and runs in X11 and Wayland sessions alike. Each start opens its own window; a second instance does not join the first.
+
+`--root`, `--home` and `--snapshot` mean what they mean for the command line, and everything the window shows is computed for them. `--session` picks the session filter the window starts with (default `both`). `--user NAME` is accepted and exits with status 4: looking up another user is not implemented in the window yet. `--help` prints the usage text.
+
+| Status | When |
+|---|---|
+| 0 | The window was open and is now closed. |
+| 3 | A usage error; a root that is not a directory; an unreadable or invalid `--snapshot`; or no display could be opened. A message on standard error says which, and no window opens. |
+| 4 | `--user` was given. |
+
+The window starts no program. With a root other than `/` or with `--snapshot` it starts nothing at all; inspecting the running system it may make the journal call the command line makes, under the same conditions.
+
+**Findings.** The `Findings` page lists the findings `check` reports for every check and both sessions, filtered by the session toggles (`Both sessions`, `i3`, `sway`) with the rules of `check --session`, grouped by area (in area-code order, errors first) or by severity (`Errors`, `Warnings`, `Info`, each in area-code order), with a count on every group, and with the report's `skipped` and `failures` lists as the groups `Skipped` (each check with the reason it was skipped, such as `needs-session`) and `Could not run`. A switch hides info findings, and the header counts what is shown (`2 errors, 1 warning, 0 info`, or `No findings`). Selecting a finding shows its check and title, severity, sessions, message, evidence (path and line, or probe; package; note), fix proposals and the check's explanation, the text `explain` prints. `Rescan` runs the checks again off the main loop, keeping the selected finding when the new report has a finding with the same id, message and first evidence; switching the session filter, the grouping or the info switch only filters the last report again.
+
+**Repairs.** The `Fixes` page shows the plan `fix --dry-run` makes for every check: the changes in plan order (a move with its destination), each with its part of the dry-run patch; one toggle per guided fix, in the order `fix` asks for confirmation, none pressed; and the manual items with their commands or the resource lines to add, including the actions that have no session to run in. `Apply` applies the plan the page shows rather than planning again, so its before-hashes guard every file and a file that changed since the preview refuses the run with `changed`, as `fix --plan` does; it does what `fix` does when the pressed guided fixes are accepted and the others declined, and `Result` lists the transactions written, the fixes skipped with their reasons, a `sudo regolith-doctor [--root DIR] fix --id <ID>` line for each fix skipped for want of rights, a refusal with its reason, or `nothing to apply`. The `History` page lists the transactions `history` lists, with the state words `applied`, `undone`, `rolled-back`, `applying` and `undoing`, but it does not recover an interrupted transaction first, so one shows as `applying` or `undoing` until `Apply` or `Undo` recovers it; `Undo` undoes the selected transaction, or the newest applied one when none is selected, as `undo` does. After `Apply` or `Undo` the window rescans; while a scan, an apply or an undo runs, `Rescan`, `Apply` and `Undo` cannot be pressed. Actions in the running session are not performed from the window.
+
+**Writes.** Browsing, rescanning and switching filters write nothing; the window reads the transaction stores without recovering them. `Apply` and `Undo` make exactly the writes `fix` and `undo` make, recovery of an interrupted transaction first: the changed files, the directories a `create` change makes, and the transaction stores (`/var/lib/regolith-doctor` under the root and `~/.local/state/regolith-doctor` in the home).
