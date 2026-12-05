@@ -129,7 +129,7 @@ pkg_checks! {
     ChangedFiles = 7, Guided, Both, "Regolith files changed or missing on disk (dpkg verify)", verify::run;
     /// PKG-008: installed versions with a known, fixed bug. See
     /// `docs/checks/PKG-008.md`.
-    KnownBug = 8, ReportOnly, Dpkg, "Installed version has a known, fixed bug", tables::run_known_bugs;
+    KnownBug = 8, ReportOnly, Both, "Installed version has a known, fixed bug", tables::run_known_bugs;
     /// PKG-010: obsolete packages of old Regolith releases. See
     /// `docs/checks/PKG-010.md`.
     Obsolete = 10, Guided, Dpkg, "Obsolete packages from Regolith 1.x/2.x still installed", tables::run_obsolete;
