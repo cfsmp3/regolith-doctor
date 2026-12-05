@@ -5,13 +5,15 @@
 //!
 //! | Program | Arguments | Environment |
 //! |---|---|---|
-//! | `/usr/bin/i3` | `-C -V -c <root configuration>` | `HOME`, `XDG_RUNTIME_DIR=<private dir>` |
-//! | `/usr/bin/sway` | `-C -d -c <root configuration>` | `HOME`, `XDG_RUNTIME_DIR=<private dir>`, `WLR_BACKENDS=headless`, `WLR_RENDERER=pixman` |
+//! | `/usr/bin/i3` | `-C -V -c <root configuration or its copy>` | `HOME`, `XDG_RUNTIME_DIR=<private dir>` |
+//! | `/usr/bin/sway` | `-C -d -c <root configuration or its copy>` | `HOME`, `XDG_RUNTIME_DIR=<private dir>`, `WLR_BACKENDS=headless`, `WLR_RENDERER=pixman` |
 //! | `/usr/bin/bash` | `-n <file>` | none |
 //! | `/usr/bin/dash` | `-n <file>` | none |
 //! | `/usr/bin/fc-match` | `[-f <format>] <pattern>` | `HOME`, `XDG_CACHE_HOME=<private dir>` |
 //!
-//! No shell carries a command line. Every run reads standard input from
+//! No shell carries a command line. A checker reads either the root
+//! configuration where it is or files the caller has written into the
+//! private directory first ([`Input::Staged`]). Every run reads standard input from
 //! `/dev/null`, works in a fresh private directory
 //! `/tmp/regolith-doctor-XXXXXX` (mode 0700) that is removed with
 //! everything in it once the run is over, has no locale variable (so both
@@ -22,8 +24,8 @@
 use std::collections::hash_map::RandomState;
 use std::fs::DirBuilder;
 use std::hash::{BuildHasher, Hasher};
-use std::io::{self, Read};
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::io::{self, Read, Write};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStderr, ChildStdout, Command, Stdio};
@@ -100,13 +102,61 @@ pub struct Output {
     pub stdout: Vec<u8>,
     /// Standard error.
     pub stderr: Vec<u8>,
+    /// The private directory the run had, already removed.
+    pub private: PathBuf,
+}
+
+/// Files written into the private directory before a checker starts, made
+/// from the directory's path: each one's path relative to the directory
+/// and its bytes. The checker reads the first one as its configuration.
+pub type Stage<'a> = &'a dyn Fn(&Path) -> Vec<(String, Vec<u8>)>;
+
+/// The configuration a window manager's checker is given.
+#[derive(Clone, Copy)]
+pub enum Input<'a> {
+    /// The root configuration where it is.
+    Root(&'a str),
+    /// Files the doctor writes into the private directory first.
+    Staged(Stage<'a>),
+}
+
+impl Input<'_> {
+    /// Writes the staged files (directories 0700, files 0600) and gives
+    /// the configuration path for `-c`.
+    fn prepare(&self, private: &Path) -> io::Result<String> {
+        let files = match self {
+            Input::Root(root) => return Ok((*root).to_owned()),
+            Input::Staged(stage) => stage(private),
+        };
+        let mut first = None;
+        for (relative, bytes) in files {
+            let path = private.join(&relative);
+            if let Some(parent) = path.parent() {
+                DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o700)
+                    .create(parent)?;
+            }
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&path)?;
+            file.write_all(&bytes)?;
+            first.get_or_insert(path);
+        }
+        first
+            .map(|p| p.to_string_lossy().into_owned())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "nothing staged"))
+    }
 }
 
 /// `i3 -C -V -c <config>`, as the user with home `home`.
-pub fn i3_check(config: &str, home: Option<&str>) -> Result<Output, RunError> {
-    run(
+pub fn i3_check(config: Input<'_>, home: Option<&str>) -> Result<Output, RunError> {
+    checker(
         Program::I3,
-        &["-C", "-V", "-c", config],
+        &["-C", "-V", "-c"],
+        config,
         |command, private| {
             if let Some(home) = home {
                 command.env("HOME", home);
@@ -117,10 +167,11 @@ pub fn i3_check(config: &str, home: Option<&str>) -> Result<Output, RunError> {
 }
 
 /// `sway -C -d -c <config>`, headless, as the user with home `home`.
-pub fn sway_check(config: &str, home: Option<&str>) -> Result<Output, RunError> {
-    run(
+pub fn sway_check(config: Input<'_>, home: Option<&str>) -> Result<Output, RunError> {
+    checker(
         Program::Sway,
-        &["-C", "-d", "-c", config],
+        &["-C", "-d", "-c"],
+        config,
         |command, private| {
             if let Some(home) = home {
                 command.env("HOME", home);
@@ -226,10 +277,34 @@ fn run(
     args: &[&str],
     env: impl FnOnce(&mut Command, &Path),
 ) -> Result<Output, RunError> {
+    checker_or_run(program, args, None, env)
+}
+
+/// Runs a window manager's checker: `args`, then the configuration path
+/// `config` gives once staged.
+fn checker(
+    program: Program,
+    args: &[&str],
+    config: Input<'_>,
+    env: impl FnOnce(&mut Command, &Path),
+) -> Result<Output, RunError> {
+    checker_or_run(program, args, Some(config), env)
+}
+
+fn checker_or_run(
+    program: Program,
+    args: &[&str],
+    config: Option<Input<'_>>,
+    env: impl FnOnce(&mut Command, &Path),
+) -> Result<Output, RunError> {
     let private = PrivateDir::new()?;
     let mut command = Command::new(program.path());
+    command.args(args);
+    if let Some(config) = config {
+        // A staged file that cannot be written is a /tmp without room.
+        command.arg(config.prepare(private.path()).map_err(RunError::NoTmp)?);
+    }
     command
-        .args(args)
         .env_clear()
         .current_dir(private.path())
         .stdin(Stdio::null())
@@ -241,7 +316,8 @@ fn run(
         program: program.path(),
         error,
     })?;
-    let output = supervise(child, TIMEOUT);
+    let mut output = supervise(child, TIMEOUT);
+    output.private = private.path().to_owned();
     drop(private);
     Ok(output)
 }
@@ -309,6 +385,7 @@ fn supervise(mut child: Child, timeout: Duration) -> Output {
         timed_out,
         stdout,
         stderr,
+        private: PathBuf::new(),
     }
 }
 
@@ -332,5 +409,38 @@ mod tests {
         assert_eq!(Program::Bash.path(), "/usr/bin/bash");
         assert_eq!(Program::Dash.path(), "/usr/bin/dash");
         assert_eq!(Program::FcMatch.path(), "/usr/bin/fc-match");
+    }
+
+    #[test]
+    fn staged_files_are_written_owner_only_and_the_first_is_read() {
+        let tree = crate::testutil::TempTree::new();
+        let private = tree.root();
+        assert_eq!(
+            Input::Root("/etc/regolith/i3/config")
+                .prepare(private)
+                .unwrap(),
+            "/etc/regolith/i3/config"
+        );
+        let stage = |dir: &Path| {
+            vec![
+                (
+                    "config".to_owned(),
+                    format!("include {}/a/b\n", dir.display()).into_bytes(),
+                ),
+                ("a/b".to_owned(), b"set $x y\n".to_vec()),
+            ]
+        };
+        let config = Input::Staged(&stage).prepare(private).unwrap();
+        assert_eq!(config, private.join("config").to_string_lossy());
+        assert_eq!(
+            std::fs::read_to_string(&config).unwrap(),
+            format!("include {}/a/b\n", private.display())
+        );
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&private.join("config")), 0o600);
+        assert_eq!(mode(&private.join("a")), 0o700);
+        assert_eq!(mode(&private.join("a/b")), 0o600);
+        // Nothing already there is overwritten.
+        assert!(Input::Staged(&stage).prepare(private).is_err());
     }
 }

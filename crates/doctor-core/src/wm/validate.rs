@@ -21,21 +21,31 @@
 //! - Directories and unreadable files name the path; the include line that
 //!   reached it is the related place.
 //!
+//! An include line whose argument would run a command stops the run
+//! ([`runs_commands`]), except the `regolith-wm-partials` line
+//! regolith-wm-config ships ([`helper_lines`]): the doctor expands that one
+//! itself, as the [`super`] model does, and the checker reads a copy of the
+//! root configuration in the private directory whose helper line includes
+//! the partials in force, rendered the way the helper renders them. What
+//! the checker says about the copy and the rendered file is mapped back to
+//! the root configuration and the partials.
+//!
 //! The exit statuses decide nothing: only the messages do. Whether a static
 //! check already reports a message is decided by the checks crate, which
 //! fills in [`Message::reported_by`].
 
 use std::collections::HashMap;
+use std::path::Path;
 
 use serde::Serialize;
 
 use super::bind::{self, BindKind, Identity};
 use super::lines::{self, Line};
-use super::{Config, Origin, VarKind, Wm};
+use super::{Config, HELPER, Model, Origin, Role, VarKind, Wm};
 use crate::finding::{Session, Severity};
 use crate::id::CheckId;
 use crate::rootfs::RootFs;
-use crate::spawn::{self, Output, Program, RunError};
+use crate::spawn::{self, Input, Output, Program, RunError};
 
 /// How a session's validation came out.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -70,7 +80,8 @@ impl std::fmt::Display for Status {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Reason {
     /// Always `runs-commands`: an include argument holds `$(` or a
-    /// backquote, which both window managers would run.
+    /// backquote, which both window managers would run, and the line is
+    /// not a helper line the doctor expands ([`helper_lines`]).
     pub kind: &'static str,
     /// The include line's file.
     pub path: String,
@@ -215,9 +226,21 @@ pub fn validate(
         });
         return Ok(result);
     }
+    let helpers = helper_lines(config);
+    let staging = (!helpers.is_empty()).then(|| Staging::new(config, &helpers));
+    let stage = |private: &Path| {
+        staging
+            .as_ref()
+            .map(|s| s.files(private))
+            .unwrap_or_default()
+    };
+    let input = match staging {
+        Some(_) => Input::Staged(&stage),
+        None => Input::Root(&root),
+    };
     let output = match wm {
-        Wm::I3 => spawn::i3_check(&root, home),
-        Wm::Sway => spawn::sway_check(&root, home),
+        Wm::I3 => spawn::i3_check(input, home),
+        Wm::Sway => spawn::sway_check(input, home),
     };
     let output = match output {
         Ok(output) => output,
@@ -235,19 +258,31 @@ pub fn validate(
     }
     result.status = Status::Checked;
     result.exit_status = output.status;
+    let names = staging.as_ref().map(|s| s.names(&output.private));
+    let read_root = names.as_ref().map_or(root.as_str(), |n| n.copy.as_str());
     let (files, raw) = match wm {
-        Wm::I3 => parse_i3(&output, &root),
+        Wm::I3 => parse_i3(&output, read_root),
         Wm::Sway => parse_sway(&output),
     };
-    result.files = files;
     let mut sources = Sources {
         fs,
         wm,
         cache: HashMap::new(),
+        staged: HashMap::new(),
+    };
+    result.files = match (&staging, &names) {
+        (Some(staging), Some(names)) => {
+            sources.staged = staging.contents(names);
+            staging.files_read(names, files)
+        }
+        _ => files,
     };
     let mut rejected: HashMap<String, usize> = HashMap::new();
     for raw in raw {
-        let message = attribute(raw, defaults, &mut sources, &mut rejected);
+        let mut message = attribute(raw, defaults, &mut sources, &mut rejected);
+        if let (Some(staging), Some(names)) = (&staging, &names) {
+            staging.map_back(names, &mut message);
+        }
         let repeat = result.messages.iter().any(|m| {
             m.kind == message.kind
                 && m.text == message.text
@@ -275,19 +310,270 @@ pub fn validate(
 }
 
 /// The first include line of the session's files whose argument holds `$(`
-/// or a backquote.
+/// or a backquote, as written or once variables are replaced, leaving out
+/// the helper lines the doctor expands ([`helper_lines`]).
 pub fn runs_commands(config: &Config) -> Option<Origin> {
+    let helpers = helper_lines(config);
     config
         .statements
         .iter()
         .find(|s| {
-            s.keyword == "include" && {
-                let raw = config.raw(s.file, s.line);
-                let arg = lines::first_word(raw.trim()).1;
-                arg.contains("$(") || arg.contains('`')
-            }
+            s.keyword == "include"
+                && !(s.file == 0 && helpers.contains(&s.line))
+                && would_run(config, s)
         })
         .map(|s| config.origin(s.file, s.line))
+}
+
+/// Whether an include line's argument, as written or after variables,
+/// holds `$(` or a backquote.
+fn would_run(config: &Config, statement: &super::Statement) -> bool {
+    let raw = config.raw(statement.file, statement.line);
+    [raw, statement.text.as_str()].iter().any(|text| {
+        let arg = lines::first_word(text.trim()).1;
+        arg.contains("$(") || arg.contains('`')
+    })
+}
+
+/// The two include lines regolith-wm-config has shipped for a window
+/// manager's partials: `include $(/usr/bin/regolith-wm-partials <wm>)`,
+/// and the same with the argument in double quotes (sway's since sway
+/// before 1.11 takes one argument only).
+pub fn helper_forms(wm: Wm) -> [String; 2] {
+    [
+        format!("include $({HELPER} {})", wm.name()),
+        format!("include \"$({HELPER} {})\"", wm.name()),
+    ]
+}
+
+/// The helper lines the doctor expands instead of letting the checker run
+/// them, as line indexes of the root configuration. A line qualifies when
+/// the root configuration has the replacement model, the line sits outside
+/// any block, and it is one physical line whose bytes are exactly one of
+/// [`helper_forms`] for the session's window manager (no other blank, no
+/// carriage return, no other command or argument). All of them qualify
+/// only when every other include line of the root configuration that
+/// would not run a command names an absolute place, because the checker
+/// reads a copy of it from another directory: after variables, the
+/// argument starts with `/`, `~/`, `$HOME/`, `${HOME}/`,
+/// `$XDG_RUNTIME_DIR/` or `${XDG_RUNTIME_DIR}/`. Otherwise there are none.
+pub fn helper_lines(config: &Config) -> Vec<usize> {
+    let wm = Wm::of(config.session);
+    let Some(root) = config.files.first().filter(|f| f.kind == Role::Root) else {
+        return Vec::new();
+    };
+    if config.model != Some(Model::Replacement) {
+        return Vec::new();
+    }
+    let forms = helper_forms(wm);
+    let mut helpers = Vec::new();
+    for statement in &config.statements {
+        if statement.file != 0 || statement.keyword != "include" {
+            continue;
+        }
+        let line = &root.lines[statement.line];
+        let bytes = root.bytes.get(line.range.clone()).unwrap_or_default();
+        if !statement.in_block
+            && line.first == line.last
+            && forms.iter().any(|form| form.as_bytes() == bytes)
+        {
+            helpers.push(statement.line);
+        } else if !would_run(config, statement) && !names_absolute_place(wm, &statement.text) {
+            return Vec::new();
+        }
+    }
+    helpers
+}
+
+/// Whether an include line (after variables) names a place that does not
+/// depend on the directory of the file holding it.
+fn names_absolute_place(wm: Wm, text: &str) -> bool {
+    let rest = lines::first_word(text).1;
+    let arg = match wm {
+        Wm::I3 => bind::i3_string(rest),
+        Wm::Sway => rest.trim().to_owned(),
+    };
+    let arg = lines::strip_quotes(arg.trim());
+    [
+        "/",
+        "~/",
+        "$HOME/",
+        "${HOME}/",
+        "$XDG_RUNTIME_DIR/",
+        "${XDG_RUNTIME_DIR}/",
+    ]
+    .iter()
+    .any(|prefix| arg.starts_with(prefix))
+}
+
+/// Where the rendered partials go in the private directory, which is the
+/// checker's `XDG_RUNTIME_DIR`: where the helper writes them.
+const RENDERED_DIR: &str = "regolith3/wm-partials";
+
+/// The name of the root configuration's copy in the private directory.
+const COPY_NAME: &str = "config";
+
+/// The paths of the staged files once the private directory is known.
+struct Names {
+    private: String,
+    copy: String,
+    rendered: String,
+}
+
+/// What the checker reads when the doctor expands the helper lines: a copy
+/// of the root configuration whose helper lines include the rendered file,
+/// and that file, the partials in force one after the other, each under a
+/// comment naming its source, byte for byte what the helper writes.
+struct Staging<'a> {
+    config: &'a Config,
+    helpers: Vec<usize>,
+    /// The partials in force, as indexes into `config.files`, in order.
+    partials: Vec<usize>,
+    rendered: Vec<u8>,
+    /// For each partial, the rendered file's physical line its first line
+    /// lands on, and its number of lines there.
+    spans: Vec<(u32, u32)>,
+}
+
+impl<'a> Staging<'a> {
+    fn new(config: &'a Config, helpers: &[usize]) -> Staging<'a> {
+        let first = config.origin(0, helpers[0]);
+        let partials: Vec<usize> = config
+            .files
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| f.folder.is_some() && f.included_from.as_ref() == Some(&first))
+            .map(|(i, _)| i)
+            .collect();
+        let mut rendered = Vec::new();
+        let mut spans = Vec::new();
+        let mut line = 1u32;
+        for &index in &partials {
+            let file = &config.files[index];
+            let source = file
+                .path
+                .replace('\\', "\\\\")
+                .replace('\n', "\\n")
+                .replace('\r', "\\r");
+            rendered.extend_from_slice(b"# ");
+            rendered.extend_from_slice(source.as_bytes());
+            rendered.push(b'\n');
+            rendered.extend_from_slice(&file.bytes);
+            if !file.bytes.ends_with(b"\n") {
+                rendered.push(b'\n');
+            }
+            let count = file.bytes.iter().filter(|&&b| b == b'\n').count() as u32
+                + u32::from(!file.bytes.ends_with(b"\n"));
+            spans.push((line + 1, count));
+            line += 1 + count;
+        }
+        Staging {
+            config,
+            helpers: helpers.to_vec(),
+            partials,
+            rendered,
+            spans,
+        }
+    }
+
+    fn names(&self, private: &Path) -> Names {
+        let private = private.to_string_lossy().into_owned();
+        let wm = Wm::of(self.config.session);
+        Names {
+            copy: format!("{private}/{COPY_NAME}"),
+            rendered: format!("{private}/{RENDERED_DIR}/{}", wm.name()),
+            private,
+        }
+    }
+
+    /// The root configuration with each helper line replaced by an include
+    /// of the rendered file: the same lines, only those bytes changed.
+    fn copy(&self, names: &Names) -> Vec<u8> {
+        let root = &self.config.files[0];
+        let mut bytes = root.bytes.clone();
+        for &index in self.helpers.iter().rev() {
+            let range = root.lines[index].range.clone();
+            bytes.splice(range, format!("include {}", names.rendered).into_bytes());
+        }
+        bytes
+    }
+
+    /// The files to write, relative to the private directory, the copy
+    /// first.
+    fn files(&self, private: &Path) -> Vec<(String, Vec<u8>)> {
+        let names = self.names(private);
+        let wm = Wm::of(self.config.session);
+        vec![
+            (COPY_NAME.to_owned(), self.copy(&names)),
+            (
+                format!("{RENDERED_DIR}/{}", wm.name()),
+                self.rendered.clone(),
+            ),
+        ]
+    }
+
+    /// The staged files' contents by path, for attribution.
+    fn contents(&self, names: &Names) -> HashMap<String, Vec<u8>> {
+        HashMap::from([
+            (names.copy.clone(), self.copy(names)),
+            (names.rendered.clone(), self.rendered.clone()),
+        ])
+    }
+
+    /// The files the checker read, with the copy named as the root
+    /// configuration and the rendered file as the partials in it.
+    fn files_read(&self, names: &Names, files: Vec<String>) -> Vec<String> {
+        let mut out = Vec::new();
+        for file in files {
+            if file == names.copy {
+                out.push(self.config.files[0].path.clone());
+            } else if file == names.rendered {
+                out.extend(
+                    self.partials
+                        .iter()
+                        .map(|&i| self.config.files[i].path.clone()),
+                );
+            } else {
+                out.push(file);
+            }
+        }
+        out
+    }
+
+    /// The partial and its line a physical line of the rendered file comes
+    /// from; `None` for the comment lines naming the sources.
+    fn place(&self, line: u32) -> Option<(String, u32)> {
+        self.partials
+            .iter()
+            .zip(&self.spans)
+            .find(|(_, (start, count))| *start <= line && line < start + count)
+            .map(|(&index, (start, _))| (self.config.files[index].path.clone(), line - start + 1))
+    }
+
+    /// Names the root configuration for its copy and the partials for the
+    /// rendered file, in the message's place and text; the private
+    /// directory in the text becomes `$XDG_RUNTIME_DIR`, the helper's
+    /// output directory.
+    fn map_back(&self, names: &Names, message: &mut Message) {
+        if message.path.as_deref() == Some(names.copy.as_str()) {
+            message.path = Some(self.config.files[0].path.clone());
+        } else if message.path.as_deref() == Some(names.rendered.as_str()) {
+            match message.line.and_then(|line| self.place(line)) {
+                Some((path, line)) => {
+                    message.path = Some(path);
+                    message.line = Some(line);
+                }
+                None => {
+                    message.path = None;
+                    message.line = None;
+                }
+            }
+        }
+        message.text = message
+            .text
+            .replace(&names.copy, &self.config.files[0].path)
+            .replace(&format!("{}/", names.private), "$XDG_RUNTIME_DIR/");
+    }
 }
 
 /// A message as printed, before attribution.
@@ -556,19 +842,23 @@ struct Sources<'a> {
     fs: &'a RootFs,
     wm: Wm,
     cache: HashMap<String, Option<Vec<Line>>>,
+    /// Files the doctor wrote into the private directory, gone by now.
+    staged: HashMap<String, Vec<u8>>,
 }
 
 impl Sources<'_> {
     /// The window manager's logical lines of a file.
     fn lines(&mut self, path: &str) -> Option<&[Line]> {
-        let (fs, wm) = (self.fs, self.wm);
+        let (fs, wm, staged) = (self.fs, self.wm, &self.staged);
         self.cache
             .entry(path.to_owned())
-            .or_insert_with(|| {
-                fs.read(path)
+            .or_insert_with(|| match staged.get(path) {
+                Some(bytes) => Some(lines::logical(bytes, wm)),
+                None => fs
+                    .read(path)
                     .ok()
                     .flatten()
-                    .map(|bytes| lines::logical(&bytes, wm))
+                    .map(|bytes| lines::logical(&bytes, wm)),
             })
             .as_deref()
     }
@@ -842,6 +1132,7 @@ mod tests {
             timed_out: false,
             stdout: stdout.as_bytes().to_vec(),
             stderr: stderr.as_bytes().to_vec(),
+            private: std::path::PathBuf::new(),
         }
     }
 
@@ -969,6 +1260,7 @@ mod tests {
             fs: &fs,
             wm: Wm::I3,
             cache: HashMap::new(),
+            staged: HashMap::new(),
         };
         // i3 counts the joined line once: `d` is its line 3.
         assert_eq!(i3.physical("/joined", 2), Some(2));
@@ -982,6 +1274,7 @@ mod tests {
             fs: &fs,
             wm: Wm::Sway,
             cache: HashMap::new(),
+            staged: HashMap::new(),
         };
         // sway numbers a joined line by its last physical line.
         assert_eq!(sway.physical("/joined", 3), Some(2));
@@ -1012,6 +1305,382 @@ mod tests {
             Kind::BarId,
         ] {
             assert_eq!(kind.severity(), Severity::Warning);
+        }
+    }
+
+    const HOME: &str = "/home/u";
+    const STATUS: &str = "\
+Package: regolith-session-flashback
+Status: install ok installed
+Architecture: all
+Version: 1
+
+Package: regolith-session-sway
+Status: install ok installed
+Architecture: all
+Version: 1
+";
+    const I3_LINE: &str = "include $(/usr/bin/regolith-wm-partials i3)";
+    const SWAY_LINE: &str = "include \"$(/usr/bin/regolith-wm-partials sway)\"";
+
+    /// A tree with both sessions installed and two shipped partials.
+    fn tree() -> crate::testutil::TempTree {
+        let t = crate::testutil::TempTree::new();
+        t.file("/var/lib/dpkg/status", STATUS)
+            .file("/usr/share/regolith/common/config.d/10_a", "set $a A\n")
+            .file("/usr/share/regolith/i3/config.d/20_b", "bindsym $a nop b")
+            .file("/usr/share/regolith/sway/config.d/20_b", "bindsym $a nop b");
+        t
+    }
+
+    fn config_of(t: &crate::testutil::TempTree, session: Session) -> Config {
+        let fs = RootFs::new(t.root()).unwrap();
+        super::super::World::read(&fs, Some(HOME)).config(&fs, session)
+    }
+
+    fn root_of(session: Session) -> &'static str {
+        match session {
+            Session::Sway => "/etc/regolith/sway/config",
+            _ => "/etc/regolith/i3/config",
+        }
+    }
+
+    /// The line `runs_commands` stops at, for a root configuration.
+    fn refusal(session: Session, root: &str) -> Option<u32> {
+        let t = tree();
+        t.file(root_of(session), root);
+        runs_commands(&config_of(&t, session)).map(|o| o.line)
+    }
+
+    #[test]
+    fn the_shipped_helper_lines_are_expanded() {
+        for (session, line) in [
+            (Session::I3, I3_LINE),
+            (
+                Session::I3,
+                "include \"$(/usr/bin/regolith-wm-partials i3)\"",
+            ),
+            (Session::Sway, SWAY_LINE),
+            (
+                Session::Sway,
+                "include $(/usr/bin/regolith-wm-partials sway)",
+            ),
+        ] {
+            let wm = Wm::of(session).name();
+            let root = format!(
+                "set $mod Mod4\n{line}\ninclude $XDG_RUNTIME_DIR/regolith3/wm-partials/{wm}\n"
+            );
+            let t = tree();
+            t.file(root_of(session), &root);
+            let config = config_of(&t, session);
+            assert_eq!(helper_lines(&config), [1], "{line}");
+            assert_eq!(runs_commands(&config), None, "{line}");
+        }
+    }
+
+    #[test]
+    fn any_other_command_still_refuses() {
+        let i3 = Session::I3;
+        for line in [
+            "include  $(/usr/bin/regolith-wm-partials i3)",
+            " include $(/usr/bin/regolith-wm-partials i3)",
+            "include $(/usr/bin/regolith-wm-partials i3) ",
+            "include $(/usr/bin/regolith-wm-partials i3)\r",
+            "INCLUDE $(/usr/bin/regolith-wm-partials i3)",
+            "include '$(/usr/bin/regolith-wm-partials i3)'",
+            "include $(/usr/bin/regolith-wm-partials  i3)",
+            "include $(/usr/bin/regolith-wm-partials sway)",
+            "include $(/usr/local/bin/regolith-wm-partials i3)",
+            "include $(regolith-wm-partials i3)",
+            "include $(/usr/bin/regolith-wm-partials i3 --all)",
+            "include $(/usr/bin/regolith-wm-partials i3; touch /tmp/x)",
+            "include $(/usr/bin/regolith-wm-partials i3)/../x",
+            "include `/usr/bin/regolith-wm-partials i3`",
+            "include $(echo /etc/regolith/i3/extra)",
+            "include /etc/$(id -un)/*",
+        ] {
+            assert_eq!(
+                refusal(i3, &format!("set $mod Mod4\n{line}\n")),
+                Some(2),
+                "{line:?}"
+            );
+        }
+        // A command that comes in through a variable.
+        assert_eq!(refusal(i3, "set $c $(touch /tmp/x)\ninclude $c\n"), Some(2));
+        assert_eq!(
+            refusal(Session::Sway, "set $c `touch /tmp/x`\ninclude $c\n"),
+            Some(2)
+        );
+        // Continued over two physical lines.
+        assert_eq!(
+            refusal(i3, "include $(/usr/bin/regolith-wm-partials \\\ni3)\n"),
+            Some(1)
+        );
+        // The sway line is not the i3 one, and the other way round.
+        assert_eq!(refusal(Session::Sway, &format!("{I3_LINE}\n")), Some(1));
+        // Inside a block.
+        assert_eq!(
+            refusal(i3, &format!("mode \"m\" {{\n{I3_LINE}\n}}\n")),
+            Some(2)
+        );
+    }
+
+    #[test]
+    fn the_helper_line_does_not_excuse_other_lines() {
+        let i3 = Session::I3;
+        // Another command in the root configuration.
+        assert_eq!(
+            refusal(i3, &format!("{I3_LINE}\ninclude $(echo /x)\n")),
+            Some(2)
+        );
+        // The copy is read from another directory: a relative include in
+        // the root configuration keeps the helper line from being expanded.
+        assert_eq!(
+            refusal(i3, &format!("{I3_LINE}\ninclude config.d/*\n")),
+            Some(1)
+        );
+        assert_eq!(
+            refusal(i3, &format!("set $d config.d\n{I3_LINE}\ninclude $d/*\n")),
+            Some(2)
+        );
+        for absolute in ["/x/*", "~/x", "$HOME/x", "${HOME}/x", "\"/x y\""] {
+            assert_eq!(
+                refusal(i3, &format!("{I3_LINE}\ninclude {absolute}\n")),
+                None,
+                "{absolute}"
+            );
+        }
+        // The helper line anywhere but in the root configuration.
+        let t = tree();
+        t.file(
+            "/etc/regolith/i3/config",
+            format!("{I3_LINE}\ninclude /etc/regolith/i3/extra\n"),
+        )
+        .file("/etc/regolith/i3/extra", format!("# mine\n{I3_LINE}\n"));
+        let config = config_of(&t, i3);
+        assert_eq!(
+            runs_commands(&config),
+            Some(Origin {
+                path: "/etc/regolith/i3/extra".into(),
+                line: 2
+            })
+        );
+    }
+
+    #[test]
+    fn the_copy_and_the_rendered_partials_are_what_the_helper_gives() {
+        let t = tree();
+        t.file("/usr/share/regolith/common/config.d/30_empty", "")
+            .file(
+                "/home/u/.config/regolith3/i3/config.d/20_b",
+                "bindsym x nop mine\nbad line\n",
+            )
+            .file(
+                "/etc/regolith/i3/config",
+                format!("set $mod Mod4\r\n{I3_LINE}\n# end"),
+            );
+        let config = config_of(&t, Session::I3);
+        let helpers = helper_lines(&config);
+        assert_eq!(helpers, [1]);
+        let staging = Staging::new(&config, &helpers);
+        let names = staging.names(Path::new("/tmp/regolith-doctor-AbC123"));
+        assert_eq!(names.copy, "/tmp/regolith-doctor-AbC123/config");
+        assert_eq!(
+            names.rendered,
+            "/tmp/regolith-doctor-AbC123/regolith3/wm-partials/i3"
+        );
+        // Only the helper line changes.
+        assert_eq!(
+            String::from_utf8(staging.copy(&names)).unwrap(),
+            "set $mod Mod4\r\ninclude /tmp/regolith-doctor-AbC123/regolith3/wm-partials/i3\n# end"
+        );
+        // The helper's rendering: a comment naming each source, a newline
+        // added where a partial lacks the last one.
+        let rendered = "\
+# /usr/share/regolith/common/config.d/10_a
+set $a A
+# /usr/share/regolith/common/config.d/30_empty
+
+# /home/u/.config/regolith3/i3/config.d/20_b
+bindsym x nop mine
+bad line
+";
+        assert_eq!(
+            String::from_utf8(staging.rendered.clone()).unwrap(),
+            rendered
+        );
+        let files = staging.files(Path::new("/tmp/regolith-doctor-AbC123"));
+        assert_eq!(files[0].0, "config");
+        assert_eq!(files[1].0, "regolith3/wm-partials/i3");
+        assert_eq!(staging.place(1), None);
+        assert_eq!(
+            staging.place(2),
+            Some(("/usr/share/regolith/common/config.d/10_a".into(), 1))
+        );
+        assert_eq!(staging.place(3), None);
+        assert_eq!(
+            staging.place(4),
+            Some(("/usr/share/regolith/common/config.d/30_empty".into(), 1))
+        );
+        assert_eq!(staging.place(5), None);
+        assert_eq!(
+            staging.place(7),
+            Some(("/home/u/.config/regolith3/i3/config.d/20_b".into(), 2))
+        );
+        assert_eq!(staging.place(8), None);
+        assert_eq!(
+            staging.files_read(
+                &names,
+                vec![names.copy.clone(), names.rendered.clone(), "/x".into()]
+            ),
+            [
+                "/etc/regolith/i3/config",
+                "/usr/share/regolith/common/config.d/10_a",
+                "/usr/share/regolith/common/config.d/30_empty",
+                "/home/u/.config/regolith3/i3/config.d/20_b",
+                "/x"
+            ]
+        );
+    }
+
+    #[test]
+    fn messages_about_the_staged_files_name_the_real_ones() {
+        let t = tree();
+        t.file(
+            "/home/u/.config/regolith3/i3/config.d/20_b",
+            "bindsym x nop mine\nbad line\n",
+        )
+        .file(
+            "/etc/regolith/i3/config",
+            format!("set $mod Mod4\nfrob\n{I3_LINE}\n"),
+        );
+        let fs = RootFs::new(t.root()).unwrap();
+        let config = config_of(&t, Session::I3);
+        let staging = Staging::new(&config, &helper_lines(&config));
+        let names = staging.names(Path::new("/tmp/regolith-doctor-AbC123"));
+        let out = output(
+            &format!(
+                "ERROR: CONFIG: Expected one of these tokens: <end>, '#'\n\
+                 ERROR: CONFIG: (in file {copy})\n\
+                 ERROR: CONFIG: Line   2: frob\n\
+                 ERROR: CONFIG:           ^^^^\n\
+                 Including config file {rendered}\n\
+                 ERROR: CONFIG: Expected one of these tokens: <end>, '#'\n\
+                 ERROR: CONFIG: (in file {rendered})\n\
+                 ERROR: CONFIG: Line   5: bad line\n\
+                 ERROR: CONFIG:           ^^^^^^^^\n",
+                copy = names.copy,
+                rendered = names.rendered
+            ),
+            "",
+        );
+        let (files, raw) = parse_i3(&out, &names.copy);
+        assert_eq!(
+            staging.files_read(&names, files),
+            [
+                "/etc/regolith/i3/config",
+                "/usr/share/regolith/common/config.d/10_a",
+                "/home/u/.config/regolith3/i3/config.d/20_b"
+            ]
+        );
+        let mut sources = Sources {
+            fs: &fs,
+            wm: Wm::I3,
+            cache: HashMap::new(),
+            staged: staging.contents(&names),
+        };
+        let mut rejected = HashMap::new();
+        let places: Vec<(Option<String>, Option<u32>, Option<u32>)> = raw
+            .into_iter()
+            .map(|raw| {
+                let mut m = attribute(raw, &config, &mut sources, &mut rejected);
+                staging.map_back(&names, &mut m);
+                (m.path, m.line, m.wm_line)
+            })
+            .collect();
+        assert_eq!(
+            places,
+            [
+                (Some("/etc/regolith/i3/config".into()), Some(2), Some(2)),
+                (
+                    Some("/home/u/.config/regolith3/i3/config.d/20_b".into()),
+                    Some(2),
+                    Some(5)
+                )
+            ]
+        );
+        // The text names the root configuration and the helper's output
+        // directory, never the private directory.
+        let mut m = Message {
+            kind: Kind::ParseError,
+            severity: Severity::Error,
+            text: format!(
+                "Error on line 2 'frob': x ({}) and ({})",
+                names.copy, names.rendered
+            ),
+            path: None,
+            line: None,
+            wm_line: None,
+            related: Vec::new(),
+            reported_by: None,
+            resource_defaults: false,
+        };
+        staging.map_back(&names, &mut m);
+        assert_eq!(
+            m.text,
+            "Error on line 2 'frob': x (/etc/regolith/i3/config) and ($XDG_RUNTIME_DIR/regolith3/wm-partials/i3)"
+        );
+    }
+
+    #[test]
+    fn the_shipped_root_configurations_are_checked() {
+        for (session, shipped, line) in [
+            (
+                Session::I3,
+                include_str!("../../../../tests/fixtures/regolith-wm-config/i3/config"),
+                155,
+            ),
+            (
+                Session::Sway,
+                include_str!("../../../../tests/fixtures/regolith-wm-config/sway/config"),
+                179,
+            ),
+        ] {
+            let t = tree();
+            t.file(root_of(session), shipped);
+            let config = config_of(&t, session);
+            assert_eq!(config.model, Some(Model::Replacement));
+            assert_eq!(runs_commands(&config), None);
+            let helpers = helper_lines(&config);
+            assert_eq!(helpers.len(), 1);
+            assert_eq!(config.origin(0, helpers[0]).line, line);
+            let staging = Staging::new(&config, &helpers);
+            let names = staging.names(Path::new("/tmp/regolith-doctor-AbC123"));
+            let copy = String::from_utf8(staging.copy(&names)).unwrap();
+            let wm = Wm::of(session).name();
+            let changed: Vec<(usize, &str, &str)> = shipped
+                .split('\n')
+                .zip(copy.split('\n'))
+                .enumerate()
+                .filter(|(_, (a, b))| a != b)
+                .map(|(n, (a, b))| (n + 1, a, b))
+                .collect();
+            let replaced =
+                format!("include /tmp/regolith-doctor-AbC123/regolith3/wm-partials/{wm}");
+            assert_eq!(
+                changed,
+                [(
+                    line as usize,
+                    helper_forms(Wm::of(session))[usize::from(session == Session::Sway)].as_str(),
+                    replaced.as_str()
+                )]
+            );
+            assert_eq!(copy.split('\n').count(), shipped.split('\n').count());
+            assert!(
+                staging
+                    .rendered
+                    .starts_with(b"# /usr/share/regolith/common/config.d/10_a\n")
+            );
         }
     }
 }

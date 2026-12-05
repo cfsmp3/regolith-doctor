@@ -214,13 +214,13 @@ Besides the journal reader, `validate` and the checks CFG-011, SES-005 and LOOK-
 
 | Program | Arguments | Environment (nothing else) |
 |---|---|---|
-| `/usr/bin/i3` | `-C -V -c <root configuration>` | `HOME=<home>`, `XDG_RUNTIME_DIR=<private dir>` |
-| `/usr/bin/sway` | `-C -d -c <root configuration>` | `HOME=<home>`, `XDG_RUNTIME_DIR=<private dir>`, `WLR_BACKENDS=headless`, `WLR_RENDERER=pixman` |
+| `/usr/bin/i3` | `-C -V -c <root configuration or its copy>` | `HOME=<home>`, `XDG_RUNTIME_DIR=<private dir>` |
+| `/usr/bin/sway` | `-C -d -c <root configuration or its copy>` | `HOME=<home>`, `XDG_RUNTIME_DIR=<private dir>`, `WLR_BACKENDS=headless`, `WLR_RENDERER=pixman` |
 | `/usr/bin/bash` | `-n <file>` | empty |
 | `/usr/bin/dash` | `-n <file>` | empty |
 | `/usr/bin/fc-match` | one pattern, optionally preceded by `-f <format>` | `HOME=<home>`, `XDG_CACHE_HOME=<private dir>` |
 
-Without a home, `HOME` is left out. No shell is started to carry a command line (sway itself runs `sh -c -- uname -a` at startup). Standard input is `/dev/null` and the working directory is the private directory; no `LANG` or `LC_*` variable is set, so both window managers order glob matches by bytes. Each run gets a fresh private directory `/tmp/regolith-doctor-XXXXXX` with mode 0700, removed with everything in it before the command finishes; without a writable `/tmp` the command fails with status 3 and says why. A run gets at most 10 seconds, after which it is killed and reaped. The programs run only when the root is `/` and no `--snapshot` is given: both window managers resolve absolute include paths against the real filesystem, and fontconfig reads the real font configuration, so none of them can be pointed at another root.
+Without a home, `HOME` is left out. The copy is the one `validate` writes into the private directory when it expands the partials helper line itself (see [The partials helper line](#the-partials-helper-line)). No shell is started to carry a command line (sway itself runs `sh -c -- uname -a` at startup), and no include line the doctor lets a checker read runs one. Standard input is `/dev/null` and the working directory is the private directory; no `LANG` or `LC_*` variable is set, so both window managers order glob matches by bytes. Each run gets a fresh private directory `/tmp/regolith-doctor-XXXXXX` with mode 0700, removed with everything in it before the command finishes; without a writable `/tmp` the command fails with status 3 and says why. A run gets at most 10 seconds, after which it is killed and reaped. The programs run only when the root is `/` and no `--snapshot` is given: both window managers resolve absolute include paths against the real filesystem, and fontconfig reads the real font configuration, so none of them can be pointed at another root.
 
 [Architecture](architecture.md#reading-the-system) describes the protocols and where i3 and sway answer differently.
 
@@ -593,12 +593,24 @@ The exit status is 0 without warnings or errors, 1 with warnings only, 2 with an
 Each session comes out with one status:
 
 - `checked`: the checker ran and its messages were read;
-- `not-run`: the session is not installed, or an include line of its configuration (the `config` model's files) has an argument containing `$(` or a backquote, which both window managers would run as a command; then the reason is `runs-commands` with that include line;
+- `not-run`: the session is not installed, or an include line of its configuration (the `config` model's files) has an argument containing `$(` or a backquote, as written or once variables are replaced, which both window managers would run as a command, other than the partials helper line the doctor expands itself (see [The partials helper line](#the-partials-helper-line)); then the reason is `runs-commands` with that include line;
 - `unavailable`: `/usr/bin/i3` or `/usr/bin/sway` is not an executable regular file;
 - `timeout`: the checker ran longer than 10 seconds;
 - `no-config`: the session has no root configuration.
 
 The first that applies wins, in this order: not installed, no root configuration, `unavailable`, `runs-commands`. A checker that is in place but fails, whether it cannot start or exits at once, still leaves its session `checked`.
+
+### The partials helper line
+
+regolith-wm-config's root configurations include the partials through a command, `include $(/usr/bin/regolith-wm-partials i3)` in i3's and `include "$(/usr/bin/regolith-wm-partials sway)"` in sway's. `validate` does not let the checker run it: it expands the line itself, the way `config` does (see [Window manager configuration](#window-manager-configuration)), and the checker never starts the helper or anything else. Only these lines are expanded:
+
+- a line of the root configuration, outside any block, in the replacement model;
+- one physical line whose bytes are exactly `include $(/usr/bin/regolith-wm-partials <wm>)` or `include "$(/usr/bin/regolith-wm-partials <wm>)"`, `<wm>` being the session's window manager: no other blank, no carriage return, no other command, path or argument, nothing after it;
+- and only when every other include line of the root configuration that does not hold `$(` or a backquote names an absolute place: after variables, its argument starts with `/`, `~/`, `$HOME/`, `${HOME}/`, `$XDG_RUNTIME_DIR/` or `${XDG_RUNTIME_DIR}/`. The checker reads a copy of the root configuration from another directory, where a relative include would find other files.
+
+Any other include line holding `$(` or a backquote, including the same command anywhere else, in another form or with something added, still makes the session `not-run` with `runs-commands`, as does a helper line when the last condition fails.
+
+For an expanded line the doctor writes two files into the private directory, which is the checker's `XDG_RUNTIME_DIR`: `regolith3/wm-partials/<wm>`, the partials in force (the ones `config` lists for the helper line) one after the other, each under a comment naming its source and ended by a newline, byte for byte what the helper writes there; and `config`, the root configuration with each expanded line replaced by `include <private dir>/regolith3/wm-partials/<wm>`, every other byte and so every line number unchanged. The checker is run on the copy. What it says about the copy is about the root configuration; a message about a line of the rendered file belongs to the partial and the line it came from (no file or line for the comment lines). Paths of the copy in a message's text are replaced by the root configuration's, and the private directory in it by `$XDG_RUNTIME_DIR`. As on the real system, sway's own `include $XDG_RUNTIME_DIR/regolith3/wm-partials/sway` line reads the same file.
 
 ### Messages
 
@@ -665,7 +677,7 @@ The text form prints one block per session: a line with the session and its stat
 ```
 
 - `sessions` holds the selected sessions, `i3` first. `root` is `null` without a root configuration; `program` is the checker's path; `reason` is `{ "kind": "runs-commands", "path", "line" }` or `null`; `exit_status` is the checker's, or `null` when it did not run or was killed.
-- `files` lists the files the checker read, in order: the root configuration, then the files of i3's `Including config file` lines, or the files of sway's `Loading config from` lines.
+- `files` lists the files the checker read, in order: the root configuration, then the files of i3's `Including config file` lines, or the files of sway's `Loading config from` lines. When the doctor expanded the helper line, the copy is listed as the root configuration and the rendered file as the partials in it.
 - `messages` are in the program's order, repeats collapsed.
 
 Exit status: 0 when every selected installed session is `checked` and no message is a warning or an error; 1 for warnings only, or when an installed session is `not-run`, `unavailable`, `timeout` or `no-config`; 2 for at least one error message; 3 for a usage error, a root other than `/`, `--snapshot`, or no writable `/tmp`.
