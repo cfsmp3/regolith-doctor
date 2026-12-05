@@ -14,6 +14,7 @@ mod report;
 mod session;
 mod settings;
 mod snapshot;
+mod upgrade;
 
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
@@ -69,6 +70,10 @@ fn main() -> ExitCode {
 
 fn run(cli: &Cli) -> Result<ExitStatus, Failure> {
     let global = &cli.global;
+    // It asks no session, so it never loads a snapshot.
+    if let Command::UpgradeCheck { to, lists } = &cli.command {
+        return upgrade::upgrade_check(global, to.as_deref(), lists.as_deref());
+    }
     let probes = probes(global, &cli.command)?;
     match &cli.command {
         Command::Check { area, id, session } => {
