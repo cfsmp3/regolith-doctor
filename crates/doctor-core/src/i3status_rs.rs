@@ -1,5 +1,5 @@
 //! The configuration of i3status-rs, the Wayland bar, located and judged
-//! the way i3status-rs 0.40.0 does at startup.
+//! the way i3status-rs 0.40.0, as Regolith builds it, does at startup.
 //!
 //! - **Lookup.** An absolute name is tried as given. A relative one is tried
 //!   beneath `i3status-rust/` (plus `themes/` or `icons/` for those) in the
@@ -12,9 +12,13 @@
 //!   key, a `block` key that is not a list of tables, a block entry without
 //!   a string `block` or with a name i3status-rs does not know, an old
 //!   string-form `theme` or `icons`, an unknown key in the `theme` or
-//!   `icons` table, or names a theme or icon set that cannot be found or
-//!   is not TOML. A name that cannot be found at all is missing, not
-//!   refused.
+//!   `icons` table, a `regolith_look` there that is not a boolean, or
+//!   names a theme or icon set that cannot be found or is not TOML. A name
+//!   that cannot be found at all is missing, not refused.
+//! - **Regolith's build.** Regolith's i3status-rs also reads
+//!   `regolith_look` in the `theme` and `icons` tables (true lays the
+//!   session look's colours or symbols over the theme or icon set), and
+//!   Regolith's packages ship a configuration that sets it.
 //!
 //! Block keys and their types are not checked: i3status-rs reports those
 //! inside the block alone.
@@ -44,10 +48,14 @@ const TOP_LEVEL: [&str; 9] = [
 ];
 
 /// The keys of the `theme` table.
-const THEME_KEYS: [&str; 2] = ["theme", "overrides"];
+const THEME_KEYS: [&str; 3] = ["theme", "overrides", LOOK];
 
 /// The keys of the `icons` table.
-const ICONS_KEYS: [&str; 2] = ["icons", "overrides"];
+const ICONS_KEYS: [&str; 3] = ["icons", "overrides", LOOK];
+
+/// The boolean key of the `theme` and `icons` tables that only Regolith's
+/// build reads.
+const LOOK: &str = "regolith_look";
 
 /// Whether `name` is a block name of the released i3status-rs.
 pub fn is_block_name(name: &str) -> bool {
@@ -400,6 +408,11 @@ fn look_up(
             judge.refuse(start, format!("unknown field `{unknown}` in `{what}`"))
         ));
     }
+    if table.get(LOOK).is_some_and(|look| !look.is_bool()) {
+        return Ok(Err(
+            judge.refuse(start, format!("`{what}.{LOOK}` must be true or false"))
+        ));
+    }
     let name = match table.get(keys[0]) {
         None => default,
         Some(Value::String(name)) => name,
@@ -522,6 +535,60 @@ mod tests {
         assert_eq!(
             load(&tree, "[[block]]\nblock = \"time\"\nnope = []\n").outcome,
             Outcome::Loaded
+        );
+    }
+
+    #[test]
+    fn regolith_look_is_a_boolean_in_theme_and_icons() {
+        let tree = TempTree::new();
+        tree.file(
+            "/usr/share/i3status-rust/themes/semi-native.toml",
+            "idle_bg = \"#000000\"\n",
+        );
+        tree.file(
+            "/usr/share/i3status-rust/icons/awesome4.toml",
+            "time = \"T\"\n",
+        );
+        // The head of the configuration Regolith's packages ship.
+        let shipped = "[theme]\ntheme = \"semi-native\"\nregolith_look = true\n\n[icons]\nicons = \"awesome4\"\nregolith_look = true\n\n[[block]]\nblock = \"time\"\n";
+        let config = load(&tree, shipped);
+        assert_eq!((config.outcome, config.blocks.len()), (Outcome::Loaded, 1));
+        for text in [
+            "[theme]\ntheme = \"semi-native\"\nregolith_look = false\n",
+            "[icons]\nregolith_look = true\n",
+            "[theme]\ntheme = \"semi-native\"\nregolith_look = true\n[theme.overrides]\nidle_bg = \"#123456\"\n",
+        ] {
+            assert_eq!(load(&tree, text).outcome, Outcome::Loaded, "{text}");
+        }
+        for (text, message) in [
+            (
+                "\n[theme]\nregolith_look = \"yes\"\n",
+                "`theme.regolith_look` must be true or false",
+            ),
+            (
+                "\n[icons]\nicons = \"awesome4\"\nregolith_look = 1\n",
+                "`icons.regolith_look` must be true or false",
+            ),
+            (
+                "\n[icons]\nregolith-look = true\n",
+                "unknown field `regolith-look` in `icons`",
+            ),
+        ] {
+            let config = load(&tree, text);
+            assert_eq!(config.outcome, Outcome::Refused, "{text}");
+            let refusal = config.refusal.unwrap();
+            assert_eq!(
+                (refusal.line, refusal.message.as_str()),
+                (Some(2), message),
+                "{text}"
+            );
+        }
+        // At the top level it is still an unknown key.
+        let config = load(&tree, "regolith_look = true\n");
+        assert_eq!(config.outcome, Outcome::Refused);
+        assert_eq!(
+            config.refusal.unwrap().message,
+            "unknown field `regolith_look`"
         );
     }
 }

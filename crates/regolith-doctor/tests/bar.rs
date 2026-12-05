@@ -1,5 +1,6 @@
-//! End-to-end tests of the `bar` command and of the home fixes that move
-//! files, on trees built at run time.
+//! End-to-end tests of the `bar` command, of the home fixes that move
+//! files and of the sway bar's configuration check, on trees built at run
+//! time.
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
@@ -380,5 +381,85 @@ fn a_move_through_a_linked_folder_is_left_to_the_user() {
     assert_eq!(
         tree.read(&format!("{checkout}/i3xrocks/conf.d/10_time")),
         b"[time]\ninterval=5\n"
+    );
+}
+
+/// The head of the sway bar configuration that Regolith's packages ship:
+/// the look's colours and symbols laid over the theme and the icon set.
+const REGOLITH_LOOK_CONFIG: &str = "\
+[theme]
+theme = \"semi-native\"
+regolith_look = true
+
+[icons]
+icons = \"awesome4\"
+regolith_look = true
+
+[[block]]
+block = \"time\"
+";
+
+#[test]
+fn the_sway_bar_configuration_may_follow_the_regolith_look() {
+    let tree = Tree::new("look");
+    let partial = "/usr/share/regolith/sway/config.d/70_bar_i3status-rs";
+    let config = "/etc/regolith/i3status-rust/config.toml";
+    tree.file(
+        "/usr/share/wayland-sessions/regolith-wayland.desktop",
+        "[Desktop Entry]\nName=Regolith on Wayland\n",
+    )
+    .file(
+        "/var/lib/dpkg/status",
+        "Package: regolith-sway-i3status-rs\nStatus: install ok installed\nArchitecture: all\nVersion: 1\n\n",
+    )
+    .file(
+        "/var/lib/dpkg/info/regolith-sway-i3status-rs.list",
+        format!("{partial}\n"),
+    )
+    .file(
+        partial,
+        format!("bar {{\n  status_command i3status-rs {config}\n}}\n"),
+    )
+    .file(
+        "/usr/share/i3status-rust/themes/semi-native.toml",
+        "idle_bg = \"#000000\"\n",
+    )
+    .file(
+        "/usr/share/i3status-rust/icons/awesome4.toml",
+        "time = \"T\"\n",
+    );
+    let check = |text: &str| -> (i32, Vec<String>) {
+        tree.file(config, text);
+        let out = tree.doctor(&["--json", "check", "--id", "BAR-005"]);
+        let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        let messages = doc["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| f["message"].as_str().unwrap().to_owned())
+            .collect();
+        (out.status.code().unwrap(), messages)
+    };
+    assert_eq!(check(REGOLITH_LOOK_CONFIG), (0, vec![]));
+    assert_eq!(
+        check(&REGOLITH_LOOK_CONFIG.replace("= true", "= false")),
+        (0, vec![])
+    );
+    // A value that is not a boolean is refused, as Regolith's build refuses it.
+    let (code, messages) = check(&REGOLITH_LOOK_CONFIG.replacen("= true", "= \"on\"", 1));
+    assert_eq!(code, 2);
+    assert_eq!(
+        messages,
+        [format!(
+            "i3status-rs refuses the configuration {config}: `theme.regolith_look` must be true or false; the sway bar shows one error line and no blocks"
+        )]
+    );
+    // A misspelt key is still unknown.
+    let misspelt = REGOLITH_LOOK_CONFIG.replacen("regolith_look", "regolith-look", 1);
+    let (code, messages) = check(&misspelt);
+    assert_eq!(code, 2);
+    assert!(
+        messages[0].contains("unknown field `regolith-look` in `theme`"),
+        "{messages:?}"
     );
 }

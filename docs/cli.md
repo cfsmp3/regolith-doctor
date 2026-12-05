@@ -310,7 +310,7 @@ The document:
 
 - `--session` picks the session (`i3`, `sway`, or `both`, the default). Both sessions are shown whether they are installed or not.
 - **i3** (X11): the effective `wm.bar.status_command` resource (default `i3xrocks -u ~/.config/regolith3/i3xrocks/conf.d -d /usr/share/i3xrocks/conf.d`). Only the form `i3xrocks -u DIR -d DIR` is modelled, `~/` at the start of a folder standing for the home; any other command shows the session as not modelled.
-- **sway** (Wayland): the configuration named by the effective `wm.bar.status_config` resource (default `/etc/regolith/i3status-rust/config.toml`), located and judged as i3status-rs 0.40.0 does.
+- **sway** (Wayland): the configuration named by the effective `wm.bar.status_config` resource (default `/etc/regolith/i3status-rust/config.toml`), located and judged as Regolith's i3status-rs 0.40.0 build does.
 - The text form lists the folders read, each file with its outcome, and each block with its properties; for sway, the configuration, its outcome and its blocks.
 
 ## Keyboard
