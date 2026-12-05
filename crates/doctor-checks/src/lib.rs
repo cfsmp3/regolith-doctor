@@ -20,6 +20,7 @@ pub mod env;
 pub mod keyboard;
 pub mod live;
 pub mod pkg;
+pub mod programs;
 pub mod session;
 pub mod settings;
 pub mod wm;
@@ -44,6 +45,7 @@ pub fn registry() -> Registry {
         .chain(bar::checks())
         .chain(display::checks())
         .chain(keyboard::checks())
+        .chain(programs::checks())
     {
         registry.register(check);
     }

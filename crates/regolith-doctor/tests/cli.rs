@@ -52,6 +52,7 @@ fn clean_system_exits_zero_with_an_empty_report() {
             "CFG-005",
             "CFG-006",
             "CFG-007",
+            "CFG-011",
             "CFG-012",
             "CFG-014",
             "CFG-015",
@@ -79,6 +80,7 @@ fn clean_system_exits_zero_with_an_empty_report() {
             "LNCH-003",
             "LOOK-001",
             "LOOK-003",
+            "LOOK-004",
             "NOTIF-001",
             "NOTIF-002",
             "PKG-001",
@@ -99,6 +101,7 @@ fn clean_system_exits_zero_with_an_empty_report() {
             "SES-002",
             "SES-003",
             "SES-004",
+            "SES-005",
             "SES-006",
             "SES-007",
             "SES-008",
@@ -117,27 +120,28 @@ fn clean_system_exits_zero_with_an_empty_report() {
     );
     assert_eq!(json["findings"], serde_json::json!([]));
     assert!(json.get("failures").is_none());
-    // Another root has no session to ask: the live checks are skipped.
-    let skipped: Vec<&str> = json["skipped"]
+    // Another root has no session to ask and no programs to start: the
+    // live checks and the checks that start programs are skipped.
+    let skipped: Vec<(&str, &str)> = json["skipped"]
         .as_array()
         .unwrap()
         .iter()
-        .map(|s| {
-            assert_eq!(s["reason"], "needs-session");
-            s["id"].as_str().unwrap()
-        })
+        .map(|s| (s["id"].as_str().unwrap(), s["reason"].as_str().unwrap()))
         .collect();
     assert_eq!(
         skipped,
         [
-            "BAR-004",
-            "CFG-015",
-            "COMP-004",
-            "DISP-003",
-            "DISP-004",
-            "NOTIF-002",
-            "PORT-002",
-            "XRES-009"
+            ("BAR-004", "needs-session"),
+            ("CFG-011", "needs-programs"),
+            ("CFG-015", "needs-session"),
+            ("COMP-004", "needs-session"),
+            ("DISP-003", "needs-session"),
+            ("DISP-004", "needs-session"),
+            ("LOOK-004", "needs-programs"),
+            ("NOTIF-002", "needs-session"),
+            ("PORT-002", "needs-session"),
+            ("SES-005", "needs-programs"),
+            ("XRES-009", "needs-session")
         ]
     );
 }
@@ -170,7 +174,7 @@ fn text_output_names_the_check_and_the_file() {
     assert!(text.contains("ENV-001 error [i3, sway]:"), "{text}");
     assert!(text.contains("at /proc/sys/kernel/arch"), "{text}");
     assert!(
-        text.contains("82 checks run: 1 error, 0 warnings, 0 info"),
+        text.contains("85 checks run: 1 error, 0 warnings, 0 info"),
         "{text}"
     );
 }
@@ -210,7 +214,7 @@ fn apt_checks_can_be_selected_by_id_and_session() {
     assert_eq!(json["checks"], serde_json::json!(["APT-001", "APT-010"]));
     // Seven checks concern one session only: SES-003, PWR-001 and DISP-001
     // sway, COMP-003, COMP-004, INPUT-001 and BAR-001 i3.
-    for (session, count) in [("i3", 79), ("sway", 78)] {
+    for (session, count) in [("i3", 82), ("sway", 81)] {
         let out = doctor(&["--json", "check", "--root", root, "--session", session]);
         let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
         assert_eq!(json["checks"].as_array().unwrap().len(), count, "{session}");
@@ -465,7 +469,7 @@ fn link_loops_fail_only_the_checks_that_need_the_file() {
             "SES-010"
         ]
     );
-    assert_eq!(json["checks"].as_array().unwrap().len(), 82);
+    assert_eq!(json["checks"].as_array().unwrap().len(), 85);
     assert_eq!(json["findings"][0]["id"], "APT-002");
 }
 
@@ -562,17 +566,6 @@ fn package_findings_point_at_status_lines_and_files() {
 fn explain_rejects_unknown_ids_and_defers_topics() {
     assert_eq!(doctor(&["explain", "ENV-099"]).status.code(), Some(3));
     assert_eq!(doctor(&["explain", "bar font"]).status.code(), Some(4));
-}
-
-#[test]
-fn unimplemented_commands_exit_four() {
-    let out = doctor(&["validate"]);
-    assert_eq!(out.status.code(), Some(4));
-    assert!(
-        String::from_utf8(out.stderr)
-            .unwrap()
-            .contains("not implemented yet")
-    );
 }
 
 #[test]

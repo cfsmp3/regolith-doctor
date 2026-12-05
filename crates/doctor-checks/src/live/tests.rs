@@ -101,25 +101,36 @@ fn live_checks_are_skipped_without_session_data() {
     let tree = tree();
     let cx = Context::new(RootFs::new(tree.root()).unwrap());
     let report = crate::registry().run(&cx, &doctor_core::Selection::default());
-    let skipped: Vec<String> = report.skipped.iter().map(|s| s.id.to_string()).collect();
-    assert_eq!(
-        skipped,
-        [
-            "BAR-004",
-            "CFG-015",
-            "COMP-004",
-            "DISP-003",
-            "DISP-004",
-            "NOTIF-002",
-            "PORT-002",
-            "XRES-009"
-        ]
-    );
-    assert!(report.skipped.iter().all(|s| s.reason == "needs-session"));
-    // A snapshot without a session is session data: nothing is skipped.
+    let skipped: Vec<(String, &str)> = report
+        .skipped
+        .iter()
+        .map(|s| (s.id.to_string(), s.reason.as_str()))
+        .collect();
+    // The checks that start programs are skipped too: the root is not `/`.
+    let expected = [
+        ("BAR-004", "needs-session"),
+        ("CFG-011", "needs-programs"),
+        ("CFG-015", "needs-session"),
+        ("COMP-004", "needs-session"),
+        ("DISP-003", "needs-session"),
+        ("DISP-004", "needs-session"),
+        ("LOOK-004", "needs-programs"),
+        ("NOTIF-002", "needs-session"),
+        ("PORT-002", "needs-session"),
+        ("SES-005", "needs-programs"),
+        ("XRES-009", "needs-session"),
+    ];
+    let expected: Vec<(String, &str)> = expected
+        .iter()
+        .map(|(id, r)| (id.to_string(), *r))
+        .collect();
+    assert_eq!(skipped, expected);
+    // A snapshot without a session is session data: no live check is
+    // skipped, but nothing is started for a snapshot.
     let cx = context(&tree, None, &[]);
     let report = crate::registry().run(&cx, &doctor_core::Selection::default());
-    assert!(report.skipped.is_empty());
+    assert!(report.skipped.iter().all(|s| s.reason == "needs-programs"));
+    assert_eq!(report.skipped.len(), 3);
 }
 
 #[test]
