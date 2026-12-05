@@ -791,3 +791,103 @@ fn form_feed_is_not_a_list_separator() {
         ["/one\u{c}/two", "/three", "/four", "/five", "/six"]
     );
 }
+
+/// `(severity, note, path, line)` of each DNF-003 finding.
+fn signature_findings(tree: &TempTree) -> Vec<(Severity, String, String, Option<u32>)> {
+    run(tree, Signatures)
+        .iter()
+        .map(|f| {
+            let e = &f.evidence[0];
+            (
+                f.severity,
+                e.note.clone().unwrap_or_default(),
+                e.path.clone().unwrap_or_default(),
+                e.line,
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn sslverify_off_on_a_regolith_repository_is_a_warning_with_a_command() {
+    let tree = fedora_tree();
+    check_repo(&tree, "pkg_gpgcheck=1\nsslverify=0\n");
+    assert_eq!(
+        signature_findings(&tree),
+        [(
+            Severity::Warning,
+            "sslverify-off".to_owned(),
+            "/etc/yum.repos.d/check.repo".to_owned(),
+            Some(5)
+        )]
+    );
+    let cx = Context::new(RootFs::new(tree.path("root")).unwrap());
+    let proposals = Signatures.fixes(&cx).unwrap();
+    let Repair::Command(command) = &proposals[0].repair else {
+        panic!("expected a command repair: {:?}", proposals[0].repair);
+    };
+    assert_eq!(
+        command.command,
+        "sudo dnf config-manager setopt check.sslverify=1"
+    );
+    assert_eq!(
+        command.undo.as_deref(),
+        Some("sudo dnf config-manager unsetopt check.sslverify")
+    );
+    // Signature checking off as well: both findings.
+    check_repo(&tree, "pkg_gpgcheck=0\nsslverify=false\n");
+    let notes: Vec<String> = signature_findings(&tree)
+        .into_iter()
+        .map(|(_, note, _, _)| note)
+        .collect();
+    assert_eq!(notes, ["sslverify-off", "off"]);
+    // A disabled repository is not judged.
+    check_repo(&tree, "pkg_gpgcheck=1\nsslverify=0\nenabled=0\n");
+    assert!(run(&tree, Signatures).is_empty());
+}
+
+#[test]
+fn sslverify_inherits_main_and_overrides_win() {
+    // Off in the main configuration and not set by the repository.
+    let tree = fedora_tree();
+    check_repo(&tree, "pkg_gpgcheck=1\n");
+    tree.file("root/etc/dnf/dnf.conf", "[main]\nsslverify=no\n");
+    assert_eq!(
+        signature_findings(&tree),
+        [(
+            Severity::Warning,
+            "sslverify-off".to_owned(),
+            "/etc/dnf/dnf.conf".to_owned(),
+            Some(2)
+        )]
+    );
+    // The repository's own valid value wins over the main one; an invalid
+    // one leaves the main value in force.
+    check_repo(&tree, "pkg_gpgcheck=1\nsslverify=1\n");
+    assert!(run(&tree, Signatures).is_empty());
+    check_repo(&tree, "pkg_gpgcheck=1\nsslverify=maybe\n");
+    assert_eq!(signature_findings(&tree).len(), 1);
+    // An override turns it back on; the command's own override does too.
+    check_repo(&tree, "pkg_gpgcheck=1\nsslverify=0\n");
+    tree.file(
+        "root/etc/dnf/repos.override.d/99-config_manager.repo",
+        "[check]\nsslverify=1\n",
+    );
+    assert!(run(&tree, Signatures).is_empty());
+    // An override that sorts later and turns it off blocks the command.
+    tree.file(
+        "root/etc/dnf/repos.override.d/zz.repo",
+        "[check]\nsslverify=0\n",
+    );
+    let cx = Context::new(RootFs::new(tree.path("root")).unwrap());
+    let proposals = Signatures.fixes(&cx).unwrap();
+    assert_eq!(proposals.len(), 1);
+    assert!(matches!(proposals[0].repair, Repair::None));
+    assert_eq!(
+        proposals[0].finding.evidence[0].path.as_deref(),
+        Some("/etc/dnf/repos.override.d/zz.repo")
+    );
+    // The fix names the file instead.
+    let fix = &proposals[0].finding.fixes[0].summary;
+    assert!(fix.contains("zz.repo sorts after"), "{fix}");
+}
