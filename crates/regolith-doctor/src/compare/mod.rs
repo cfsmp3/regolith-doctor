@@ -4,10 +4,10 @@
 //! a recording attached by `--from-snapshot`/`--to-snapshot`, or asking
 //! the running session when the root is `/`), or a snapshot directory that
 //! carries probe answers only. Every area projects one of the doctor's
-//! models (sources, dpkg status, the resolvers behind `keys`, `settings`
-//! and `session`, the check registry, the probes' view) onto changes whose
-//! identity never involves a line number. `compare` reads and never
-//! writes.
+//! models (apt sources or dnf repositories, dpkg status or rpm database,
+//! the resolvers behind `keys`, `settings` and `session`, the check
+//! registry, the probes' view) onto changes whose identity never involves
+//! a line number. `compare` reads and never writes.
 
 mod change;
 mod findings;
@@ -221,9 +221,9 @@ impl Roots<'_> {
     /// Why an area that reads files cannot be compared between these two
     /// roots: `packages` and `sources` compare one package system's
     /// records, so the sides must keep their packages with the same one
-    /// (`package-systems-differ`); `sources` reads apt's files, which an
-    /// rpm system does not keep (`needs-dpkg`, the reason `check` gives
-    /// for the APT checks there).
+    /// (`package-systems-differ`); on rpm systems `sources` reads dnf's
+    /// configuration as the DNF checks do, which they do not do for the
+    /// RHEL family (`needs-fedora`).
     fn unmet(&self, area: CompareArea) -> Result<Option<&'static str>, Failure> {
         if !matches!(area, CompareArea::Packages | CompareArea::Sources) {
             return Ok(None);
@@ -232,7 +232,13 @@ impl Roots<'_> {
             [PackageSystem::Dpkg, PackageSystem::Dpkg] => None,
             [PackageSystem::Rpm, PackageSystem::Rpm] if area == CompareArea::Packages => None,
             [PackageSystem::Rpm, PackageSystem::Rpm] => {
-                Some(doctor_core::report::Skipped::NEEDS_DPKG)
+                let reads = |(side, cx): &(&Side, Context)| {
+                    self::side(
+                        side,
+                        doctor_checks::dnf::reads_repositories(&cx.fs).map_err(|e| e.to_string()),
+                    )
+                };
+                (!(reads(&self.from)? && reads(&self.to)?)).then_some(NEEDS_FEDORA)
             }
             _ => Some(PACKAGE_SYSTEMS_DIFFER),
         })
@@ -242,6 +248,10 @@ impl Roots<'_> {
 /// The reason for skipping `packages` and `sources` when one side keeps
 /// its packages with dpkg and the other with rpm.
 const PACKAGE_SYSTEMS_DIFFER: &str = "package-systems-differ";
+
+/// The reason for skipping `sources` on an rpm system whose dnf
+/// configuration the DNF checks do not read (the RHEL family).
+const NEEDS_FEDORA: &str = "needs-fedora";
 
 fn context(side: &Side, fs: &RootFs, home: Option<&Path>) -> Context {
     Context {
@@ -275,6 +285,11 @@ fn compare_roots(
             };
             packages::diff(&side(a_side, read(a))?, &side(b_side, read(b))?, all)
         }
+        CompareArea::Sources if roots.both_rpm()? => sources::diff_dnf(
+            &side(a_side, sources::read_dnf(a))?,
+            &side(b_side, sources::read_dnf(b))?,
+            all,
+        ),
         CompareArea::Sources => sources::diff(
             &side(a_side, sources::read(a))?,
             &side(b_side, sources::read(b))?,
@@ -430,8 +445,8 @@ fn explain(skipped: &Skipped) -> Option<&'static str> {
         (Some(_), PACKAGE_SYSTEMS_DIFFER) => {
             "one side keeps its packages with dpkg, the other with rpm"
         }
-        (Some(CompareArea::Sources), "needs-dpkg") => {
-            "a side keeps its packages with rpm, and dnf repositories are not compared yet"
+        (Some(CompareArea::Sources), NEEDS_FEDORA) => {
+            "a side is in the RHEL family, whose dnf configuration is not read"
         }
         _ => return None,
     })
@@ -550,7 +565,7 @@ mod tests {
             &[],
             vec![
                 Skipped::area(Some(CompareArea::Packages), PACKAGE_SYSTEMS_DIFFER),
-                Skipped::area(Some(CompareArea::Sources), "needs-dpkg"),
+                Skipped::area(Some(CompareArea::Sources), NEEDS_FEDORA),
             ],
             Vec::new(),
         );
@@ -564,7 +579,7 @@ mod tests {
         );
         assert_eq!(
             explain(&doc.skipped[1]),
-            Some("a side keeps its packages with rpm, and dnf repositories are not compared yet")
+            Some("a side is in the RHEL family, whose dnf configuration is not read")
         );
     }
 
@@ -587,7 +602,7 @@ mod tests {
             &[CompareArea::System, CompareArea::Findings],
             vec![
                 Skipped::area(None, "no-home"),
-                Skipped::area(Some(CompareArea::Sources), "needs-dpkg"),
+                Skipped::area(Some(CompareArea::Sources), NEEDS_FEDORA),
                 check.clone(),
             ],
             vec![change],

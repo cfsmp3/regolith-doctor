@@ -891,3 +891,61 @@ fn sslverify_inherits_main_and_overrides_win() {
     let fix = &proposals[0].finding.fixes[0].summary;
     assert!(fix.contains("zz.repo sorts after"), "{fix}");
 }
+
+#[test]
+fn repositories_with_overrides_and_main_values_as_written() {
+    let tree = fedora_tree();
+    copr_repo(
+        &tree,
+        "https://download.copr.fedorainfracloud.org/results/@regolith/regolith-unstable/fedora-$releasever-$basearch/",
+    );
+    tree.file(
+        "root/etc/yum.repos.d/fedora.repo",
+        "[fedora]\nname=Fedora $releasever - $basearch\nmetalink=https://mirrors.fedoraproject.org/metalink?repo=fedora-$releasever&arch=$basearch\nenabled=1\ngpgcheck=1\ngpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-fedora-$releasever-$basearch\n\n[fedora-debuginfo]\nenabled=0\n",
+    )
+    .file("root/etc/dnf/dnf.conf", "[main]\nsslverify=0\n")
+    .file(
+        "root/etc/dnf/repos.override.d/99-config_manager.repo",
+        "[copr:copr.fedorainfracloud.org:group_regolith:regolith-unstable]\nenabled=0\n",
+    );
+    let cx = Context::new(RootFs::new(tree.path("root")).unwrap());
+    assert!(reads_repositories(&cx.fs).unwrap());
+    let repos = repositories(&cx).unwrap().unwrap();
+    let copr = &repos[0];
+    assert_eq!(
+        copr,
+        &Repository {
+            id: "copr:copr.fedorainfracloud.org:group_regolith:regolith-unstable".into(),
+            enabled: false,
+            baseurl: vec![
+                "https://download.copr.fedorainfracloud.org/results/@regolith/regolith-unstable/fedora-$releasever-$basearch/".into()
+            ],
+            gpgcheck: true,
+            gpgkey: vec![
+                "https://download.copr.fedorainfracloud.org/results/@regolith/regolith-unstable/pubkey.gpg".into()
+            ],
+            sslverify: false,
+            regolith: true,
+        }
+    );
+    assert_eq!(repos[1].id, "fedora");
+    assert_eq!(
+        repos[1].gpgkey,
+        ["file:///etc/pki/rpm-gpg/RPM-GPG-KEY-fedora-$releasever-$basearch"]
+    );
+    assert!(repos[1].enabled && !repos[1].regolith);
+    // No gpgcheck anywhere: the built-in default, off.
+    assert!(!repos[2].enabled && !repos[2].gpgcheck);
+
+    // A file dnf refuses to read: dnf loads no repository at all.
+    tree.file("root/etc/yum.repos.d/broken.repo", "enabled=1\n");
+    assert_eq!(repositories(&cx).unwrap(), Some(Vec::new()));
+
+    // The RHEL family's dnf configuration is not read.
+    tree.file(
+        "root/etc/os-release",
+        "ID=rocky\nID_LIKE=\"rhel centos fedora\"\nVERSION_ID=10\n",
+    );
+    assert!(!reads_repositories(&cx.fs).unwrap());
+    assert_eq!(repositories(&cx).unwrap(), None);
+}

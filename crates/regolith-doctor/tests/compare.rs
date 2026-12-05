@@ -725,12 +725,13 @@ fn fedora_change() -> (TempTree, TempTree) {
 }
 
 #[test]
-fn on_fedora_packages_compare_rpm_records_and_sources_are_skipped() {
+fn on_fedora_packages_and_sources_compare_rpm_and_dnf_records() {
     let (from, to) = fedora_change();
     let areas = ["--area", "packages", "--area", "sources", "--all"];
     let (code, doc) = compare(&from, &to, &areas);
     assert_eq!(code, 1, "{doc}");
-    assert_eq!(doc["areas"], json!(["packages"]));
+    assert_eq!(doc["areas"], json!(["packages", "sources"]));
+    assert_eq!(doc["skipped"], json!([]));
     let n = Value::Null;
     assert_eq!(
         changes(&doc),
@@ -759,53 +760,26 @@ fn on_fedora_packages_compare_rpm_records_and_sources_are_skipped() {
                 n.clone(),
                 json!("1.0-1.fc44")
             ),
+            change("sources", "disabled", COPR_ID, n, json!(true), json!(false)),
         ]
-    );
-    assert_eq!(
-        doc["skipped"],
-        json!([{ "area": "sources", "reason": "needs-dpkg" }])
     );
     let mut args = vec!["compare", "--from", path(&from), "--to", path(&to)];
     args.extend_from_slice(&areas);
     let out = doctor(&args);
     assert_eq!(out.status.code(), Some(1));
     let stdout = String::from_utf8(out.stdout).unwrap();
-    let tail: Vec<&str> = stdout.lines().rev().take(2).collect();
-    assert_eq!(
-        tail,
-        [
-            "3 changes (packages: added 2, removed 1); skipped: sources",
-            "skipped sources: needs-dpkg (a side keeps its packages with rpm, and dnf repositories are not compared yet)",
-        ],
+    assert!(
+        stdout.contains(&format!("  disabled {COPR_ID}: true -> false")),
         "{stdout}"
     );
-
-    // Nothing compared: no area, no change, and status 3 rather than the
-    // 0 that says the sides agree.
-    let (code, doc) = compare(&from, &to, &["--area", "sources"]);
-    assert_eq!(code, 3, "{doc}");
-    assert_eq!(doc["areas"], json!([]));
-    assert_eq!(doc["changes"], json!([]));
-    assert_eq!(doc["summary"], json!({}));
-    let out = doctor(&[
-        "compare",
-        "--from",
-        path(&from),
-        "--to",
-        path(&to),
-        "--area",
-        "sources",
-    ]);
-    assert_eq!(out.status.code(), Some(3));
-    let stdout = String::from_utf8(out.stdout).unwrap();
     assert_eq!(
         stdout.lines().last().unwrap(),
-        "nothing compared; skipped: sources",
+        "4 changes (packages: added 2, removed 1; sources: disabled 1)",
         "{stdout}"
     );
 
-    // An upgrade with the same packages: the release changed, nothing
-    // else, and the skipped area is still named.
+    // An upgrade with the same packages: the release changed, the
+    // repository files did not (their URLs are compared as written).
     let bash = [Rpm::new("bash")];
     let (from, to) = (fedora("43", &bash), fedora("44", &bash));
     let (code, doc) = compare(
@@ -816,7 +790,7 @@ fn on_fedora_packages_compare_rpm_records_and_sources_are_skipped() {
         ],
     );
     assert_eq!(code, 1, "{doc}");
-    assert_eq!(doc["areas"], json!(["system", "packages"]));
+    assert_eq!(doc["areas"], json!(["system", "packages", "sources"]));
     assert_eq!(
         changes(&doc),
         [change(
@@ -828,6 +802,31 @@ fn on_fedora_packages_compare_rpm_records_and_sources_are_skipped() {
             json!("fedora 44")
         )]
     );
+}
+
+#[test]
+fn outside_fedora_proper_dnf_repositories_are_skipped() {
+    // The RHEL family's dnf configuration is not read, as for the DNF
+    // checks: nothing is compared, and status 3 rather than the 0 that
+    // says the sides agree.
+    let rocky = || {
+        let tree = fedora("44", &[Rpm::new("bash")]);
+        tree.file(
+            "/etc/os-release",
+            "ID=rocky\nID_LIKE=\"rhel centos fedora\"\nVERSION_ID=10\n",
+        );
+        tree
+    };
+    let (from, to) = (rocky(), rocky());
+    let (code, doc) = compare(&from, &to, &["--area", "sources"]);
+    assert_eq!(code, 3, "{doc}");
+    assert_eq!(doc["areas"], json!([]));
+    assert_eq!(doc["changes"], json!([]));
+    assert_eq!(doc["summary"], json!({}));
+    assert_eq!(
+        doc["skipped"],
+        json!([{ "area": "sources", "reason": "needs-fedora" }])
+    );
     let out = doctor(&[
         "compare",
         "--from",
@@ -835,14 +834,19 @@ fn on_fedora_packages_compare_rpm_records_and_sources_are_skipped() {
         "--to",
         path(&to),
         "--area",
-        "system",
-        "--area",
         "sources",
+        "--area",
+        "packages",
     ]);
+    assert_eq!(out.status.code(), Some(0));
     let stdout = String::from_utf8(out.stdout).unwrap();
+    let tail: Vec<&str> = stdout.lines().rev().take(2).collect();
     assert_eq!(
-        stdout.lines().last().unwrap(),
-        "1 change (system: changed 1); skipped: sources",
+        tail,
+        [
+            "0 changes; skipped: sources",
+            "skipped sources: needs-fedora (a side is in the RHEL family, whose dnf configuration is not read)",
+        ],
         "{stdout}"
     );
 }
