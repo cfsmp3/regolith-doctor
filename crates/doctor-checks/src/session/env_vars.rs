@@ -12,6 +12,7 @@ use super::{
     EnvironmentOverrides, Grouped, InputMethod, World, at, finding, sessions_possessive,
     the_sessions,
 };
+use doctor_core::installed::PackageSystem;
 
 /// What a variable from the SES-002 table breaks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -482,10 +483,22 @@ pub(super) fn input_method(world: &World) -> Result<Vec<Finding>, CheckError> {
             ),
             vec![at(&entry, Some(line)).with_note(format!("{name}={value}"))],
             InputMethod::FIX_CLASS,
-            format!("Remove the {name} line from {file} and choose the input method with im-config instead."),
+            format!(
+                "Remove the {name} line from {file} and choose the input method with {} instead.",
+                match world.inputs.system {
+                    PackageSystem::Dpkg => "im-config",
+                    PackageSystem::Rpm => "imsettings-switch",
+                }
+            ),
         ));
     }
-    if let Some(path) = world.inputs.in_home(".xinputrc") {
+    // im-config's ~/.xinputrc: Fedora's imsettings reads another file in
+    // another format.
+    let xinputrc = match world.inputs.system {
+        PackageSystem::Dpkg => world.inputs.in_home(".xinputrc"),
+        PackageSystem::Rpm => None,
+    };
+    if let Some(path) = xinputrc {
         let text = world.inputs.fs.read_to_string(&path)?.unwrap_or_default();
         let mut chosen: Option<(u32, String)> = None;
         for (i, line) in text.lines().enumerate() {

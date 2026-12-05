@@ -6,6 +6,7 @@ use doctor_core::{CheckError, Evidence, Finding, FixClass, Severity};
 
 use super::compositor::hide;
 use super::{Grouped, NotificationDaemon, World, at, finding, the_sessions};
+use crate::packager::Packager;
 
 /// NOTIF-001.
 pub(super) fn daemon(world: &World) -> Result<Vec<Finding>, CheckError> {
@@ -60,7 +61,8 @@ pub(super) fn daemon_fixes(world: &World) -> Result<Vec<Proposal>, CheckError> {
             None if candidate.source == Source::Service => {
                 let summary = match world.inputs.owner(&path)? {
                     Some(package) => {
-                        format!("Remove {package}, which ships {path}: `sudo apt remove {package}`.")
+                        let command = Packager(world.inputs.system).remove(&package);
+                        format!("Remove {package}, which ships {path}: `{command}`.")
                     }
                     None => format!("Remove {path}."),
                 };
@@ -96,7 +98,10 @@ pub(super) fn daemon_fixes(world: &World) -> Result<Vec<Proposal>, CheckError> {
             ),
             vec![Evidence::file(ROFICATION_PARTIAL)],
             FixClass::Guided,
-            "Install Regolith's notification daemon: `sudo apt install regolith-wm-rofication-ilia`.",
+            format!(
+                "Install Regolith's notification daemon: `{}`.",
+                Packager(world.inputs.system).install(&["regolith-wm-rofication-ilia"])
+            ),
         )));
     }
     Ok(out)

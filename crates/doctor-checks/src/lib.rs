@@ -19,6 +19,7 @@ pub mod docs;
 pub mod env;
 pub mod keyboard;
 pub mod live;
+mod packager;
 pub mod pkg;
 pub mod session;
 pub mod settings;

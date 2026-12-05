@@ -7,6 +7,7 @@ use doctor_core::session::portal::{self, INTERFACES, Via};
 use doctor_core::{CheckError, Evidence, Finding, Severity};
 
 use super::{Grouped, PortalBackend, World, at, finding, the_sessions};
+use crate::packager::Packager;
 
 /// Regolith's desktop-specific configuration files.
 const REGOLITH_CONFIGS: [&str; 2] = ["regolith-portals.conf", "regolith-wayland-portals.conf"];
@@ -60,7 +61,8 @@ pub(super) fn backends(world: &World) -> Result<Vec<Finding>, CheckError> {
                 }
                 let fix = match world.inputs.owner(&backend.path)? {
                     Some(package) => {
-                        format!("Reinstall {package}: `sudo apt install --reinstall {package}`.")
+                        let command = Packager(world.inputs.system).reinstall(&package);
+                        format!("Reinstall {package}: `{command}`.")
                     }
                     None => format!("Install the package that provides the D-Bus service {bus}."),
                 };

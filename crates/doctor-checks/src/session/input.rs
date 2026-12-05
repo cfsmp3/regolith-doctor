@@ -4,6 +4,7 @@
 use doctor_core::{CheckError, Finding, Session, Severity};
 
 use super::{Synaptics, World, at, finding};
+use crate::packager::Packager;
 
 /// Where the drivers' configuration snippets live.
 const XORG_CONF_D: &str = "/usr/share/X11/xorg.conf.d";
@@ -11,8 +12,10 @@ const XORG_CONF_D: &str = "/usr/share/X11/xorg.conf.d";
 /// INPUT-001.
 pub(super) fn synaptics(world: &World) -> Result<Vec<Finding>, CheckError> {
     let fs = &world.inputs.fs;
+    let packager = Packager(world.inputs.system);
+    let package = packager.name("xserver-xorg-input-synaptics");
     if !world.models.iter().any(|m| m.spec.session == Session::I3)
-        || !world.inputs.is_installed("xserver-xorg-input-synaptics")
+        || !world.inputs.is_installed(package)
     {
         return Ok(Vec::new());
     }
@@ -75,10 +78,13 @@ pub(super) fn synaptics(world: &World) -> Result<Vec<Finding>, CheckError> {
         Severity::Warning,
         &[Session::I3],
         format!(
-            "xserver-xorg-input-synaptics is installed and {path} sorts{after}, so the synaptics driver takes the touchpad in the i3 session and the touchpad settings do nothing"
+            "{package} is installed and {path} sorts{after}, so the synaptics driver takes the touchpad in the i3 session and the touchpad settings do nothing"
         ),
         vec![at(&path, Some(line))],
         Synaptics::FIX_CLASS,
-        "Remove xserver-xorg-input-synaptics (`sudo apt remove xserver-xorg-input-synaptics`) unless you rely on synaptics settings.",
+        format!(
+            "Remove {package} (`{}`) unless you rely on synaptics settings.",
+            packager.remove(package)
+        ),
     )])
 }
