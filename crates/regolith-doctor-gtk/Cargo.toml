@@ -1,0 +1,18 @@
+[package]
+name = "regolith-doctor-gtk"
+description = "A GTK 4 window for regolith-doctor"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+doctor-core.workspace = true
+doctor-checks.workspace = true
+clap.workspace = true
+gtk = { package = "gtk4", version = "0.10", features = ["v4_12"] }
+
+[lints]
+workspace = true
