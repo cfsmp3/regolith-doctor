@@ -6,6 +6,7 @@ use std::sync::Arc;
 use crate::finding::{Finding, FixClass, Session};
 use crate::fix::Proposal;
 use crate::id::{Area, CheckId};
+use crate::installed::PackageSystem;
 use crate::probe::Probes;
 use crate::report::{CheckFailure, Report, Skipped};
 use crate::rootfs::{FsError, RootFs};
@@ -97,6 +98,13 @@ pub trait Check: Send + Sync {
     /// all.
     fn needs_session(&self) -> bool {
         false
+    }
+
+    /// The package system the check is about, when it is about one: it is
+    /// skipped, and listed as such, on a root whose packages another one
+    /// keeps ([`PackageSystem::of`]).
+    fn package_system(&self) -> Option<PackageSystem> {
+        None
     }
 
     /// Runs the check for `fix`: every finding [`Check::run`] reports, each
@@ -234,9 +242,23 @@ impl Registry {
     pub fn run(&self, cx: &Context, selection: &Selection) -> Report {
         let mut report = Report::default();
         let installed = installed_sessions(&cx.fs);
+        let system = PackageSystem::of(&cx.fs).ok();
         for check in self.iter().filter(|c| selection.matches(&c.info())) {
             let id = check.info().id;
             report.checks.push(id);
+            if let Some(wanted) = check.package_system() {
+                if system.is_some_and(|s| s != wanted) {
+                    report.skipped.push(Skipped {
+                        id,
+                        reason: match wanted {
+                            PackageSystem::Dpkg => Skipped::NEEDS_DPKG,
+                            PackageSystem::Rpm => Skipped::NEEDS_RPM,
+                        }
+                        .to_owned(),
+                    });
+                    continue;
+                }
+            }
             if check.needs_session() && !cx.probes.has_session_data() {
                 report.skipped.push(Skipped {
                     id,
@@ -494,5 +516,71 @@ mod tests {
             sessions: &[],
             fail: false,
         }));
+    }
+
+    /// A check about one package system.
+    struct OfSystem(CheckId, PackageSystem);
+
+    impl Check for OfSystem {
+        fn info(&self) -> CheckInfo {
+            CheckInfo {
+                id: self.0,
+                title: "package system",
+                sessions: &[Session::I3, Session::Sway],
+                fix_class: FixClass::ReportOnly,
+            }
+        }
+
+        fn package_system(&self) -> Option<PackageSystem> {
+            Some(self.1)
+        }
+
+        fn run(&self, _cx: &Context) -> Result<Vec<Finding>, CheckError> {
+            Ok(vec![Finding::new(self.0, Severity::Info, "ran")])
+        }
+    }
+
+    #[test]
+    fn checks_of_the_other_package_system_are_skipped() {
+        let mut r = Registry::new();
+        r.register(Box::new(OfSystem(
+            CheckId::new(Area::Apt, 1),
+            PackageSystem::Dpkg,
+        )));
+        r.register(Box::new(OfSystem(
+            CheckId::new(Area::Dnf, 1),
+            PackageSystem::Rpm,
+        )));
+        let tree = crate::testutil::TempTree::new();
+        let run = || {
+            let report = r.run(
+                &Context::new(RootFs::new(tree.root()).unwrap()),
+                &Selection::default(),
+            );
+            let ran: Vec<String> = report.findings.iter().map(|f| f.id.to_string()).collect();
+            let skipped: Vec<(String, String)> = report
+                .skipped
+                .iter()
+                .map(|s| (s.id.to_string(), s.reason.clone()))
+                .collect();
+            (report.checks.len(), ran, skipped)
+        };
+        assert_eq!(
+            run(),
+            (
+                2,
+                vec!["APT-001".to_owned()],
+                vec![("DNF-001".to_owned(), "needs-rpm".to_owned())]
+            )
+        );
+        tree.file("/etc/os-release", "ID=fedora\n");
+        assert_eq!(
+            run(),
+            (
+                2,
+                vec!["DNF-001".to_owned()],
+                vec![("APT-001".to_owned(), "needs-dpkg".to_owned())]
+            )
+        );
     }
 }

@@ -101,9 +101,16 @@ fn live_checks_are_skipped_without_session_data() {
     let tree = tree();
     let cx = Context::new(RootFs::new(tree.root()).unwrap());
     let report = crate::registry().run(&cx, &doctor_core::Selection::default());
-    let skipped: Vec<String> = report.skipped.iter().map(|s| s.id.to_string()).collect();
+    let skipped = |report: &doctor_core::Report, reason: &str| -> Vec<String> {
+        report
+            .skipped
+            .iter()
+            .filter(|s| s.reason == reason)
+            .map(|s| s.id.to_string())
+            .collect()
+    };
     assert_eq!(
-        skipped,
+        skipped(&report, "needs-session"),
         [
             "BAR-004",
             "CFG-015",
@@ -115,11 +122,17 @@ fn live_checks_are_skipped_without_session_data() {
             "XRES-009"
         ]
     );
-    assert!(report.skipped.iter().all(|s| s.reason == "needs-session"));
-    // A snapshot without a session is session data: nothing is skipped.
+    // The tree is no Fedora system: the DNF checks are skipped too.
+    assert_eq!(
+        skipped(&report, "needs-rpm"),
+        ["DNF-001", "DNF-002", "DNF-003", "DNF-004", "DNF-005"]
+    );
+    assert_eq!(report.skipped.len(), 13);
+    // A snapshot without a session is session data: no live check is
+    // skipped.
     let cx = context(&tree, None, &[]);
     let report = crate::registry().run(&cx, &doctor_core::Selection::default());
-    assert!(report.skipped.is_empty());
+    assert!(skipped(&report, "needs-session").is_empty());
 }
 
 #[test]

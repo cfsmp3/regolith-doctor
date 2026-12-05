@@ -11,6 +11,7 @@
 pub(crate) mod model;
 
 use doctor_core::fix::{Command, Proposal, Repair};
+use doctor_core::installed::PackageSystem;
 use doctor_core::{
     Area, Check, CheckError, CheckId, CheckInfo, Context, Evidence, Finding, FixClass, Session,
     Severity,
@@ -210,6 +211,10 @@ impl Check for NoPackages {
         }
     }
 
+    fn package_system(&self) -> Option<PackageSystem> {
+        Some(PackageSystem::Rpm)
+    }
+
     fn run(&self, cx: &Context) -> Result<Vec<Finding>, CheckError> {
         Ok(self.fixes(cx)?.into_iter().map(|p| p.finding).collect())
     }
@@ -378,6 +383,10 @@ impl Check for SwitchedOff {
         }
     }
 
+    fn package_system(&self) -> Option<PackageSystem> {
+        Some(PackageSystem::Rpm)
+    }
+
     fn run(&self, cx: &Context) -> Result<Vec<Finding>, CheckError> {
         Ok(self.fixes(cx)?.into_iter().map(|p| p.finding).collect())
     }
@@ -469,6 +478,10 @@ impl Check for Signatures {
             sessions: SESSIONS,
             fix_class: FixClass::Guided,
         }
+    }
+
+    fn package_system(&self) -> Option<PackageSystem> {
+        Some(PackageSystem::Rpm)
     }
 
     fn run(&self, cx: &Context) -> Result<Vec<Finding>, CheckError> {
@@ -614,6 +627,10 @@ impl Check for Competing {
             sessions: SESSIONS,
             fix_class: FixClass::ReportOnly,
         }
+    }
+
+    fn package_system(&self) -> Option<PackageSystem> {
+        Some(PackageSystem::Rpm)
     }
 
     fn run(&self, cx: &Context) -> Result<Vec<Finding>, CheckError> {
@@ -765,6 +782,10 @@ impl Check for Unreadable {
             sessions: SESSIONS,
             fix_class: FixClass::ReportOnly,
         }
+    }
+
+    fn package_system(&self) -> Option<PackageSystem> {
+        Some(PackageSystem::Rpm)
     }
 
     fn run(&self, cx: &Context) -> Result<Vec<Finding>, CheckError> {
