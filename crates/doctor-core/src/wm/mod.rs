@@ -27,10 +27,13 @@
 //!   same mode (the one replaced).
 //! - Each file read is attributed to the installed package whose file list
 //!   names it, diversions applied and the dpkg path filters honoured.
+//! - [`validate`] asks the window managers' own checkers about a session
+//!   and maps what they print back to files and lines of this model.
 
 pub mod bind;
 pub mod lines;
 pub mod partials;
+pub mod validate;
 pub mod vars;
 
 use std::collections::{HashMap, HashSet};
@@ -196,6 +199,15 @@ pub struct Skipped {
     /// The partial folder it sits in, when the helper listed it.
     #[serde(skip)]
     pub folder: Option<Folder>,
+}
+
+/// A file an include reached that could not be read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unreadable {
+    /// Its real path.
+    pub path: String,
+    /// The include line.
+    pub included_from: Origin,
 }
 
 /// How a variable is defined.
@@ -370,6 +382,9 @@ pub struct Config {
     pub files: Vec<File>,
     /// What includes touched without loading it.
     pub skipped: Vec<Skipped>,
+    /// The regular files includes reached but could not read.
+    #[serde(skip)]
+    pub unreadable: Vec<Unreadable>,
     /// The variable definitions, as read.
     pub variables: Vec<Variable>,
     /// The bindings, as read.
@@ -396,6 +411,7 @@ impl Config {
             model: None,
             files: Vec::new(),
             skipped: Vec::new(),
+            unreadable: Vec::new(),
             variables: Vec::new(),
             bindings: Vec::new(),
             bars: Vec::new(),
@@ -613,9 +629,23 @@ impl World {
         self.config_from(fs, session, &root)
     }
 
+    /// The configuration of a session as its window manager's own checker
+    /// sees it: every `set_from_resource` variable at its default, since
+    /// neither `i3 -C` nor `sway -C` consults the user's resources.
+    pub fn config_at_defaults(&self, fs: &RootFs, session: Session) -> Config {
+        let root = catalogue::root_config(fs, self.home.as_ref(), session);
+        self.build(fs, session, &root, true)
+    }
+
     /// The configuration a session would have with `root` as its root
     /// configuration.
     pub fn config_from(&self, fs: &RootFs, session: Session, root: &str) -> Config {
+        self.build(fs, session, root, false)
+    }
+
+    /// The configuration from `root`; with `defaults`, every
+    /// `set_from_resource` variable takes its default.
+    fn build(&self, fs: &RootFs, session: Session, root: &str, defaults: bool) -> Config {
         let mut config = Config::empty(session, self.is_installed(session));
         let bytes = match fs.kind(root) {
             Ok(FileKind::File) => fs.read(root).ok().flatten(),
@@ -646,6 +676,7 @@ impl World {
             world: self,
             wm,
             resolved: xsession::resolve(fs, self.home.as_ref(), session),
+            defaults,
             config,
             read: HashSet::new(),
             table: Table::default(),
@@ -709,6 +740,8 @@ struct Walker<'a> {
     world: &'a World,
     wm: Wm,
     resolved: Resolved,
+    /// Every `set_from_resource` variable takes its default.
+    defaults: bool,
     config: Config,
     read: HashSet<PathBuf>,
     table: Table,
@@ -787,7 +820,7 @@ impl Walker<'_> {
     /// default.
     fn resource(&self, key: &str, default: &str) -> (String, bool) {
         let key_bytes = key.as_bytes();
-        if self.resolved.uses_default(key_bytes) {
+        if self.defaults || self.resolved.uses_default(key_bytes) {
             return (default.to_owned(), true);
         }
         match self.resolved.lookup(key_bytes) {
@@ -1153,6 +1186,10 @@ impl Walker<'_> {
                 }
                 Ok(FileKind::File) => {
                     let Some(bytes) = self.fs.read(&real).ok().flatten() else {
+                        self.config.unreadable.push(Unreadable {
+                            path,
+                            included_from: origin.clone(),
+                        });
                         continue;
                     };
                     let member = Member {

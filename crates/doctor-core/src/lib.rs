@@ -56,7 +56,8 @@
 //!   preprocessor, the line grammars, the load order and look selection,
 //!   and the key catalogue.
 //! - [`wm`]: the window manager configuration of each session: the files
-//!   i3 and sway read, their variables, bindings, bars and execs.
+//!   i3 and sway read, their variables, bindings, bars and execs, and what
+//!   the window managers' own checkers say about it.
 //! - [`redact`]: the replacement of private data in the support report;
 //!   [`archive`]: its bundle, a ustar archive in a gzip member, compressed
 //!   by [`deflate`]; [`utc`]: calendar times.
