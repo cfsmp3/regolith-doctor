@@ -53,6 +53,10 @@ impl Skipped {
     pub const NEEDS_DPKG: &'static str = "needs-dpkg";
     /// The check reads rpm and dnf, and the root's packages are dpkg's.
     pub const NEEDS_RPM: &'static str = "needs-rpm";
+
+    /// The check asks the real programs, which run only for the root `/`
+    /// and never for a snapshot.
+    pub const NEEDS_PROGRAMS: &'static str = "needs-programs";
 }
 
 impl Default for Report {

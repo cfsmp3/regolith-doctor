@@ -130,6 +130,8 @@ pub fn report(
             [only] => Some(*only),
             _ => None,
         },
+        // The report starts no program but the journal reader.
+        skip_programs: true,
         ..Selection::default()
     };
     let findings = doctor_checks::registry().run(&cx, &selection);

@@ -127,6 +127,7 @@ fn run(cli: &Cli, root_or_snapshot_given: bool) -> Result<ExitStatus, Failure> {
                 ids: id.clone(),
                 areas: area.clone(),
                 session: session.session(),
+                ..Selection::default()
             };
             let registry = doctor_checks::registry();
             for wanted in id {
@@ -355,6 +356,10 @@ pub(crate) fn findings_text(report: &Report) -> String {
         (Skipped::NEEDS_SESSION, "no running session and no snapshot"),
         (Skipped::NEEDS_DPKG, "not a dpkg system"),
         (Skipped::NEEDS_RPM, "not an rpm system"),
+        (
+            Skipped::NEEDS_PROGRAMS,
+            "no programs are started for another root, a snapshot or a report",
+        ),
     ] {
         let ids: Vec<String> = report
             .skipped

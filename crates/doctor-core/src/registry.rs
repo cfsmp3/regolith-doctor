@@ -1,13 +1,13 @@
 //! The [`Check`] trait and the [`Registry`] that runs checks.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::finding::{Finding, FixClass, Session};
 use crate::fix::Proposal;
 use crate::id::{Area, CheckId};
 use crate::installed::PackageSystem;
-use crate::probe::Probes;
+use crate::probe::{Probes, Source};
 use crate::report::{CheckFailure, Report, Skipped};
 use crate::rootfs::{FsError, RootFs};
 
@@ -48,6 +48,14 @@ impl Context {
             user: None,
             probes: Arc::new(Probes::off()),
         }
+    }
+
+    /// Whether the doctor may start programs (see
+    /// [`spawn`](crate::spawn)): only for the root `/`, and never
+    /// while a snapshot is replayed.
+    pub fn programs_allowed(&self) -> bool {
+        self.probes.source() != Some(Source::Snapshot)
+            && std::fs::canonicalize(self.fs.root()).is_ok_and(|r| r == Path::new("/"))
     }
 }
 
@@ -107,6 +115,13 @@ pub trait Check: Send + Sync {
         None
     }
 
+    /// Whether the check asks the real programs (see
+    /// [`spawn`](crate::spawn)), and is skipped where they may not
+    /// run: under another root or with a snapshot.
+    fn needs_programs(&self) -> bool {
+        false
+    }
+
     /// Runs the check for `fix`: every finding [`Check::run`] reports, each
     /// with the file edits that fix it. It may read more than `run` to work
     /// the edits out. By default every finding is left to the user.
@@ -125,6 +140,9 @@ pub struct Selection {
     /// Only checks that apply to this session, and only their findings
     /// about it (see [`Selection::scope`]).
     pub session: Option<Session>,
+    /// Skip the checks that ask the real programs even where they may run,
+    /// for a command that starts none (`report`).
+    pub skip_programs: bool,
 }
 
 impl Selection {
@@ -266,6 +284,13 @@ impl Registry {
                 });
                 continue;
             }
+            if check.needs_programs() && (selection.skip_programs || !cx.programs_allowed()) {
+                report.skipped.push(Skipped {
+                    id,
+                    reason: Skipped::NEEDS_PROGRAMS.to_owned(),
+                });
+                continue;
+            }
             match check.run(cx) {
                 Ok(findings) => report.findings.extend(
                     findings
@@ -363,6 +388,50 @@ mod tests {
             ..Selection::default()
         };
         assert_eq!(r.run(&context(), &one).findings.len(), 1);
+    }
+
+    /// A check that says it asks the real programs (it starts none).
+    struct AsksPrograms;
+
+    impl Check for AsksPrograms {
+        fn info(&self) -> CheckInfo {
+            CheckInfo {
+                id: CheckId::new(Area::Cfg, 11),
+                title: "asks programs",
+                sessions: &[Session::I3, Session::Sway],
+                fix_class: FixClass::ReportOnly,
+            }
+        }
+
+        fn needs_programs(&self) -> bool {
+            true
+        }
+
+        fn run(&self, _cx: &Context) -> Result<Vec<Finding>, CheckError> {
+            Ok(vec![Finding::new(self.info().id, Severity::Info, "ran")])
+        }
+    }
+
+    #[test]
+    fn checks_that_need_programs_run_only_where_programs_may_start() {
+        let mut r = Registry::new();
+        r.register(Box::new(AsksPrograms));
+        let outcome = |cx: &Context, selection: &Selection| {
+            let report = r.run(cx, selection);
+            let skipped: Vec<String> = report.skipped.iter().map(|s| s.reason.clone()).collect();
+            (report.findings.len(), skipped)
+        };
+        let slash = Context::new(RootFs::new("/").unwrap());
+        assert_eq!(outcome(&slash, &Selection::default()), (1, vec![]));
+        // `report` starts no program, even for the root `/`.
+        let report = Selection {
+            skip_programs: true,
+            ..Selection::default()
+        };
+        let skipped = (0, vec![Skipped::NEEDS_PROGRAMS.to_owned()]);
+        assert_eq!(outcome(&slash, &report), skipped);
+        // Another root: the programs would read the real system.
+        assert_eq!(outcome(&context(), &Selection::default()), skipped);
     }
 
     /// A check whose findings name different sessions.
