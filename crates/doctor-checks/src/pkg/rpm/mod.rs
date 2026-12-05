@@ -6,7 +6,9 @@
 //! - PKG-003: Regolith packages dnf's versionlock holds ([`lock`]);
 //! - PKG-007: files of Regolith packages that `rpm -V` would report as
 //!   missing or changed, and configuration rpm set aside on an update
-//!   ([`verify`]).
+//!   ([`verify`]);
+//! - PKG-008: installed versions with a known bug, by upstream version
+//!   (in `tables`).
 //!
 //! A *Regolith package* on an rpm system is one the Regolith COPR built:
 //! COPR writes `Fedora Copr - group @regolith` as the vendor of every
