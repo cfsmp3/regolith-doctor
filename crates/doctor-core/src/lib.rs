@@ -62,7 +62,8 @@
 //!   by [`deflate`]; [`utc`]: calendar times.
 //! - [`spawn`]: the programs the doctor may start besides the journal
 //!   reader (the two configuration checkers, the two shells in parse-only
-//!   mode and `fc-match`), each in a private directory under a timeout.
+//!   mode and `fc-match`), each in a private directory under a timeout;
+//!   [`fonts`]: Pango font descriptions and fontconfig family names.
 //!
 //! Checks never read the system's files directly; they go through
 //! [`rootfs::RootFs`] so that the same code runs against `/` and against a
@@ -80,6 +81,7 @@ pub mod dpkg;
 pub mod edit;
 pub mod finding;
 pub mod fix;
+pub mod fonts;
 pub mod gsettings;
 pub mod gvariant;
 pub mod gvdb;
