@@ -3,7 +3,9 @@
 //! The i3 session (X11) merges, with xrdb and `cpp -P` (`COLOR` defined):
 //!
 //! 1. every file of `/etc/X11/Xresources` whose name matches
-//!    `[A-Za-z0-9_-]+`, in name order, as the display manager does;
+//!    `[A-Za-z0-9_-]+`, in name order, as the display manager does; on
+//!    Fedora, where `/etc/X11/Xresources` is one file, that file, without
+//!    the preprocessor, as its X login and the session script merge it;
 //! 2. `~/.Xresources`, when it exists;
 //! 3. `~/.config/regolith3/Xresources`, when it exists, with
 //!    `-I ~/.config/regolith3/Xresources.d`;
@@ -235,7 +237,18 @@ impl Resolver<'_> {
         let Some(output) = cpp::preprocess(self.fs, path, options) else {
             return;
         };
-        let grammar = match options.layout {
+        self.merge_output(path, output, options.layout);
+    }
+
+    /// Merges a file as `xrdb -nocpp` does.
+    fn merge_unprocessed(&mut self, path: &str) {
+        if let Some(output) = cpp::unprocessed(self.fs, path) {
+            self.merge_output(path, output, Layout::Logical);
+        }
+    }
+
+    fn merge_output(&mut self, path: &str, output: cpp::Output, layout: Layout) {
+        let grammar = match layout {
             Layout::Logical => Grammar::Xrdb,
             Layout::Physical => Grammar::Trawl,
         };
@@ -251,6 +264,9 @@ impl Resolver<'_> {
     fn i3(&mut self) {
         let plain = self.options(Layout::Logical, false);
         let with_dir = self.options(Layout::Logical, true);
+        if self.kind(SYSTEM_RESOURCES) == FileKind::File {
+            self.merge_unprocessed(SYSTEM_RESOURCES);
+        }
         let names = self.fs.read_dir(SYSTEM_RESOURCES).unwrap_or_default();
         for name in names {
             let valid = !name.is_empty()
@@ -593,5 +609,31 @@ mod tests {
     fn the_workspace_regex_matches_any_character() {
         assert!(matches_workspace_regex("wmXworkspace?01:\tx"));
         assert!(!matches_workspace_regex("wm.workspace"));
+    }
+
+    #[test]
+    fn a_system_resources_file_is_merged_unpreprocessed() {
+        // Fedora: /etc/X11/Xresources is one file.
+        let tree = TempTree::new();
+        tree.file(
+            SYSTEM_RESOURCES,
+            "! Fedora\nXft.dpi: 96\n#ifdef NEVER\nXft.hinting: true\n#endif\nlong: a\\\n  b\n",
+        )
+        .file("/usr/share/regolith-look/default/root", "Xft.dpi: 120\n")
+        .file(&format!("{HOME}/.Xresources"), "Xft.hinting: false\n");
+        let fs = RootFs::new(tree.root()).unwrap();
+        let home = HomeFiles::new(HOME);
+        let i3 = resolve(&fs, Some(&home), Session::I3);
+        assert_eq!(i3.merges[0].path, SYSTEM_RESOURCES);
+        // No preprocessor: the `#ifdef` does not hide the line, and the
+        // look's value wins over the system file's.
+        assert_eq!(value(&i3, "Xft.dpi").as_deref(), Some("120"));
+        assert_eq!(value(&i3, "long").as_deref(), Some("a  b"));
+        let hinting = i3.lookup(b"Xft.hinting").unwrap();
+        assert_eq!(hinting.overridden()[0].path, SYSTEM_RESOURCES);
+        assert_eq!(hinting.overridden()[0].line, 4);
+        // The sway session does not read it.
+        let sway = resolve(&fs, Some(&home), Session::Sway);
+        assert!(sway.merges.iter().all(|m| m.path != SYSTEM_RESOURCES));
     }
 }
