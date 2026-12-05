@@ -127,12 +127,21 @@ fn live_checks_are_skipped_without_session_data() {
         skipped(&report, "needs-rpm"),
         ["DNF-001", "DNF-002", "DNF-003", "DNF-004", "DNF-005"]
     );
-    assert_eq!(report.skipped.len(), 13);
+    // The checks that start programs are skipped too: the root is not `/`.
+    assert_eq!(
+        skipped(&report, "needs-programs"),
+        ["CFG-011", "LOOK-004", "SES-005"]
+    );
+    assert_eq!(report.skipped.len(), 16);
     // A snapshot without a session is session data: no live check is
-    // skipped.
+    // skipped, but nothing is started for a snapshot.
     let cx = context(&tree, None, &[]);
     let report = crate::registry().run(&cx, &doctor_core::Selection::default());
     assert!(skipped(&report, "needs-session").is_empty());
+    assert_eq!(
+        skipped(&report, "needs-programs"),
+        ["CFG-011", "LOOK-004", "SES-005"]
+    );
 }
 
 #[test]

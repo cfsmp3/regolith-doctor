@@ -52,6 +52,7 @@ fn clean_system_exits_zero_with_an_empty_report() {
             "CFG-005",
             "CFG-006",
             "CFG-007",
+            "CFG-011",
             "CFG-012",
             "CFG-014",
             "CFG-015",
@@ -79,6 +80,7 @@ fn clean_system_exits_zero_with_an_empty_report() {
             "LNCH-003",
             "LOOK-001",
             "LOOK-003",
+            "LOOK-004",
             "NOTIF-001",
             "NOTIF-002",
             "PKG-001",
@@ -99,6 +101,7 @@ fn clean_system_exits_zero_with_an_empty_report() {
             "SES-002",
             "SES-003",
             "SES-004",
+            "SES-005",
             "SES-006",
             "SES-007",
             "SES-008",
@@ -117,7 +120,8 @@ fn clean_system_exits_zero_with_an_empty_report() {
     );
     assert_eq!(json["findings"], serde_json::json!([]));
     assert!(json.get("failures").is_none());
-    // Another root has no session to ask: the live checks are skipped. An
+    // Another root has no session to ask and no programs to start: the
+    // live checks and the checks that start programs are skipped. An
     // Ubuntu system keeps its packages with dpkg: the DNF checks are
     // skipped too.
     let skipped = |reason: &str| -> Vec<&str> {
@@ -129,7 +133,7 @@ fn clean_system_exits_zero_with_an_empty_report() {
             .map(|s| s["id"].as_str().unwrap())
             .collect()
     };
-    assert_eq!(json["skipped"].as_array().unwrap().len(), 13);
+    assert_eq!(json["skipped"].as_array().unwrap().len(), 16);
     assert_eq!(
         skipped("needs-rpm"),
         ["DNF-001", "DNF-002", "DNF-003", "DNF-004", "DNF-005"]
@@ -146,6 +150,10 @@ fn clean_system_exits_zero_with_an_empty_report() {
             "PORT-002",
             "XRES-009"
         ]
+    );
+    assert_eq!(
+        skipped("needs-programs"),
+        ["CFG-011", "LOOK-004", "SES-005"]
     );
 }
 
@@ -177,7 +185,7 @@ fn text_output_names_the_check_and_the_file() {
     assert!(text.contains("ENV-001 error [i3, sway]:"), "{text}");
     assert!(text.contains("at /proc/sys/kernel/arch"), "{text}");
     assert!(
-        text.contains("82 checks run: 1 error, 0 warnings, 0 info"),
+        text.contains("85 checks run: 1 error, 0 warnings, 0 info"),
         "{text}"
     );
 }
@@ -217,7 +225,7 @@ fn apt_checks_can_be_selected_by_id_and_session() {
     assert_eq!(json["checks"], serde_json::json!(["APT-001", "APT-010"]));
     // Seven checks concern one session only: SES-003, PWR-001 and DISP-001
     // sway, COMP-003, COMP-004, INPUT-001 and BAR-001 i3.
-    for (session, count) in [("i3", 79), ("sway", 78)] {
+    for (session, count) in [("i3", 82), ("sway", 81)] {
         let out = doctor(&["--json", "check", "--root", root, "--session", session]);
         let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
         assert_eq!(json["checks"].as_array().unwrap().len(), count, "{session}");
@@ -472,7 +480,7 @@ fn link_loops_fail_only_the_checks_that_need_the_file() {
             "SES-010"
         ]
     );
-    assert_eq!(json["checks"].as_array().unwrap().len(), 82);
+    assert_eq!(json["checks"].as_array().unwrap().len(), 85);
     assert_eq!(json["findings"][0]["id"], "APT-002");
 }
 
@@ -569,17 +577,6 @@ fn package_findings_point_at_status_lines_and_files() {
 fn explain_rejects_unknown_ids_and_defers_topics() {
     assert_eq!(doctor(&["explain", "ENV-099"]).status.code(), Some(3));
     assert_eq!(doctor(&["explain", "bar font"]).status.code(), Some(4));
-}
-
-#[test]
-fn unimplemented_commands_exit_four() {
-    let out = doctor(&["validate"]);
-    assert_eq!(out.status.code(), Some(4));
-    assert!(
-        String::from_utf8(out.stderr)
-            .unwrap()
-            .contains("not implemented yet")
-    );
 }
 
 #[test]

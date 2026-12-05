@@ -5,21 +5,54 @@
 | Area | LOOK |
 | Sessions | i3 (X11) and sway (Wayland) |
 | Releases | Regolith 3.4, 3.5 |
-| Needs | programs installed on the system, no running session |
-| Fix class | report-only (guided install) |
-| Status | planned |
+| Needs | the real programs: the root `/` only, never with `--snapshot` |
+| Fix class | guided |
+| Status | implemented |
 
 ## What it detects
 
-`wm.bar.font`, a `bar { font ... }` line or `gtk.font_name` names a font family that fontconfig does not have. Icons show as boxes and text falls back to DejaVu.
+The configuration names a font family that fontconfig does not have: the bar shows hollow boxes where icons should be, or the text falls back to a default face.
 
 ## How it is detected
 
-Collects the family names from those places, lists the installed families (`fc-list : family`, or a scan of the font directories) and runs `fc-match` on each family to see whether it falls back to another font.
+Per installed session, the doctor gathers the font families the configuration names:
+
+- every resource whose key ends in a component `font` or in `font_name` (`wm.bar.font`, `gtk.font_name`, `gtk.monospace_font_name`, `gtk.document_font_name`, `gnome.terminal.font`, `i3xrocks.*.font`), with the value the session resolves;
+- every `font` directive of the session's configuration, at the top level and inside `bar {}` blocks, expanded with the session's values.
+
+From each value a leading `pango:` is dropped and an X core font name (one starting with `-`) is skipped; the rest is read as a Pango font description, the way Pango reads it, from the end:
+
+- a trailing `#` feature list and `@axis=value` variations after the size are dropped (`Sans 11 @wght=200`); ahead of the size they remain part of the family (`DejaVu Sans Mono @wght=700 12` has the family `DejaVu Sans Mono @wght=700`);
+- a trailing size such as `12`, `10.5` or `14px` goes away;
+- trailing style, variant, weight, stretch and gravity words are dropped, ignoring case and dashes (`Small-Caps`, `smallcaps` and `ultra-light` alike). Styles: `normal`, `roman`, `oblique`, `italic`; variants: `normal`, `small-caps`, `all-small-caps`, `petite-caps`, `all-petite-caps`, `unicase`, `title-caps`; weights: `thin`, `ultralight`, `extralight`, `light`, `semilight`, `demilight`, `book`, `regular`, `medium`, `semibold`, `demibold`, `bold`, `ultrabold`, `extrabold`, `black`, `heavy`, `ultraheavy`, `extraheavy`, `ultrablack`, `extrablack`; stretches: `ultra-condensed`, `extra-condensed`, `condensed`, `semi-condensed`, `normal`, `semi-expanded`, `expanded`, `extra-expanded`, `ultra-expanded`; gravities: `south`, `east`, `north`, `west`, `not-rotated`, `rotated-left`, `rotated-right`, `upside-down`;
+- what remains is a comma-separated family list.
+
+So `Source Code Pro Medium 13` names `Source Code Pro`, `DejaVu Sans Mono Book 10` names `DejaVu Sans Mono` and `Ubuntu Semi-Condensed 11` names `Ubuntu`. Words such as `Retina`, `Display`, `Variable`, `Term`, `Emoji` and `auto` are not Pango names and stay in the family. fontconfig cannot do this parsing: asked for `DejaVu Sans Mono 12` it looks for a family of that whole name and falls back to another font.
+
+The generic families `sans`, `sans-serif`, `serif`, `monospace`, `mono` and `system-ui` never produce a finding. For each other family the doctor runs `fc-match -f '%{family}\n' <family>` with the user's home, so fonts in `~/.local/share/fonts` count. The family is present when the answered font's family list contains it, compared fontconfig's way: case does not matter and blanks are ignored. A style the family lacks is irrelevant.
+
+One warning per family and session. The message names the family and the font fontconfig fell back to; the evidence is every place naming the family: the resources first, then the `font` lines.
+
+Under any other root, or with `--snapshot`, the check is skipped with the reason `needs-programs`.
 
 ## Fix
 
-Names the package that provides the font, such as `fonts-font-awesome` or a Nerd Font. Report-only; the install is offered as a guided step.
+Where the family is in the table below (`data/fonts.toml`), the fix is a guided manual step: run `sudo apt install <package>` (`sudo dnf install <package>` on an rpm system such as Fedora). Otherwise the finding is report-only: install a font that provides the family, or name one that is installed.
+
+| Family | Package |
+|---|---|
+| `BitstromWera Nerd Font`, `BitstromWera Nerd Font Mono` | `fonts-nerd-font-bitstreamverasansmono` |
+| `Symbols Nerd Font`, `Symbols Nerd Font Mono` | `fonts-nerd-font-symbols` |
+| `Bitstream Vera Sans`, `Bitstream Vera Sans Mono`, `Bitstream Vera Serif` | `ttf-bitstream-vera` |
+| `Hack` | `fonts-hack` |
+| `FontAwesome` | `fonts-font-awesome` |
+| `Cousine Nerd Font`, `Cousine Nerd Font Mono` | `fonts-nerd-font-cousine` |
+| `DejaVuSansM Nerd Font`, `DejaVuSansM Nerd Font Mono` | `fonts-nerd-font-dejavusansmono` |
+| `Hack Nerd Font`, `Hack Nerd Font Mono` | `fonts-nerd-font-hack` |
+| `MesloLGL`, `MesloLGM`, `MesloLGS` and their `DZ` variants, each as `… Nerd Font` and `… Nerd Font Mono` | `fonts-nerd-font-meslo` |
+| `Mononoki Nerd Font`, `Mononoki Nerd Font Mono` | `fonts-nerd-font-mononoki` |
+| `RobotoMono Nerd Font`, `RobotoMono Nerd Font Mono` | `fonts-nerd-font-robotomono` |
+| `SauceCodePro Nerd Font`, `SauceCodePro Nerd Font Mono` | `fonts-nerd-font-sourcecodepro` |
 
 ## Sources
 

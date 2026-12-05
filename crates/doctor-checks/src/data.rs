@@ -391,9 +391,74 @@ pub fn xresources() -> &'static Xresources {
     &TABLE
 }
 
+/// `data/fonts.toml`: the packages that install font families.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Fonts {
+    /// One entry per package.
+    pub fonts: Vec<FontPackage>,
+}
+
+/// A package and the families it installs.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FontPackage {
+    /// Package name.
+    pub package: String,
+    /// The families, as fontconfig names them.
+    pub families: Vec<String>,
+}
+
+impl Fonts {
+    /// The package that installs `family`, compared fontconfig's way.
+    pub fn package_for(&self, family: &str) -> Option<&str> {
+        let family = doctor_core::fonts::fold_family(family);
+        self.fonts
+            .iter()
+            .find(|p| {
+                p.families
+                    .iter()
+                    .any(|f| doctor_core::fonts::fold_family(f) == family)
+            })
+            .map(|p| p.package.as_str())
+    }
+}
+
+const FONTS_TOML: &str = include_str!("../../../data/fonts.toml");
+
+/// The parsed fonts table.
+pub fn fonts() -> &'static Fonts {
+    static TABLE: LazyLock<Fonts> = LazyLock::new(|| {
+        toml::from_str(FONTS_TOML).expect("data/fonts.toml is valid (checked by tests)")
+    });
+    &TABLE
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fonts_table_parses_and_answers_lookups() {
+        let f = fonts();
+        assert_eq!(f.fonts.len(), 12);
+        let families: usize = f.fonts.iter().map(|p| p.families.len()).sum();
+        assert_eq!(families, 33);
+        assert_eq!(f.package_for("Hack"), Some("fonts-hack"));
+        assert_eq!(
+            f.package_for("hacknerdfontmono"),
+            Some("fonts-nerd-font-hack")
+        );
+        assert_eq!(
+            f.package_for("MesloLGSDZ Nerd Font"),
+            Some("fonts-nerd-font-meslo")
+        );
+        assert_eq!(
+            f.package_for("BitstromWera Nerd Font"),
+            Some("fonts-nerd-font-bitstreamverasansmono")
+        );
+        assert_eq!(f.package_for("Source Code Pro"), None);
+    }
 
     #[test]
     fn xresources_table_parses() {
