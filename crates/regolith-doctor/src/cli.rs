@@ -206,6 +206,16 @@ pub enum Command {
         #[arg(long)]
         all: bool,
     },
+    /// Foretell what an Ubuntu release upgrade to CODENAME would do to Regolith
+    UpgradeCheck {
+        /// The release to upgrade to, by codename, for example `stonking`
+        /// (required; checked after `--snapshot` and `--user`)
+        #[arg(long, value_name = "CODENAME")]
+        to: Option<String>,
+        /// The directory holding the target release's `*_Packages` lists, on this machine
+        #[arg(long, value_name = "DIR")]
+        lists: Option<PathBuf>,
+    },
     /// Print a support report for bug reports: what regolith-diagnostic prints, then the findings, with private data replaced
     Report {
         /// Sessions to report; by default the running session's type, else the installed sessions
@@ -252,6 +262,7 @@ impl Command {
             Command::Live { .. } => "live",
             Command::Snapshot { .. } => "snapshot save",
             Command::Compare { .. } => "compare",
+            Command::UpgradeCheck { .. } => "upgrade-check",
             Command::Report { .. } => "report",
         }
     }

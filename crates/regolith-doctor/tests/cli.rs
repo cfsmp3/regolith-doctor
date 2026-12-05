@@ -597,6 +597,96 @@ fn usage_errors_exit_three_and_help_exits_zero() {
 }
 
 #[test]
+fn upgrade_check_statuses_and_document() {
+    // noble with no Prompt setting: the upgrader offers resolute.
+    let root = fixture("ubuntu-noble");
+    let root = root.to_str().unwrap();
+    let run = |args: &[&str]| {
+        let mut all = vec!["--root", root];
+        all.extend_from_slice(args);
+        doctor(&all)
+    };
+    let out = run(&["--json", "upgrade-check", "--to", "resolute"]);
+    assert_eq!(out.status.code(), Some(0));
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(json["schema_version"], 1);
+    assert_eq!(json["from"]["codename"], "noble");
+    assert_eq!(json["from"]["prompt"], "normal");
+    assert_eq!(json["to"]["version"], "26.04");
+    assert_eq!(json["upgrader"]["offers"], "resolute");
+    assert_eq!(json["lists"], serde_json::Value::Null);
+    assert_eq!(json["findings"], serde_json::json!([]));
+    // Not offered at all: an error that names what a normal Prompt offers.
+    let out = run(&["--json", "upgrade-check", "--to", "stonking"]);
+    assert_eq!(out.status.code(), Some(2));
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(json["findings"][0]["kind"], "release-path");
+    assert_eq!(
+        json["findings"][0]["offered"],
+        serde_json::json!({ "normal": "resolute", "devel": null })
+    );
+    let text = String::from_utf8(run(&["upgrade-check", "--to", "stonking"]).stdout).unwrap();
+    assert!(text.starts_with("error release-path []: "), "{text}");
+    assert_eq!(text.lines().count(), 2, "{text}");
+    for (args, status) in [
+        (&["upgrade-check", "--to", "noble"][..], 3),
+        (&["upgrade-check", "--to", "bionic"], 3),
+        (&["upgrade-check"], 3),
+        (
+            &[
+                "upgrade-check",
+                "--to",
+                "resolute",
+                "--lists",
+                "/nonexistent",
+            ],
+            3,
+        ),
+        (
+            &[
+                "--snapshot",
+                "/nonexistent",
+                "upgrade-check",
+                "--to",
+                "resolute",
+            ],
+            3,
+        ),
+        (
+            &["--user", "someone", "upgrade-check", "--to", "resolute"],
+            4,
+        ),
+        // --user comes before the input failures, a missing --to included,
+        // and --snapshot before --user.
+        (&["--user", "someone", "upgrade-check"], 4),
+        (&["--user", "someone", "upgrade-check", "--to", "bionic"], 4),
+        (
+            &[
+                "--snapshot",
+                "/nonexistent",
+                "--user",
+                "someone",
+                "upgrade-check",
+            ],
+            3,
+        ),
+    ] {
+        assert_eq!(run(args).status.code(), Some(status), "{args:?}");
+    }
+    for other in ["debian-trixie-arm64", "linuxmint", "empty"] {
+        let tree = fixture(other);
+        let out = doctor(&[
+            "--root",
+            tree.to_str().unwrap(),
+            "upgrade-check",
+            "--to",
+            "resolute",
+        ]);
+        assert_eq!(out.status.code(), Some(3), "{other}");
+    }
+}
+
+#[test]
 fn findings_name_only_the_installed_sessions() {
     // An unsupported distribution with only the sway session installed.
     let tree = doctor_core::testutil::TempTree::new();
