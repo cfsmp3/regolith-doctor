@@ -37,6 +37,7 @@ Global options may come before or after the command.
 | `validate [--session S]` | Run `i3 -C` and `sway -C -d` on the configuration and map every message to a file and line. | planned |
 | `live [--session i3\|sway\|both]` | What the running session (or a snapshot) reports: configuration, outputs, workspaces, bars, resources, bus, units and journal (see [Live](#live)). | works |
 | `snapshot save <DIR>` | Record every probe's answer for replay with `--snapshot` (see [Snapshots](#snapshots)). | works |
+| `compare --from SIDE --to SIDE [--from-snapshot DIR] [--to-snapshot DIR] [--area A]... [--session i3\|sway\|both] [--all]` | What changed for Regolith between two systems: two roots, two snapshots, or a root with its snapshot (see [Compare](#compare)). | works |
 | `report [--session i3\|sway\|both] [--no-redact \| --redact] [-o FILE]` | A support report for bug reports: what `regolith-diagnostic` prints, then the findings, with private data replaced; `-o` writes it as one bundle file (see [Report](#report)). | works |
 
 Advice that names a package manager command names apt's on a dpkg system and dnf's on an rpm system (`sudo dnf install`, `sudo dnf reinstall`, `sudo dnf remove`), with Fedora's package names (`mate-polkit` for `mate-polkit-bin`, `xorg-x11-drv-synaptics-legacy` for `xserver-xorg-input-synaptics`).
@@ -428,6 +429,71 @@ E-mail and MAC numbers follow the sorted distinct values, user and home numbers 
 
 `report` exits with 0 whenever the report was printed or the bundle written, whatever the findings, and with 3 for a usage error (an `-o` refusal included), an unreadable or invalid snapshot, or a write error.
 
+## Compare
+
+`compare --from SIDE --to SIDE [--from-snapshot DIR] [--to-snapshot DIR] [--area AREA]... [--session i3|sway|both] [--all]` sets two systems side by side and lists, area by area, what changed for Regolith from the "before" side (`--from`) to the "after" side (`--to`). It reads and never writes: no state directory, no transaction recovery. The global `--home`, `--json` and `--no-color` apply; `--root` and `--snapshot` do not and are usage errors with `compare`.
+
+**Sides.** Each side is a directory:
+
+- A directory that directly holds a regular file `snapshot.json` is a *snapshot side*: probe answers only, read by the rules of `--snapshot` (see [Snapshots](#snapshots)), and no files. A symlink named `snapshot.json` is not a regular file, so its directory is a root side.
+- Any other directory is a *root side*, whose files are read as `--root` reads them: links resolve inside it and nothing outside it is read. `--from-snapshot DIR` and `--to-snapshot DIR` attach a recording to a root side, as `--snapshot` does for the other commands; given for a snapshot side they are a usage error. A root side `/` without a recording asks the running session (see [The running session](#the-running-session)); when both sides are `/` it is asked once. Any other root side without a recording has no session data.
+- A side that is missing or not a directory, a `snapshot.json` the replay rules refuse, and an unknown `--area` are usage errors; a model the doctor cannot read on a side makes that side unreadable (exit 3 as well). `--user` is not supported by `compare` and exits 4. The same directory on both sides compares equal.
+
+**The home.** `--home DIR` names the home inside both root sides; without it, when a root side is `/`, the home is `$HOME`'s path, for both. The home is used only when it is a directory in every root side; otherwise neither side has one (so a backup without `/home` does not turn every user setting into a removal) and `skipped` holds `{ "area": null, "reason": "no-home" }`. When no home was given or derived there is no such entry.
+
+**Sessions.** The i3 and sway sessions are compared, except a session installed on one side only (by its session file, the rule of [Commands](#commands)): it gives one `system` change and nothing in `keys`, `settings` and `session`. `--session i3` or `--session sway` shows only the changes about that session or about none; a finding's change carries `session` `null` but is about the sessions the finding names on either side, and `summary.findings.persisting` counts with the same filter. `both` is the default.
+
+**Areas.** In this order:
+
+| Area | Compares | Needs | Without `--all` |
+|---|---|---|---|
+| `system` | `distribution` (os-release `ID` and `VERSION_ID`, `"ubuntu 26.04"`, or `ID` alone without `VERSION_ID`), `codename` (`VERSION_CODENAME`), `regolith` (the series of `/etc/regolith/version`, as APT-004 reads it: `"3.5"`), one `session` per installed session | two roots | everything |
+| `packages` | the installed set of dpkg's status file, with apt's `extended_states` | two roots | Regolith packages (PKG-001's version rule) on either side, every name an installed Regolith package lists in `Depends` or `Pre-Depends` (any alternative), and installed packages that provide one of those names; names match across architectures |
+| `sources` | the entries of the live apt source files | two roots | entries on a Regolith archive host (APT-001's host rule) |
+| `keys` | effective resources per session, as `keys` resolves them | two roots | everything |
+| `settings` | effective GSettings per session, for every key of every schema with a fixed path, as `settings` resolves them | two roots | rows whose origin is not the schema default on either side, and every key of an `org.regolith` schema |
+| `session` | per session: environment, autostart, portals, notification owners, desktops, as `session` works them out | two roots | everything |
+| `findings` | the findings of the whole check registry, run as `check` runs it for the side | two roots | everything |
+| `live` | the running session as `live` shows it | session data on both sides | everything |
+
+With no `--area` every area is compared; `--area` (repeatable) limits the comparison to the areas named. An area whose needs are not met is listed in `skipped` as `{ "area", "reason" }`, with `needs-root` or `needs-session`, and has no changes. `packages` and `sources` read dpkg's and apt's files: a Fedora side has neither, so they find no package and no source there (rpm packages and dnf repositories are not compared yet).
+
+**Changes.** Each change is `{ "area", "kind", "key", "session", "before", "after" }`; `session` is `"i3"` or `"sway"` for a per-session change and `null` otherwise, and `before`/`after` are `null` on the side that has nothing. Line numbers never take part in any identity or value.
+
+- `system`: kinds `added`, `removed`, `changed`; the values are the strings (the session name for `session`), `null` where there is none.
+- `packages`: a package is identified by name and architecture, `all` counting as the side's native architecture (the `Architecture:` of the installed `dpkg`), and keyed by its bare name when the architecture is the native one of every side that has the package, or `name:arch` otherwise. Installed means the states PKG-001 counts (`config-files` is not installed). Of two status stanzas for one package the first counts; of two `extended_states` stanzas the last. Kinds: `added` and `removed` (the version, or `null`); `upgraded` and `downgraded` (the two versions, in dpkg's order; versions that compare equal are no change, a version dpkg's order refuses compares byte by byte, and a stanza without `Version` never makes a version change); `state` (the last word of `Status:`); `hold` (the `hold` selection; booleans); `auto` (`Auto-Installed: 1` in `extended_states`, a missing file or stanza meaning manual; booleans). A package can have several of these at once.
+- `sources`: an entry is one `(type, URI, suite)` of the expansion apt makes of a one-line entry or of each `Types` × `URIs` × `Suites` of a deb822 stanza; a URI counts as if it ended with `/`. The key is `"<type> <uri> <suite>"`. Only `/etc/apt/sources.list` and the valid `*.list` and `*.sources` names of `sources.list.d` count; the copies upgrades leave are not sources. An entry is `enabled`, or `disabled` when `Enabled:` is false or it is commented out. Its value object holds `components` and `architectures` (sorted sets), `signed_by` (the sorted set of keyrings and fingerprints, empty for none or for an empty field, or an inline key's text with each line's blanks trimmed) and `trusted`, `allow_insecure` and `allow_weak` (`true` or `false` in apt's spellings, `null` when absent). Of several entries with one identity the earliest enabled one in apt's file order counts, or the earliest. Kinds: `added` and `removed` (an object with `state` and the value object's members), `enabled` and `disabled` (booleans), `components` (the two sets) and `options` (objects with only the members among `architectures`, `signed_by`, `trusted`, `allow_insecure` and `allow_weak` that differ). Writing the same entries in the other format, in other files, split or merged, with other comments or with or without the final `/` is no change; a moved suite is one `removed` and one `added`.
+- `keys`: per key and session, for every key either side lists; a key a side does not list is unset there, with no readers. Kinds: `value` (the two values, `null` for unset); `origin` (same value, but another supplying entry or file; values `{ "entry", "path" }`); `readers` (the sets of `{ "path", "variable", "default" }`); `look` (key `look`: the look's `{ "folder", "source" }`).
+- `settings`: per schema, path, key and session, keyed `SCHEMA:PATH:KEY`. Kinds: `added` and `removed` (the value text, for a schema installed or removed); `value` (the two value texts); `origin` (same value, another origin kind, file, desktop or lock; the origins as `settings --json` gives them, without the line).
+- `session`, per compared session whose model exists on both sides (installed by its session package, as `session` lists them, not by its session file); kinds in order `added`, `removed`, `started`, `value`, `origin`: `env.<scope>.<VAR>` with scope `session` or `window_manager`, kind `value` (the value, `null` when unset, `true` when unknown) or `origin` (same value, another list of `{ "layer", "path" }`); `autostart.<id>`, kinds `added`, `removed`, `started` (`"started"` or the reason it does not start) and `origin` (same outcome, another winning file; the paths); `portal.<Interface>`, kind `value` (the backend, `null` for none); `notifications.<program>`, kinds `added` and `removed` (the program's name, or `null`); `desktops`, kind `value` (the lists).
+- `findings`: a finding is identified by its check and the multiset of its evidence `(path, package, probe, note)`, never its line, message or fix text. Findings with one identity pair in the order of their first evidence lines; unpaired ones are `new` or `resolved` (values `{ "severity", "sessions", "message" }`), and pairs whose severity or sessions differ are `changed` (values `{ "severity", "sessions" }`). The key is the check id; pairs that agree are counted in `summary.findings.persisting`. A check skipped or failed on one side, or on both, takes no part and is listed in `skipped` as `{ "area": "findings", "check", "reason" }`, with the reason `check` gives for skipping it (`needs-session`) or `failed`.
+- `live`, kinds in order `added`, `removed`, `changed`, `value`: `wm.session` (kind `value`, the window managers; when they differ there is no `wm.version` change), `wm.version` (kind `value`, the `human_readable` texts), `output.<name>` and `bar.<id>` (kinds `added`, `removed` with the item as `live` shows it, and `changed` with only the differing members among `active`, `primary`, `rect`, `make`, `model`, `serial`, or `mode`, `position`, `tray_outputs`, `status_command`), `resource.<name>` and `environment.<VAR>` (kinds `added`, `removed`, `value`, with the values), and `unit.<name>` (kind `changed`, the differing members among `active_state`, `sub_state`, `result`). Workspaces, the journal, bus owners and whether the configuration matches the disk take no part. Items whose probe did not answer `ok` on at least one side are unknown: no change, and `skipped` holds `{ "area": "live", "probe", "reason": "probe-not-ok" }`.
+
+`compare --json` prints:
+
+```json
+{
+  "schema_version": 1,
+  "from": { "root": "/mnt/backup", "snapshot": null, "home": "/home/user", "session": null },
+  "to": { "root": "/", "snapshot": null, "home": "/home/user", "session": "sway" },
+  "areas": ["system", "packages", "sources", "keys", "settings", "session", "findings"],
+  "skipped": [{ "area": "live", "reason": "needs-session" }],
+  "changes": [
+    { "area": "sources", "kind": "disabled", "key": "deb-src https://archive.regolith-desktop.com/ubuntu/unstable/ noble", "session": null, "before": true, "after": false }
+  ],
+  "summary": { "sources": { "disabled": 1 }, "findings": { "persisting": 12 } }
+}
+```
+
+- `from` and `to`: `root` and `snapshot` are the side's paths as given, made absolute without resolving links (`null` when the side has none); `home` is the home inside the root, `null` when there is none; `session` is the window manager the side's session data comes from, or `null`.
+- `areas` lists the areas compared, in area order.
+- `skipped` is ordered by area (`null` first, then area order), then by its other members in byte order.
+- `changes` is ordered by area, then `key` in byte order, then `session` (`null`, `i3`, `sway`), then the kind's place in the area's kinds as listed above, then the JSON text of `before` and of `after`.
+- `summary` counts the changes per area and kind, in those orders; `findings` also has `persisting` whenever the findings area was compared.
+- The same inputs give the same bytes, in JSON and in text.
+
+The text form prints one line per side, then each area compared with one line per change (`kind key [session]: before -> after`), the skipped items, and one summary line.
+
 ## Fixes
 
 `fix` works from a plan: it runs the checks that have file fixes, fix commands or actions (all of them, or the ones given with `--id`) against `--root`. Each finding of those checks either brings the file edits that fix it or, when it has none, is listed as a manual item with its reason; selecting a check without file fixes with `--id` lists all its findings as manual items. The plan has one change per file, with every fix that touches it, ordered by the byte order of the paths. Only the bytes a fix is about change: comments, blank lines, layout, other entries and a missing final newline stay as they are. What each fix changes is in the Fix section of its check's page under [checks](checks).
@@ -502,6 +568,8 @@ XRES-009 and NOTIF-002 have command items of the same kind, with an `undo_comman
 | 4 | The command or option is not implemented yet. |
 
 `settings` exits with 0, or with 3 for a usage error (unknown schema or key, missing or malformed path). `bar` and `keyboard` exit with 0, or with 3 for a usage error; a layout or variant `keyboard` cannot find is not one.
+
+`compare` exits with 0 when it finds no change, with 1 when it finds at least one, and with 3 for a usage error or a side that cannot be read; skipped areas and persisting findings do not count. `compare --user` exits with 4.
 
 `live` exits with 0, or with 3 for a usage error. `snapshot save` exits with 0, with no session as well, or with 3 when `DIR` is refused, with a root other than `/`, or with `--snapshot`. Any command given an unreadable or invalid snapshot exits with 3. Skipped live checks do not change the status of `check`. `report` exits with 0, or with 3 for a usage error or a write error (see [Report](#report)). The planned commands `config` and `validate` exit with 4; `keys` works; the planned `--user` option is accepted without effect.
 
