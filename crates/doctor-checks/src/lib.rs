@@ -3,7 +3,8 @@
 //! Each area has a module; each check is a type implementing
 //! [`doctor_core::Check`]. [`registry`] returns every implemented check.
 //! [`docs`] holds the text of `docs/checks/<ID>.md` for every catalogued
-//! check, implemented or not, for the `explain` command.
+//! check, implemented or not, for the `explain` command. [`upgrade`] is
+//! not a check: it forecasts a release upgrade for `upgrade-check`.
 //!
 //! The bar, display and keyboard checks read one model of the desktop,
 //! loaded once per check run; [`bar`] and [`keyboard`] also give the `bar`
@@ -23,6 +24,7 @@ mod packager;
 pub mod pkg;
 pub mod session;
 pub mod settings;
+pub mod upgrade;
 pub mod wm;
 mod wm_view;
 pub mod xres;

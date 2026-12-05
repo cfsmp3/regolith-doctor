@@ -1,0 +1,486 @@
+use doctor_core::testutil::TempTree;
+use doctor_core::{Context, ExitStatus, RootFs};
+
+use super::*;
+
+const STATUS: &str = "var/lib/dpkg/status";
+const REGOLITH_LIST: &str = "etc/apt/sources.list.d/regolith.list";
+const LIST: &str =
+    "archive.regolith-desktop.com_ubuntu_testing_dists_stonking_main_binary-amd64_Packages";
+
+/// A status stanza with the extra field lines.
+fn stanza(name: &str, status: &str, version: &str, extra: &[&str]) -> String {
+    let mut text =
+        format!("Package: {name}\nStatus: {status}\nArchitecture: amd64\nVersion: {version}\n");
+    for line in extra {
+        text.push_str(line);
+        text.push('\n');
+    }
+    text.push('\n');
+    text
+}
+
+fn installed(name: &str, version: &str, extra: &[&str]) -> String {
+    stanza(name, "install ok installed", version, extra)
+}
+
+/// A list stanza with the extra field lines.
+fn listed(name: &str, version: &str, arch: &str, extra: &[&str]) -> String {
+    let mut text = format!("Package: {name}\nVersion: {version}\nArchitecture: {arch}\n");
+    for line in extra {
+        text.push_str(line);
+        text.push('\n');
+    }
+    text.push('\n');
+    text
+}
+
+const OLD: &str = "1.0-1regolith-resolute";
+const NEW: &str = "2.0-1regolith-stonking";
+
+struct Setup {
+    root: TempTree,
+    lists: TempTree,
+}
+
+impl Setup {
+    /// A resolute root with the documented Regolith line and `Prompt=lts`.
+    fn new(status: &[String]) -> Setup {
+        let root = TempTree::new();
+        root.file(
+            "usr/lib/os-release",
+            "ID=ubuntu\nVERSION_ID=\"26.04\"\nVERSION_CODENAME=resolute\n",
+        )
+        .file(
+            "etc/update-manager/release-upgrades",
+            "[DEFAULT]\nPrompt=lts\n",
+        )
+        .file("etc/regolith/version", "REGOLITH_VERSION=3.5\n")
+        .file(
+            REGOLITH_LIST,
+            "deb [arch=amd64 signed-by=/usr/share/keyrings/regolith-archive-keyring.gpg] https://archive.regolith-desktop.com/ubuntu/stable resolute v3.5\n",
+        )
+        .file(
+            STATUS,
+            [installed("dpkg", "1.23.7", &[])]
+                .iter()
+                .chain(status)
+                .cloned()
+                .collect::<String>(),
+        );
+        Setup {
+            root,
+            lists: TempTree::new(),
+        }
+    }
+
+    fn list(&self, name: &str, stanzas: &[String]) -> &Self {
+        self.lists.file(name, stanzas.concat());
+        self
+    }
+
+    fn run(&self, to: &str, with_lists: bool) -> Result<Forecast, UpgradeError> {
+        let cx = Context::new(RootFs::new(self.root.root()).unwrap());
+        let lists = with_lists.then(|| self.lists.root());
+        forecast(&cx, &Request { to, lists })
+    }
+
+    fn packages(&self) -> Vec<(Kind, String, Option<String>)> {
+        self.run("stonking", true)
+            .unwrap()
+            .findings
+            .into_iter()
+            .filter(|v| v.package.is_some())
+            .map(|v| (v.kind, v.package.unwrap(), v.dependency.map(|d| d.name)))
+            .collect()
+    }
+}
+
+fn found(kind: Kind, package: &str, dependency: Option<&str>) -> (Kind, String, Option<String>) {
+    (kind, package.to_owned(), dependency.map(str::to_owned))
+}
+
+#[test]
+fn route_and_source_of_the_documented_install() {
+    let setup = Setup::new(&[]);
+    let forecast = setup.run("stonking", false).unwrap();
+    let kinds: Vec<Kind> = forecast.findings.iter().map(|v| v.kind).collect();
+    assert_eq!(
+        kinds,
+        [
+            Kind::Prompt,
+            Kind::DevelopmentOnly,
+            Kind::NoSuite,
+            Kind::SourceDisabled
+        ]
+    );
+    assert_eq!(forecast.from.prompt, Prompt::Lts);
+    assert_eq!(forecast.from.regolith.as_deref(), Some("3.5"));
+    assert!(forecast.from.lts && !forecast.to.lts);
+    assert_eq!(forecast.to.version, "26.10");
+    assert!(forecast.upgrader.offers.is_none() && forecast.upgrader.offers_devel.is_none());
+    assert!(forecast.lists.is_none());
+    let prompt = &forecast.findings[0].evidence[0];
+    assert_eq!(
+        (prompt.path.as_str(), prompt.line),
+        ("/etc/update-manager/release-upgrades", Some(2))
+    );
+    let disabled = &forecast.findings[3];
+    assert_eq!(disabled.how, Some(How::Renamed));
+    assert_eq!(disabled.evidence[0].line, Some(1));
+    assert_eq!(forecast.exit_status(), ExitStatus::Errors);
+}
+
+#[test]
+fn prompt_drop_ins_in_byte_order_of_names() {
+    use std::os::unix::ffi::OsStrExt;
+    let setup = Setup::new(&[]);
+    let d = "etc/update-manager/release-upgrades.d";
+    setup
+        .root
+        .file(&format!("{d}/10-a.cfg"), "[DEFAULT]\n  prompt: Never\n")
+        .file(&format!("{d}/.20-hidden.cfg"), "[DEFAULT]\nPrompt=normal\n")
+        .file(&format!("{d}/30-b.conf"), "[DEFAULT]\nPrompt=normal\n")
+        .file(&format!("{d}/40-dir.cfg/x"), "");
+    let forecast = setup.run("stonking", false).unwrap();
+    assert_eq!(forecast.from.prompt, Prompt::Never);
+    assert_eq!(
+        forecast.findings[0].evidence[0].path,
+        "/etc/update-manager/release-upgrades.d/10-a.cfg"
+    );
+    // A name that is not UTF-8 is read too, last here in byte order.
+    let odd = setup
+        .root
+        .root()
+        .join(d)
+        .join(std::ffi::OsStr::from_bytes(b"\xff.cfg"));
+    std::fs::write(odd, "[DEFAULT]\nPrompt=normal\n").unwrap();
+    let forecast = setup.run("stonking", false).unwrap();
+    assert_eq!(forecast.from.prompt, Prompt::Normal);
+    assert_eq!(forecast.findings[0].kind, Kind::DevelopmentOnly);
+    assert_eq!(
+        forecast.findings[0].evidence[0].path,
+        "/etc/update-manager/release-upgrades.d/\u{fffd}.cfg"
+    );
+}
+
+#[test]
+fn source_kinds_follow_the_entry() {
+    let setup = Setup::new(&[]);
+    setup.root.file(
+        REGOLITH_LIST,
+        "deb [arch=amd64 trusted=yes] https://archive.regolith-desktop.com/ubuntu/testing resolute main\n# deb https://archive.regolith-desktop.com/ubuntu/stable resolute v3.5\ndeb [lang=en] https://regolith-desktop.org/ubuntu/stable resolute main\ndeb [signed-by=] https://archive.regolith-desktop.com/ubuntu/stable resolute main\n",
+    );
+    setup.root.file(
+        "etc/apt/sources.list.d/regolith2.sources",
+        "Types: deb\nURIs: https://archive.regolith-desktop.com/ubuntu/stable\nSuites: resolute noble\nComponents: main v3.5\nSigned-By: /usr/share/keyrings/regolith-archive-keyring.gpg\n\nTypes: deb\nURIs: https://archive.regolith-desktop.com/ubuntu/unstable\nSuites: resolute\nComponents: main\nEnabled: no\n",
+    );
+    let forecast = setup.run("stonking", false).unwrap();
+    let summary: Vec<(Kind, &str, Option<u32>, Option<How>)> = forecast
+        .findings
+        .iter()
+        .filter(|v| v.kind >= Kind::NoSuite)
+        .map(|v| {
+            (
+                v.kind,
+                v.evidence[0].path.as_str(),
+                v.evidence[0].line,
+                v.how,
+            )
+        })
+        .collect();
+    let sources = "/etc/apt/sources.list.d/regolith2.sources";
+    let list = "/etc/apt/sources.list.d/regolith.list";
+    assert_eq!(
+        summary,
+        [
+            (Kind::NoSuite, sources, Some(3), None),
+            (Kind::NoSuite, sources, Some(3), None),
+            (Kind::SourceDisabled, list, Some(1), Some(How::EnabledNo)),
+            (Kind::SourceDisabled, list, Some(3), Some(How::Renamed)),
+            (Kind::SourceDisabled, sources, Some(1), Some(How::EnabledNo)),
+        ]
+    );
+}
+
+#[test]
+fn option_names_are_compared_as_python_apt_does() {
+    let setup = Setup::new(&[]);
+    for (options, how) in [
+        ("[arch=amd64,arm64 trusted=yes]", How::EnabledNo),
+        ("[ARCH=amd64]", How::Renamed),
+        ("[arch+=amd64]", How::Renamed),
+        ("[check-valid-until=no]", How::Renamed),
+    ] {
+        setup.root.file(
+            REGOLITH_LIST,
+            format!(
+                "deb {options} https://archive.regolith-desktop.com/ubuntu/testing resolute main\n"
+            ),
+        );
+        let forecast = setup.run("stonking", false).unwrap();
+        let found: Vec<Option<How>> = forecast
+            .findings
+            .iter()
+            .filter(|v| v.kind == Kind::SourceDisabled)
+            .map(|v| v.how)
+            .collect();
+        assert_eq!(found, [Some(how)], "{options}");
+    }
+}
+
+#[test]
+fn usage_errors() {
+    let setup = Setup::new(&[]);
+    assert!(matches!(
+        setup.run("bionic", false),
+        Err(UpgradeError::Usage(_))
+    ));
+    assert!(matches!(
+        setup.run("resolute", false),
+        Err(UpgradeError::Usage(_))
+    ));
+    // No `_Packages` file in the lists directory.
+    setup.lists.file("x_Packages.gz", "");
+    assert!(matches!(
+        setup.run("stonking", true),
+        Err(UpgradeError::Usage(_))
+    ));
+    setup
+        .root
+        .file("usr/lib/os-release", "ID=debian\nVERSION_CODENAME=trixie\n");
+    assert!(matches!(
+        setup.run("stonking", false),
+        Err(UpgradeError::Usage(_))
+    ));
+    setup.root.file("usr/lib/os-release", "ID=ubuntu\n");
+    assert!(matches!(
+        setup.run("stonking", false),
+        Err(UpgradeError::Usage(_))
+    ));
+}
+
+#[test]
+fn each_package_kind() {
+    let setup = Setup::new(&[
+        stanza("regolith-held", "hold ok installed", OLD, &[]),
+        stanza("regolith-held-same", "hold ok installed", OLD, &[]),
+        installed("regolith-styles", OLD, &[]),
+        installed("regolith-gone", OLD, &[]),
+        installed("regolith-needs-new", OLD, &[]),
+        installed("regolith-clash", OLD, &[]),
+        installed("other-theme", "1.0", &["Breaks: regolith-clashed (>= 2)"]),
+        installed("regolith-clashed", OLD, &[]),
+        installed("data", "1:50", &[]),
+        installed(
+            "regolith-cc",
+            OLD,
+            &["Depends: data (<< 1:51), libold | libold-alt"],
+        ),
+        installed("libold", "0.19", &["Provides: libabi"]),
+        installed("regolith-sway", OLD, &["Depends: libabi"]),
+        installed("i3-wm", "4.24-1", &[]),
+    ]);
+    setup.list(
+        LIST,
+        &[
+            listed("regolith-held", NEW, "amd64", &[]),
+            listed("regolith-held-same", OLD, "amd64", &[]),
+            listed(
+                "regolith-needs-new",
+                NEW,
+                "amd64",
+                &["Depends: brand-new (>= 1) | other"],
+            ),
+            listed("regolith-clash", NEW, "all", &["Conflicts: i3-wm"]),
+            listed("regolith-clashed", NEW, "all", &[]),
+            listed("data", "1:51", "amd64", &[]),
+            listed("regolith-cc", OLD, "amd64", &[]),
+            listed("regolith-sway", OLD, "amd64", &[]),
+            listed("i3-wm", "4.25-1", "amd64", &[]),
+            listed(
+                "other-theme",
+                "1.0",
+                "all",
+                &["Breaks: regolith-clashed (>= 2)"],
+            ),
+        ],
+    );
+    assert_eq!(
+        setup.packages(),
+        [
+            found(Kind::Held, "regolith-held", None),
+            found(Kind::NoCandidate, "regolith-gone", None),
+            found(Kind::NoCandidate, "regolith-styles", None),
+            found(Kind::KeptBack, "regolith-clash", Some("i3-wm")),
+            found(Kind::KeptBack, "regolith-clashed", Some("other-theme")),
+            found(Kind::KeptBack, "regolith-needs-new", Some("brand-new")),
+            found(Kind::Breaks, "regolith-cc", Some("data")),
+            found(Kind::ObsoleteDependency, "regolith-cc", Some("libold")),
+            found(Kind::ObsoleteDependency, "regolith-sway", Some("libold")),
+            found(Kind::Stays, "regolith-cc", None),
+            found(Kind::Stays, "regolith-held-same", None),
+            found(Kind::Stays, "regolith-sway", None),
+        ]
+    );
+    let forecast = setup.run("stonking", true).unwrap();
+    let styles = forecast
+        .findings
+        .iter()
+        .find(|v| v.package.as_deref() == Some("regolith-styles"))
+        .unwrap();
+    assert_eq!(styles.replaced_by.as_deref(), Some("regolith-look-default"));
+    assert_eq!(styles.candidate, None);
+    let breaks = forecast
+        .findings
+        .iter()
+        .find(|v| v.kind == Kind::Breaks)
+        .unwrap();
+    assert_eq!(
+        breaks.dependency,
+        Some(Dependency {
+            name: "data".into(),
+            relation: "data (<< 1:51)".into(),
+            installed: Some("1:50".into()),
+            offered: Some("1:51".into()),
+        })
+    );
+    assert_eq!(breaks.evidence[1].path, LIST);
+    assert_eq!(breaks.evidence[1].line, Some(27));
+    let needs = forecast
+        .findings
+        .iter()
+        .find(|v| v.package.as_deref() == Some("regolith-needs-new"))
+        .unwrap();
+    assert_eq!(needs.reason, Some(Reason::Unavailable));
+    assert_eq!(
+        needs.dependency.as_ref().unwrap().relation,
+        "brand-new (>= 1)"
+    );
+    let lists = forecast.lists.unwrap();
+    assert_eq!((lists.files, lists.stanzas), (vec![LIST.to_owned()], 10));
+}
+
+#[test]
+fn breaks_names_what_a_removal_takes_along() {
+    // regolith-cc can no longer be kept; the two session packages need
+    // only it, while regolith-either also accepts the installed other-cc.
+    let setup = Setup::new(&[
+        installed("data", "1:50", &[]),
+        installed("regolith-cc", OLD, &["Depends: data (<< 1:51)"]),
+        installed("regolith-i3-cc", OLD, &["Depends: regolith-cc, data"]),
+        installed("regolith-sway-cc", OLD, &["Pre-Depends: regolith-cc"]),
+        installed("other-cc", "1.0", &[]),
+        installed("regolith-either", OLD, &["Depends: regolith-cc | other-cc"]),
+    ]);
+    setup.list(
+        LIST,
+        &[
+            listed("data", "1:51", "amd64", &[]),
+            listed("regolith-cc", OLD, "amd64", &[]),
+            listed("regolith-i3-cc", OLD, "amd64", &[]),
+            listed("regolith-sway-cc", OLD, "amd64", &[]),
+            listed("regolith-either", OLD, "amd64", &[]),
+            listed("other-cc", "1.0", "amd64", &[]),
+        ],
+    );
+    let forecast = setup.run("stonking", true).unwrap();
+    let breaks: Vec<&Verdict> = forecast
+        .findings
+        .iter()
+        .filter(|v| v.kind == Kind::Breaks)
+        .collect();
+    assert_eq!(breaks.len(), 1);
+    assert_eq!(breaks[0].package.as_deref(), Some("regolith-cc"));
+    assert!(
+        breaks[0].message.ends_with(
+            "removes regolith-cc, together with regolith-i3-cc and regolith-sway-cc, which need it"
+        ),
+        "{}",
+        breaks[0].message
+    );
+    assert_eq!(packages::and_list(&["a"]), "a");
+    assert_eq!(packages::and_list(&["a", "b", "c"]), "a, b and c");
+}
+
+#[test]
+fn the_view_is_judged_once_without_a_cascade() {
+    // regolith-a's new version needs regolith-b's new version, which is
+    // kept back for a missing package: regolith-a still counts regolith-b
+    // at its offered version and upgrades.
+    let setup = Setup::new(&[
+        installed("regolith-a", OLD, &[]),
+        installed("regolith-b", OLD, &[]),
+    ]);
+    setup.list(
+        LIST,
+        &[
+            listed("regolith-a", NEW, "amd64", &["Depends: regolith-b (>= 2)"]),
+            listed("regolith-b", NEW, "amd64", &["Pre-Depends: missing"]),
+        ],
+    );
+    assert_eq!(
+        setup.packages(),
+        [found(Kind::KeptBack, "regolith-b", Some("missing"))]
+    );
+}
+
+#[test]
+fn a_new_dependency_offered_or_held_back() {
+    let setup = Setup::new(&[
+        installed("regolith-a", OLD, &[]),
+        stanza("lib", "hold ok installed", "1.0", &[]),
+    ]);
+    setup.list(
+        LIST,
+        &[
+            listed("regolith-a", NEW, "amd64", &["Depends: lib (>= 2), fresh"]),
+            listed("lib", "2.0", "amd64", &[]),
+            listed("fresh-impl", "1.0", "amd64", &["Provides: fresh"]),
+        ],
+    );
+    // The held library stays at 1.0 in the view.
+    assert_eq!(
+        setup.packages(),
+        [found(Kind::KeptBack, "regolith-a", Some("lib"))]
+    );
+    setup.root.file(
+        STATUS,
+        [
+            installed("dpkg", "1.23.7", &[]),
+            installed("regolith-a", OLD, &[]),
+            installed("lib", "1.0", &[]),
+        ]
+        .concat(),
+    );
+    assert!(setup.packages().is_empty());
+}
+
+#[test]
+fn lists_rules() {
+    let setup = Setup::new(&[installed("regolith-a", OLD, &[])]);
+    // Byte order: `B_Packages` before `a_Packages`; of equal versions the
+    // first read wins, so its dependency counts.
+    setup
+        .list("a_Packages", &[listed("regolith-a", NEW, "amd64", &[])])
+        .list(
+            "B_Packages",
+            &[
+                listed("regolith-a", NEW, "amd64", &["Depends: missing"]),
+                listed("regolith-a", "9.0", "arm64", &[]),
+            ],
+        )
+        .list(
+            "c_Packages.xz",
+            &[listed("regolith-a", "9.0", "amd64", &[])],
+        );
+    setup.lists.dir("d_Packages");
+    let forecast = setup.run("stonking", true).unwrap();
+    let lists = forecast.lists.as_ref().unwrap();
+    assert_eq!(lists.files, ["B_Packages", "a_Packages"]);
+    assert_eq!(lists.stanzas, 2);
+    assert_eq!(
+        setup.packages(),
+        [found(Kind::KeptBack, "regolith-a", Some("missing"))]
+    );
+}

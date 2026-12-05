@@ -1,0 +1,53 @@
+# Ubuntu releases as the release upgrader (`do-release-upgrade`) sees
+# them: the four upgrade indexes Ubuntu publishes, condensed.
+#
+# Source: https://changelogs.ubuntu.com/meta-release,
+# https://changelogs.ubuntu.com/meta-release-lts,
+# https://changelogs.ubuntu.com/meta-release-development and
+# https://changelogs.ubuntu.com/meta-release-lts-development, taken on
+# 2026-12-04 and cut down to focal and later. Each list keeps the rows of
+# its index in file order with the `Dist`, `Version` and `Supported`
+# fields; nothing else of the indexes is used.
+#
+# The upgrader reads `meta-release` when the Prompt setting is `normal`,
+# `meta-release-lts` when it is `lts` on an LTS release, and the
+# `-development` variant of either in development mode (`-d`). It offers
+# the first row after the running release whose `Supported` is 1, or, in
+# development mode, the first row after it.
+#
+# Used by `upgrade-check`.
+
+# The releases with long-term support.
+lts = ["focal", "jammy", "noble", "resolute"]
+
+[lists]
+normal = [
+    { codename = "focal", version = "20.04.5 LTS", supported = true },
+    { codename = "groovy", version = "20.10", supported = false },
+    { codename = "hirsute", version = "21.04", supported = false },
+    { codename = "impish", version = "21.10", supported = false },
+    { codename = "jammy", version = "22.04.5 LTS", supported = true },
+    { codename = "kinetic", version = "22.10", supported = false },
+    { codename = "lunar", version = "23.04", supported = false },
+    { codename = "mantic", version = "23.10", supported = false },
+    { codename = "noble", version = "24.04.5 LTS", supported = true },
+    { codename = "oracular", version = "24.10", supported = false },
+    { codename = "plucky", version = "25.04", supported = false },
+    { codename = "questing", version = "25.10", supported = false },
+    { codename = "resolute", version = "26.04.1 LTS", supported = true },
+]
+lts = [
+    { codename = "focal", version = "20.04.6 LTS", supported = true },
+    { codename = "jammy", version = "22.04.5 LTS", supported = true },
+    { codename = "noble", version = "24.04.5 LTS", supported = true },
+    { codename = "resolute", version = "26.04.1 LTS", supported = true },
+]
+development = [
+    { codename = "resolute", version = "26.04.1 LTS", supported = true },
+    { codename = "stonking", version = "26.10", supported = true },
+    { codename = "tenacious", version = "27.04", supported = false },
+]
+lts-development = [
+    { codename = "noble", version = "24.04.5 LTS", supported = true },
+    { codename = "resolute", version = "26.04.1 LTS", supported = false },
+]

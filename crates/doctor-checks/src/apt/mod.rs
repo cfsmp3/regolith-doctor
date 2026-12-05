@@ -22,7 +22,9 @@ use doctor_core::{
     Severity, dpkg,
 };
 
-use origin::{Layout, Origin, classify, is_regolith_host};
+use origin::is_regolith_host;
+
+pub(crate) use origin::{Layout, Origin, classify};
 
 pub(crate) use chain::current_sources;
 pub use series::installed_series;

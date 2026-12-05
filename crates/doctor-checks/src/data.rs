@@ -263,6 +263,87 @@ pub fn packages() -> &'static Packages {
     &TABLE
 }
 
+/// `data/releases.toml`: Ubuntu's upgrade indexes as the release upgrader
+/// reads them.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Releases {
+    /// Codenames of the releases with long-term support.
+    pub lts: Vec<String>,
+    /// The four indexes.
+    pub lists: ReleaseLists,
+}
+
+/// The four upgrade indexes, each with its rows in file order.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReleaseLists {
+    /// `meta-release`.
+    pub normal: Vec<ReleaseRow>,
+    /// `meta-release-lts`.
+    pub lts: Vec<ReleaseRow>,
+    /// `meta-release-development`.
+    pub development: Vec<ReleaseRow>,
+    /// `meta-release-lts-development`.
+    #[serde(rename = "lts-development")]
+    pub lts_development: Vec<ReleaseRow>,
+}
+
+/// One row of an upgrade index.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReleaseRow {
+    /// `Dist`.
+    pub codename: String,
+    /// `Version`, such as `26.04.1 LTS`.
+    pub version: String,
+    /// `Supported`.
+    pub supported: bool,
+}
+
+impl Releases {
+    /// Every row of every index, in the order `normal`, `lts`,
+    /// `development`, `lts-development`.
+    pub fn rows(&self) -> impl Iterator<Item = &ReleaseRow> {
+        let lists = &self.lists;
+        lists
+            .normal
+            .iter()
+            .chain(&lists.lts)
+            .chain(&lists.development)
+            .chain(&lists.lts_development)
+    }
+
+    /// The first row of a codename in any index.
+    pub fn row(&self, codename: &str) -> Option<&ReleaseRow> {
+        self.rows().find(|row| row.codename == codename)
+    }
+
+    /// Whether a codename is an LTS release.
+    pub fn is_lts(&self, codename: &str) -> bool {
+        self.lts.iter().any(|c| c == codename)
+    }
+}
+
+impl ReleaseRow {
+    /// The release number without the point release or `LTS`: `26.04`
+    /// for `26.04.1 LTS`.
+    pub fn release(&self) -> String {
+        let number = self.version.split_whitespace().next().unwrap_or_default();
+        number.split('.').take(2).collect::<Vec<_>>().join(".")
+    }
+}
+
+const RELEASES_TOML: &str = include_str!("../../../data/releases.toml");
+
+/// The parsed releases table.
+pub fn releases() -> &'static Releases {
+    static TABLE: LazyLock<Releases> = LazyLock::new(|| {
+        toml::from_str(RELEASES_TOML).expect("data/releases.toml is valid (checked by tests)")
+    });
+    &TABLE
+}
+
 /// `data/xresources.toml`: keys programs read and renamed keys.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -418,6 +499,28 @@ mod tests {
             .map(|m| m.len())
             .sum();
         assert_eq!(codenames, 10 + 3 + 10 + 10 + 4 + 4);
+    }
+
+    #[test]
+    fn releases_table_parses() {
+        let r = releases();
+        assert_eq!(r.lts, ["focal", "jammy", "noble", "resolute"]);
+        let lists = &r.lists;
+        let sizes = [
+            lists.normal.len(),
+            lists.lts.len(),
+            lists.development.len(),
+            lists.lts_development.len(),
+        ];
+        assert_eq!(sizes, [13, 4, 3, 2]);
+        assert_eq!(r.row("focal").unwrap().version, "20.04.5 LTS");
+        assert_eq!(r.row("resolute").unwrap().release(), "26.04");
+        assert_eq!(r.row("stonking").unwrap().release(), "26.10");
+        assert!(r.row("tenacious").is_some_and(|row| !row.supported));
+        assert!(r.row("bionic").is_none());
+        assert!(r.is_lts("noble") && !r.is_lts("stonking"));
+        // Every LTS codename has a row.
+        assert!(r.lts.iter().all(|c| r.row(c).is_some()));
     }
 
     #[test]
