@@ -189,6 +189,25 @@ fn snapshot_refusals_are_usage_errors() {
 }
 
 #[test]
+fn validate_refuses_another_root_and_a_snapshot() {
+    let (root, snap) = recorded();
+    let (root, snap) = (root.root().to_str().unwrap(), snap.root().to_str().unwrap());
+    for args in [
+        &["--root", root, "validate"][..],
+        &["--snapshot", snap, "validate"],
+        &["--root", root, "--snapshot", snap, "--json", "validate"],
+    ] {
+        let out = doctor(args);
+        assert_eq!(out.status.code(), Some(3), "{args:?}");
+        assert!(out.stdout.is_empty(), "{args:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("validate starts i3 and sway themselves"),
+            "{args:?}"
+        );
+    }
+}
+
+#[test]
 fn a_snapshot_is_saved_without_a_session() {
     let out_dir = TempTree::new();
     let target = out_dir.path("/new/snap");

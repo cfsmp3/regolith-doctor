@@ -14,6 +14,7 @@ mod report;
 mod session;
 mod settings;
 mod snapshot;
+mod validate;
 
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
@@ -164,7 +165,7 @@ fn run(cli: &Cli) -> Result<ExitStatus, Failure> {
         Command::Undo { txid } => fix::undo(global, txid.as_deref()),
         Command::Config { session } => config::config(global, *session),
         Command::History => fix::history(global),
-        other => Err(Failure::NotImplemented(format!("`{}`", other.name()))),
+        Command::Validate { session } => validate::validate(global, *session),
     }
 }
 
