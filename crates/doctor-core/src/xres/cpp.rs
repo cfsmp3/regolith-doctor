@@ -167,6 +167,53 @@ pub fn preprocess(fs: &RootFs, path: &str, options: &Options) -> Option<Output> 
     Some(engine.finish())
 }
 
+/// The file at `path` as `xrdb -nocpp` reads it, in the shape of a
+/// preprocessor's output: one line per physical line that holds text, a
+/// line ending in `\` continued on the next, nothing expanded or dropped.
+/// `None` when it is not a regular file that can be read.
+pub fn unprocessed(fs: &RootFs, path: &str) -> Option<Output> {
+    let bytes = fs.read(path).ok().flatten()?;
+    let mut lines: Vec<Line> = Vec::new();
+    let mut continued = false;
+    for (i, raw) in bytes.split(|&b| b == b'\n').enumerate() {
+        let raw = raw.strip_suffix(b"\r").unwrap_or(raw);
+        let (raw, next) = match raw.strip_suffix(b"\\") {
+            Some(rest) => (rest, true),
+            None => (raw, false),
+        };
+        let loc = Loc {
+            file: 0,
+            line: i as u32 + 1,
+        };
+        match lines.last_mut() {
+            Some(last) if continued => last.text.extend_from_slice(raw),
+            _ => {
+                let text = raw.trim_ascii_start();
+                if !text.is_empty() || next {
+                    lines.push(Line {
+                        text: text.to_vec(),
+                        indented: text.len() != raw.len(),
+                        origin: loc,
+                        start: loc,
+                        macros: Vec::new(),
+                    });
+                }
+            }
+        }
+        continued = next;
+    }
+    Some(Output {
+        files: vec![File {
+            path: path.to_owned(),
+            source: Rc::new(Source::new(bytes)),
+            comments: Vec::new(),
+        }],
+        lines,
+        events: Vec::new(),
+        fatal: None,
+    })
+}
+
 /// Preprocesses text that is not read from a file, as if it were the file
 /// `path`. Includes are looked up under the root.
 pub fn preprocess_bytes(fs: &RootFs, path: &str, bytes: Vec<u8>, options: &Options) -> Output {
