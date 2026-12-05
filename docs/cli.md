@@ -23,7 +23,7 @@ Global options may come before or after the command.
 
 | Command | Does | State |
 |---|---|---|
-| `check [--area A]... [--id ID]... [--session i3\|sway\|both]` | Run checks and print findings. | works; ENV-001, APT-001 to APT-010, the package checks, LOOK-001, LOOK-003, KBD-001, SES-007, PWR-002 and DISP-002, the session checks, the resource checks, the window manager configuration checks (CFG-001, CFG-002, CFG-004, CFG-005, CFG-006, CFG-007, CFG-012, CFG-014, PWR-001 and KBD-004), the live checks CFG-015, XRES-009, DISP-003, DISP-004, BAR-004, COMP-004, PORT-002 and NOTIF-002, and BAR-001, BAR-002, BAR-003, BAR-005, DISP-001, KBD-002, KBD-003 and PWR-003 so far |
+| `check [--area A]... [--id ID]... [--session i3\|sway\|both]` | Run checks and print findings. | works; ENV-001, APT-001 to APT-010, the package checks, LOOK-001, LOOK-003, KBD-001, SES-007, PWR-002 and DISP-002, the session checks, the resource checks, the window manager configuration checks (CFG-001, CFG-002, CFG-004, CFG-005, CFG-006, CFG-007, CFG-012, CFG-014, PWR-001 and KBD-004), the live checks CFG-015, XRES-009, DISP-003, DISP-004, BAR-004, COMP-004, PORT-002 and NOTIF-002, and BAR-001, BAR-002, BAR-003, BAR-005, DISP-001, KBD-002, KBD-003 and PWR-003, and the checks that ask the real programs, CFG-011, SES-005 and LOOK-004, so far |
 | `explain <ID or topic>` | Print a check's documentation. Topics ("how do I change the bar font") are planned. | works for check ids |
 | `session [--session i3\|sway\|both] [VAR]...` | How each Regolith session is put together: its environment with the origin of every value, its autostart entries, portal backends and notification owners (see [Session](#session)). | works |
 | `keys [--session S] [KEY]...` | Effective Xresources values per session, with the file and line that set each one (see [Keys](#keys)). | works |
@@ -34,7 +34,7 @@ Global options may come before or after the command.
 | `fix [--dry-run] [--id ID]... [--yes] [--plan FILE]` | Apply file fixes and actions in the running session, or show them as a patch (see [Fixes](#fixes)). | works; the apt-source fixes, the fix for autoremove, the session fixes, the resource fixes, the window manager configuration fixes, BAR-004's fix, the bar and monitor-profile fixes, and the reload and restart-unit actions |
 | `undo [TXID]` | Undo a fix transaction, the newest applied one by default. | works |
 | `history` | List fix transactions. | works |
-| `validate [--session S]` | Run `i3 -C` and `sway -C -d` on the configuration and map every message to a file and line. | planned |
+| `validate [--session i3\|sway\|both]` | Ask `i3 -C` and `sway -C -d` about each session's root configuration and map every message to a file and line (see [Validate](#validate)). | works, for the root `/` only |
 | `live [--session i3\|sway\|both]` | What the running session (or a snapshot) reports: configuration, outputs, workspaces, bars, resources, bus, units and journal (see [Live](#live)). | works |
 | `snapshot save <DIR>` | Record every probe's answer for replay with `--snapshot` (see [Snapshots](#snapshots)). | works |
 | `compare --from SIDE --to SIDE [--from-snapshot DIR] [--to-snapshot DIR] [--area A]... [--session i3\|sway\|both] [--all]` | What changed for Regolith between two systems: two roots, two snapshots, or a root with its snapshot (see [Compare](#compare)). | works |
@@ -54,6 +54,9 @@ Findings name only the Regolith sessions installed on the system, by the rule th
 The session checks look only at the Regolith sessions whose packages are installed: the X11 session (i3) when the package database has `regolith-session-flashback` installed, the Wayland session (sway) when it has `regolith-session-sway`. The package database is dpkg's status file, or, on Fedora and every system whose os-release `ID` or `ID_LIKE` names `fedora`, rpm's database (`/usr/lib/sysimage/rpm/rpmdb.sqlite`, else `/var/lib/rpm/rpmdb.sqlite`, with its write-ahead log), read without running rpm. On a tree with neither they report nothing. Checks that read files in the home report nothing without a home.
 
 The live checks (CFG-015, XRES-009, DISP-003, DISP-004, BAR-004, COMP-004, PORT-002 and NOTIF-002) take their facts from the running session's answers, or from a snapshot's, and name the session the answers belong to (see [The running session](#the-running-session)). They run only for a session that is installed by the rule above (its session file exists). When there is no session data at all, because no snapshot was given and no running session was found, or the root is not `/` and no snapshot was given, each of them reports nothing and is listed as skipped: `check --json` carries `skipped`, a list of `{ "id", "reason" }` sorted by id with reason `needs-session`, and the text output prints one line naming them before the summary. A probe that did not answer `ok` makes its facts unknown, and a check whose facts are unknown reports nothing without being listed as skipped.
+
+The checks that ask the real programs (CFG-011, SES-005 and LOOK-004; see [Programs the doctor starts](#programs-the-doctor-starts)) run only for the root `/` without `--snapshot`, and never for `report`. Under any other root, with `--snapshot`, or in a report, each of them reports nothing and is listed in the same `skipped` list, in id order with the live checks, with reason `needs-programs`; the text output names them on a line of their own. A skip never changes the exit status.
+
 The resource checks run only when the package database says `regolith-session-common` is installed (in dpkg's status file, `install ok installed`); on any other tree they report nothing. Except for the look selection and workspace names, they look only at the home's resource files, so without a home they report nothing either. They resolve both sessions, then keep, by the rule above, only the installed sessions in each finding: a problem only the session that is not installed has (a line continued with `\` on an i3-only system, which only sway misreads) is not reported, and its fix is not offered.
 
 The window manager configuration checks judge a session only when its package is installed, by the session checks' rule, and only when it has a root configuration (see [Window manager configuration](#window-manager-configuration)); home files count only with a home. Every finding of these checks names exactly one session: a file both sessions load, such as a file of `~/.config/regolith3/common-wm/config.d`, draws one finding per session, each naming its own session.
@@ -203,7 +206,21 @@ Each question is a *probe*, recorded with a status: `ok`; `unavailable` when it 
 
 `report` and `snapshot save` ask every probe; the other commands ask only the ones their checks need, and never `session.environment` or `system.uname`.
 
-The one program the doctor may start is the journal reader, and only while asking live for `check`, `live`, `snapshot save` and `report`: `/usr/bin/journalctl --user --boot --output=json --no-pager --quiet --lines=200 --user-unit=regolith-compositor-picom.service`, with an environment holding only `HOME` and `XDG_RUNTIME_DIR`, standard input from `/dev/null`, killed after 10 s. A missing `journalctl`, a non-zero exit or a timeout makes the journal probe `unavailable`; the run goes on. Every other command, `fix` included, starts no program at all.
+The journal reader is started only while asking live for `check`, `live`, `snapshot save` and `report`: `/usr/bin/journalctl --user --boot --output=json --no-pager --quiet --lines=200 --user-unit=regolith-compositor-picom.service`, with an environment holding only `HOME` and `XDG_RUNTIME_DIR`, standard input from `/dev/null`, killed after 10 s. A missing `journalctl`, a non-zero exit or a timeout makes the journal probe `unavailable`; the run goes on. The only other programs the doctor starts are the five below.
+
+### Programs the doctor starts
+
+Besides the journal reader, `validate` and the checks CFG-011, SES-005 and LOOK-004 (for `check`, and LOOK-004's fix commands for `fix`; never for `report`) start exactly these programs, in exactly these shapes, and no other:
+
+| Program | Arguments | Environment (nothing else) |
+|---|---|---|
+| `/usr/bin/i3` | `-C -V -c <root configuration>` | `HOME=<home>`, `XDG_RUNTIME_DIR=<private dir>` |
+| `/usr/bin/sway` | `-C -d -c <root configuration>` | `HOME=<home>`, `XDG_RUNTIME_DIR=<private dir>`, `WLR_BACKENDS=headless`, `WLR_RENDERER=pixman` |
+| `/usr/bin/bash` | `-n <file>` | empty |
+| `/usr/bin/dash` | `-n <file>` | empty |
+| `/usr/bin/fc-match` | one pattern, optionally preceded by `-f <format>` | `HOME=<home>`, `XDG_CACHE_HOME=<private dir>` |
+
+Without a home, `HOME` is left out. No shell is started to carry a command line (sway itself runs `sh -c -- uname -a` at startup). Standard input is `/dev/null` and the working directory is the private directory; no `LANG` or `LC_*` variable is set, so both window managers order glob matches by bytes. Each run gets a fresh private directory `/tmp/regolith-doctor-XXXXXX` with mode 0700, removed with everything in it before the command finishes; without a writable `/tmp` the command fails with status 3 and says why. A run gets at most 10 seconds, after which it is killed and reaped. The programs run only when the root is `/` and no `--snapshot` is given: both window managers resolve absolute include paths against the real filesystem, and fontconfig reads the real font configuration, so none of them can be pointed at another root.
 
 [Architecture](architecture.md#reading-the-system) describes the protocols and where i3 and sway answer differently.
 
@@ -365,7 +382,7 @@ regolith-doctor [GLOBAL OPTIONS] report [--session i3|sway|both] [--no-redact | 
 
 `report` prints what `regolith-diagnostic` prints, section by section and in its order, then the findings, built from the doctor's own models rather than from running programs. It starts nothing but the journal call (live only) and writes nothing but the `-o` bundle.
 
-- Sessions: `--session` when given; otherwise `XDG_SESSION_TYPE` from the `session.environment` probe, live or recorded (`wayland` reports sway, `x11` i3); otherwise every session whose session file exists; otherwise i3. Sway comes before i3 wherever both appear. The findings are those `check --session` prints for the reported sessions.
+- Sessions: `--session` when given; otherwise `XDG_SESSION_TYPE` from the `session.environment` probe, live or recorded (`wayland` reports sway, `x11` i3); otherwise every session whose session file exists; otherwise i3. Sway comes before i3 wherever both appear. The findings are those `check --session` prints for the reported sessions, except that the checks that ask the real programs are listed as skipped (`needs-programs`).
 - Without `-o`, the text report goes to standard output, or the JSON report with `--json`. With `-o FILE`, the bundle is written and standard output gets `wrote FILE`, or with `--json` one line `{"schema_version":1,"bundle":"FILE","size":N,"sha256":"..."}`, `FILE` as given.
 - The time shown is the current time live, the snapshot's `recorded_at` under `--snapshot`, and unknown otherwise (also for a snapshot without `recorded_at`).
 
@@ -569,6 +586,90 @@ The text form prints one line per finding (`<severity> <kind> [<package>]: <mess
 
 The exit status is 0 without warnings or errors, 1 with warnings only, 2 with an error, 3 for a usage error or an input that cannot be read, and 4 for `--user`. `--snapshot` (3) is refused before `--user` (4), and both before any input is looked at (the root, os-release, `--to`, the status file, the lists); an unreadable input never prints a partial document.
 
+## Validate
+
+`validate [--session i3|sway|both]` asks the window managers' own configuration checkers (`i3 -C -V` and `sway -C -d`, see [Programs the doctor starts](#programs-the-doctor-starts)) about each selected, installed session's root configuration, as the user with the user's home, and maps every message to the file and line it concerns. Sessions are selected and judged installed as for `check`. Nothing is written but the private directories.
+
+Each session comes out with one status:
+
+- `checked`: the checker ran and its messages were read;
+- `not-run`: the session is not installed, or an include line of its configuration (the `config` model's files) has an argument containing `$(` or a backquote, which both window managers would run as a command; then the reason is `runs-commands` with that include line;
+- `unavailable`: `/usr/bin/i3` or `/usr/bin/sway` is not an executable regular file;
+- `timeout`: the checker ran longer than 10 seconds;
+- `no-config`: the session has no root configuration.
+
+The first that applies wins, in this order: not installed, no root configuration, `unavailable`, `runs-commands`. A checker that is in place but fails, whether it cannot start or exits at once, still leaves its session `checked`.
+
+### Messages
+
+Only these entries of the checkers' output are messages; everything else (i3's `Including config file` and `Skipping` lines and its `Error(s) loading config!`, sway's debug lines and its `Loading config from` lines) is noise. The exit statuses of the checkers decide nothing.
+
+| kind | i3 | sway | severity |
+|---|---|---|---|
+| `parse-error` | `CONFIG: Expected one of these tokens`, with `(in file P)` and the `Line N:` context | `Error on line N` | error |
+| `duplicate` | `Duplicate keybinding in config file` | | error |
+| `overwrite` | | `Overwriting binding` | warning |
+| `directory` | `including config file P: Is a directory` | `P is a directory not a config file` | warning |
+| `unreadable` | `including config file P: Permission denied` | `Unable to open P for reading` | warning |
+| `variable` | `Malformed variable assignment`, `Failed to parse resource specification` | (a `parse-error`) | warning |
+| `bar-id` | | `Error on line` with `Id 'X' already defined for another bar` | warning |
+
+A message printed again collapses into the first: i3 prints a duplicate binding once for every later file it parses.
+
+### Attribution
+
+Every message gets a `path` and a `line`, the file and the first physical line of the construct it concerns, or `null` where the doctor cannot tell; `wm_line` is the number the program printed.
+
+- Parse errors name their file. i3 counts logical lines (a trailing `\` joins a line with the next one, except on a comment; a carriage return before a newline counts one more line); sway numbers a continued line by its last physical line. Either way the doctor names the first physical line.
+- Duplicates and overwrites are matched against the configuration as the checkers judged it, with every resource at its default. An i3 duplicate names no file: it is the default-mode binding with `same_as` whose modifiers make the printed state mask, whose key is the printed keysym (case aside) and whose command, expanded with the resource defaults, is the printed command. A sway overwrite is the binding with `same_as` whose key and expanded command are the new ones and whose earlier binding has the old command. The earlier binding is `related`. Without exactly one such binding, `path` and `line` are `null`.
+- An i3 variable message names no file either: it belongs to the file of the last `Including config file` line before it (the root configuration before any), and the n-th such message of a file is the n-th `set` or `set_from_resource` line of that file that i3 rejects.
+- For `directory` and `unreadable`, `path` is where the include led, `line` is `null`, and the include line is `related`.
+- A sway `bar-id` is the `id` line inside the bar block.
+
+A message whose `path` and `line` are the first evidence of a CFG-001, CFG-004, CFG-007 or CFG-014 finding for the same session gets that check's id as `reported_by` (`directory` and `unreadable` compare the path alone). A message whose line, or one of its `related` lines, uses a `set_from_resource` variable whose value for the session differs from its default gets `resource_defaults: true`: neither checker reads the user's resources, so it judged the line with the default. CFG-011 reports the messages with neither.
+
+### Output
+
+The text form prints one block per session: a line with the session and its status, then one line per message, `path:line: severity: text`, with `text` the program's message without its timestamp or log prefix (the place is left out where it is unknown).
+
+`validate --json` prints:
+
+```json
+{
+  "schema_version": 1,
+  "sessions": {
+    "i3": {
+      "installed": true,
+      "root": "/etc/regolith/i3/config",
+      "program": "/usr/bin/i3",
+      "status": "checked",
+      "reason": null,
+      "exit_status": 1,
+      "files": ["/etc/regolith/i3/config", "/usr/share/regolith/i3/config.d/10_bindings"],
+      "messages": [
+        {
+          "kind": "duplicate",
+          "severity": "error",
+          "text": "Duplicate keybinding in config file: state mask 0x40 with keysym Return, command \"exec foot\"",
+          "path": "/home/user/.config/regolith3/i3/config.d/90_mine",
+          "line": 3,
+          "wm_line": null,
+          "related": [{ "path": "/usr/share/regolith/i3/config.d/10_bindings", "line": 12 }],
+          "reported_by": "CFG-001",
+          "resource_defaults": false
+        }
+      ]
+    }
+  }
+}
+```
+
+- `sessions` holds the selected sessions, `i3` first. `root` is `null` without a root configuration; `program` is the checker's path; `reason` is `{ "kind": "runs-commands", "path", "line" }` or `null`; `exit_status` is the checker's, or `null` when it did not run or was killed.
+- `files` lists the files the checker read, in order: the root configuration, then the files of i3's `Including config file` lines, or the files of sway's `Loading config from` lines.
+- `messages` are in the program's order, repeats collapsed.
+
+Exit status: 0 when every selected installed session is `checked` and no message is a warning or an error; 1 for warnings only, or when an installed session is `not-run`, `unavailable`, `timeout` or `no-config`; 2 for at least one error message; 3 for a usage error, a root other than `/`, `--snapshot`, or no writable `/tmp`.
+
 ## Fixes
 
 `fix` works from a plan: it runs the checks that have file fixes, fix commands or actions (all of them, or the ones given with `--id`) against `--root`. Each finding of those checks either brings the file edits that fix it or, when it has none, is listed as a manual item with its reason; selecting a check without file fixes with `--id` lists all its findings as manual items. The plan has one change per file, with every fix that touches it, ordered by the byte order of the paths. Only the bytes a fix is about change: comments, blank lines, layout, other entries and a missing final newline stay as they are. What each fix changes is in the Fix section of its check's page under [checks](checks).
@@ -648,7 +749,7 @@ XRES-009 and NOTIF-002 have command items of the same kind, with an `undo_comman
 
 `upgrade-check` exits with 0, 1 or 2 by the most severe verdict, as `check` does, with 3 for a usage error or an input that cannot be read, and with 4 for `--user` (see [Upgrade check](#upgrade-check)).
 
-`live` exits with 0, or with 3 for a usage error. `snapshot save` exits with 0, with no session as well, or with 3 when `DIR` is refused, with a root other than `/`, or with `--snapshot`. Any command given an unreadable or invalid snapshot exits with 3. Skipped live checks do not change the status of `check`. `report` exits with 0, or with 3 for a usage error or a write error (see [Report](#report)). The planned commands `config` and `validate` exit with 4; `keys` works; the planned `--user` option is accepted without effect.
+`live` exits with 0, or with 3 for a usage error. `snapshot save` exits with 0, with no session as well, or with 3 when `DIR` is refused, with a root other than `/`, or with `--snapshot`. Any command given an unreadable or invalid snapshot exits with 3. Skipped live checks, and checks skipped with `needs-programs`, do not change the status of `check`. A check that needs the real programs fails to run (status 3) when `/tmp` has no room for its private directory. `validate` has statuses of its own (see [Validate](#validate)). `report` exits with 0, or with 3 for a usage error or a write error (see [Report](#report)). The planned `--user` option is accepted without effect.
 
 The fix commands use these statuses:
 
@@ -686,7 +787,7 @@ The fix commands use these statuses:
 - `findings` are sorted by id, then most severe first, then by the first evidence path and line, then by message.
 - Evidence fields that are unknown are left out. Paths are as seen inside the root.
 - `failures` (a list of `{ "id", "message" }`) appears only when a check failed to run.
-- `skipped` lists the live checks skipped for want of session data, as `{ "id", "reason" }` sorted by id, with reason `needs-session`; it is empty otherwise. A skipped check is still listed in `checks`.
+- `skipped` lists the checks that were not run, as `{ "id", "reason" }` sorted by id: the live checks for want of session data, with reason `needs-session`, and the checks that ask the real programs where those do not run, with reason `needs-programs`; it is empty otherwise. A skipped check is still listed in `checks`.
 - `schema_version` changes whenever the format changes incompatibly.
 
 `explain --json` prints `{ "id", "title", "implemented", "text" }`.
