@@ -16,7 +16,7 @@ mod settings;
 mod snapshot;
 
 use std::io::Write;
-use std::path::{Component, Path, PathBuf};
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 
@@ -168,7 +168,7 @@ fn run(cli: &Cli) -> Result<ExitStatus, Failure> {
 
 /// Whether the root is `/`, the only root whose session can be asked.
 pub(crate) fn is_live_root(global: &Global) -> bool {
-    std::fs::canonicalize(&global.root).is_ok_and(|r| r == Path::new("/"))
+    doctor_core::invocation::is_live_root(&global.root)
 }
 
 /// The probes of a run. With `--snapshot`, the recording, for every
@@ -206,29 +206,7 @@ fn probes(global: &Global, command: &Command) -> Result<Arc<Probes>, Failure> {
 /// `.` and `..` are resolved lexically, and a relative `--home` is taken
 /// from the root.
 pub(crate) fn home(global: &Global) -> Option<PathBuf> {
-    let given = match &global.home {
-        Some(home) => home.clone(),
-        None => {
-            let home = std::env::var_os("HOME")
-                .filter(|_| is_live_root(global))
-                .map(PathBuf::from)?;
-            if !home.is_absolute() {
-                return None;
-            }
-            home
-        }
-    };
-    let mut normal = PathBuf::from("/");
-    for component in Path::new("/").join(given).components() {
-        match component {
-            Component::Normal(part) => normal.push(part),
-            Component::ParentDir => {
-                normal.pop();
-            }
-            Component::RootDir | Component::CurDir | Component::Prefix(_) => {}
-        }
-    }
-    Some(normal)
+    doctor_core::invocation::home(global.home.as_deref(), is_live_root(global))
 }
 
 fn explain(topic: &str, json: bool) -> Result<ExitStatus, Failure> {

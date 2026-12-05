@@ -39,6 +39,8 @@
 //!   i3status-rs does.
 //! - [`kanshi`]: monitor profiles, judged the way kanshi reads them.
 //! - [`program`]: the program a command line starts, found inside the root.
+//! - [`invocation`]: what the doctor's programs share about their options:
+//!   the home a run inspects and the commands they print.
 //! - [`fix`]: the fix engine: plans, transactions, undo and history.
 //! - [`edit`]: byte-preserving edits of apt sources, apt configuration and
 //!   `extended_states`; [`diff`]: unified diffs of the changes;
@@ -81,6 +83,7 @@ pub mod i3status_rs;
 pub mod i3xrocks;
 pub mod id;
 pub mod installed;
+pub mod invocation;
 pub mod kanshi;
 pub mod markup;
 pub mod md5;
