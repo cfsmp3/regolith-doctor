@@ -3,6 +3,7 @@
 //!
 //! - PKG-002: core Regolith packages `dnf autoremove` would remove, from
 //!   dnf5's install reasons ([`autoremove`]);
+//! - PKG-003: Regolith packages dnf's versionlock holds ([`lock`]);
 //! - PKG-007: files of Regolith packages that `rpm -V` would report as
 //!   missing or changed, and configuration rpm set aside on an update
 //!   ([`verify`]).
@@ -17,6 +18,7 @@
 //! rpm systems: their pages in `docs/checks/` say why.
 
 pub(super) mod autoremove;
+pub(super) mod lock;
 pub(super) mod verify;
 
 use doctor_core::rpmdb::RpmPackage;
