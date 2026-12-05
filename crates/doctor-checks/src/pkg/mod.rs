@@ -114,7 +114,7 @@ pkg_checks! {
     MixedReleases = 1, Guided, Dpkg, "Regolith packages from more than one release (mixed versions)", mixed::run;
     /// PKG-002: core packages `apt autoremove` would remove. See
     /// `docs/checks/PKG-002.md`.
-    AutoremoveRisk = 2, Auto, Dpkg, "Core Regolith packages at risk of autoremove", autoremove::run, fixes: autoremove::fixes;
+    AutoremoveRisk = 2, Auto, Both, "Core Regolith packages at risk of autoremove", autoremove::run, fixes: autoremove::fixes;
     /// PKG-003: held Regolith packages and upgrades `apt upgrade` keeps
     /// back. See `docs/checks/PKG-003.md`.
     KeptBack = 3, Guided, Dpkg, "Regolith upgrades kept back or held", upgrade::run;
