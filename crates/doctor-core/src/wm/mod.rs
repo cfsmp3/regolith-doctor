@@ -492,7 +492,7 @@ impl Exec {
 /// sessions, the package owning each file and the home.
 #[derive(Debug, Clone)]
 pub struct World {
-    /// The sessions dpkg's status says are installed.
+    /// The sessions the package database says are installed.
     pub installed: Vec<Session>,
     /// The installed packages by name.
     pub packages: Vec<String>,
@@ -505,7 +505,10 @@ impl World {
     /// Reads the installed set and the file lists. `home` is the home
     /// directory as a path inside the root, when the run has one.
     pub fn read(fs: &RootFs, home: Option<&str>) -> World {
-        let status = dpkg::read_status(fs).ok().flatten().unwrap_or_default();
+        let status = crate::installed::read_database(fs)
+            .ok()
+            .flatten()
+            .unwrap_or_default();
         let installed_named =
             |name: &str| status.iter().any(|p| p.name == name && p.is_installed());
         let mut installed = Vec::new();

@@ -172,7 +172,7 @@ pub struct Inputs {
     /// The user's passwd entry: the one named by `--user`, else the first
     /// whose home directory is the home.
     pub user: Option<User>,
-    /// dpkg's status file.
+    /// The package database ([`installed::read_database`]).
     pub packages: Vec<dpkg::Package>,
     /// Installed packages and their versions.
     pub installed: BTreeMap<String, String>,
@@ -204,7 +204,7 @@ impl Inputs {
                     .cloned()
             }),
         };
-        let packages = dpkg::read_status(&cx.fs)?.unwrap_or_default();
+        let packages = installed::read_database(&cx.fs)?.unwrap_or_default();
         let installed = packages
             .iter()
             .filter(|p| p.is_installed())

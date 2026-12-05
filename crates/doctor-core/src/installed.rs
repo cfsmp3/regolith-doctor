@@ -8,9 +8,56 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::dpkg::{self, Diversions, Package};
+use crate::os_release;
 use crate::relation::{Alternative, Offer};
 use crate::rootfs::{FileKind, FsError, RootFs};
+use crate::rpmdb;
 use crate::version::Version;
+
+/// The package manager that keeps the root's installed set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PackageSystem {
+    /// dpkg and apt: Ubuntu, Debian and their derivatives, and any system
+    /// that is not in the Fedora family.
+    Dpkg,
+    /// rpm and dnf: Fedora and the systems whose os-release `ID` or
+    /// `ID_LIKE` names `fedora`.
+    Rpm,
+}
+
+impl PackageSystem {
+    /// The root's package system, from its os-release file; dpkg when
+    /// there is none.
+    pub fn of(fs: &RootFs) -> Result<PackageSystem, FsError> {
+        let fedora = os_release::read(fs)?
+            .is_some_and(|osr| osr.id() == "fedora" || osr.id_like().iter().any(|d| d == "fedora"));
+        Ok(if fedora {
+            PackageSystem::Rpm
+        } else {
+            PackageSystem::Dpkg
+        })
+    }
+
+    /// `dpkg` or `rpm`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PackageSystem::Dpkg => "dpkg",
+            PackageSystem::Rpm => "rpm",
+        }
+    }
+}
+
+/// The root's package database: dpkg's status file, or on an rpm system
+/// ([`PackageSystem::of`]) rpm's database, each package in the shape of a
+/// status stanza ([`Package::from_rpm`]). `None` when the root has none.
+pub fn read_database(fs: &RootFs) -> Result<Option<Vec<Package>>, FsError> {
+    match PackageSystem::of(fs)? {
+        PackageSystem::Dpkg => dpkg::read_status(fs),
+        PackageSystem::Rpm => {
+            Ok(rpmdb::read(fs)?.map(|packages| packages.iter().map(Package::from_rpm).collect()))
+        }
+    }
+}
 
 /// One installed package.
 #[derive(Debug, Clone)]
@@ -328,5 +375,72 @@ Version: 2.0
             files.locate(prov, "/usr/share/empty").unwrap().kind,
             FileKind::Dir
         );
+    }
+
+    #[test]
+    fn package_system_comes_from_os_release() {
+        let tree = TempTree::new();
+        let fs = RootFs::new(tree.root()).unwrap();
+        assert_eq!(PackageSystem::of(&fs).unwrap(), PackageSystem::Dpkg);
+        tree.file("/etc/os-release", "ID=fedora\nVERSION_ID=44\n");
+        assert_eq!(PackageSystem::of(&fs).unwrap(), PackageSystem::Rpm);
+        tree.file(
+            "/etc/os-release",
+            "ID=nobara\nID_LIKE=\"rhel centos fedora\"\n",
+        );
+        assert_eq!(PackageSystem::of(&fs).unwrap(), PackageSystem::Rpm);
+        tree.file("/etc/os-release", "ID=ubuntu\nID_LIKE=debian\n");
+        assert_eq!(PackageSystem::of(&fs).unwrap(), PackageSystem::Dpkg);
+    }
+
+    #[test]
+    fn rpm_systems_read_the_rpm_database() {
+        use crate::rpmdb::tests::{database, package};
+        let tree = TempTree::new();
+        let fs = RootFs::new(tree.root()).unwrap();
+        tree.file("/etc/os-release", "ID=fedora\n")
+            .file(dpkg::STATUS, STATUS)
+            .file(
+                rpmdb::PATHS[0],
+                database(&[
+                    package(
+                        "regolith-session-flashback",
+                        None,
+                        &["/usr/share/xsessions/regolith-x11.desktop"],
+                    ),
+                    package("i3", Some(1), &["/usr/bin/i3", "/usr/share/doc/i3/README"]),
+                ]),
+            );
+        // dpkg's status file on a Fedora system is not its package database.
+        let packages = read_database(&fs).unwrap().unwrap();
+        let names: Vec<&str> = packages.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, ["regolith-session-flashback", "i3"]);
+        let i3 = &packages[1];
+        assert!(i3.is_installed() && i3.is_present());
+        assert_eq!(i3.version.as_deref(), Some("1:1.2-3.fc44"));
+        assert_eq!(i3.line, 0);
+        let set = InstalledSet::new(&packages);
+        assert_eq!(
+            set.satisfiers(&alternative("virtual-thing"))
+                .into_iter()
+                .map(|i| set.packages()[i].name())
+                .collect::<Vec<_>>(),
+            ["regolith-session-flashback", "i3"]
+        );
+        assert_eq!(set.satisfiers(&alternative("i3 (= 1:1.2-3.fc44)")).len(), 1);
+        tree.file("/usr/bin/i3", "x");
+        let files = set.files(&fs, |_| true).unwrap();
+        assert_eq!(files.of(1), ["/usr/bin/i3"]);
+        assert_eq!(files.locate(1, "/usr/bin/i3").unwrap().kind, FileKind::File);
+        assert_eq!(
+            dpkg::read_file_list(&fs, i3).unwrap().unwrap(),
+            ["/usr/bin/i3"]
+        );
+        // Without the database, an rpm system has no package database.
+        std::fs::remove_file(tree.path(rpmdb::PATHS[0])).unwrap();
+        assert_eq!(read_database(&fs).unwrap(), None);
+        // On a dpkg system, the status file.
+        tree.file("/etc/os-release", "ID=debian\n");
+        assert_eq!(read_database(&fs).unwrap().unwrap().len(), 6);
     }
 }

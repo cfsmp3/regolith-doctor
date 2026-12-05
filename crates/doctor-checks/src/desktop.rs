@@ -5,7 +5,7 @@
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
 
-use doctor_core::dpkg::{self, Package};
+use doctor_core::dpkg::Package;
 use doctor_core::gsettings::{SessionInfo, Settings, sessions};
 use doctor_core::installed::InstalledSet;
 use doctor_core::relation;
@@ -161,7 +161,7 @@ impl<'a> Desktop<'a> {
         let status = match self.status.get() {
             Some(status) => status,
             None => {
-                let read = dpkg::read_status(&self.cx.fs)?.unwrap_or_default();
+                let read = doctor_core::installed::read_database(&self.cx.fs)?.unwrap_or_default();
                 self.status.get_or_init(|| read)
             }
         };
