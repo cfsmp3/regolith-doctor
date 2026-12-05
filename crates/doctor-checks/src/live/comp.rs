@@ -3,7 +3,7 @@
 use doctor_core::fix::{Proposal, Repair, SessionAction};
 use doctor_core::probe::view::{self, Unit};
 use doctor_core::probe::{COMPOSITOR_UNIT, JOURNAL, SYSTEMD_UNITS};
-use doctor_core::{CheckError, Severity, dpkg};
+use doctor_core::{CheckError, Severity};
 
 use super::{CompositorUnit, Live, probe};
 
@@ -32,7 +32,7 @@ fn describe(unit: &Unit) -> String {
 }
 
 pub(crate) fn unit(live: &Live<'_>) -> Result<Vec<Proposal>, CheckError> {
-    let packages = dpkg::read_status(&live.cx.fs)?.unwrap_or_default();
+    let packages = doctor_core::installed::read_database(&live.cx.fs)?.unwrap_or_default();
     if !packages
         .iter()
         .any(|p| p.name == PACKAGE && p.is_installed())

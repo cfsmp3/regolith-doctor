@@ -3,7 +3,7 @@
 use doctor_core::fix::Proposal;
 use doctor_core::probe::BUS_PORTAL;
 use doctor_core::probe::view::{self, ColorScheme};
-use doctor_core::{CheckError, Severity, dpkg};
+use doctor_core::{CheckError, Severity};
 
 use super::{Live, PortalAnswers, probe};
 
@@ -14,7 +14,7 @@ const PACKAGE: &str = "xdg-desktop-portal";
 const FILE_CHOOSER: &str = "org.freedesktop.portal.FileChooser";
 
 pub(crate) fn answers(live: &Live<'_>) -> Result<Vec<Proposal>, CheckError> {
-    let packages = dpkg::read_status(&live.cx.fs)?.unwrap_or_default();
+    let packages = doctor_core::installed::read_database(&live.cx.fs)?.unwrap_or_default();
     if !packages
         .iter()
         .any(|p| p.name == PACKAGE && p.is_installed())

@@ -25,7 +25,7 @@ use doctor_core::xres::lex::Source;
 use doctor_core::xres::session::{self, HomeFiles, Merge, Resolved};
 use doctor_core::{
     Area, Check, CheckError, CheckId, CheckInfo, Context, Evidence, Finding, FixClass, Session,
-    Severity, dpkg,
+    Severity,
 };
 
 /// Sessions every XRES check is about.
@@ -145,7 +145,10 @@ impl Facts {
     /// that a Regolith session is installed (a status file that cannot be
     /// read says nothing).
     pub fn gather(cx: &Context) -> Result<Option<Facts>, CheckError> {
-        let packages = dpkg::read_status(&cx.fs).ok().flatten().unwrap_or_default();
+        let packages = doctor_core::installed::read_database(&cx.fs)
+            .ok()
+            .flatten()
+            .unwrap_or_default();
         let installed = packages.iter().any(|p| {
             p.name == SESSION_PACKAGE && p.status.as_deref() == Some("install ok installed")
         });

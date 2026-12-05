@@ -33,7 +33,7 @@ regolith-doctor looks at a Regolith system, reports what is wrong and, where it 
    | Compositor | picom's user unit | nothing |
 
    Files under the root and the home are read as before, directly through `RootFs`.
-3. **Installed set first.** Before any configuration check, a shared layer reads `/var/lib/dpkg/status` and `/var/lib/dpkg/info/*.list` and works out which packages are installed and which of their files are really on disk, after diversions **(now; the package checks use it)**. Regolith does not assume every package is installed: removing a package and dropping in one's own partial is a documented way to replace it. A user file that stands in for a removed package's file is therefore valid; collisions count only with files whose package is installed.
+3. **Installed set first.** Before any configuration check, a shared layer reads `/var/lib/dpkg/status` and `/var/lib/dpkg/info/*.list` and works out which packages are installed and which of their files are really on disk, after diversions **(now; the package checks use it)**. On Fedora it reads rpm's database instead (`doctor_core::rpmdb`, through a small read-only SQLite reader, `doctor_core::sqlite`): each package's header gives its name, version, architecture, provides and files, in the same shape as a status stanza, so the session, resource, settings and window manager checks find the installed sessions and the owners of files the same way. Regolith does not assume every package is installed: removing a package and dropping in one's own partial is a documented way to replace it. A user file that stands in for a removed package's file is therefore valid; collisions count only with files whose package is installed.
 4. **Parsed views, built once:** apt sources, packages and versions, the Xresources resolver (the preprocessor, load order, look selection; **now**, see [The Xresources resolver](#the-xresources-resolver)), the window manager configuration (effective include list for i3 and sway, variables, bindings, bars, execs; **now**, see [The window manager configuration](#the-window-manager-configuration)), GSettings (schema defaults, overrides per desktop, administrator and user databases; **now**, see [GSettings](#gsettings)), and environment, desktop entry and portal files (**now**, see [The session model](#the-session-model)).
 
 ## GSettings
@@ -177,7 +177,7 @@ Some fixes move a file instead of editing it (`move`; the window manager configu
 |---|---|
 | version, lsb-release, Distribution, resource files, window manager configurations | Files under the root, through `RootFs`, dumped by one rule (missing, unreadable, too large, not text); the distribution's values through the `os-release` reader |
 | session lines, System Info | The `session.environment` and `system.uname` probes, live or recorded, and the session files under the root |
-| Regolith packages, installed window manager | dpkg's status file and file lists (`doctor_core::dpkg`) |
+| Regolith packages, installed window manager | dpkg's status file and file lists (`doctor_core::dpkg`); on Fedora rpm's database (`doctor_core::rpmdb`) |
 | package sources | The apt and dnf source files under the root, filtered as the script's `grep` does |
 | loaded resources, running window manager | The `trawl.resources`, `x11.resources` and `wm.version` probes |
 | partials listing, i3xrocks tree | Directory entries read without following links (`RootFs::entries`), with names from the root's `passwd` and `group` |

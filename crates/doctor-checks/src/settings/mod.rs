@@ -25,7 +25,7 @@ use doctor_core::gvariant::Value;
 use doctor_core::installed::InstalledSet;
 use doctor_core::{
     Area, Check, CheckError, CheckId, CheckInfo, Context, Evidence, Finding, FixClass, Session,
-    Severity, dpkg,
+    Severity,
 };
 
 /// Sessions every check of this module concerns.
@@ -113,7 +113,7 @@ pub(crate) struct Packages {
 
 impl Packages {
     fn load(cx: &Context) -> Result<Packages, CheckError> {
-        let status = dpkg::read_status(&cx.fs)?.unwrap_or_default();
+        let status = doctor_core::installed::read_database(&cx.fs)?.unwrap_or_default();
         let set = InstalledSet::new(&status);
         let has = |name: &str| {
             set.packages()
