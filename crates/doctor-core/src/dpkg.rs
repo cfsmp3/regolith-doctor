@@ -39,6 +39,9 @@ pub struct Package {
     /// the colon, then one line per continuation line, each trimmed. A
     /// field given twice keeps its last value.
     fields: BTreeMap<String, String>,
+    /// The package's files, for a package that rpm recorded: dpkg keeps
+    /// them in `<package>.list` instead.
+    files: Option<Vec<String>>,
 }
 
 /// One entry of a stanza's `Conffiles:` field.
@@ -90,6 +93,44 @@ fn parse_conffile(line: &str) -> Option<Conffile> {
 }
 
 impl Package {
+    /// An installed package that rpm recorded, in the shape of a status
+    /// stanza: `Status: install ok installed`, `Version:` the
+    /// `[epoch:]version-release`, `Architecture:` rpm's, `Provides:` what
+    /// the package provides by name (with the version of an `=` provide),
+    /// and the files rpm put on disk. Its `line` is 0: it has no line in a
+    /// status file.
+    pub fn from_rpm(package: &crate::rpmdb::RpmPackage) -> Package {
+        let provides: Vec<String> = package
+            .provides
+            .iter()
+            // rpm's rich names (`config(x)`, `libc.so.6()(64bit)`) have no dpkg spelling
+            .filter(|(name, _)| !name.is_empty() && !name.contains(['(', ' ', ',', '|']))
+            .map(|(name, version)| match version {
+                Some(v) => format!("{name} (= {v})"),
+                None => name.clone(),
+            })
+            .collect();
+        let mut fields = BTreeMap::new();
+        fields.insert("package".to_owned(), package.name.clone());
+        fields.insert("status".to_owned(), "install ok installed".to_owned());
+        fields.insert("version".to_owned(), package.evr());
+        if let Some(arch) = &package.arch {
+            fields.insert("architecture".to_owned(), arch.clone());
+        }
+        if !provides.is_empty() {
+            fields.insert("provides".to_owned(), provides.join(", "));
+        }
+        Package {
+            name: package.name.clone(),
+            line: 0,
+            status: Some("install ok installed".to_owned()),
+            architecture: package.arch.clone(),
+            version: Some(package.evr()),
+            fields,
+            files: Some(package.files.clone()),
+        }
+    }
+
     /// A field's value; `name` ignores case.
     pub fn field(&self, name: &str) -> Option<&str> {
         self.fields
@@ -237,6 +278,7 @@ pub fn stanzas(text: &str) -> impl Iterator<Item = Package> + '_ {
             architecture: value("architecture"),
             version: value("version"),
             fields: stanza.fields,
+            files: None,
         })
     }
     let mut lines = text.lines().enumerate();
@@ -322,8 +364,12 @@ pub fn major_minor(version: &str) -> Option<(u32, u32)> {
 }
 
 /// Reads a package's file list (`.list`): one absolute path per line,
-/// directories included. `None` when the file is absent.
+/// directories included. `None` when the file is absent. For a package
+/// rpm recorded ([`Package::from_rpm`]), the files rpm lists.
 pub fn read_file_list(fs: &RootFs, package: &Package) -> Result<Option<Vec<String>>, FsError> {
+    if let Some(files) = &package.files {
+        return Ok(Some(files.clone()));
+    }
     Ok(fs.read_to_string(package.info_file("list"))?.map(|text| {
         text.lines()
             .filter(|line| line.starts_with('/'))
