@@ -8,6 +8,7 @@ use std::io::Read;
 
 use doctor_core::dpkg::{self, Package};
 use doctor_core::gsettings::{self, Settings};
+use doctor_core::installed::PackageSystem;
 use doctor_core::probe::{
     Probes, SESSION_ENVIRONMENT, SYSTEM_UNAME, TRAWL_RESOURCES, X11_RESOURCES, view,
 };
@@ -189,8 +190,16 @@ pub struct PackageLine {
 /// The packages section.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Packages {
-    /// The matching packages; `None` without a dpkg database.
+    /// The matching packages of a dpkg system; `None` without a dpkg
+    /// database or on an rpm system.
     pub dpkg: Option<Vec<PackageLine>>,
+    /// The matching packages of an rpm system; `None` without an rpm
+    /// database or on a dpkg system, and then left out of the JSON form.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rpm: Option<Vec<PackageLine>>,
+    /// The root's package system.
+    #[serde(skip)]
+    pub system: PackageSystem,
 }
 
 /// A source file that mentions Regolith.
@@ -329,8 +338,11 @@ pub struct Inputs<'a> {
     pub probes: &'a Probes,
     /// The reported sessions, sway first.
     pub sessions: &'a [Session],
-    /// The dpkg status file's stanzas, when there is one.
+    /// The package database's stanzas, when there is one
+    /// ([`doctor_core::installed::read_database`]).
     pub packages: Option<&'a [Package]>,
+    /// The root's package system.
+    pub system: PackageSystem,
 }
 
 /// Every section.
@@ -345,7 +357,15 @@ pub fn collect(inputs: &Inputs<'_>) -> Result<Sections, FsError> {
         lsb_release: dump(fs, "/etc/lsb-release"),
         distribution: distribution(fs),
         packages: Packages {
-            dpkg: inputs.packages.map(package_lines),
+            dpkg: inputs
+                .packages
+                .filter(|_| inputs.system == PackageSystem::Dpkg)
+                .map(package_lines),
+            rpm: inputs
+                .packages
+                .filter(|_| inputs.system == PackageSystem::Rpm)
+                .map(package_lines),
+            system: inputs.system,
         },
         sources: sources(fs),
         xresources: xresources(inputs),

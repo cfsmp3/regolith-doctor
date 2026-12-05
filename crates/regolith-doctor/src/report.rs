@@ -13,7 +13,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::SystemTime;
 
-use doctor_core::dpkg::{self, Package};
+use doctor_core::dpkg::Package;
+use doctor_core::installed::{self, PackageSystem};
 use doctor_core::probe::{JOURNAL, Probes, Recording, SESSION_ENVIRONMENT, SYSTEM_UNAME, snapshot};
 use doctor_core::redact::{self, Counts, Redactor, Subjects, User};
 use doctor_core::utc::Utc;
@@ -88,7 +89,8 @@ pub fn report(
     let fs = RootFs::new(&global.root).map_err(|e| Failure::Error(e.to_string()))?;
     let home = crate::home(global);
     let home_text = home.as_deref().map(|h| h.to_string_lossy().into_owned());
-    let packages = dpkg::read_status(&fs).map_err(|e| Failure::Error(e.to_string()))?;
+    let system = PackageSystem::of(&fs).map_err(|e| Failure::Error(e.to_string()))?;
+    let packages = installed::read_database(&fs).map_err(|e| Failure::Error(e.to_string()))?;
 
     // Under --snapshot the document is read again for the bundle: the
     // replayed document is stored as it was written, keys it does not
@@ -113,6 +115,7 @@ pub fn report(
         probes: &probes,
         sessions: &sessions,
         packages: packages.as_deref(),
+        system,
     })
     .map_err(|e| Failure::Error(e.to_string()))?;
 
