@@ -13,19 +13,43 @@
 //! other architecture of a multilib pair it only checks that it exists.
 //! Directories, devices and modes, owners and times are not compared,
 //! as `dpkg --verify` compares contents only.
+//!
+//! Beside each `%config` file the check also looks for what rpm leaves
+//! when an update meets an edited configuration file, the counterparts of
+//! dpkg's `.dpkg-dist` and `.dpkg-old`: `<file>.rpmnew`, the packaged
+//! version an update brought and did not put in force because the file
+//! was edited (`%config(noreplace)`), and `<file>.rpmsave`, the edited
+//! file an update set aside to put its own in force (`%config`). A
+//! `.rpmnew` stands for the edited file's finding, which it explains.
 
 use doctor_core::installed::PackageSystem;
 use doctor_core::rpmdb::{self, DigestAlgo, FILE_GHOST, FILE_MISSINGOK, RpmFile};
-use doctor_core::{CheckError, Context, FileKind, Finding, FsError, md5, sha256};
+use doctor_core::{
+    CheckError, Context, Evidence, FileKind, Finding, FsError, Severity, md5, sha256,
+};
 
 use super::super::verify::{Problem, report};
+use super::super::{ChangedFiles, finding, of_package};
 use super::is_regolith;
 
 pub(in crate::pkg) fn run(cx: &Context) -> Result<Vec<Finding>, CheckError> {
     let mut findings = Vec::new();
     for (package, algo, files) in rpmdb::read_files(&cx.fs, is_regolith)? {
         for file in &files {
+            let mut pending = false;
+            if file.is_config() && file.flags & FILE_GHOST == 0 {
+                for (suffix, found) in [("rpmnew", true), ("rpmsave", false)] {
+                    let aside = format!("{}.{suffix}", file.path);
+                    if cx.fs.kind(&aside)? == FileKind::File {
+                        findings.push(set_aside(&package.name, &file.path, &aside, found));
+                        pending |= found;
+                    }
+                }
+            }
             if let Some(problem) = problem(cx, algo, file)? {
+                if pending && problem == Problem::Changed {
+                    continue;
+                }
                 findings.push(report(
                     PackageSystem::Rpm,
                     &package.name,
@@ -37,6 +61,43 @@ pub(in crate::pkg) fn run(cx: &Context) -> Result<Vec<Finding>, CheckError> {
         }
     }
     Ok(findings)
+}
+
+/// The finding for a configuration file rpm set aside: the packaged
+/// version an update did not put in force (`.rpmnew`), or the edited
+/// file it replaced (`.rpmsave`).
+fn set_aside(name: &str, path: &str, aside: &str, rpmnew: bool) -> Finding {
+    let (severity, note, message, fix) = if rpmnew {
+        (
+            Severity::Warning,
+            "rpmnew",
+            format!(
+                "{aside} holds the {path} an update of {name} brought, and it is not in force: {path} had been edited, so rpm kept the edited one"
+            ),
+            format!(
+                "Compare the two with `diff -u {path} {aside}`, merge what you need into {path}, then remove {aside}."
+            ),
+        )
+    } else {
+        (
+            Severity::Info,
+            "rpmsave",
+            format!(
+                "{aside} holds an edited {path} that an update of {name} set aside to put its own in force"
+            ),
+            format!(
+                "Move the changes you still want from {aside} into {path} or your own configuration, then remove {aside}."
+            ),
+        )
+    };
+    finding(
+        ChangedFiles::ID,
+        ChangedFiles::FIX_CLASS,
+        severity,
+        message,
+        vec![of_package(Evidence::file(aside), name).with_note(note)],
+        fix,
+    )
 }
 
 /// What is wrong with one recorded file, as `rpm -V` judges it.
@@ -223,5 +284,67 @@ mod tests {
         let cx = Context::new(RootFs::new(tree.root()).unwrap());
         assert_eq!(ChangedFiles.package_system(), None);
         assert!(ChangedFiles.run(&cx).unwrap().is_empty());
+    }
+
+    #[test]
+    fn configuration_rpm_set_aside_on_update() {
+        let wm = Rpm::regolith("regolith-i3-root-config").with_files(vec![
+            RpmFile::config("/etc/regolith/i3/config", "packaged\n"),
+            RpmFile::config("/etc/regolith/sway/config", "packaged\n"),
+            RpmFile::config("/etc/regolith/picom/config", "packaged\n"),
+            RpmFile::regular("/usr/share/regolith/data", "packaged\n"),
+        ]);
+        let tree = fedora(&[wm]);
+        tree.file("/etc/regolith/i3/config", "edited\n")
+            .file("/etc/regolith/i3/config.rpmnew", "packaged\n")
+            .file("/etc/regolith/sway/config", "packaged\n")
+            .file("/etc/regolith/sway/config.rpmsave", "edited\n")
+            .file("/etc/regolith/picom/config", "edited\n")
+            .file("/usr/share/regolith/data", "packaged\n")
+            // Only configuration files count.
+            .file("/usr/share/regolith/data.rpmnew", "x\n")
+            // A directory is no file rpm left.
+            .dir("/etc/regolith/picom/config.rpmsave");
+        let wm = "regolith-i3-root-config";
+        // The edited i3 config is explained by its .rpmnew; the edited
+        // picom config has none.
+        assert_eq!(
+            tuples(&run(&tree)),
+            [
+                tuple(Info, "/etc/regolith/picom/config", wm, "changed-conffile"),
+                tuple(Info, "/etc/regolith/sway/config.rpmsave", wm, "rpmsave"),
+                tuple(Warning, "/etc/regolith/i3/config.rpmnew", wm, "rpmnew"),
+            ]
+        );
+        let found = run(&tree);
+        let rpmnew = found
+            .iter()
+            .find(|f| f.severity == Warning)
+            .expect("the .rpmnew finding");
+        assert_eq!(
+            rpmnew.message,
+            "/etc/regolith/i3/config.rpmnew holds the /etc/regolith/i3/config an update of regolith-i3-root-config brought, and it is not in force: /etc/regolith/i3/config had been edited, so rpm kept the edited one"
+        );
+        assert_eq!(
+            rpmnew.fixes[0].summary,
+            "Compare the two with `diff -u /etc/regolith/i3/config /etc/regolith/i3/config.rpmnew`, merge what you need into /etc/regolith/i3/config, then remove /etc/regolith/i3/config.rpmnew."
+        );
+        // Merged and removed: nothing left to report.
+        tree.file("/etc/regolith/i3/config", "packaged\n");
+        std::fs::remove_file(tree.path("/etc/regolith/i3/config.rpmnew")).unwrap();
+        std::fs::remove_file(tree.path("/etc/regolith/sway/config.rpmsave")).unwrap();
+        assert_eq!(run(&tree).len(), 1);
+        // A deleted configuration file is reported even beside a .rpmnew.
+        std::fs::remove_file(tree.path("/etc/regolith/i3/config")).unwrap();
+        tree.file("/etc/regolith/i3/config.rpmnew", "packaged\n");
+        let notes: Vec<Option<String>> = tuples(&run(&tree)).into_iter().map(|t| t.4).collect();
+        assert_eq!(
+            notes,
+            [
+                Some("changed-conffile".to_owned()),
+                Some("missing-conffile".to_owned()),
+                Some("rpmnew".to_owned()),
+            ]
+        );
     }
 }
