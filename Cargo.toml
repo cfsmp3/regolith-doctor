@@ -1,6 +1,11 @@
 [workspace]
 resolver = "3"
-members = ["crates/doctor-core", "crates/doctor-checks", "crates/regolith-doctor"]
+members = [
+    "crates/doctor-core",
+    "crates/doctor-checks",
+    "crates/regolith-doctor",
+    "crates/regolith-doctor-gtk",
+]
 
 [workspace.package]
 version = "0.1.0"
