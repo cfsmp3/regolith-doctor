@@ -471,3 +471,49 @@ fn lock_and_media_keys() {
         messages(&found)
     );
 }
+
+#[test]
+fn lock_program_advice_names_its_package() {
+    let tree = system(&[]);
+    let resources = format!("{HOME}/.config/regolith3/Xresources");
+    let lock_fix = |tree: &TempTree| -> String {
+        let found = run(tree, &LockSafety);
+        let lock = found
+            .iter()
+            .find(|f| f.severity == Severity::Error)
+            .unwrap_or_else(|| panic!("{:#?}", messages(&found)));
+        lock.fixes[0].summary.clone()
+    };
+    tree.file(&resources, "wm.program.lock_i3: xsecurelock --now\n");
+    assert_eq!(
+        lock_fix(&tree),
+        "Install xsecurelock, or set wm.program.lock_i3 to a lock program that is installed."
+    );
+    // The i3 session locks through dbus-send, which no package of its own
+    // name ships.
+    tree.file(
+        &resources,
+        "wm.program.lock_i3: dbus-send --type=method_call --dest=org.gnome.ScreenSaver /org/gnome/ScreenSaver org.gnome.ScreenSaver.Lock\n",
+    );
+    assert_eq!(
+        lock_fix(&tree),
+        "Install dbus-bin (`sudo apt install dbus-bin`), or set wm.program.lock_i3 to a lock program that is installed."
+    );
+    tree.file("/etc/os-release", "ID=fedora\nVERSION_ID=44\n");
+    assert_eq!(
+        lock_fix(&tree),
+        "Install dbus-tools (`sudo dnf install dbus-tools`), or set wm.program.lock_i3 to a lock program that is installed."
+    );
+    tree.file(
+        &resources,
+        "wm.program.lock_i3: gdbus call --session --dest org.gnome.ScreenSaver --object-path /org/gnome/ScreenSaver --method org.gnome.ScreenSaver.Lock\n",
+    );
+    assert_eq!(
+        lock_fix(&tree),
+        "Install glib2 (`sudo dnf install glib2`), or set wm.program.lock_i3 to a lock program that is installed."
+    );
+    tree.file("/etc/os-release", "ID=ubuntu\nID_LIKE=debian\n");
+    assert!(
+        lock_fix(&tree).starts_with("Install libglib2.0-bin (`sudo apt install libglib2.0-bin`)")
+    );
+}

@@ -14,7 +14,14 @@ use doctor_core::{CheckError, Evidence, FixClass, Session, Severity};
 
 use super::{LockSafety, SESSIONS};
 use crate::desktop::{Desktop, at, finding};
+use crate::packager::Packager;
 use crate::wm_view::{WmConfig, split_words};
+
+/// Lock commands whose program is not in a package of its own name, and
+/// the Debian package that ships it ([`Packager::name`] gives the other
+/// system's): the i3 session locks through `dbus-send` (dbus-tools on
+/// Fedora) or, in newer configurations, `gdbus` (glib2 on Fedora).
+const PACKAGES: [(&str, &str); 2] = [("dbus-send", "dbus-bin"), ("gdbus", "libglib2.0-bin")];
 
 /// The keys a locked screen has to keep working.
 const MEDIA_KEYS: [&str; 5] = [
@@ -101,6 +108,17 @@ fn lock_program(
         }),
     };
     if let Program::Missing(name) = program::resolve(&desktop.cx.fs, command, desktop.home())? {
+        let install = match PACKAGES.iter().find(|(program, _)| *program == name) {
+            Some((_, package)) => {
+                let packager = Packager::of(&desktop.cx.fs);
+                format!(
+                    "Install {} (`{}`)",
+                    packager.name(package),
+                    packager.install(&[package])
+                )
+            }
+            None => format!("Install {name}"),
+        };
         out.push(Proposal::manual(finding(
             LockSafety::ID,
             Severity::Error,
@@ -108,7 +126,7 @@ fn lock_program(
             &[session],
             format!("The lock program {name} of {resource} is not installed, so locking the screen does nothing"),
             source.clone().into_iter().collect(),
-            format!("Install {name}, or set {resource} to a lock program that is installed."),
+            format!("{install}, or set {resource} to a lock program that is installed."),
         )));
     }
     if session == Session::Sway {

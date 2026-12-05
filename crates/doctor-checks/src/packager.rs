@@ -7,6 +7,8 @@ use doctor_core::installed::PackageSystem;
 
 /// Debian package names whose Fedora package has another name.
 const FEDORA_NAMES: &[(&str, &str)] = &[
+    ("dbus-bin", "dbus-tools"),
+    ("libglib2.0-bin", "glib2"),
     ("mate-polkit-bin", "mate-polkit"),
     (
         "xserver-xorg-input-synaptics",
