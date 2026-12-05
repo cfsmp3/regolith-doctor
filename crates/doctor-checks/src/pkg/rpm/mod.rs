@@ -29,6 +29,6 @@ use doctor_core::rpmdb::RpmPackage;
 const REGOLITH_VENDOR: &str = "Fedora Copr - group @regolith";
 
 /// Whether the Regolith COPR built a package.
-fn is_regolith(package: &RpmPackage) -> bool {
+pub(super) fn is_regolith(package: &RpmPackage) -> bool {
     package.vendor.as_deref() == Some(REGOLITH_VENDOR)
 }

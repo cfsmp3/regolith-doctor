@@ -725,41 +725,87 @@ fn fedora_change() -> (TempTree, TempTree) {
 }
 
 #[test]
-fn on_fedora_packages_and_sources_are_skipped_not_unchanged() {
+fn on_fedora_packages_compare_rpm_records_and_sources_are_skipped() {
     let (from, to) = fedora_change();
     let areas = ["--area", "packages", "--area", "sources", "--all"];
     let (code, doc) = compare(&from, &to, &areas);
-    // Nothing was compared: no area, no change, and status 3 rather than
-    // the 0 that says the sides agree.
-    assert_eq!(code, 3, "{doc}");
-    assert_eq!(doc["areas"], json!([]));
-    assert_eq!(doc["changes"], json!([]));
-    assert_eq!(doc["summary"], json!({}));
+    assert_eq!(code, 1, "{doc}");
+    assert_eq!(doc["areas"], json!(["packages"]));
+    let n = Value::Null;
+    assert_eq!(
+        changes(&doc),
+        [
+            change(
+                "packages",
+                "removed",
+                "i3xrocks-battery",
+                n.clone(),
+                json!("1.0-1.fc44"),
+                n.clone()
+            ),
+            change(
+                "packages",
+                "added",
+                "nordic",
+                n.clone(),
+                n.clone(),
+                json!("1.0-1.fc44")
+            ),
+            change(
+                "packages",
+                "added",
+                "regolith-look-nord",
+                n.clone(),
+                n.clone(),
+                json!("1.0-1.fc44")
+            ),
+        ]
+    );
     assert_eq!(
         doc["skipped"],
-        json!([
-            { "area": "packages", "reason": "needs-dpkg" },
-            { "area": "sources", "reason": "needs-dpkg" },
-        ])
+        json!([{ "area": "sources", "reason": "needs-dpkg" }])
     );
     let mut args = vec!["compare", "--from", path(&from), "--to", path(&to)];
     args.extend_from_slice(&areas);
     let out = doctor(&args);
-    assert_eq!(out.status.code(), Some(3));
+    assert_eq!(out.status.code(), Some(1));
     let stdout = String::from_utf8(out.stdout).unwrap();
-    let lines: Vec<&str> = stdout.lines().skip(2).collect();
+    let tail: Vec<&str> = stdout.lines().rev().take(2).collect();
     assert_eq!(
-        lines,
+        tail,
         [
-            "skipped packages: needs-dpkg (a side keeps its packages with rpm, and rpm packages are not compared yet)",
+            "3 changes (packages: added 2, removed 1); skipped: sources",
             "skipped sources: needs-dpkg (a side keeps its packages with rpm, and dnf repositories are not compared yet)",
-            "nothing compared; skipped: packages, sources",
         ],
         "{stdout}"
     );
 
-    // With an area that can be compared, its changes count and the
-    // skipped areas are still named.
+    // Nothing compared: no area, no change, and status 3 rather than the
+    // 0 that says the sides agree.
+    let (code, doc) = compare(&from, &to, &["--area", "sources"]);
+    assert_eq!(code, 3, "{doc}");
+    assert_eq!(doc["areas"], json!([]));
+    assert_eq!(doc["changes"], json!([]));
+    assert_eq!(doc["summary"], json!({}));
+    let out = doctor(&[
+        "compare",
+        "--from",
+        path(&from),
+        "--to",
+        path(&to),
+        "--area",
+        "sources",
+    ]);
+    assert_eq!(out.status.code(), Some(3));
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(
+        stdout.lines().last().unwrap(),
+        "nothing compared; skipped: sources",
+        "{stdout}"
+    );
+
+    // An upgrade with the same packages: the release changed, nothing
+    // else, and the skipped area is still named.
     let bash = [Rpm::new("bash")];
     let (from, to) = (fedora("43", &bash), fedora("44", &bash));
     let (code, doc) = compare(
@@ -770,7 +816,7 @@ fn on_fedora_packages_and_sources_are_skipped_not_unchanged() {
         ],
     );
     assert_eq!(code, 1, "{doc}");
-    assert_eq!(doc["areas"], json!(["system"]));
+    assert_eq!(doc["areas"], json!(["system", "packages"]));
     assert_eq!(
         changes(&doc),
         [change(
@@ -791,12 +837,12 @@ fn on_fedora_packages_and_sources_are_skipped_not_unchanged() {
         "--area",
         "system",
         "--area",
-        "packages",
+        "sources",
     ]);
     let stdout = String::from_utf8(out.stdout).unwrap();
     assert_eq!(
         stdout.lines().last().unwrap(),
-        "1 change (system: changed 1); skipped: packages",
+        "1 change (system: changed 1); skipped: sources",
         "{stdout}"
     );
 }
@@ -809,8 +855,22 @@ fn a_dpkg_side_against_an_rpm_side_skips_packages_and_sources() {
     assert_eq!(
         doc["skipped"],
         json!([
-            { "area": "packages", "reason": "needs-dpkg" },
-            { "area": "sources", "reason": "needs-dpkg" },
+            { "area": "packages", "reason": "package-systems-differ" },
+            { "area": "sources", "reason": "package-systems-differ" },
         ])
+    );
+    let out = doctor(&[
+        "compare",
+        "--from",
+        path(&from),
+        "--to",
+        path(&to),
+        "--area",
+        "packages",
+    ]);
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        stdout.contains("skipped packages: package-systems-differ (one side keeps its packages with dpkg, the other with rpm)"),
+        "{stdout}"
     );
 }
