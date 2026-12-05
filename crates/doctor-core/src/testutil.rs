@@ -543,3 +543,179 @@ pub fn rpm_database_of_headers(headers: &[Vec<u8>]) -> Vec<u8> {
     let root = b.table(&rows, 1);
     b.finish(&[("Packages", root)])
 }
+
+/// A journal file holding `entries` (`__REALTIME_TIMESTAMP` and fields),
+/// in the regular or the compact layout, laid out as journald lays it out:
+/// header, the two hash tables, field objects, data objects (each with its
+/// first entry and an entry array for the others), entry objects. The
+/// payloads listed in `compressed` are flagged as ZSTD-compressed (and
+/// left as they are). Hash values are not computed: the doctor walks the
+/// chains rather than hashing.
+pub fn journal_file(
+    entries: &[(u64, Vec<(&str, String)>)],
+    compact: bool,
+    compressed: &[&str],
+) -> Vec<u8> {
+    const HEADER: u64 = 272;
+    const BUCKETS: u64 = 7;
+    fn align(n: u64) -> u64 {
+        n.div_ceil(8) * 8
+    }
+    // Distinct field names and payloads, in first-seen order.
+    let mut names: Vec<String> = Vec::new();
+    let mut payloads: Vec<(String, usize, Vec<usize>)> = Vec::new();
+    for (i, (_, fields)) in entries.iter().enumerate() {
+        for (name, value) in fields {
+            let payload = format!("{name}={value}");
+            let field = match names.iter().position(|n| n == name) {
+                Some(f) => f,
+                None => {
+                    names.push((*name).to_owned());
+                    names.len() - 1
+                }
+            };
+            match payloads.iter_mut().find(|(p, _, _)| *p == payload) {
+                Some((_, _, list)) => list.push(i),
+                None => payloads.push((payload, field, vec![i])),
+            }
+        }
+    }
+    let data_fixed: u64 = if compact { 72 } else { 64 };
+    let item: u64 = if compact { 4 } else { 16 };
+    let array_item: u64 = if compact { 4 } else { 8 };
+    let table_size = 16 + BUCKETS * 16;
+    let field_table = HEADER;
+    let data_table = field_table + table_size;
+    let mut at = data_table + table_size;
+    let field_at: Vec<u64> = names
+        .iter()
+        .map(|n| {
+            let here = at;
+            at += align(40 + n.len() as u64);
+            here
+        })
+        .collect();
+    let data_at: Vec<u64> = payloads
+        .iter()
+        .map(|(p, _, _)| {
+            let here = at;
+            at += align(data_fixed + p.len() as u64);
+            here
+        })
+        .collect();
+    let array_at: Vec<u64> = payloads
+        .iter()
+        .map(|(_, _, list)| {
+            if list.len() < 2 {
+                return 0;
+            }
+            let here = at;
+            at += align(24 + array_item * (list.len() as u64 - 1));
+            here
+        })
+        .collect();
+    let entry_at: Vec<u64> = entries
+        .iter()
+        .map(|(_, fields)| {
+            let here = at;
+            at += align(64 + item * fields.len() as u64);
+            here
+        })
+        .collect();
+    let mut out = vec![0u8; at as usize];
+    let put64 = |out: &mut Vec<u8>, at: u64, v: u64| {
+        out[at as usize..at as usize + 8].copy_from_slice(&v.to_le_bytes());
+    };
+    let put32 = |out: &mut Vec<u8>, at: u64, v: u32| {
+        out[at as usize..at as usize + 4].copy_from_slice(&v.to_le_bytes());
+    };
+    let object = |out: &mut Vec<u8>, at: u64, kind: u8, flags: u8, size: u64| {
+        out[at as usize] = kind;
+        out[at as usize + 1] = flags;
+        out[at as usize + 8..at as usize + 16].copy_from_slice(&size.to_le_bytes());
+    };
+    // Header.
+    out[..8].copy_from_slice(b"LPKSHHRH");
+    put32(&mut out, 12, 4 | if compact { 16 } else { 0 });
+    put64(&mut out, 88, HEADER);
+    put64(&mut out, 96, at - HEADER);
+    put64(&mut out, 104, data_table + 16);
+    put64(&mut out, 112, BUCKETS * 16);
+    put64(&mut out, 120, field_table + 16);
+    put64(&mut out, 128, BUCKETS * 16);
+    put64(&mut out, 152, entries.len() as u64);
+    // Hash tables; fields chain through their buckets, name length modulo
+    // the bucket count.
+    object(&mut out, field_table, 5, 0, table_size);
+    object(&mut out, data_table, 4, 0, table_size);
+    let mut tails: Vec<u64> = vec![0; BUCKETS as usize];
+    for (f, name) in names.iter().enumerate() {
+        let bucket = name.len() as u64 % BUCKETS;
+        let slot = field_table + 16 + bucket * 16;
+        if tails[bucket as usize] == 0 {
+            put64(&mut out, slot, field_at[f]);
+        } else {
+            put64(&mut out, tails[bucket as usize] + 24, field_at[f]);
+        }
+        put64(&mut out, slot + 8, field_at[f]);
+        tails[bucket as usize] = field_at[f];
+        object(&mut out, field_at[f], 2, 0, 40 + name.len() as u64);
+        let start = field_at[f] as usize + 40;
+        out[start..start + name.len()].copy_from_slice(name.as_bytes());
+    }
+    // Data objects, chained per field in first-seen order.
+    let mut last_of_field: Vec<u64> = vec![0; names.len()];
+    for (d, (payload, field, list)) in payloads.iter().enumerate() {
+        let here = data_at[d];
+        let flags = if compressed.contains(&payload.as_str()) {
+            4
+        } else {
+            0
+        };
+        object(&mut out, here, 1, flags, data_fixed + payload.len() as u64);
+        if last_of_field[*field] == 0 {
+            put64(&mut out, field_at[*field] + 32, here);
+        } else {
+            put64(&mut out, last_of_field[*field] + 32, here);
+        }
+        last_of_field[*field] = here;
+        put64(&mut out, here + 40, entry_at[list[0]]);
+        put64(&mut out, here + 48, array_at[d]);
+        put64(&mut out, here + 56, list.len() as u64);
+        let start = (here + data_fixed) as usize;
+        out[start..start + payload.len()].copy_from_slice(payload.as_bytes());
+        if array_at[d] != 0 {
+            let a = array_at[d];
+            object(&mut out, a, 6, 0, 24 + array_item * (list.len() as u64 - 1));
+            for (k, e) in list[1..].iter().enumerate() {
+                let slot = a + 24 + array_item * k as u64;
+                if compact {
+                    put32(&mut out, slot, entry_at[*e] as u32);
+                } else {
+                    put64(&mut out, slot, entry_at[*e]);
+                }
+            }
+        }
+    }
+    // Entries.
+    for (e, (realtime, fields)) in entries.iter().enumerate() {
+        let here = entry_at[e];
+        object(&mut out, here, 3, 0, 64 + item * fields.len() as u64);
+        put64(&mut out, here + 16, e as u64 + 1);
+        put64(&mut out, here + 24, *realtime);
+        for (k, (name, value)) in fields.iter().enumerate() {
+            let payload = format!("{name}={value}");
+            let d = payloads
+                .iter()
+                .position(|(p, _, _)| *p == payload)
+                .expect("collected above");
+            let slot = here + 64 + item * k as u64;
+            if compact {
+                put32(&mut out, slot, data_at[d] as u32);
+            } else {
+                put64(&mut out, slot, data_at[d]);
+            }
+        }
+    }
+    out
+}

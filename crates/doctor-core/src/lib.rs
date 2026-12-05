@@ -18,6 +18,7 @@
 //!   diversions and alternatives.
 //! - [`sqlite`]: a read-only reader of SQLite database files.
 //! - [`rpmdb`]: rpm's database of installed packages, read with [`sqlite`].
+//! - [`journal`]: entries of systemd's journal files, read without journalctl.
 //! - [`version`]: Debian version numbers and their ordering.
 //! - [`relation`]: dependency expressions such as `Depends`.
 //! - [`installed`]: the installed set: installed packages, what satisfies a
@@ -83,6 +84,7 @@ pub mod i3status_rs;
 pub mod i3xrocks;
 pub mod id;
 pub mod installed;
+pub mod journal;
 pub mod kanshi;
 pub mod markup;
 pub mod md5;
