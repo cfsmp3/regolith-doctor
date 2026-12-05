@@ -16,6 +16,7 @@ mod session;
 mod settings;
 mod snapshot;
 mod upgrade;
+mod validate;
 
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
@@ -207,7 +208,11 @@ fn run(cli: &Cli, root_or_snapshot_given: bool) -> Result<ExitStatus, Failure> {
         Command::Undo { txid } => fix::undo(global, txid.as_deref()),
         Command::Config { session } => config::config(global, *session),
         Command::History => fix::history(global),
-        other => Err(Failure::NotImplemented(format!("`{}`", other.name()))),
+        Command::Validate { session } => validate::validate(global, *session),
+        // Both returned above, before the probes.
+        Command::Compare { .. } | Command::UpgradeCheck { .. } => {
+            unreachable!("compare and upgrade-check run before the probes are read")
+        }
     }
 }
 

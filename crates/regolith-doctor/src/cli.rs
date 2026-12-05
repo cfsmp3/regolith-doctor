@@ -164,7 +164,7 @@ pub enum Command {
     },
     /// List fix transactions
     History,
-    /// Ask i3 and sway themselves to validate the configuration (not implemented yet)
+    /// Ask i3 and sway themselves to check each session's configuration, every message mapped to its file and line
     Validate {
         /// Session to validate
         #[arg(long, value_enum, default_value_t = SessionArg::Both)]
@@ -241,29 +241,4 @@ pub enum SnapshotAction {
         /// Directory to write
         dir: PathBuf,
     },
-}
-
-impl Command {
-    /// The command's name, for messages.
-    pub fn name(&self) -> &'static str {
-        match self {
-            Command::Check { .. } => "check",
-            Command::Explain { .. } => "explain",
-            Command::Session { .. } => "session",
-            Command::Keys { .. } => "keys",
-            Command::Settings { .. } => "settings",
-            Command::Bar { .. } => "bar",
-            Command::Keyboard { .. } => "keyboard",
-            Command::Config { .. } => "config",
-            Command::Fix { .. } => "fix",
-            Command::Undo { .. } => "undo",
-            Command::History => "history",
-            Command::Validate { .. } => "validate",
-            Command::Live { .. } => "live",
-            Command::Snapshot { .. } => "snapshot save",
-            Command::Compare { .. } => "compare",
-            Command::UpgradeCheck { .. } => "upgrade-check",
-            Command::Report { .. } => "report",
-        }
-    }
 }
