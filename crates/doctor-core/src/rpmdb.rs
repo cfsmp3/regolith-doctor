@@ -10,6 +10,7 @@
 //! picks, what rpm recorded of each file (flags, mode, digest, link
 //! target), which `rpm -V` compares with the disk.
 
+use std::cmp::Ordering;
 use std::io;
 
 use crate::rootfs::{FsError, RootFs};
@@ -117,6 +118,113 @@ impl RpmPackage {
             None => self.name.clone(),
         }
     }
+}
+
+/// rpm's order between two version (or release) texts, as `rpmvercmp`
+/// computes it: the texts are cut into runs of digits and runs of ASCII
+/// letters, anything else separating them; digit runs compare as numbers
+/// and beat letter runs; `~` sorts before everything, even the end of the
+/// text, and `^` after the end of the text but before anything else.
+pub fn vercmp(a: &str, b: &str) -> Ordering {
+    if a == b {
+        return Ordering::Equal;
+    }
+    let separator = |c: u8| !c.is_ascii_alphanumeric() && c != b'~' && c != b'^';
+    let (mut one, mut two) = (a.as_bytes(), b.as_bytes());
+    while !one.is_empty() || !two.is_empty() {
+        while one.first().is_some_and(|&c| separator(c)) {
+            one = &one[1..];
+        }
+        while two.first().is_some_and(|&c| separator(c)) {
+            two = &two[1..];
+        }
+        let (x, y) = (one.first().copied(), two.first().copied());
+        if x == Some(b'~') || y == Some(b'~') {
+            if x != Some(b'~') {
+                return Ordering::Greater;
+            }
+            if y != Some(b'~') {
+                return Ordering::Less;
+            }
+            (one, two) = (&one[1..], &two[1..]);
+            continue;
+        }
+        if x == Some(b'^') || y == Some(b'^') {
+            match (x, y) {
+                (None, _) => return Ordering::Less,
+                (_, None) => return Ordering::Greater,
+                (Some(x), _) if x != b'^' => return Ordering::Greater,
+                (_, Some(y)) if y != b'^' => return Ordering::Less,
+                _ => {}
+            }
+            (one, two) = (&one[1..], &two[1..]);
+            continue;
+        }
+        let (Some(x), Some(_)) = (x, y) else {
+            break;
+        };
+        let numeric = x.is_ascii_digit();
+        let class = |c: &u8| {
+            if numeric {
+                c.is_ascii_digit()
+            } else {
+                c.is_ascii_alphabetic()
+            }
+        };
+        let run = |s: &[u8]| s.iter().take_while(|c| class(c)).count();
+        let (n, m) = (run(one), run(two));
+        // A digit run against a letter run: the digits are newer.
+        if m == 0 {
+            return if numeric {
+                Ordering::Greater
+            } else {
+                Ordering::Less
+            };
+        }
+        let (mut p, mut q) = (&one[..n], &two[..m]);
+        if numeric {
+            while p.first() == Some(&b'0') {
+                p = &p[1..];
+            }
+            while q.first() == Some(&b'0') {
+                q = &q[1..];
+            }
+            match p.len().cmp(&q.len()) {
+                Ordering::Equal => {}
+                longer => return longer,
+            }
+        }
+        match p.cmp(q) {
+            Ordering::Equal => {}
+            other => return other,
+        }
+        (one, two) = (&one[n..], &two[m..]);
+    }
+    match (one.is_empty(), two.is_empty()) {
+        (true, true) => Ordering::Equal,
+        (true, false) => Ordering::Less,
+        _ => Ordering::Greater,
+    }
+}
+
+/// rpm's order between two `[epoch:]version-release` texts as
+/// [`RpmPackage::evr`] writes them: by epoch (none counting as 0), then
+/// version, then release, each with [`vercmp`].
+pub fn evrcmp(a: &str, b: &str) -> Ordering {
+    fn split(evr: &str) -> (u64, &str, &str) {
+        let (epoch, rest) = match evr.split_once(':') {
+            Some((epoch, rest)) if epoch.bytes().all(|c| c.is_ascii_digit()) => {
+                (epoch.parse().unwrap_or(0), rest)
+            }
+            _ => (0, evr),
+        };
+        let (version, release) = rest.rsplit_once('-').unwrap_or((rest, ""));
+        (epoch, version, release)
+    }
+    let ((e1, v1, r1), (e2, v2, r2)) = (split(a), split(b));
+    e1.cmp(&e2)
+        .then_with(|| vercmp(v1, v2))
+        .then_with(|| vercmp(r1, r2))
 }
 
 /// The digest algorithm of a package's file digests (`FILEDIGESTALGO`,
@@ -720,5 +828,58 @@ pub(crate) mod tests {
         assert_eq!(detailed[1].1, DigestAlgo::Md5);
         std::fs::remove_file(tree.path(PATHS[0])).unwrap();
         assert!(read_files(&fs, |_| true).unwrap().is_empty());
+    }
+
+    #[test]
+    fn versions_compare_as_rpmvercmp_does() {
+        use Ordering::{Equal, Greater, Less};
+        // From rpm's own rpmvercmp test table.
+        let cases = [
+            ("1.0", "1.0", Equal),
+            ("1.0", "2.0", Less),
+            ("2.0.1", "2.0", Greater),
+            ("2.0.1a", "2.0.1", Greater),
+            ("5.5p1", "5.5p2", Less),
+            ("5.5p10", "5.5p1", Greater),
+            ("10xyz", "10.1xyz", Less),
+            ("xyz10", "xyz10.1", Less),
+            ("xyz.4", "8", Less),
+            ("8", "xyz.4", Greater),
+            ("1.0aa", "1.0a", Greater),
+            ("1.010", "1.10", Equal),
+            ("20101121", "20101122", Less),
+            ("2_0", "2.0", Equal),
+            ("a+", "a_", Equal),
+            ("1.0~rc1", "1.0", Less),
+            ("1.0~rc1", "1.0~rc2", Less),
+            ("1.0~rc1~git123", "1.0~rc1", Less),
+            ("1.0^", "1.0", Greater),
+            ("1.0^git1", "1.0", Greater),
+            ("1.0^git1", "1.01", Less),
+            ("1.0^20160101", "1.0.1", Less),
+            ("1.0^git1~pre", "1.0^git1", Less),
+            ("1.0~rc1^git1", "1.0~rc1", Greater),
+            ("1.0", "1.0^", Less),
+        ];
+        for (a, b, order) in cases {
+            assert_eq!(vercmp(a, b), order, "{a} against {b}");
+            assert_eq!(vercmp(b, a), order.reverse(), "{b} against {a}");
+        }
+    }
+
+    #[test]
+    fn evr_texts_compare_by_epoch_version_then_release() {
+        use Ordering::{Equal, Greater, Less};
+        assert_eq!(evrcmp("1:1.0-1.fc44", "2.0-1.fc44"), Greater);
+        assert_eq!(evrcmp("0:1.0-1.fc44", "1.0-1.fc44"), Equal);
+        assert_eq!(evrcmp("1.0-1.fc44", "1.0-2.fc44"), Less);
+        assert_eq!(
+            evrcmp(
+                "0.11.0-1.20261205.085754gitca9ee64.fc44",
+                "0.11.0-1.20261120.203457gitf2d0076.fc44"
+            ),
+            Greater
+        );
+        assert_eq!(evrcmp("6.0.1-1.fc44", "6.0.1-1.fc44"), Equal);
     }
 }
