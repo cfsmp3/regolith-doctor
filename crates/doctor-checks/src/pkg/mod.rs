@@ -117,7 +117,7 @@ pkg_checks! {
     AutoremoveRisk = 2, Auto, Both, "Core Regolith packages at risk of autoremove", autoremove::run, fixes: autoremove::fixes;
     /// PKG-003: held Regolith packages and upgrades `apt upgrade` keeps
     /// back. See `docs/checks/PKG-003.md`.
-    KeptBack = 3, Guided, Dpkg, "Regolith upgrades kept back or held", upgrade::run;
+    KeptBack = 3, Guided, Both, "Regolith upgrades kept back or held", upgrade::run;
     /// PKG-005: declared conflicts and files claimed twice. See
     /// `docs/checks/PKG-005.md`.
     Conflicting = 5, Guided, Dpkg, "Two packages installed that should not be installed together", conflicts::run;

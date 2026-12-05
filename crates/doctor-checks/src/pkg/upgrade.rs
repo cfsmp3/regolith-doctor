@@ -16,6 +16,9 @@
 //! What all enabled sources offer is read only when an upgrade needs it,
 //! and when one of their lists is kept only compressed nothing is reported,
 //! since what apt can install is then unknown.
+//!
+//! On rpm systems the check reports dnf's versionlocks on Regolith
+//! packages instead ([`super::rpm::lock`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -24,7 +27,7 @@ use doctor_core::relation::{Alternative, Group, Offer};
 use doctor_core::version::Version;
 use doctor_core::{CheckError, Context, Evidence, Finding, Severity, apt_state, dpkg, sources};
 
-use super::{KeptBack, at_stanza, finding, is_regolith, of_package, read_status};
+use super::{KeptBack, at_stanza, finding, is_regolith, is_rpm, of_package, read_status};
 use crate::apt::current_sources;
 
 /// The dependency fields an upgrade must satisfy, in the order they are
@@ -112,6 +115,9 @@ enum Blocked {
 }
 
 pub(super) fn run(cx: &Context) -> Result<Vec<Finding>, CheckError> {
+    if is_rpm(cx)? {
+        return super::rpm::lock::run(cx);
+    }
     let packages = read_status(cx)?;
     let set = InstalledSet::new(&packages);
     let native = dpkg::native_architecture(&packages);
