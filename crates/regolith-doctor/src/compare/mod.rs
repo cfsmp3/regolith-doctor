@@ -22,6 +22,7 @@ mod system;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use doctor_core::installed::PackageSystem;
 use doctor_core::probe::{LiveEnv, Probes, snapshot};
 use doctor_core::registry::installed_sessions;
 use doctor_core::{Context, ExitStatus, FileKind, RootFs, Session};
@@ -202,6 +203,29 @@ struct Roots<'a> {
     sessions: Vec<Session>,
 }
 
+impl Roots<'_> {
+    /// The package system of each side, `from` first, by its os-release
+    /// file.
+    fn package_systems(&self) -> Result<[PackageSystem; 2], Failure> {
+        let system = |(side, cx): &(&Side, Context)| {
+            self::side(side, PackageSystem::of(&cx.fs).map_err(|e| e.to_string()))
+        };
+        Ok([system(&self.from)?, system(&self.to)?])
+    }
+
+    /// Why an area that reads files cannot be compared between these two
+    /// roots: `packages` and `sources` read dpkg's and apt's files, which
+    /// an rpm system does not keep (`needs-dpkg`, the reason `check` gives
+    /// for the APT checks there).
+    fn unmet(&self, area: CompareArea) -> Result<Option<&'static str>, Failure> {
+        if !matches!(area, CompareArea::Packages | CompareArea::Sources) {
+            return Ok(None);
+        }
+        let rpm = self.package_systems()?.contains(&PackageSystem::Rpm);
+        Ok(rpm.then_some(doctor_core::report::Skipped::NEEDS_DPKG))
+    }
+}
+
 fn context(side: &Side, fs: &RootFs, home: Option<&Path>) -> Context {
     Context {
         fs: fs.clone(),
@@ -313,6 +337,10 @@ pub fn compare(global: &Global, args: &CompareArgs<'_>) -> Result<ExitStatus, Fa
                 skipped.push(Skipped::area(Some(area), "needs-root"));
                 continue;
             };
+            if let Some(reason) = roots.unmet(area)? {
+                skipped.push(Skipped::area(Some(area), reason));
+                continue;
+            }
             changes.extend(compare_roots(
                 area,
                 roots,
@@ -359,12 +387,43 @@ pub fn compare(global: &Global, args: &CompareArgs<'_>) -> Result<ExitStatus, Fa
     } else {
         print_text(&document);
     }
-    // Status 1 says the two sides differ.
-    Ok(if document.changes.is_empty() {
-        ExitStatus::Clean
-    } else {
+    // Status 1 says the two sides differ. When every area asked for was
+    // skipped nothing was compared, and status 0 would say they agree.
+    Ok(if !document.changes.is_empty() {
         ExitStatus::Warnings
+    } else if document.areas.is_empty() {
+        ExitStatus::Failure
+    } else {
+        ExitStatus::Clean
     })
+}
+
+/// What an area-level reason means, for the text form.
+fn explain(skipped: &Skipped) -> Option<&'static str> {
+    if skipped.check.is_some() || skipped.probe.is_some() {
+        return None;
+    }
+    Some(match (skipped.area, skipped.reason.as_str()) {
+        (None, "no-home") => "the home is not a directory in every root side",
+        (Some(_), "needs-root") => "a snapshot side has no files",
+        (Some(_), "needs-session") => "a side has no session data",
+        (Some(CompareArea::Packages), "needs-dpkg") => {
+            "a side keeps its packages with rpm, and rpm packages are not compared yet"
+        }
+        (Some(CompareArea::Sources), "needs-dpkg") => {
+            "a side keeps its packages with rpm, and dnf repositories are not compared yet"
+        }
+        _ => return None,
+    })
+}
+
+/// The areas skipped as a whole, in area order.
+fn skipped_areas(doc: &Document) -> Vec<&'static str> {
+    doc.skipped
+        .iter()
+        .filter(|s| s.check.is_none() && s.probe.is_none())
+        .filter_map(|s| s.area.map(CompareArea::name))
+        .collect()
 }
 
 fn describe(name: &str, side: &SideDoc) -> String {
@@ -407,19 +466,123 @@ fn print_text(doc: &Document) {
             .or(s.probe.as_deref())
             .map(|w| format!(" {w}"))
             .unwrap_or_default();
-        println!("skipped {area}{what}: {}", s.reason);
+        let why = explain(s).map(|w| format!(" ({w})")).unwrap_or_default();
+        println!("skipped {area}{what}: {}{why}", s.reason);
     }
-    let total = doc.summary.total();
-    let mut line = format!("{total} change{}", if total == 1 { "" } else { "s" });
-    let parts = doc.summary.describe();
-    if !parts.is_empty() {
-        line.push_str(&format!(" ({})", parts.join("; ")));
+    println!("{}", summary_line(doc));
+}
+
+/// The last line of the text form: the changes, or `nothing compared`
+/// when every area asked for was skipped, then the areas skipped, so that
+/// a skipped area never reads as one without changes.
+fn summary_line(doc: &Document) -> String {
+    let skipped = skipped_areas(doc);
+    let mut line = if doc.areas.is_empty() {
+        "nothing compared".to_owned()
+    } else {
+        let total = doc.summary.total();
+        let mut line = format!("{total} change{}", if total == 1 { "" } else { "s" });
+        let parts = doc.summary.describe();
+        if !parts.is_empty() {
+            line.push_str(&format!(" ({})", parts.join("; ")));
+        }
+        if let Some(n) = doc.summary.persisting() {
+            line.push_str(&format!(
+                ", {n} finding{} persisting",
+                if n == 1 { "" } else { "s" }
+            ));
+        }
+        line
+    };
+    if !skipped.is_empty() {
+        line.push_str(&format!("; skipped: {}", skipped.join(", ")));
     }
-    if let Some(n) = doc.summary.persisting() {
-        line.push_str(&format!(
-            ", {n} finding{} persisting",
-            if n == 1 { "" } else { "s" }
-        ));
+    line
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn document(areas: &[CompareArea], skipped: Vec<Skipped>, changes: Vec<Change>) -> Document {
+        let side = || SideDoc {
+            root: Some("/".into()),
+            snapshot: None,
+            home: None,
+            session: None,
+        };
+        let persisting = areas.contains(&CompareArea::Findings).then_some(2);
+        Document {
+            schema_version: SCHEMA_VERSION,
+            from: side(),
+            to: side(),
+            areas: areas.to_vec(),
+            summary: Summary::new(&changes, persisting),
+            skipped,
+            changes,
+        }
     }
-    println!("{line}");
+
+    #[test]
+    fn a_run_whose_areas_were_all_skipped_compared_nothing() {
+        let doc = document(
+            &[],
+            vec![
+                Skipped::area(Some(CompareArea::Packages), "needs-dpkg"),
+                Skipped::area(Some(CompareArea::Sources), "needs-dpkg"),
+            ],
+            Vec::new(),
+        );
+        assert_eq!(
+            summary_line(&doc),
+            "nothing compared; skipped: packages, sources"
+        );
+        assert_eq!(
+            explain(&doc.skipped[0]),
+            Some("a side keeps its packages with rpm, and rpm packages are not compared yet")
+        );
+        assert_eq!(
+            explain(&doc.skipped[1]),
+            Some("a side keeps its packages with rpm, and dnf repositories are not compared yet")
+        );
+    }
+
+    #[test]
+    fn skipped_areas_follow_the_changes_but_checks_and_probes_do_not() {
+        let change = Change::new(
+            CompareArea::System,
+            "changed",
+            "regolith",
+            json!("3.4"),
+            json!("3.5"),
+        );
+        let check = Skipped {
+            area: Some(CompareArea::Findings),
+            check: Some("APT-001".into()),
+            probe: None,
+            reason: "needs-dpkg".into(),
+        };
+        let doc = document(
+            &[CompareArea::System, CompareArea::Findings],
+            vec![
+                Skipped::area(None, "no-home"),
+                Skipped::area(Some(CompareArea::Packages), "needs-dpkg"),
+                check.clone(),
+            ],
+            vec![change],
+        );
+        assert_eq!(
+            summary_line(&doc),
+            "1 change (system: changed 1), 2 findings persisting; skipped: packages"
+        );
+        assert_eq!(explain(&check), None);
+        assert_eq!(
+            explain(&doc.skipped[0]),
+            Some("the home is not a directory in every root side")
+        );
+        // Without a skipped area the line is what it always was.
+        let doc = document(&[CompareArea::System], Vec::new(), Vec::new());
+        assert_eq!(summary_line(&doc), "0 changes");
+    }
 }
