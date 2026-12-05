@@ -2,7 +2,7 @@
 
 A tool that diagnoses problems in a [Regolith Desktop](https://regolith-desktop.com) installation and fixes them where that is safe. It knows the common ways a Regolith system goes wrong (apt sources, package sets, window manager partials, Xresources, looks, session environment, bars, displays, keyboard, power) and explains each finding with the file and line it comes from.
 
-It has a command-line interface; a GTK4 window is planned on top of the same core.
+It has a command-line interface and a GTK 4 window, `regolith-doctor-gtk`, on top of the same core.
 
 ## Status
 
@@ -58,6 +58,14 @@ target/release/regolith-doctor report -o ~/regolith-report.tar.gz
 
 `--root` makes the doctor read another system tree instead of `/`, which is how the tests run checks against the fixtures in `tests/fixtures/`.
 
+The window needs the GTK 4 development files, version 4.12 or newer (`libgtk-4-dev` on Debian and Ubuntu, `gtk4-devel` on Fedora); `cargo build --release` builds it with the rest. Start it from a graphical session, X11 or Wayland; it takes the same `--root`, `--home` and `--snapshot` options and a starting `--session` filter:
+
+```sh
+target/release/regolith-doctor-gtk
+target/release/regolith-doctor-gtk --session sway
+target/release/regolith-doctor-gtk --snapshot ~/doctor-snapshot
+```
+
 ## Layout
 
 | Path | Contents |
@@ -65,6 +73,7 @@ target/release/regolith-doctor report -o ~/regolith-report.tar.gz
 | `crates/doctor-core` | Check ids, findings, reports, the check registry, file access under `--root` |
 | `crates/doctor-checks` | The checks and their compiled-in documentation |
 | `crates/regolith-doctor` | The command-line program |
+| `crates/regolith-doctor-gtk` | The GTK 4 window |
 | `data/` | Tables the checks use, with the source of each fact |
 | `docs/` | Design, command line and per-check documentation |
 | `tests/fixtures/` | System trees the tests run against |
