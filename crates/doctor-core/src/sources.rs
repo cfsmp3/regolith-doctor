@@ -91,6 +91,9 @@ pub struct Options {
     /// One-line only: why apt rejects the entry as malformed, if it does.
     /// apt then reads no source at all.
     pub malformed: Option<Malformed>,
+    /// One-line only: the name of every `key=value` option in the list, as
+    /// written and in order, known to the doctor or not.
+    pub keys: Vec<String>,
 }
 
 /// Why apt rejects a one-line entry's option list (the first problem in
@@ -302,6 +305,7 @@ fn parse_one_line_entry(path: &str, line: u32, text: &str, state: State) -> Opti
                 .malformed
                 .get_or_insert_with(|| Malformed::NoValue(key.to_owned()));
         }
+        options.keys.push(key.to_owned());
         match key.to_ascii_lowercase().as_str() {
             "arch" => options.arch = Some(Located::at(comma_list(value), line)),
             "signed-by" => {
@@ -448,6 +452,7 @@ fn stanza_entry(path: &str, fields: Vec<Field>) -> Option<Entry> {
         allow_insecure: text("allow-insecure"),
         allow_weak: text("allow-weak"),
         malformed: None,
+        keys: Vec::new(),
     };
     let state = match text("enabled") {
         Some(enabled) if is_false(&enabled.value) => State::Disabled { line: enabled.line },
