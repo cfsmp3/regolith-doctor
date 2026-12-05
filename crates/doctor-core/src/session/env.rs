@@ -22,7 +22,8 @@
 
 use std::collections::BTreeMap;
 
-use super::{Inputs, SessionType, Spec, envd, envfile, join, pam, shell};
+use super::{Inputs, SessionType, Spec, X11Startup, envd, envfile, join, pam, shell};
+use crate::installed::PackageSystem;
 use crate::rootfs::{FileKind, FsError};
 
 /// Where a value came from.
@@ -161,6 +162,20 @@ pub const NOT_UPLOADED: [&str; 4] = ["NOTIFY_SOCKET", "XDG_SEAT", "XDG_SESSION_I
 /// Xsession's snippet that adds the session's XDG directories.
 pub const XSESSION_XDG: &str = "/etc/X11/Xsession.d/60x11-common_xdg_path";
 
+/// What Fedora's Xsession sources before it starts the session.
+pub const XINITRC_COMMON: &str = "/etc/X11/xinit/xinitrc-common";
+
+/// The `PATH` GDM gives a session before pam_env and the profiles change
+/// it: its `default-path` build option, as Fedora builds it (gdm 50.3,
+/// Fedora 44) and as Debian and Ubuntu build it (gdm3 50, Ubuntu 26.04),
+/// read from each one's gdm-session-worker.
+pub fn display_manager_path(system: PackageSystem) -> &'static str {
+    match system {
+        PackageSystem::Rpm => "/usr/local/bin:/usr/bin",
+        PackageSystem::Dpkg => "/usr/local/bin:/usr/bin:/bin:/usr/games",
+    }
+}
+
 /// A session's environment.
 #[derive(Debug, Clone)]
 pub struct Environment {
@@ -206,6 +221,12 @@ impl Environment {
 
         let mut login = Builder::new(&base);
         // The display manager.
+        login.set(
+            "PATH",
+            Value::Set(display_manager_path(inputs.system).to_owned()),
+            Origin::builtin(Layer::DisplayManager),
+            false,
+        );
         login.set(
             "XDG_SESSION_TYPE",
             Value::Set(
@@ -265,7 +286,9 @@ impl Environment {
         match spec.kind {
             SessionType::X11 => {
                 login.read_profiles(inputs, &profiles)?;
-                login.xsession_dirs();
+                if inputs.x11_startup == X11Startup::Xsession {
+                    login.xsession_dirs();
+                }
                 login.launcher(spec);
             }
             SessionType::Wayland => {
@@ -383,36 +406,53 @@ pub fn profile_files(inputs: &Inputs, spec: &Spec) -> Result<Vec<String>, FsErro
     }
     let home = |rel: &str| inputs.in_home(rel);
     let mut files = Vec::new();
-    match spec.kind {
-        SessionType::X11 => {
+    match (spec.kind, inputs.x11_startup) {
+        (SessionType::X11, X11Startup::Xsession) => {
             files.extend(system);
             files.extend(home(".profile"));
             files.push("/etc/xprofile".to_owned());
             files.extend(home(".xprofile"));
             files.extend(home(".xsessionrc"));
         }
-        SessionType::Wayland => match login_shell(&inputs.shell()) {
-            Shell::Bash => {
-                files.extend(system);
-                for rel in [".bash_profile", ".bash_login", ".profile"] {
-                    if let Some(path) = home(rel) {
-                        if fs.kind(&path)? == FileKind::File {
-                            files.push(path);
-                            break;
-                        }
+        // xinitrc-common sources the locale and ~/.profile, then Xsession
+        // starts the session with `exec -l $SHELL -c`.
+        (SessionType::X11, X11Startup::Xinit) => {
+            files.push("/etc/profile.d/lang.sh".to_owned());
+            files.extend(home(".profile"));
+            files.extend(login_profiles(inputs, system)?);
+        }
+        (SessionType::Wayland, _) => files.extend(login_profiles(inputs, system)?),
+    }
+    Ok(files)
+}
+
+/// The profiles the user's login shell reads, `system` being
+/// `/etc/profile` and `/etc/profile.d/*.sh`.
+fn login_profiles(inputs: &Inputs, system: Vec<String>) -> Result<Vec<String>, FsError> {
+    let fs = &inputs.fs;
+    let home = |rel: &str| inputs.in_home(rel);
+    let mut files = Vec::new();
+    match login_shell(&inputs.shell()) {
+        Shell::Bash => {
+            files.extend(system);
+            for rel in [".bash_profile", ".bash_login", ".profile"] {
+                if let Some(path) = home(rel) {
+                    if fs.kind(&path)? == FileKind::File {
+                        files.push(path);
+                        break;
                     }
                 }
             }
-            Shell::Zsh => {
-                files.extend(home(".zshenv"));
-                files.extend(home(".zprofile"));
-            }
-            Shell::None => {}
-            Shell::Sh => {
-                files.extend(system);
-                files.extend(home(".profile"));
-            }
-        },
+        }
+        Shell::Zsh => {
+            files.extend(home(".zshenv"));
+            files.extend(home(".zprofile"));
+        }
+        Shell::None => {}
+        Shell::Sh => {
+            files.extend(system);
+            files.extend(home(".profile"));
+        }
     }
     Ok(files)
 }
