@@ -39,6 +39,7 @@ Global options may come before or after the command.
 | `snapshot save <DIR>` | Record every probe's answer for replay with `--snapshot` (see [Snapshots](#snapshots)). | works |
 | `compare --from SIDE --to SIDE [--from-snapshot DIR] [--to-snapshot DIR] [--area A]... [--session i3\|sway\|both] [--all]` | What changed for Regolith between two systems: two roots, two snapshots, or a root with its snapshot (see [Compare](#compare)). | works |
 | `report [--session i3\|sway\|both] [--no-redact \| --redact] [-o FILE]` | A support report for bug reports: what `regolith-diagnostic` prints, then the findings, with private data replaced; `-o` writes it as one bundle file (see [Report](#report)). | works |
+| `upgrade-check --to <CODENAME> [--lists <DIR>]` | Foretell what an Ubuntu release upgrade to CODENAME would do to Regolith: whether the upgrader offers it, what happens to the Regolith source and, from the target's package lists, to each Regolith package (see [Upgrade check](#upgrade-check)). | works |
 
 Advice that names a package manager command names apt's on a dpkg system and dnf's on an rpm system (`sudo dnf install`, `sudo dnf reinstall`, `sudo dnf remove`), with Fedora's package names (`mate-polkit` for `mate-polkit-bin`, `xorg-x11-drv-synaptics-legacy` for `xserver-xorg-input-synaptics`).
 
@@ -494,6 +495,80 @@ With no `--area` every area is compared; `--area` (repeatable) limits the compar
 
 The text form prints one line per side, then each area compared with one line per change (`kind key [session]: before -> after`), the skipped items, and one summary line.
 
+## Upgrade check
+
+`upgrade-check --to <CODENAME> [--lists <DIR>]` foretells, before an Ubuntu release upgrade, what it would do to Regolith on the system at `--root`. It reads files only: it writes nothing and starts no program (not apt, dpkg, `do-release-upgrade`, python or `lsb_release`). `--json`, `--root` and `--no-color` apply; `--home` is accepted and changes nothing; `--snapshot` is a usage error, and `--user` exits with status 4 (only this command refuses it; the others accept it).
+
+**Inputs.**
+
+- The running release is `ID`, `VERSION_CODENAME` (else `UBUNTU_CODENAME`) and `VERSION_ID` (else `null`) of the root's os-release (`/etc/os-release`, else `/usr/lib/os-release`), as the apt checks read it. Only Ubuntu (`ID=ubuntu`) is supported: another system, a derivative, a missing os-release or one without a codename is a usage error.
+- `--to` must be a codename of `data/releases.toml`, and not the running one; otherwise it is a usage error.
+- `--lists <DIR>` is a directory on the machine the doctor runs on, not in the root. Every regular file directly in it whose name ends in `_Packages` is read as an uncompressed `Packages` list, in byte order of the names, and all of them make one pool whatever suite or component they belong to; everything else is skipped, compressed lists and symbolic links included. These are the names apt gives its lists, so `apt-get update -o Dir::State::Lists=<DIR>` against the target's sources fills such a directory. Only stanzas with a `Package` field, a valid version and an `Architecture` that is the native one (the installed `dpkg` package's) or `all` count. A `DIR` that is missing, not a directory or without a `_Packages` file is a usage error. Without `--lists` the route and source verdicts are made and no package verdict is.
+
+**The route.** `data/releases.toml` holds the four upgrade indexes Ubuntu publishes (`meta-release`, `meta-release-lts`, `meta-release-development`, `meta-release-lts-development`, as of the date in its header), each row with its codename, version and supported flag, and the LTS codenames. The Prompt setting is read as the release upgrader reads it: `/etc/update-manager/release-upgrades`, then every `/etc/update-manager/release-upgrades.d/*.cfg` whose name does not begin with a dot, in byte order of names. Each is an INI file: only exactly `[DEFAULT]` opens the default section, key and value are parted at the first `=` or `:`, an indented key line counts, an inline `#` is part of the value, and lines starting with `#` or `;` are comments. A `Prompt` key (any letter case) of the `[DEFAULT]` section sets it and the last assignment wins (a file that sets it twice or holds a line that does not parse is not supported); `never` and `no` mean never, `lts` means lts, any other value normal (any letter case), and normal when nothing sets it. The Prompt picks the index (`lts` on an LTS release, `normal` otherwise, nothing for never; development mode, the upgrader's `-d`, takes the `-development` variant), and the upgrader offers the first row after the running codename whose supported flag is set, or in development mode the first row after it; a running codename absent from the index gets nothing. From the offers under the root's Prompt and under a normal Prompt, each without and with development mode:
+
+| Kind | Severity | When |
+|---|---|---|
+| (none) | | `--to` is the plain offer under the root's Prompt. |
+| `prompt` | warning | A normal Prompt or development mode reaches `--to`, but neither offer under the root's Prompt is `--to`. |
+| `development-only` | warning | A normal Prompt or development mode reaches `--to`, but neither plain offer (root's Prompt, normal Prompt) is `--to`. |
+| `release-path` | error | Nothing reaches `--to`; `offered` gives what a normal Prompt offers without and with development mode. |
+
+Route verdicts cite the file and line of the Prompt assignment that prevailed, or nothing when none did.
+
+**The Regolith source.** The enabled `deb` entries the apt checks read as Regolith's (a one-line entry apt rejects as malformed takes no part; Launchpad PPA entries count as retired endpoints, and an entry on the current host without the `/<family>/<channel>` layout gets no source verdict):
+
+| Kind | Severity | When |
+|---|---|---|
+| `no-suite` | error | For an entry on `archive.regolith-desktop.com` with the `/<family>/<channel>` layout, once per channel and component: `data/archive.toml` has no `--to` in `[suites.ubuntu.<channel>]` (the ubuntu table, whatever the family), or the component is neither `main` nor a series it lists for `--to`. Evidence: the entry's line, or the stanza's `Suites:` line. |
+| `source-disabled` | warning | Once per entry of those and on retired Regolith endpoints (see APT-002). `how` is `renamed` for a one-line entry with an option other than `arch` and `trusted`, names compared exactly (`ARCH=`, `arch+=` and `arch-=` are other options; python-apt calls the entry invalid, so the upgrader renames the file to `<name>.disabled` and comments its lines out), else `enabled-no` (the upgrader converts a one-line entry to deb822, then adds `Enabled: no`, keeping the suite). Evidence: the entry's line, or the stanza's first field. |
+
+**The packages.** The subjects are the installed Regolith packages, as PKG-001 tells them. A package's offered version is the newest counted one of its name, by Debian version order (a tie goes to the stanza read first: by byte order of file names, then by position in the file). The verdicts judge one view of the upgraded system, fixed before any of them: every installed package (native or `all`) at its offered version when that is newer and the package is not held (`Status:` starting with `hold`), at its installed version otherwise; any package that is not installed may be installed at its offered version. Installed packages of a foreign architecture are never subjects, are not in the view and satisfy nothing. A `Pre-Depends` or `Depends` group is *satisfiable* when one of its alternatives is met, by name or through `Provides` with PKG-003's relation rules, by a package of the view or by an offered package that is not installed; it is *satisfied now* when an installed package at its installed version meets it. Architecture qualifiers (`:any`, `:native`, `:<arch>`) are ignored; an unversioned `Provides` meets only an unversioned alternative, `name (= version)` a versioned one when that version does; a package provides what its view version declares. Each package is judged once against that view; no verdict changes it.
+
+| Kind | Severity | When |
+|---|---|---|
+| `held` | warning | The package is held and a newer version is offered. |
+| `no-candidate` | warning | No counted stanza has the name; `replaced_by` is the replacement `data/packages.toml` names for it, or `null`. |
+| `kept-back` | warning | A newer version is offered, the package is not held, and the new version cannot be installed in the view: `reason` `unavailable` names the first alternative of its first group (`Pre-Depends` before `Depends`) that is not satisfiable; else `conflict` names the first package of the view, by name, that the new version's `Conflicts` or `Breaks` matches or whose own match it (as PKG-005 matches them), with the matching alternative as written as `relation`. |
+| `breaks` | error | The package stays at its installed version (nothing newer, held or kept back) and a group of its installed version is satisfied now but not satisfiable; the dependency is the group's first alternative. One per such group; groups with the same first name count once. The real upgrade keeps that dependency back or removes the package; the message also names the installed packages that have a group only this package satisfies now, which a removal takes along. |
+| `obsolete-dependency` | warning | In the version the package ends with (the offered one when it upgrades, else the installed one), a group that has satisfiers in the view, all of them installed packages no list offers; the dependency is the first of them, in alternative order and then by name. A group without any satisfier gives none. One per package and dependency name. |
+| `stays` | info | The offered version is not newer than the installed one, so the old release's build remains. |
+
+A package that is not a Regolith package is never a subject, and an upgrade whose new dependencies the view satisfies and the distribution's own kept-back packages give no verdict. A held package with nothing newer offered gets `stays`, not `held`.
+
+**The document.** `--json` prints:
+
+```json
+{
+  "schema_version": 1,
+  "root": "/abs",
+  "from": { "codename": "resolute", "version": "26.04", "lts": true, "prompt": "lts", "regolith": "3.5" },
+  "to": { "codename": "stonking", "version": "26.10", "lts": false },
+  "upgrader": { "offers": null, "offers_devel": null },
+  "lists": { "directory": "DIR", "files": ["<name>_Packages"], "stanzas": 2178 },
+  "findings": [
+    {
+      "kind": "breaks", "severity": "error",
+      "package": "regolith-control-center", "installed": "1.50.5-2-1regolith-resolute", "candidate": "1.50.5-2-1regolith-resolute",
+      "dependency": { "name": "gnome-control-center-data", "relation": "gnome-control-center-data (<< 1:51)", "installed": "1:50.3-0ubuntu0.2", "offered": "1:51.0-1ubuntu1" },
+      "reason": null, "replaced_by": null, "how": null, "offered": null,
+      "evidence": [ { "path": "/var/lib/dpkg/status", "line": 12345, "note": "installed 1.50.5-2-1regolith-resolute" } ],
+      "message": "…"
+    }
+  ],
+  "summary": { "error": 1, "warning": 0, "info": 0 }
+}
+```
+
+- `from.version` is `VERSION_ID`, `from.lts` and `to.lts` the table's LTS mark, `from.prompt` the resolved Prompt (`lts`, `normal` or `never`), `from.regolith` the series of `REGOLITH_VERSION` in `/etc/regolith/version` (as APT-004 reads it) or `null`, `to.version` the table's version without point release and `LTS`. `upgrader` holds the offers under the root's Prompt, without and with development mode.
+- `lists` is `null` without `--lists`; otherwise the directory as given (a relative path stays relative), the list files' names in the order read, and the number of stanzas counted.
+- Every finding has all the members shown. `package`, `installed` and `candidate` (the offered version) are `null` for the route and source kinds. `dependency` (`relation` is the alternative as written, the versions are the name's installed and offered ones) is set for `kept-back`, `breaks` and `obsolete-dependency`; `reason` only for `kept-back`, `replaced_by` only for `no-candidate`, `how` only for `source-disabled`, `offered` (`{ "normal", "devel" }`) only for `release-path`; unused members are `null`. A package verdict's evidence is the package's `Package:` line in the status file (note `installed <version>`), then, when the package has an offered version, the list file's name and that stanza's `Package:` line (note `offered <version>`). Route evidence notes `Prompt=<value>`, `no-suite` evidence `<channel> <target> <component>`, `source-disabled` evidence its `how`.
+- Findings are ordered by kind (in the order of the tables above: `release-path`, `prompt`, `development-only`, `no-suite`, `source-disabled`, `held`, `no-candidate`, `kept-back`, `breaks`, `obsolete-dependency`, `stays`), then by package (`null` first, then byte order), dependency name, the first evidence path and line, and message. The same inputs give byte-identical output.
+
+The text form prints one line per finding (`<severity> <kind> [<package>]: <message>`) in that order, then a summary line.
+
+The exit status is 0 without warnings or errors, 1 with warnings only, 2 with an error, 3 for a usage error or an input that cannot be read, and 4 for `--user`. `--snapshot` (3) is refused before `--user` (4), and both before any input is looked at (the root, os-release, `--to`, the status file, the lists); an unreadable input never prints a partial document.
+
 ## Fixes
 
 `fix` works from a plan: it runs the checks that have file fixes, fix commands or actions (all of them, or the ones given with `--id`) against `--root`. Each finding of those checks either brings the file edits that fix it or, when it has none, is listed as a manual item with its reason; selecting a check without file fixes with `--id` lists all its findings as manual items. The plan has one change per file, with every fix that touches it, ordered by the byte order of the paths. Only the bytes a fix is about change: comments, blank lines, layout, other entries and a missing final newline stay as they are. What each fix changes is in the Fix section of its check's page under [checks](checks).
@@ -570,6 +645,8 @@ XRES-009 and NOTIF-002 have command items of the same kind, with an `undo_comman
 `settings` exits with 0, or with 3 for a usage error (unknown schema or key, missing or malformed path). `bar` and `keyboard` exit with 0, or with 3 for a usage error; a layout or variant `keyboard` cannot find is not one.
 
 `compare` exits with 0 when it finds no change, with 1 when it finds at least one, and with 3 for a usage error or a side that cannot be read; skipped areas and persisting findings do not count. `compare --user` exits with 4.
+
+`upgrade-check` exits with 0, 1 or 2 by the most severe verdict, as `check` does, with 3 for a usage error or an input that cannot be read, and with 4 for `--user` (see [Upgrade check](#upgrade-check)).
 
 `live` exits with 0, or with 3 for a usage error. `snapshot save` exits with 0, with no session as well, or with 3 when `DIR` is refused, with a root other than `/`, or with `--snapshot`. Any command given an unreadable or invalid snapshot exits with 3. Skipped live checks do not change the status of `check`. `report` exits with 0, or with 3 for a usage error or a write error (see [Report](#report)). The planned commands `config` and `validate` exit with 4; `keys` works; the planned `--user` option is accepted without effect.
 
