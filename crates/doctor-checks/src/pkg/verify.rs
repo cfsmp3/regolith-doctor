@@ -12,22 +12,28 @@
 //! Paths that dpkg's `path-exclude` filters keep off the disk (see
 //! [`dpkg::filter`]) are not checked: dpkg still lists them as the package's
 //! files, but it never installs them, and a reinstall would not either.
+//!
+//! On rpm systems the check compares rpm's records instead, as `rpm -V`
+//! does ([`super::rpm::verify`]).
 
 use std::collections::BTreeSet;
 
-use doctor_core::installed::InstalledSet;
+use doctor_core::installed::{InstalledSet, PackageSystem};
 use doctor_core::{CheckError, Context, Evidence, FileKind, Finding, FsError, Severity, dpkg, md5};
 
-use super::{ChangedFiles, finding, is_regolith, of_package, read_status};
+use super::{ChangedFiles, finding, is_regolith, is_rpm, of_package, read_status};
 
 /// What is wrong with one file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Problem {
+pub(super) enum Problem {
     Missing,
     Changed,
 }
 
 pub(super) fn run(cx: &Context) -> Result<Vec<Finding>, CheckError> {
+    if is_rpm(cx)? {
+        return super::rpm::verify::run(cx);
+    }
     let packages = read_status(cx)?;
     let set = InstalledSet::new(&packages);
     let files = set.files(&cx.fs, |p| is_regolith(p.stanza))?;
@@ -72,14 +78,28 @@ pub(super) fn run(cx: &Context) -> Result<Vec<Finding>, CheckError> {
                 FileKind::Dir | FileKind::Other => Some(Problem::Changed),
             };
             if let Some(problem) = problem {
-                findings.push(report(package.name(), &path, conffile, problem));
+                findings.push(report(
+                    PackageSystem::Dpkg,
+                    package.name(),
+                    &path,
+                    conffile,
+                    problem,
+                ));
             }
         }
     }
     Ok(findings)
 }
 
-fn report(name: &str, path: &str, conffile: bool, problem: Problem) -> Finding {
+/// The finding for one file of a package; the advice uses the system's
+/// package manager.
+pub(super) fn report(
+    system: PackageSystem,
+    name: &str,
+    path: &str,
+    conffile: bool,
+    problem: Problem,
+) -> Finding {
     let (severity, note, message, fix) = match (conffile, problem) {
         (true, Problem::Missing) => (
             Severity::Warning,
@@ -87,23 +107,34 @@ fn report(name: &str, path: &str, conffile: bool, problem: Problem) -> Finding {
             format!(
                 "the configuration file {path} of {name} has been deleted, and upgrades do not bring it back"
             ),
-            format!(
-                "Restore it with `apt install --reinstall -o Dpkg::Options::=--force-confmiss {name}`."
-            ),
+            match system {
+                PackageSystem::Dpkg => format!(
+                    "Restore it with `apt install --reinstall -o Dpkg::Options::=--force-confmiss {name}`."
+                ),
+                PackageSystem::Rpm => format!("Restore it with `sudo dnf reinstall {name}`."),
+            },
         ),
         (true, Problem::Changed) => (
             Severity::Info,
             "changed-conffile",
             format!("the configuration file {path} of {name} has been edited"),
-            format!(
-                "Keep the change if it is wanted; to return to the packaged {path}, move it aside and run `apt install --reinstall -o Dpkg::Options::=--force-confmiss {name}`."
-            ),
+            match system {
+                PackageSystem::Dpkg => format!(
+                    "Keep the change if it is wanted; to return to the packaged {path}, move it aside and run `apt install --reinstall -o Dpkg::Options::=--force-confmiss {name}`."
+                ),
+                PackageSystem::Rpm => format!(
+                    "Keep the change if it is wanted; to return to the packaged {path}, move it aside and run `sudo dnf reinstall {name}`."
+                ),
+            },
         ),
         (false, Problem::Missing) => (
             Severity::Warning,
             "missing",
             format!("{path} of {name} is missing"),
-            format!("Restore it with `apt install --reinstall {name}`."),
+            match system {
+                PackageSystem::Dpkg => format!("Restore it with `apt install --reinstall {name}`."),
+                PackageSystem::Rpm => format!("Restore it with `sudo dnf reinstall {name}`."),
+            },
         ),
         (false, Problem::Changed) => (
             Severity::Warning,
@@ -111,9 +142,14 @@ fn report(name: &str, path: &str, conffile: bool, problem: Problem) -> Finding {
             format!(
                 "{path} of {name} has been changed in place, so the next upgrade of {name} overwrites the change"
             ),
-            format!(
-                "Move the change to your own configuration and restore {path} with `apt install --reinstall {name}`."
-            ),
+            match system {
+                PackageSystem::Dpkg => format!(
+                    "Move the change to your own configuration and restore {path} with `apt install --reinstall {name}`."
+                ),
+                PackageSystem::Rpm => format!(
+                    "Move the change to your own configuration and restore {path} with `sudo dnf reinstall {name}`."
+                ),
+            },
         ),
     };
     finding(
