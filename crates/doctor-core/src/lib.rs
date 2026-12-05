@@ -16,6 +16,7 @@
 //!   its package lists.
 //! - [`dpkg`]: dpkg's database: the status file, file lists, md5sums,
 //!   diversions and alternatives.
+//! - [`sqlite`]: a read-only reader of SQLite database files.
 //! - [`version`]: Debian version numbers and their ordering.
 //! - [`relation`]: dependency expressions such as `Depends`.
 //! - [`installed`]: the installed set: installed packages, what satisfies a
@@ -97,6 +98,7 @@ pub mod rootfs;
 pub mod session;
 pub mod sha256;
 pub mod sources;
+pub mod sqlite;
 pub mod utc;
 pub mod version;
 pub mod wm;
