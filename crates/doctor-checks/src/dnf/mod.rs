@@ -3,10 +3,10 @@
 //! The checks read dnf's effective repository configuration through the
 //! files-only [`model`] and judge the Regolith COPR repositories of
 //! `data/copr.toml`: no packages for this release (DNF-001), updates
-//! switched off (DNF-002), package signature checking (DNF-003), competing
-//! definitions (DNF-004) and files dnf refuses to read (DNF-005). On a
-//! system that is not Fedora or a non-RHEL Fedora derivative they report
-//! nothing.
+//! switched off (DNF-002), package signature and server certificate
+//! checking (DNF-003), competing definitions (DNF-004) and files dnf
+//! refuses to read (DNF-005). On a system that is not Fedora or a non-RHEL
+//! Fedora derivative they report nothing.
 
 pub(crate) mod model;
 
@@ -72,6 +72,7 @@ fn key_names(key: &str) -> &'static [&'static str] {
     match key {
         "pkg_gpgcheck" | "gpgcheck" => &["pkg_gpgcheck", "gpgcheck"],
         "enabled" => &["enabled"],
+        "sslverify" => &["sslverify"],
         "baseurl" => &["baseurl"],
         "gpgkey" => &["gpgkey"],
         _ => &[],
@@ -85,7 +86,7 @@ fn key_names(key: &str) -> &'static [&'static str] {
 /// boolean is skipped, and a string value always counts, an empty one
 /// included.
 fn override_value(file: &model::OverrideFile, id: &str, name: &str) -> Option<String> {
-    let boolean = matches!(name, "enabled" | "pkg_gpgcheck" | "gpgcheck");
+    let boolean = matches!(name, "enabled" | "pkg_gpgcheck" | "gpgcheck" | "sslverify");
     let mut value = None;
     for section in &file.sections {
         if !model::glob_match(&section.name, id) {
@@ -509,6 +510,31 @@ impl Check for Signatures {
                 continue;
             }
             let proj = project(&items[0].project);
+            let (verify, line) = match &repo.sslverify {
+                Some(effective) => (effective.value, effective.line.clone()),
+                None => match &model.main.sslverify {
+                    Some((value, line)) => (*value, Some(line.clone())),
+                    None => (true, None),
+                },
+            };
+            if !verify {
+                let line = line.unwrap_or_else(|| repo.header.clone());
+                let (repair, summary) = repair_or_blocked(&model, &repo.id, "sslverify", "1");
+                out.push(Proposal {
+                    finding: finding(
+                        Self::ID,
+                        Severity::Warning,
+                        FixClass::Guided,
+                        format!(
+                            "the Regolith COPR repository `{}` sets sslverify off, so dnf accepts its metadata from a server whose certificate it does not check",
+                            repo.id
+                        ),
+                        vec![line_evidence(&line, "sslverify-off")],
+                        summary,
+                    ),
+                    repair,
+                });
+            }
             let (on, line) = match &repo.gpgcheck {
                 Some(effective) => (effective.value, effective.line.clone()),
                 None => match &model.main.pkg_gpgcheck {

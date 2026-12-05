@@ -296,6 +296,9 @@ pub(crate) struct MainConfig {
     /// The main `pkg_gpgcheck` value and where it was set; `None` for the
     /// built-in default (false).
     pub pkg_gpgcheck: Option<(bool, Line)>,
+    /// The main `sslverify` value and where it was set; `None` for the
+    /// built-in default (true).
+    pub sslverify: Option<(bool, Line)>,
     /// `(path, line, kind)` of the first parse error of each main drop-in
     /// or `dnf.conf` that has one.
     pub parse_errors: Vec<(String, u32, &'static str)>,
@@ -317,6 +320,7 @@ impl MainConfig {
                 .map(|s| s.to_string())
                 .collect(),
             pkg_gpgcheck: None,
+            sslverify: None,
             parse_errors: Vec::new(),
         };
         // The drop-ins of both directories form one list ordered by file
@@ -360,6 +364,11 @@ impl MainConfig {
                     "pkg_gpgcheck" | "gpgcheck" => {
                         if let Some(value) = parse_bool(&value) {
                             config.pkg_gpgcheck = Some((value, at));
+                        }
+                    }
+                    "sslverify" => {
+                        if let Some(value) = parse_bool(&value) {
+                            config.sslverify = Some((value, at));
                         }
                     }
                     _ => {}
@@ -603,6 +612,8 @@ pub(crate) struct Repo {
     pub gpgcheck: Option<Effective<bool>>,
     /// Effective raw `gpgkey`, before expansion (default empty).
     pub gpgkey: Effective<String>,
+    /// Effective `sslverify`; `None` inherits the main value.
+    pub sslverify: Option<Effective<bool>>,
 }
 
 /// A duplicate definition that was dropped.
@@ -832,6 +843,7 @@ fn build_repo(
         value: String::new(),
         line: None,
     };
+    let mut sslverify: Option<Effective<bool>> = None;
     // An invalid or empty boolean counts for nothing: in a repository file
     // the key stays unset (each key appears once there, holding its last
     // raw value), so `enabled` keeps its default and `pkg_gpgcheck`
@@ -867,6 +879,14 @@ fn build_repo(
                     value: value.to_owned(),
                     line: Some(line),
                 };
+            }
+            "sslverify" => {
+                if let Some(v) = parse_bool(value) {
+                    sslverify = Some(Effective {
+                        value: v,
+                        line: Some(line),
+                    })
+                }
             }
             _ => {}
         }
@@ -908,6 +928,7 @@ fn build_repo(
         baseurl,
         gpgcheck,
         gpgkey,
+        sslverify,
     }
 }
 
