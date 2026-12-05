@@ -129,6 +129,13 @@ impl Tree {
         self
     }
 
+    fn bytes(&self, path: &str, bytes: &[u8]) -> &Self {
+        let host = self.host(path);
+        std::fs::create_dir_all(host.parent().unwrap()).unwrap();
+        std::fs::write(host, bytes).unwrap();
+        self
+    }
+
     fn dir(&self, path: &str) -> &Self {
         std::fs::create_dir_all(self.host(path)).unwrap();
         self
@@ -1012,4 +1019,183 @@ fn a_crash_report_of_another_user_fails_no_check() {
     assert!(closed.get("failures").is_none(), "{closed}");
     assert_eq!(closed["findings"], serde_json::json!([]), "{closed}");
     assert_eq!(code, 0, "{closed}");
+}
+
+const MACHINE: &str = "9c3b3d5554084989a752c32291c948bd";
+
+/// A systemd-coredump entry: crash time in seconds, executable, pid, and
+/// the package of the executable's package note.
+fn coredump(
+    seconds: u64,
+    exe: &str,
+    pid: &str,
+    note: Option<(&str, &str)>,
+) -> (u64, Vec<(&'static str, String)>) {
+    let mut fields = vec![
+        (
+            "MESSAGE_ID",
+            doctor_core::session::coredump::MESSAGE_ID.to_owned(),
+        ),
+        ("COREDUMP_EXE", exe.to_owned()),
+        ("COREDUMP_PID", pid.to_owned()),
+        ("COREDUMP_SIGNAL", "11".to_owned()),
+        ("COREDUMP_SIGNAL_NAME", "SIGSEGV".to_owned()),
+        ("COREDUMP_TIMESTAMP", (seconds * 1_000_000).to_string()),
+    ];
+    if let Some((name, version)) = note {
+        fields.push(("COREDUMP_PACKAGE_NAME", name.to_owned()));
+        fields.push(("COREDUMP_PACKAGE_VERSION", version.to_owned()));
+    }
+    (seconds * 1_000_000 + 1, fields)
+}
+
+/// Turns the tree into a Fedora system: os-release, and an rpm database
+/// with the session packages and `extra`.
+fn fedora(tree: &Tree, extra: Vec<doctor_core::testutil::Rpm>) {
+    use doctor_core::testutil::{Rpm, RpmFile, rpm_database};
+    let mut packages: Vec<Rpm> = [
+        (
+            "regolith-session-flashback",
+            "/usr/bin/regolith-session-x11",
+        ),
+        ("regolith-session-sway", "/usr/bin/regolith-session-wayland"),
+        ("regolith-compositor-picom-glx", "/usr/share/regolith/picom"),
+    ]
+    .into_iter()
+    .map(|(name, file)| Rpm::regolith(name).with_files(vec![RpmFile::regular(file, "")]))
+    .collect();
+    packages.extend(extra);
+    tree.file("/etc/os-release", "ID=fedora\nVERSION_ID=44\n");
+    tree.bytes(
+        "/usr/lib/sysimage/rpm/rpmdb.sqlite",
+        &rpm_database(&packages),
+    );
+}
+
+#[test]
+fn fedora_crashes_come_from_systemd_coredump_and_abrt() {
+    use doctor_core::testutil::{Rpm, RpmFile, journal_file};
+    let tree = Tree::new("crash-fedora");
+    let mut i3 = Rpm::new("i3").with_files(vec![RpmFile::regular("/usr/bin/i3", "")]);
+    i3.install_time = Some(2_000);
+    let mut rofication = Rpm::regolith("regolith-rofication")
+        .with_files(vec![RpmFile::regular("/usr/bin/rofication-daemon", "")]);
+    rofication.install_time = Some(1_000);
+    let foot = Rpm::new("foot").with_files(vec![RpmFile::regular("/usr/bin/foot", "")]);
+    fedora(&tree, vec![i3, rofication, foot]);
+    let i3_note = Some(("i3", "4.25.1-1.fc44"));
+    tree.file("/etc/machine-id", &format!("{MACHINE}\n")).bytes(
+        &format!("/var/log/journal/{MACHINE}/system.journal"),
+        &journal_file(
+            &[
+                // Before the installed i3: a crash of an earlier version.
+                coredump(1_500, "/usr/bin/i3", "9", i3_note),
+                coredump(3_000, "/usr/bin/i3", "10", i3_note),
+                coredump(4_000, "/usr/bin/i3", "11", i3_note),
+                // Not a Regolith component.
+                coredump(4_100, "/usr/bin/foot", "12", None),
+                // ABRT made a report of this one.
+                coredump(5_000, "/usr/bin/rofication-daemon", "13", None),
+                // Owned by no installed package; the note names it.
+                coredump(
+                    6_000,
+                    "/usr/libexec/regolith-powerd",
+                    "14",
+                    Some(("regolith-powerd", "0.10.0-1.fc44")),
+                ),
+            ],
+            true,
+            &[],
+        ),
+    );
+    let abrt = "/var/spool/abrt/ccpp-1970-01-01-01:23:20.1-13";
+    for (name, value) in [
+        ("type", "CCpp"),
+        ("executable", "/usr/bin/rofication-daemon"),
+        ("pid", "13"),
+        ("time", "5000"),
+        ("reason", "rofication-daemon killed by SIGSEGV"),
+        ("pkg_name", "regolith-rofication"),
+        ("pkg_version", "1.0"),
+        ("pkg_release", "1.fc44"),
+    ] {
+        tree.file(&format!("{abrt}/{name}"), value);
+    }
+    let journal = format!("/var/log/journal/{MACHINE}/system.journal");
+    let mut found = messages(&tree, "SES-009");
+    found.sort();
+    assert_eq!(
+        found,
+        [
+            (
+                "/usr/bin/i3 (i3) crashed 2 times, last on 1970-01-01T01:06:40Z (signal SIGSEGV); systemd-coredump records version 4.25.1-1.fc44, installed is 1.0-1.fc44".to_owned(),
+                journal.clone(),
+            ),
+            (
+                "/usr/bin/rofication-daemon (regolith-rofication) left an ABRT CCpp report on 1970-01-01T01:23:20Z (rofication-daemon killed by SIGSEGV); the report records version 1.0-1.fc44, installed is 1.0-1.fc44".to_owned(),
+                abrt.to_owned(),
+            ),
+            (
+                "/usr/libexec/regolith-powerd (regolith-powerd) crashed on 1970-01-01T01:40:00Z (signal SIGSEGV); systemd-coredump records version 0.10.0-1.fc44, installed is not installed".to_owned(),
+                journal.clone(),
+            ),
+        ]
+    );
+    let (_, json) = tree.json(&["check", "--id", "SES-009"]);
+    let fixes: Vec<&str> = json["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["fixes"][0]["summary"].as_str().unwrap())
+        .collect();
+    assert!(
+        fixes.contains(&"Read the last crash with `coredumpctl info 11` (`coredumpctl list /usr/bin/i3` lists them all) and report it upstream if it recurs on the installed version."),
+        "{fixes:#?}"
+    );
+    assert!(
+        fixes.contains(&format!("Read the report with `abrt info {abrt}` and report the crash upstream if it recurs on the installed version; remove the report with `abrt remove {abrt}` once handled.").as_str()),
+        "{fixes:#?}"
+    );
+    // Debian and Ubuntu keep to apport's reports.
+    tree.file("/etc/os-release", "ID=ubuntu\nVERSION_CODENAME=resolute\n");
+    assert_eq!(messages(&tree, "SES-009"), []);
+}
+
+#[test]
+fn fedora_journals_and_abrt_reports_the_user_may_not_read_fail_no_check() {
+    use doctor_core::testutil::{Rpm, RpmFile, journal_file};
+    let tree = Tree::new("crash-fedora-closed");
+    fedora(
+        &tree,
+        vec![Rpm::new("i3").with_files(vec![RpmFile::regular("/usr/bin/i3", "")])],
+    );
+    let journal = format!("/var/log/journal/{MACHINE}/system.journal");
+    let abrt = "/var/spool/abrt/ccpp-1";
+    tree.file("/etc/machine-id", MACHINE)
+        .bytes(
+            &journal,
+            &journal_file(&[coredump(3_000, "/usr/bin/i3", "10", None)], false, &[]),
+        )
+        .file(&format!("{abrt}/type"), "CCpp")
+        .file(&format!("{abrt}/executable"), "/usr/bin/i3")
+        .file(&format!("{abrt}/pid"), "20");
+    assert_eq!(messages(&tree, "SES-009").len(), 2);
+    // The system journal is readable by root and the journal groups only,
+    // ABRT's directories by root and the abrt group.
+    let closed = [tree.host(&journal), tree.host(abrt)];
+    for path in &closed {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o000)).unwrap();
+    }
+    let denied = std::fs::read(tree.host(&journal)).is_err();
+    let (code, json) = tree.json(&["check", "--id", "SES-009"]);
+    for path in &closed {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    if !denied {
+        // Run as root: everything can be read.
+        return;
+    }
+    assert!(json.get("failures").is_none(), "{json}");
+    assert_eq!(json["findings"], serde_json::json!([]), "{json}");
+    assert_eq!(code, 0, "{json}");
 }
