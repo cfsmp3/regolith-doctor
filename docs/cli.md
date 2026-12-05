@@ -466,15 +466,15 @@ E-mail and MAC numbers follow the sorted distinct values, user and home numbers 
 | Area | Compares | Needs | Without `--all` |
 |---|---|---|---|
 | `system` | `distribution` (os-release `ID` and `VERSION_ID`, `"ubuntu 26.04"`, or `ID` alone without `VERSION_ID`), `codename` (`VERSION_CODENAME`), `regolith` (the series of `/etc/regolith/version`, as APT-004 reads it: `"3.5"`), one `session` per installed session | two roots | everything |
-| `packages` | the installed set of dpkg's status file, with apt's `extended_states` | two roots | Regolith packages (PKG-001's version rule) on either side, every name an installed Regolith package lists in `Depends` or `Pre-Depends` (any alternative), and installed packages that provide one of those names; names match across architectures |
-| `sources` | the entries of the live apt source files | two roots | entries on a Regolith archive host (APT-001's host rule) |
+| `packages` | the installed set of dpkg's status file, with apt's `extended_states` | two roots, both dpkg systems | Regolith packages (PKG-001's version rule) on either side, every name an installed Regolith package lists in `Depends` or `Pre-Depends` (any alternative), and installed packages that provide one of those names; names match across architectures |
+| `sources` | the entries of the live apt source files | two roots, both dpkg systems | entries on a Regolith archive host (APT-001's host rule) |
 | `keys` | effective resources per session, as `keys` resolves them | two roots | everything |
 | `settings` | effective GSettings per session, for every key of every schema with a fixed path, as `settings` resolves them | two roots | rows whose origin is not the schema default on either side, and every key of an `org.regolith` schema |
 | `session` | per session: environment, autostart, portals, notification owners, desktops, as `session` works them out | two roots | everything |
 | `findings` | the findings of the whole check registry, run as `check` runs it for the side | two roots | everything |
 | `live` | the running session as `live` shows it | session data on both sides | everything |
 
-With no `--area` every area is compared; `--area` (repeatable) limits the comparison to the areas named. An area whose needs are not met is listed in `skipped` as `{ "area", "reason" }`, with `needs-root` or `needs-session`, and has no changes. `packages` and `sources` read dpkg's and apt's files: a Fedora side has neither, so they find no package and no source there (rpm packages and dnf repositories are not compared yet).
+With no `--area` every area is compared; `--area` (repeatable) limits the comparison to the areas named. An area whose needs are not met is not compared: it is left out of `areas`, has no changes, and is listed in `skipped` as `{ "area", "reason" }`, with `needs-root`, `needs-session`, or `needs-dpkg`. `packages` and `sources` read dpkg's and apt's files, so they are skipped with `needs-dpkg` (the reason `check` gives for the APT checks there) when either side keeps its packages with rpm, by the rule of [Commands](#commands): rpm packages and dnf repositories are not compared yet. A skipped area never counts as an area without changes: the summary line names it, and a run whose areas were all skipped compared nothing and exits 3.
 
 **Changes.** Each change is `{ "area", "kind", "key", "session", "before", "after" }`; `session` is `"i3"` or `"sway"` for a per-session change and `null` otherwise, and `before`/`after` are `null` on the side that has nothing. Line numbers never take part in any identity or value.
 
@@ -510,7 +510,7 @@ With no `--area` every area is compared; `--area` (repeatable) limits the compar
 - `summary` counts the changes per area and kind, in those orders; `findings` also has `persisting` whenever the findings area was compared.
 - The same inputs give the same bytes, in JSON and in text.
 
-The text form prints one line per side, then each area compared with one line per change (`kind key [session]: before -> after`), the skipped items, and one summary line.
+The text form prints one line per side, then each area compared with one line per change (`kind key [session]: before -> after`), the skipped items (`skipped area[ check or probe]: reason`, with what the reason means for an area or the home skipped as a whole, such as `skipped packages: needs-dpkg (a side keeps its packages with rpm, and rpm packages are not compared yet)`), and one summary line: `N changes`, with the counts per area and kind and the persisting findings, or `nothing compared` when every area asked for was skipped, followed by `; skipped: ` and the areas skipped as a whole, in area order, when there are any.
 
 ## Upgrade check
 
@@ -757,7 +757,7 @@ XRES-009 and NOTIF-002 have command items of the same kind, with an `undo_comman
 
 `settings` exits with 0, or with 3 for a usage error (unknown schema or key, missing or malformed path). `bar` and `keyboard` exit with 0, or with 3 for a usage error; a layout or variant `keyboard` cannot find is not one.
 
-`compare` exits with 0 when it finds no change, with 1 when it finds at least one, and with 3 for a usage error or a side that cannot be read; skipped areas and persisting findings do not count. `compare --user` exits with 4.
+`compare` exits with 0 when it finds no change, with 1 when it finds at least one, and with 3 for a usage error, a side that cannot be read, or a run whose areas were all skipped, since nothing was compared; otherwise skipped areas and persisting findings do not count. `compare --user` exits with 4.
 
 `upgrade-check` exits with 0, 1 or 2 by the most severe verdict, as `check` does, with 3 for a usage error or an input that cannot be read, and with 4 for `--user` (see [Upgrade check](#upgrade-check)).
 
