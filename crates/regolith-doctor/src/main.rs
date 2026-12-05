@@ -22,6 +22,7 @@ use std::sync::Arc;
 
 use clap::Parser;
 use doctor_core::probe::{LiveEnv, Probes};
+use doctor_core::report::Skipped;
 use doctor_core::{CheckId, Context, ExitStatus, Report, RootFs, Selection, Severity};
 use serde::Serialize;
 
@@ -83,6 +84,7 @@ fn run(cli: &Cli) -> Result<ExitStatus, Failure> {
                 ids: id.clone(),
                 areas: area.clone(),
                 session: session.session(),
+                ..Selection::default()
             };
             let registry = doctor_checks::registry();
             for wanted in id {
@@ -301,14 +303,22 @@ pub(crate) fn findings_text(report: &Report) -> String {
     for failure in &report.failures {
         let _ = writeln!(out, "{} failed to run: {}", failure.id, failure.message);
     }
-    if !report.skipped.is_empty() {
-        let ids: Vec<String> = report.skipped.iter().map(|s| s.id.to_string()).collect();
-        let _ = writeln!(
-            out,
-            "skipped, no running session and no snapshot: {}",
-            ids.join(", ")
-        );
-    }
+    let mut skipped = |reason: &str, why: &str| {
+        let ids: Vec<String> = report
+            .skipped
+            .iter()
+            .filter(|s| s.reason == reason)
+            .map(|s| s.id.to_string())
+            .collect();
+        if !ids.is_empty() {
+            let _ = writeln!(out, "skipped, {why}: {}", ids.join(", "));
+        }
+    };
+    skipped(Skipped::NEEDS_SESSION, "no running session and no snapshot");
+    skipped(
+        Skipped::NEEDS_PROGRAMS,
+        "no programs are started for another root, a snapshot or a report",
+    );
     let plural = |n: usize, word: &str| format!("{n} {word}{}", if n == 1 { "" } else { "s" });
     let _ = writeln!(
         out,

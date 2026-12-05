@@ -49,6 +49,10 @@ impl Skipped {
     /// at all: no snapshot, and no running session found (or another
     /// root).
     pub const NEEDS_SESSION: &'static str = "needs-session";
+
+    /// The check asks the real programs, which run only for the root `/`
+    /// and never for a snapshot.
+    pub const NEEDS_PROGRAMS: &'static str = "needs-programs";
 }
 
 impl Default for Report {
