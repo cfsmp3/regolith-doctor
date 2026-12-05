@@ -120,8 +120,10 @@ fn regolith_codename(package: &dpkg::Package) -> Option<&str> {
     package.recorded_version().and_then(build_codename)
 }
 
-/// Whether a stanza is a Regolith package.
-fn is_regolith(package: &dpkg::Package) -> bool {
+/// Whether a stanza is a Regolith package: its version (`Config-Version:`
+/// for a `config-files` stanza) ends in `regolith-<codename>`, the rule
+/// PKG-001 documents.
+pub fn is_regolith(package: &dpkg::Package) -> bool {
     regolith_codename(package).is_some()
 }
 

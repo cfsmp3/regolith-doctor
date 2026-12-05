@@ -37,7 +37,7 @@ const VERSION_FILE: &str = "/etc/regolith/version";
 
 /// `(major, minor)` of `REGOLITH_VERSION`, such as `3.5`, `v3.5` or
 /// `3.5.1`; `None` when the file, the field or a readable series is absent.
-pub(super) fn installed_series(cx: &Context) -> Result<Option<(u32, u32)>, CheckError> {
+pub fn installed_series(cx: &Context) -> Result<Option<(u32, u32)>, CheckError> {
     let Some(text) = cx.fs.read_to_string(VERSION_FILE)? else {
         return Ok(None);
     };
