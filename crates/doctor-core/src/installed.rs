@@ -6,6 +6,8 @@
 //! never satisfy a dependency.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex};
+use std::time::SystemTime;
 
 use crate::dpkg::{self, Diversions, Package};
 use crate::os_release;
@@ -53,10 +55,43 @@ impl PackageSystem {
 pub fn read_database(fs: &RootFs) -> Result<Option<Vec<Package>>, FsError> {
     match PackageSystem::of(fs)? {
         PackageSystem::Dpkg => dpkg::read_status(fs),
-        PackageSystem::Rpm => {
-            Ok(rpmdb::read(fs)?.map(|packages| packages.iter().map(Package::from_rpm).collect()))
+        PackageSystem::Rpm => Ok(rpm_database(fs)?.map(|packages| packages.as_ref().clone())),
+    }
+}
+
+/// What identifies one state of an rpm database: the files' places on
+/// the host and their modification times.
+type RpmKey = (std::path::PathBuf, Option<SystemTime>, Option<SystemTime>);
+
+/// The rpm database, parsed once per run: every check that asks which
+/// packages are installed reads it, and parsing a desktop's database (tens
+/// of MiB) takes a tenth of a second. It is read again when the database
+/// or its write-ahead log has changed since.
+fn rpm_database(fs: &RootFs) -> Result<Option<Arc<Vec<Package>>>, FsError> {
+    static CACHE: Mutex<Option<(RpmKey, Arc<Vec<Package>>)>> = Mutex::new(None);
+    let Some(path) = rpmdb::locate(fs)? else {
+        return Ok(None);
+    };
+    let modified = |p: &str| -> Result<Option<SystemTime>, FsError> {
+        Ok(fs.stat(p)?.and_then(|s| s.modified))
+    };
+    let key = (
+        fs.host_path(path)?,
+        modified(path)?,
+        modified(&format!("{path}-wal"))?,
+    );
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((cached, packages)) = cache.as_ref() {
+        if *cached == key && key.1.is_some() {
+            return Ok(Some(Arc::clone(packages)));
         }
     }
+    let Some(packages) = rpmdb::read(fs)? else {
+        return Ok(None);
+    };
+    let packages = Arc::new(packages.iter().map(Package::from_rpm).collect::<Vec<_>>());
+    *cache = Some((key, Arc::clone(&packages)));
+    Ok(Some(packages))
 }
 
 /// One installed package.
