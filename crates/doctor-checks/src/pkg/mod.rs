@@ -121,7 +121,7 @@ fn regolith_codename(package: &dpkg::Package) -> Option<&str> {
 }
 
 /// Whether a stanza is a Regolith package.
-fn is_regolith(package: &dpkg::Package) -> bool {
+pub(crate) fn is_regolith(package: &dpkg::Package) -> bool {
     regolith_codename(package).is_some()
 }
 
