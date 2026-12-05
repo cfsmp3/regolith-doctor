@@ -5,6 +5,7 @@
 
 mod bar;
 mod cli;
+mod compare;
 mod config;
 mod fix;
 mod keyboard;
@@ -20,7 +21,8 @@ use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use clap::Parser;
+use clap::parser::ValueSource;
+use clap::{ArgMatches, CommandFactory, FromArgMatches};
 use doctor_core::probe::{LiveEnv, Probes};
 use doctor_core::{CheckId, Context, ExitStatus, Report, RootFs, Selection, Severity};
 use serde::Serialize;
@@ -38,9 +40,19 @@ enum Failure {
     Reported,
 }
 
+/// Whether an option was given on the command line, before or after the
+/// command.
+fn given(matches: &ArgMatches, id: &str) -> bool {
+    matches.value_source(id) == Some(ValueSource::CommandLine)
+        || matches.subcommand().is_some_and(|(_, sub)| given(sub, id))
+}
+
 fn main() -> ExitCode {
-    let cli = match Cli::try_parse() {
-        Ok(cli) => cli,
+    let parsed = Cli::command()
+        .try_get_matches()
+        .and_then(|matches| Cli::from_arg_matches(&matches).map(|cli| (cli, matches)));
+    let (cli, matches) = match parsed {
+        Ok(parsed) => parsed,
         Err(e) => {
             // Help and version go to stdout and exit 0; real usage errors
             // exit with the doctor's usage status.
@@ -52,7 +64,8 @@ fn main() -> ExitCode {
             };
         }
     };
-    let status = match run(&cli) {
+    let root_or_snapshot_given = given(&matches, "root") || given(&matches, "snapshot");
+    let status = match run(&cli, root_or_snapshot_given) {
         Ok(status) => status,
         Err(Failure::NotImplemented(what)) => {
             eprintln!("regolith-doctor: {what} is not implemented yet");
@@ -67,8 +80,33 @@ fn main() -> ExitCode {
     ExitCode::from(status.code())
 }
 
-fn run(cli: &Cli) -> Result<ExitStatus, Failure> {
+fn run(cli: &Cli, root_or_snapshot_given: bool) -> Result<ExitStatus, Failure> {
     let global = &cli.global;
+    if let Command::Compare {
+        from,
+        to,
+        from_snapshot,
+        to_snapshot,
+        area,
+        session,
+        all,
+    } = &cli.command
+    {
+        // `compare` brings its own sides and probes.
+        return compare::compare(
+            global,
+            &compare::CompareArgs {
+                from,
+                to,
+                from_snapshot: from_snapshot.as_deref(),
+                to_snapshot: to_snapshot.as_deref(),
+                areas: area,
+                session: *session,
+                all: *all,
+                root_or_snapshot_given,
+            },
+        );
+    }
     let probes = probes(global, &cli.command)?;
     match &cli.command {
         Command::Check { area, id, session } => {
@@ -206,11 +244,17 @@ fn probes(global: &Global, command: &Command) -> Result<Arc<Probes>, Failure> {
 /// `.` and `..` are resolved lexically, and a relative `--home` is taken
 /// from the root.
 pub(crate) fn home(global: &Global) -> Option<PathBuf> {
-    let given = match &global.home {
-        Some(home) => home.clone(),
+    home_for(global.home.as_deref(), is_live_root(global))
+}
+
+/// The home as a path inside a root: `given`, or the process's own `$HOME`
+/// when `live` (the root is `/`); otherwise there is none.
+pub(crate) fn home_for(given: Option<&Path>, live: bool) -> Option<PathBuf> {
+    let given = match given {
+        Some(home) => home.to_path_buf(),
         None => {
             let home = std::env::var_os("HOME")
-                .filter(|_| is_live_root(global))
+                .filter(|_| live)
                 .map(PathBuf::from)?;
             if !home.is_absolute() {
                 return None;

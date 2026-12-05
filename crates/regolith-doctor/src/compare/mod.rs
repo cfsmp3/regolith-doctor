@@ -1,0 +1,425 @@
+//! The `compare` command: what changed for Regolith between two systems.
+//!
+//! Each side is a root directory, read exactly as `--root` reads it (with
+//! a recording attached by `--from-snapshot`/`--to-snapshot`, or asking
+//! the running session when the root is `/`), or a snapshot directory that
+//! carries probe answers only. Every area projects one of the doctor's
+//! models (sources, dpkg status, the resolvers behind `keys`, `settings`
+//! and `session`, the check registry, the probes' view) onto changes whose
+//! identity never involves a line number. `compare` reads and never
+//! writes.
+
+mod change;
+mod findings;
+mod keys;
+mod live;
+mod packages;
+mod session;
+mod settings;
+mod sources;
+mod system;
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use doctor_core::probe::{LiveEnv, Probes, snapshot};
+use doctor_core::registry::installed_sessions;
+use doctor_core::{Context, ExitStatus, FileKind, RootFs, Session};
+use serde::Serialize;
+
+use crate::Failure;
+use crate::cli::{Global, SessionArg};
+
+pub use change::CompareArea;
+use change::{Change, Skipped, Summary};
+
+/// Version of the `compare --json` document.
+const SCHEMA_VERSION: u32 = 1;
+
+/// The `compare` arguments.
+pub struct CompareArgs<'a> {
+    /// The "before" side.
+    pub from: &'a Path,
+    /// The "after" side.
+    pub to: &'a Path,
+    /// A recording for the "before" root.
+    pub from_snapshot: Option<&'a Path>,
+    /// A recording for the "after" root.
+    pub to_snapshot: Option<&'a Path>,
+    /// The areas asked for; all of them when empty.
+    pub areas: &'a [CompareArea],
+    /// The session per-session changes are about.
+    pub session: SessionArg,
+    /// Lift the relevance filters.
+    pub all: bool,
+    /// Whether the global `--root` or `--snapshot` was given.
+    pub root_or_snapshot_given: bool,
+}
+
+/// One side of the comparison.
+struct Side {
+    /// `from` or `to`, for messages.
+    label: &'static str,
+    /// The root, as given made absolute; `None` for a snapshot side.
+    root: Option<PathBuf>,
+    /// The recording, as given made absolute.
+    snapshot: Option<PathBuf>,
+    /// The root's files.
+    fs: Option<RootFs>,
+    /// Whether the root is `/`.
+    slash: bool,
+    /// The probe answers, once known.
+    probes: Arc<Probes>,
+}
+
+impl Side {
+    /// Whether the side asks the running session: the root `/` without a
+    /// recording.
+    fn is_live(&self) -> bool {
+        self.slash && self.snapshot.is_none()
+    }
+
+    /// Whether the side carries session data: a recording, or a running
+    /// session that answered.
+    fn has_session_data(&self) -> bool {
+        self.probes.has_session_data()
+    }
+}
+
+fn absolute(path: &Path) -> Result<PathBuf, Failure> {
+    std::path::absolute(path)
+        .map_err(|e| Failure::Error(format!("cannot make {} absolute: {e}", path.display())))
+}
+
+fn load(dir: &Path) -> Result<Arc<Probes>, Failure> {
+    let recording = snapshot::load(dir).map_err(|e| Failure::Error(e.to_string()))?;
+    Ok(Arc::new(Probes::replay(recording)))
+}
+
+/// Opens one side: a directory holding a regular file `snapshot.json` is a
+/// snapshot side, any other directory a root side.
+fn open(label: &'static str, path: &Path, attached: Option<&Path>) -> Result<Side, Failure> {
+    if !path.is_dir() {
+        return Err(Failure::Error(format!(
+            "the --{label} side {} is not a directory",
+            path.display()
+        )));
+    }
+    let document = path.join(snapshot::FILE_NAME);
+    let is_snapshot = std::fs::symlink_metadata(&document).is_ok_and(|m| m.is_file());
+    if is_snapshot {
+        if attached.is_some() {
+            return Err(Failure::Error(format!(
+                "--{label}-snapshot pairs a recording with a root, but {} is a snapshot",
+                path.display()
+            )));
+        }
+        return Ok(Side {
+            label,
+            root: None,
+            snapshot: Some(absolute(path)?),
+            fs: None,
+            slash: false,
+            probes: load(path)?,
+        });
+    }
+    let fs = RootFs::new(path).map_err(|e| Failure::Error(e.to_string()))?;
+    let slash = std::fs::canonicalize(path).is_ok_and(|p| p == Path::new("/"));
+    let (snapshot, probes) = match attached {
+        Some(dir) => (Some(absolute(dir)?), load(dir)?),
+        None => (None, Arc::new(Probes::off())),
+    };
+    Ok(Side {
+        label,
+        root: Some(absolute(path)?),
+        snapshot,
+        fs: Some(fs),
+        slash,
+        probes,
+    })
+}
+
+/// The home given (`--home`, or `$HOME` when a root side is `/`), and the
+/// home both root sides use: the one given, when it is a directory in
+/// every root side.
+fn home(global: &Global, sides: &[&Side]) -> (Option<PathBuf>, Option<PathBuf>) {
+    let slash = sides.iter().any(|s| s.slash);
+    let candidate = crate::home_for(global.home.as_deref(), slash);
+    let roots: Vec<&RootFs> = sides.iter().filter_map(|s| s.fs.as_ref()).collect();
+    let usable = candidate.as_ref().filter(|home| {
+        !roots.is_empty()
+            && roots
+                .iter()
+                .all(|fs| matches!(fs.kind(home), Ok(FileKind::Dir)))
+    });
+    (candidate.clone(), usable.cloned())
+}
+
+/// How one side is described in the document.
+#[derive(Debug, Serialize)]
+struct SideDoc {
+    root: Option<String>,
+    snapshot: Option<String>,
+    home: Option<String>,
+    session: Option<Session>,
+}
+
+impl SideDoc {
+    fn new(side: &Side, home: Option<&Path>) -> SideDoc {
+        let text = |p: &Path| p.to_string_lossy().into_owned();
+        SideDoc {
+            root: side.root.as_deref().map(text),
+            snapshot: side.snapshot.as_deref().map(text),
+            home: home.filter(|_| side.fs.is_some()).map(text),
+            session: side.probes.session(),
+        }
+    }
+}
+
+/// The `compare --json` document.
+#[derive(Debug, Serialize)]
+struct Document {
+    schema_version: u32,
+    from: SideDoc,
+    to: SideDoc,
+    areas: Vec<CompareArea>,
+    skipped: Vec<Skipped>,
+    changes: Vec<Change>,
+    summary: Summary,
+}
+
+/// Reads one side's model, naming the side when it cannot be read.
+fn side<T>(side: &Side, model: Result<T, String>) -> Result<T, Failure> {
+    model.map_err(|e| Failure::Error(format!("cannot read the --{} side: {e}", side.label)))
+}
+
+/// Both sides' contexts, for the areas that read files.
+struct Roots<'a> {
+    from: (&'a Side, Context),
+    to: (&'a Side, Context),
+    /// The sessions per-session changes are computed for: both, except a
+    /// session installed on one side only.
+    sessions: Vec<Session>,
+}
+
+fn context(side: &Side, fs: &RootFs, home: Option<&Path>) -> Context {
+    Context {
+        fs: fs.clone(),
+        home: home.map(Path::to_path_buf),
+        user: None,
+        probes: Arc::clone(&side.probes),
+    }
+}
+
+/// Compares one area that reads files.
+fn compare_roots(
+    area: CompareArea,
+    roots: &Roots<'_>,
+    all: bool,
+    persisting: &mut Vec<Vec<Session>>,
+    skipped: &mut Vec<Skipped>,
+) -> Result<Vec<Change>, Failure> {
+    let ((a_side, a), (b_side, b)) = (&roots.from, &roots.to);
+    let sessions = &roots.sessions;
+    Ok(match area {
+        CompareArea::System => system::diff(
+            &side(a_side, system::read(a))?,
+            &side(b_side, system::read(b))?,
+        ),
+        CompareArea::Packages => packages::diff(
+            &side(a_side, packages::read(a))?,
+            &side(b_side, packages::read(b))?,
+            all,
+        ),
+        CompareArea::Sources => sources::diff(
+            &side(a_side, sources::read(a))?,
+            &side(b_side, sources::read(b))?,
+            all,
+        ),
+        CompareArea::Keys => keys::diff(&keys::read(a), &keys::read(b), sessions),
+        CompareArea::Settings => settings::diff(
+            &side(a_side, settings::read(a, sessions))?,
+            &side(b_side, settings::read(b, sessions))?,
+            all,
+        ),
+        CompareArea::Session => session::diff(
+            &side(a_side, session::read(a))?,
+            &side(b_side, session::read(b))?,
+            sessions,
+        ),
+        CompareArea::Findings => {
+            let found = findings::diff(&findings::read(a), &findings::read(b));
+            persisting.extend(found.persisting);
+            skipped.extend(found.skipped);
+            found.changes
+        }
+        CompareArea::Live => Vec::new(),
+    })
+}
+
+/// Runs `compare`.
+pub fn compare(global: &Global, args: &CompareArgs<'_>) -> Result<ExitStatus, Failure> {
+    if args.root_or_snapshot_given {
+        return Err(Failure::Error(
+            "compare takes its sides from --from and --to; --root and --snapshot cannot be used with it"
+                .into(),
+        ));
+    }
+    if global.user.is_some() {
+        return Err(Failure::NotImplemented("`--user`".into()));
+    }
+    let mut from = open("from", args.from, args.from_snapshot)?;
+    let mut to = open("to", args.to, args.to_snapshot)?;
+    let (candidate, home) = home(global, &[&from, &to]);
+    let mut skipped = Vec::new();
+    if candidate.is_some() && home.is_none() && (from.fs.is_some() || to.fs.is_some()) {
+        skipped.push(Skipped::area(None, "no-home"));
+    }
+    // The running session is asked once, even when both sides are `/`, and
+    // with the home `check` would give it (where `.Xauthority` is found).
+    if from.is_live() || to.is_live() {
+        let live = Arc::new(Probes::live(LiveEnv::from_process(), candidate, true));
+        for side in [&mut from, &mut to] {
+            if side.is_live() {
+                side.probes = Arc::clone(&live);
+            }
+        }
+    }
+    let wanted: Vec<CompareArea> = CompareArea::ALL
+        .into_iter()
+        .filter(|a| args.areas.is_empty() || args.areas.contains(a))
+        .collect();
+    let roots = match (&from.fs, &to.fs) {
+        (Some(a), Some(b)) => {
+            let (x, y) = (installed_sessions(a), installed_sessions(b));
+            let sessions = [Session::I3, Session::Sway]
+                .into_iter()
+                .filter(|s| x.contains(s) == y.contains(s))
+                .collect();
+            Some(Roots {
+                from: (&from, context(&from, a, home.as_deref())),
+                to: (&to, context(&to, b, home.as_deref())),
+                sessions,
+            })
+        }
+        _ => None,
+    };
+    let mut areas = Vec::new();
+    let mut changes = Vec::new();
+    let mut persisting = Vec::new();
+    for area in wanted {
+        if area.needs_root() {
+            let Some(roots) = &roots else {
+                skipped.push(Skipped::area(Some(area), "needs-root"));
+                continue;
+            };
+            changes.extend(compare_roots(
+                area,
+                roots,
+                args.all,
+                &mut persisting,
+                &mut skipped,
+            )?);
+        } else {
+            if !from.has_session_data() || !to.has_session_data() {
+                skipped.push(Skipped::area(Some(area), "needs-session"));
+                continue;
+            }
+            let found = live::diff(&from.probes, &to.probes);
+            changes.extend(found.changes);
+            skipped.extend(found.skipped);
+        }
+        areas.push(area);
+    }
+    let selected = args.session.session();
+    changes.retain(|c| c.shown_for(selected));
+    change::sort(&mut changes);
+    skipped.sort();
+    skipped.dedup();
+    let persisting = areas.contains(&CompareArea::Findings).then(|| {
+        persisting
+            .iter()
+            .filter(|sessions| {
+                selected.is_none_or(|s| sessions.is_empty() || sessions.contains(&s))
+            })
+            .count()
+    });
+    let summary = Summary::new(&changes, persisting);
+    let document = Document {
+        schema_version: SCHEMA_VERSION,
+        from: SideDoc::new(&from, home.as_deref()),
+        to: SideDoc::new(&to, home.as_deref()),
+        areas,
+        skipped,
+        changes,
+        summary,
+    };
+    if global.json {
+        crate::print_json(&document)?;
+    } else {
+        print_text(&document);
+    }
+    // Status 1 says the two sides differ.
+    Ok(if document.changes.is_empty() {
+        ExitStatus::Clean
+    } else {
+        ExitStatus::Warnings
+    })
+}
+
+fn describe(name: &str, side: &SideDoc) -> String {
+    let what = match (&side.root, &side.snapshot) {
+        (Some(root), Some(snapshot)) => format!("root {root} with snapshot {snapshot}"),
+        (Some(root), None) => format!("root {root}"),
+        (None, Some(snapshot)) => format!("snapshot {snapshot}"),
+        (None, None) => "nothing".to_owned(),
+    };
+    let home = side
+        .home
+        .as_deref()
+        .map(|h| format!(", home {h}"))
+        .unwrap_or_default();
+    let session = side
+        .session
+        .map(|s| format!(", session {s}"))
+        .unwrap_or_default();
+    format!("{name}: {what}{home}{session}")
+}
+
+fn print_text(doc: &Document) {
+    println!("{}", describe("from", &doc.from));
+    println!("{}", describe("to", &doc.to));
+    for area in &doc.areas {
+        println!("{}", area.name());
+        for c in doc.changes.iter().filter(|c| c.area == *area) {
+            let session = c.session.map(|s| format!(" [{s}]")).unwrap_or_default();
+            println!(
+                "  {} {}{session}: {} -> {}",
+                c.kind, c.key, c.before, c.after
+            );
+        }
+    }
+    for s in &doc.skipped {
+        let area = s.area.map_or("home", CompareArea::name);
+        let what = s
+            .check
+            .as_deref()
+            .or(s.probe.as_deref())
+            .map(|w| format!(" {w}"))
+            .unwrap_or_default();
+        println!("skipped {area}{what}: {}", s.reason);
+    }
+    let total = doc.summary.total();
+    let mut line = format!("{total} change{}", if total == 1 { "" } else { "s" });
+    let parts = doc.summary.describe();
+    if !parts.is_empty() {
+        line.push_str(&format!(" ({})", parts.join("; ")));
+    }
+    if let Some(n) = doc.summary.persisting() {
+        line.push_str(&format!(
+            ", {n} finding{} persisting",
+            if n == 1 { "" } else { "s" }
+        ));
+    }
+    println!("{line}");
+}

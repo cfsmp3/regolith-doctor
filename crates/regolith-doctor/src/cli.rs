@@ -5,6 +5,8 @@ use std::path::PathBuf;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use doctor_core::{Area, CheckId, Session};
 
+pub use crate::compare::CompareArea;
+
 /// Diagnose Regolith Desktop problems and fix them where it is safe.
 #[derive(Debug, Parser)]
 #[command(name = "regolith-doctor", version, about, propagate_version = true)]
@@ -180,6 +182,30 @@ pub enum Command {
         #[command(subcommand)]
         action: SnapshotAction,
     },
+    /// Show what changed for Regolith between two systems: two roots, two snapshots, or a root with its snapshot
+    Compare {
+        /// The "before" side: a root directory, or a directory holding `snapshot.json`
+        #[arg(long, value_name = "SIDE")]
+        from: PathBuf,
+        /// The "after" side: a root directory, or a directory holding `snapshot.json`
+        #[arg(long, value_name = "SIDE")]
+        to: PathBuf,
+        /// Replay the session recorded in DIR for the "before" root
+        #[arg(long, value_name = "DIR")]
+        from_snapshot: Option<PathBuf>,
+        /// Replay the session recorded in DIR for the "after" root
+        #[arg(long, value_name = "DIR")]
+        to_snapshot: Option<PathBuf>,
+        /// Only this area (repeatable)
+        #[arg(long, value_enum, value_name = "AREA")]
+        area: Vec<CompareArea>,
+        /// Only per-session changes about this session
+        #[arg(long, value_enum, default_value_t = SessionArg::Both)]
+        session: SessionArg,
+        /// Every package, source entry and settings row, not only the ones that concern Regolith
+        #[arg(long)]
+        all: bool,
+    },
     /// Print a support report for bug reports: what regolith-diagnostic prints, then the findings, with private data replaced
     Report {
         /// Sessions to report; by default the running session's type, else the installed sessions
@@ -225,6 +251,7 @@ impl Command {
             Command::Validate { .. } => "validate",
             Command::Live { .. } => "live",
             Command::Snapshot { .. } => "snapshot save",
+            Command::Compare { .. } => "compare",
             Command::Report { .. } => "report",
         }
     }
