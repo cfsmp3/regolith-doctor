@@ -6,6 +6,9 @@
 //! package; from them apt keeps every installed package that satisfies one
 //! of their `Pre-Depends`, `Depends`, `Recommends` or `Suggests`
 //! alternatives, and so on. Everything else is removable.
+//!
+//! On rpm systems the check asks the same of `dnf autoremove`
+//! ([`super::rpm::autoremove`]).
 
 use std::collections::BTreeMap;
 
@@ -13,7 +16,7 @@ use doctor_core::fix::{Edit, FileEdit, Proposal, Repair};
 use doctor_core::installed::InstalledSet;
 use doctor_core::{CheckError, Context, Evidence, Finding, Severity, apt_state, dpkg};
 
-use super::{AutoremoveRisk, finding, of_package, read_status};
+use super::{AutoremoveRisk, finding, is_rpm, of_package, read_status};
 
 pub(super) fn run(cx: &Context) -> Result<Vec<Finding>, CheckError> {
     Ok(fixes(cx)?.into_iter().map(|p| p.finding).collect())
@@ -22,6 +25,9 @@ pub(super) fn run(cx: &Context) -> Result<Vec<Finding>, CheckError> {
 /// PKG-002's fix: each core package apt would remove is marked as manually
 /// installed in `extended_states`, as `apt-mark manual` would.
 pub(super) fn fixes(cx: &Context) -> Result<Vec<Proposal>, CheckError> {
+    if is_rpm(cx)? {
+        return super::rpm::autoremove::fixes(cx);
+    }
     let packages = read_status(cx)?;
     let native = dpkg::native_architecture(&packages);
     let auto = apt_state::read_extended_states(&cx.fs, native)?.unwrap_or_default();
