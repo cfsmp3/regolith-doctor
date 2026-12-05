@@ -1,0 +1,26 @@
+//! The rpm counterparts of the PKG checks, from rpm's database and dnf's
+//! state, for Fedora:
+//!
+//! - PKG-007: files of Regolith packages that `rpm -V` would report as
+//!   missing or changed ([`verify`]).
+//!
+//! A *Regolith package* on an rpm system is one the Regolith COPR built:
+//! COPR writes `Fedora Copr - group @regolith` as the vendor of every
+//! package of the `@regolith` group's projects. Package names play no part
+//! in that, as the version suffix alone tells a Regolith package on dpkg
+//! systems.
+//!
+//! The other PKG checks have no honest rpm counterpart, and are skipped on
+//! rpm systems: their pages in `docs/checks/` say why.
+
+pub(super) mod verify;
+
+use doctor_core::rpmdb::RpmPackage;
+
+/// The vendor COPR writes for the `@regolith` group's builds.
+const REGOLITH_VENDOR: &str = "Fedora Copr - group @regolith";
+
+/// Whether the Regolith COPR built a package.
+fn is_regolith(package: &RpmPackage) -> bool {
+    package.vendor.as_deref() == Some(REGOLITH_VENDOR)
+}

@@ -8,17 +8,23 @@
 //! A *Regolith package* is one whose recorded version ends in
 //! `regolith-<codename>`, the suffix of every package the Regolith archive
 //! builds. Package names play no part in that.
+//!
+//! The checks with an honest rpm counterpart also run on rpm systems
+//! (Fedora), from rpm's database and dnf's state ([`rpm`]); the others
+//! are skipped there.
 
 mod alternatives;
 mod autoremove;
 mod conflicts;
 mod leftovers;
 mod mixed;
+mod rpm;
 mod tables;
 mod upgrade;
 mod verify;
 
 use doctor_core::fix::Proposal;
+use doctor_core::installed::PackageSystem;
 use doctor_core::{
     Area, Check, CheckError, CheckId, CheckInfo, Context, Evidence, Finding, FixClass, Session,
     Severity, dpkg,
@@ -27,8 +33,32 @@ use doctor_core::{
 /// Sessions every PKG check and finding concerns.
 const SESSIONS: &[Session] = &[Session::I3, Session::Sway];
 
+/// The package systems a PKG check runs on.
+#[derive(Debug, Clone, Copy)]
+enum Systems {
+    /// dpkg's only: skipped on rpm systems.
+    Dpkg,
+    /// dpkg's and rpm's.
+    Both,
+}
+
+impl Systems {
+    /// What [`Check::package_system`] answers.
+    const fn only(self) -> Option<PackageSystem> {
+        match self {
+            Systems::Dpkg => Some(PackageSystem::Dpkg),
+            Systems::Both => None,
+        }
+    }
+}
+
+/// Whether the root is an rpm system.
+fn is_rpm(cx: &Context) -> Result<bool, CheckError> {
+    Ok(PackageSystem::of(&cx.fs)? == PackageSystem::Rpm)
+}
+
 macro_rules! pkg_checks {
-    ($($(#[$doc:meta])* $name:ident = $number:literal, $class:ident, $title:literal, $run:path $(, fixes: $fixes:path)?;)*) => {
+    ($($(#[$doc:meta])* $name:ident = $number:literal, $class:ident, $systems:ident, $title:literal, $run:path $(, fixes: $fixes:path)?;)*) => {
         $(
             $(#[$doc])*
             #[derive(Debug, Clone, Copy, Default)]
@@ -51,8 +81,8 @@ macro_rules! pkg_checks {
                     }
                 }
 
-                fn package_system(&self) -> Option<doctor_core::installed::PackageSystem> {
-                    Some(doctor_core::installed::PackageSystem::Dpkg)
+                fn package_system(&self) -> Option<PackageSystem> {
+                    Systems::$systems.only()
                 }
 
                 fn run(&self, cx: &Context) -> Result<Vec<Finding>, CheckError> {
@@ -81,31 +111,31 @@ macro_rules! pkg_checks {
 pkg_checks! {
     /// PKG-001: Regolith packages built for another codename. See
     /// `docs/checks/PKG-001.md`.
-    MixedReleases = 1, Guided, "Regolith packages from more than one release (mixed versions)", mixed::run;
+    MixedReleases = 1, Guided, Dpkg, "Regolith packages from more than one release (mixed versions)", mixed::run;
     /// PKG-002: core packages `apt autoremove` would remove. See
     /// `docs/checks/PKG-002.md`.
-    AutoremoveRisk = 2, Auto, "Core Regolith packages at risk of autoremove", autoremove::run, fixes: autoremove::fixes;
+    AutoremoveRisk = 2, Auto, Dpkg, "Core Regolith packages at risk of autoremove", autoremove::run, fixes: autoremove::fixes;
     /// PKG-003: held Regolith packages and upgrades `apt upgrade` keeps
     /// back. See `docs/checks/PKG-003.md`.
-    KeptBack = 3, Guided, "Regolith upgrades kept back or held", upgrade::run;
+    KeptBack = 3, Guided, Dpkg, "Regolith upgrades kept back or held", upgrade::run;
     /// PKG-005: declared conflicts and files claimed twice. See
     /// `docs/checks/PKG-005.md`.
-    Conflicting = 5, Guided, "Two packages installed that should not be installed together", conflicts::run;
+    Conflicting = 5, Guided, Dpkg, "Two packages installed that should not be installed together", conflicts::run;
     /// PKG-006: removed Regolith packages whose conffiles remain. See
     /// `docs/checks/PKG-006.md`.
-    LeftoverConfig = 6, Guided, "Removed but not purged Regolith packages leave active config", leftovers::run;
+    LeftoverConfig = 6, Guided, Dpkg, "Removed but not purged Regolith packages leave active config", leftovers::run;
     /// PKG-007: Regolith package files changed or missing on disk. See
     /// `docs/checks/PKG-007.md`.
-    ChangedFiles = 7, Guided, "Regolith files changed or missing on disk (dpkg verify)", verify::run;
+    ChangedFiles = 7, Guided, Both, "Regolith files changed or missing on disk (dpkg verify)", verify::run;
     /// PKG-008: installed versions with a known, fixed bug. See
     /// `docs/checks/PKG-008.md`.
-    KnownBug = 8, ReportOnly, "Installed version has a known, fixed bug", tables::run_known_bugs;
+    KnownBug = 8, ReportOnly, Dpkg, "Installed version has a known, fixed bug", tables::run_known_bugs;
     /// PKG-010: obsolete packages of old Regolith releases. See
     /// `docs/checks/PKG-010.md`.
-    Obsolete = 10, Guided, "Obsolete packages from Regolith 1.x/2.x still installed", tables::run_obsolete;
+    Obsolete = 10, Guided, Dpkg, "Obsolete packages from Regolith 1.x/2.x still installed", tables::run_obsolete;
     /// PKG-011: the terminal or browser alternative leads nowhere or off
     /// the registered list. See `docs/checks/PKG-011.md`.
-    BrokenAlternative = 11, Guided, "Default terminal or browser alternative points somewhere unexpected", alternatives::run;
+    BrokenAlternative = 11, Guided, Dpkg, "Default terminal or browser alternative points somewhere unexpected", alternatives::run;
 }
 
 /// The codename a Regolith package was built for: what follows the last
