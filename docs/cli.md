@@ -39,6 +39,8 @@ Global options may come before or after the command.
 | `snapshot save <DIR>` | Record every probe's answer for replay with `--snapshot` (see [Snapshots](#snapshots)). | works |
 | `report [--session i3\|sway\|both] [--no-redact \| --redact] [-o FILE]` | A support report for bug reports: what `regolith-diagnostic` prints, then the findings, with private data replaced; `-o` writes it as one bundle file (see [Report](#report)). | works |
 
+Advice that names a package manager command names apt's on a dpkg system and dnf's on an rpm system (`sudo dnf install`, `sudo dnf reinstall`, `sudo dnf remove`), with Fedora's package names (`mate-polkit` for `mate-polkit-bin`, `xorg-x11-drv-synaptics-legacy` for `xserver-xorg-input-synaptics`).
+
 `check --id` with a catalogued but not yet implemented id exits with status 4; an id that is not in the catalog exits with status 3.
 
 The APT and package checks are about dpkg and apt, the DNF checks about rpm and dnf. A system keeps its packages with rpm when its os-release `ID` or `ID_LIKE` names `fedora`, and with dpkg otherwise (no os-release file included). The checks of the other package system do not run: they are listed in `skipped` with reason `needs-dpkg` (on an rpm system) or `needs-rpm` (on a dpkg system), and the text output prints one line naming them before the summary.

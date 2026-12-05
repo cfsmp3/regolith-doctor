@@ -12,6 +12,7 @@ use super::{
     AccountsSession, CrashReports, Grouped, LinkedState, NvidiaSway, Oomd, PolkitAgent,
     SessionFiles, World, at, finding, the_sessions,
 };
+use crate::packager::Packager;
 
 /// Where systemd looks for user units, in priority order.
 const USER_UNIT_DIRS: [&str; 3] = [
@@ -192,11 +193,16 @@ pub(super) fn files(world: &World) -> Result<Vec<Finding>, CheckError> {
             Lookup::Path(path) => world.inputs.owner(path)?,
             Lookup::Program(name) => world.inputs.program_owner(name)?,
         };
+        let packager = Packager(world.inputs.system);
         let fix = match owner {
             Some(package) => format!(
-                "Reinstall {package}, which ships it: `sudo apt install --reinstall {package}`."
+                "Reinstall {package}, which ships it: `{}`.",
+                packager.reinstall(&package)
             ),
-            None => format!("Install {session_package}: `sudo apt install {session_package}`."),
+            None => format!(
+                "Install {session_package}: `{}`.",
+                packager.install(&[session_package])
+            ),
         };
         out.push(finding(
             SessionFiles::ID,
@@ -306,7 +312,10 @@ pub(super) fn polkit(world: &World) -> Result<Vec<Finding>, CheckError> {
                         format!("The i3 session has no polkit agent: {FLASHBACK_POLKIT} or the program it runs is missing, so administrative actions never ask for a password"),
                         vec![evidence],
                         PolkitAgent::FIX_CLASS,
-                        "Install gnome-flashback: `sudo apt install gnome-flashback`.",
+                        format!(
+                            "Install gnome-flashback: `{}`.",
+                            Packager(world.inputs.system).install(&["gnome-flashback"])
+                        ),
                     ));
                 }
             }
@@ -347,7 +356,11 @@ pub(super) fn polkit(world: &World) -> Result<Vec<Finding>, CheckError> {
                         "The sway session has no polkit agent: no installed polkit partial starts a program that exists, and no autostart entry starts one, so administrative actions never ask for a password".to_owned(),
                         vec![evidence],
                         PolkitAgent::FIX_CLASS,
-                        "Install regolith-sway-polkit and the agent it starts: `sudo apt install regolith-sway-polkit mate-polkit-bin`.",
+                        format!(
+                            "Install regolith-sway-polkit and the agent it starts: `{}`.",
+                            Packager(world.inputs.system)
+                                .install(&["regolith-sway-polkit", "mate-polkit-bin"])
+                        ),
                     ));
                 }
             }

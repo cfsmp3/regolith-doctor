@@ -22,6 +22,7 @@ use doctor_core::xres::xrm;
 use doctor_core::{CheckError, Context, Evidence, FileKind, Finding, FixClass, Session, Severity};
 
 use super::{Facts, LookProblem, finding, text};
+use crate::packager::Packager;
 
 /// What is wrong with one setting.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -45,7 +46,7 @@ impl Problem {
 
 /// The advice for a look path: `regolith-look set`, and the package for a
 /// folder of the shipped looks.
-fn advice(path: &str) -> String {
+fn advice(path: &str, packager: Packager) -> String {
     let name = path
         .trim_end_matches('/')
         .rsplit('/')
@@ -56,7 +57,8 @@ fn advice(path: &str) -> String {
         .is_some_and(|rest| rest.trim_matches('/') == name && !name.is_empty());
     if shipped {
         format!(
-            "Install the look with `apt install regolith-look-{name}`, or choose an installed one with `regolith-look set <name>`."
+            "Install the look with `{}`, or choose an installed one with `regolith-look set <name>`.",
+            packager.install(&[&format!("regolith-look-{name}")])
         )
     } else {
         "Choose an installed look with `regolith-look set <name>`.".to_owned()
@@ -151,7 +153,7 @@ pub(super) fn run(cx: &Context) -> Result<Vec<Finding>, CheckError> {
                 "Write the setting as `regolith.look.path: {}` without quotes, or use `regolith-look set <name>`.",
                 xrm::xlib_value(&def.value).escape_ascii()
             ),
-            _ => advice(&path),
+            _ => advice(&path, Packager::of(&cx.fs)),
         };
         findings.push(finding(
             LookProblem::ID,
@@ -182,11 +184,18 @@ pub(super) fn run(cx: &Context) -> Result<Vec<Finding>, CheckError> {
                 &sessions,
                 format!(
                     "no look is installed: {LOOK_ROOT} {} no look folder",
-                    if exists { "holds" } else { "is missing, so there is" }
+                    if exists {
+                        "holds"
+                    } else {
+                        "is missing, so there is"
+                    }
                 ),
                 Evidence::file(LOOK_ROOT),
                 FixClass::ReportOnly,
-                "Install a look, for example `apt install regolith-look-default`, then run `regolith-look set default`.",
+                format!(
+                    "Install a look, for example `{}`, then run `regolith-look set default`.",
+                    Packager::of(&cx.fs).install(&["regolith-look-default"])
+                ),
             ));
         }
     }
