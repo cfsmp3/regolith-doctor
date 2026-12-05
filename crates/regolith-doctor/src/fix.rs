@@ -9,6 +9,7 @@ use doctor_core::fix::{
     ActionDoc, Applied, ChangeDoc, FixError, Item, ManualDoc, PLAN_SCHEMA_VERSION, Plan, PlanDoc,
     Reason, SessionAction, Stores, Transaction,
 };
+use doctor_core::invocation::{root_option, sudo_fix_command};
 use doctor_core::probe::action::{self, Kind};
 use doctor_core::probe::{LiveEnv, Probes};
 use doctor_core::{Check, CheckId, Context, ExitStatus, RootFs, Session};
@@ -277,11 +278,7 @@ fn not_created(reason: Reason) -> bool {
 /// What is in the way of a file that was not created, and what to do by
 /// hand.
 fn not_created_detail(reason: Reason, what: &str, root: &str, id: CheckId) -> String {
-    let root = if root == "/" {
-        String::new()
-    } else {
-        format!(" --root {}", shell_quote(root))
-    };
+    let root = root_option(root);
     let by_hand = format!(
         "make the change yourself: `regolith-doctor{root} fix --dry-run --id {id}` shows it"
     );
@@ -327,16 +324,6 @@ fn confirm(plan: &Plan, index: usize, answers: &mut impl BufRead) -> Result<bool
     Ok(answer.eq_ignore_ascii_case("y") || answer.eq_ignore_ascii_case("yes"))
 }
 
-/// The command that applies a check's fixes with root's rights.
-fn sudo_command(root: &str, id: CheckId) -> String {
-    let root = if root == "/" {
-        String::new()
-    } else {
-        format!(" --root {}", shell_quote(root))
-    };
-    format!("sudo regolith-doctor{root} fix --id {id}")
-}
-
 /// The command that undoes a transaction: with `sudo` when root owns the
 /// transaction, and with the root when it is not `/`.
 fn undo_command(root: &str, txid: &str) -> String {
@@ -349,21 +336,7 @@ fn undo_command(root: &str, txid: &str) -> String {
     } else {
         ""
     };
-    let root = if root == "/" {
-        String::new()
-    } else {
-        format!(" --root {}", shell_quote(root))
-    };
-    format!("{sudo}regolith-doctor{root} undo {txid}")
-}
-
-fn shell_quote(text: &str) -> String {
-    let plain = |c: char| c.is_ascii_alphanumeric() || "/._-+=:@,".contains(c);
-    if !text.is_empty() && text.chars().all(plain) {
-        text.to_owned()
-    } else {
-        format!("'{}'", text.replace('\'', "'\\''"))
-    }
+    format!("{sudo}regolith-doctor{} undo {txid}", root_option(root))
 }
 
 /// A manual item for people: what and why, then the command that fixes
@@ -435,7 +408,7 @@ impl ApplyReport {
                     let detail = not_created_detail(skip.reason, what, plan.root(), id);
                     (None, Some(detail))
                 } else {
-                    (Some(sudo_command(plan.root(), id)), None)
+                    (Some(sudo_fix_command(plan.root(), id)), None)
                 };
                 SkipDoc {
                     id,

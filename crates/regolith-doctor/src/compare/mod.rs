@@ -144,7 +144,7 @@ fn open(label: &'static str, path: &Path, attached: Option<&Path>) -> Result<Sid
 /// every root side.
 fn home(global: &Global, sides: &[&Side]) -> (Option<PathBuf>, Option<PathBuf>) {
     let slash = sides.iter().any(|s| s.slash);
-    let candidate = crate::home_for(global.home.as_deref(), slash);
+    let candidate = doctor_core::invocation::home(global.home.as_deref(), slash);
     let roots: Vec<&RootFs> = sides.iter().filter_map(|s| s.fs.as_ref()).collect();
     let usable = candidate.as_ref().filter(|home| {
         !roots.is_empty()
