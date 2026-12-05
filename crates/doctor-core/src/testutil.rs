@@ -255,3 +255,291 @@ pub fn gvdb(values: &[(&str, Vec<u8>)], locks: &[&str]) -> Vec<u8> {
     out[20..24].copy_from_slice(&end.to_le_bytes());
     out
 }
+
+/// The type, count and data of one rpm header entry.
+type RpmData = (u32, usize, Vec<u8>);
+
+/// One file of an [`Rpm`] test package, as rpm records it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RpmFile {
+    /// The path.
+    pub path: String,
+    /// `st_mode`: the file type and the permission bits.
+    pub mode: u16,
+    /// `RPMFILE_*` flags.
+    pub flags: u32,
+    /// The hex digest of a regular file's contents.
+    pub digest: String,
+    /// A link's target.
+    pub link: String,
+    /// `RPMFILE_STATE_*`.
+    pub state: u8,
+}
+
+impl RpmFile {
+    /// A regular file with these contents (SHA-256 digest).
+    pub fn regular(path: &str, contents: &str) -> RpmFile {
+        RpmFile {
+            path: path.to_owned(),
+            mode: 0o100_644,
+            flags: 0,
+            digest: crate::sha256::hex(contents.as_bytes()),
+            link: String::new(),
+            state: 0,
+        }
+    }
+
+    /// A `%config(noreplace)` file with these contents.
+    pub fn config(path: &str, contents: &str) -> RpmFile {
+        RpmFile {
+            flags: 1 | 16,
+            ..RpmFile::regular(path, contents)
+        }
+    }
+
+    /// A symbolic link.
+    pub fn link(path: &str, target: &str) -> RpmFile {
+        RpmFile {
+            path: path.to_owned(),
+            mode: 0o120_777,
+            flags: 0,
+            digest: String::new(),
+            link: target.to_owned(),
+            state: 0,
+        }
+    }
+
+    /// A directory.
+    pub fn dir(path: &str) -> RpmFile {
+        RpmFile {
+            path: path.to_owned(),
+            mode: 0o040_755,
+            flags: 0,
+            digest: String::new(),
+            link: String::new(),
+            state: 0,
+        }
+    }
+
+    /// The same file with these `RPMFILE_*` flags.
+    pub fn with_flags(mut self, flags: u32) -> RpmFile {
+        self.flags = flags;
+        self
+    }
+
+    /// The same file in this `RPMFILE_STATE_*`.
+    pub fn with_state(mut self, state: u8) -> RpmFile {
+        self.state = state;
+        self
+    }
+}
+
+/// A package of an rpm database built by [`rpm_database`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Rpm {
+    /// `Name`.
+    pub name: String,
+    /// `Epoch`.
+    pub epoch: Option<i32>,
+    /// `Version`.
+    pub version: String,
+    /// `Release`.
+    pub release: String,
+    /// `Arch`.
+    pub arch: Option<String>,
+    /// `Vendor`.
+    pub vendor: Option<String>,
+    /// `InstallTime`.
+    pub install_time: Option<i32>,
+    /// What it provides besides itself.
+    pub provides: Vec<String>,
+    /// What it requires.
+    pub requires: Vec<String>,
+    /// What it recommends.
+    pub recommends: Vec<String>,
+    /// What it supplements.
+    pub supplements: Vec<String>,
+    /// Its files.
+    pub files: Vec<RpmFile>,
+    /// `FILEDIGESTALGO`; absent when `None`.
+    pub digest_algo: Option<i32>,
+}
+
+impl Rpm {
+    /// A Fedora package: version 1.0, release 1.fc44, x86_64, SHA-256 file
+    /// digests.
+    pub fn new(name: &str) -> Rpm {
+        Rpm {
+            name: name.to_owned(),
+            version: "1.0".to_owned(),
+            release: "1.fc44".to_owned(),
+            arch: Some("x86_64".to_owned()),
+            vendor: Some("Fedora Project".to_owned()),
+            digest_algo: Some(8),
+            ..Rpm::default()
+        }
+    }
+
+    /// A package of the Regolith COPR.
+    pub fn regolith(name: &str) -> Rpm {
+        Rpm {
+            vendor: Some("Fedora Copr - group @regolith".to_owned()),
+            ..Rpm::new(name)
+        }
+    }
+
+    /// The same package with these files.
+    pub fn with_files(mut self, files: Vec<RpmFile>) -> Rpm {
+        self.files = files;
+        self
+    }
+
+    /// The header blob rpm would store.
+    pub fn header(&self) -> Vec<u8> {
+        fn string(s: &str) -> (u32, usize, Vec<u8>) {
+            let mut b = s.as_bytes().to_vec();
+            b.push(0);
+            (6, 1, b)
+        }
+        fn strings<S: AsRef<str>>(list: &[S]) -> (u32, usize, Vec<u8>) {
+            let mut b = Vec::new();
+            for s in list {
+                b.extend(s.as_ref().as_bytes());
+                b.push(0);
+            }
+            (8, list.len(), b)
+        }
+        fn int32(list: &[i32]) -> (u32, usize, Vec<u8>) {
+            (
+                4,
+                list.len(),
+                list.iter().flat_map(|n| n.to_be_bytes()).collect(),
+            )
+        }
+        let evr = format!("{}-{}", self.version, self.release);
+        let mut provide_names = vec![self.name.clone()];
+        provide_names.extend(self.provides.iter().cloned());
+        let mut provide_flags = vec![8];
+        provide_flags.extend(self.provides.iter().map(|_| 0));
+        let mut provide_versions = vec![evr];
+        provide_versions.extend(self.provides.iter().map(|_| String::new()));
+        let mut entries: Vec<(u32, RpmData)> = vec![
+            (1000, string(&self.name)),
+            (1001, string(&self.version)),
+            (1002, string(&self.release)),
+            (1047, strings(&provide_names)),
+            (1112, int32(&provide_flags)),
+            (1113, strings(&provide_versions)),
+        ];
+        if let Some(arch) = &self.arch {
+            entries.push((1022, string(arch)));
+        }
+        if let Some(epoch) = self.epoch {
+            entries.push((1003, int32(&[epoch])));
+        }
+        if let Some(vendor) = &self.vendor {
+            entries.push((1011, string(vendor)));
+        }
+        if let Some(time) = self.install_time {
+            entries.push((1008, int32(&[time])));
+        }
+        let mut requires = self.requires.clone();
+        requires.push("rpmlib(CompressedFileNames)".to_owned());
+        entries.push((1049, strings(&requires)));
+        if !self.recommends.is_empty() {
+            entries.push((5046, strings(&self.recommends)));
+        }
+        if !self.supplements.is_empty() {
+            entries.push((5052, strings(&self.supplements)));
+        }
+        if let Some(algo) = self.digest_algo {
+            entries.push((5011, int32(&[algo])));
+        }
+        if !self.files.is_empty() {
+            let mut dirs: Vec<String> = Vec::new();
+            let mut index = Vec::new();
+            let mut bases = Vec::new();
+            for f in &self.files {
+                let (dir, base) = f.path.rsplit_once('/').expect("an absolute path");
+                let dir = format!("{dir}/");
+                let i = dirs.iter().position(|d| *d == dir).unwrap_or_else(|| {
+                    dirs.push(dir.clone());
+                    dirs.len() - 1
+                });
+                index.push(i as i32);
+                bases.push(base.to_owned());
+            }
+            let modes: Vec<u8> = self
+                .files
+                .iter()
+                .flat_map(|f| f.mode.to_be_bytes())
+                .collect();
+            let flags: Vec<i32> = self.files.iter().map(|f| f.flags as i32).collect();
+            let digests: Vec<&str> = self.files.iter().map(|f| f.digest.as_str()).collect();
+            let links: Vec<&str> = self.files.iter().map(|f| f.link.as_str()).collect();
+            let states: Vec<u8> = self.files.iter().map(|f| f.state).collect();
+            entries.push((1117, strings(&bases)));
+            entries.push((1118, strings(&dirs)));
+            entries.push((1116, int32(&index)));
+            entries.push((1030, (3, self.files.len(), modes)));
+            entries.push((1037, int32(&flags)));
+            entries.push((1035, strings(&digests)));
+            entries.push((1036, strings(&links)));
+            entries.push((1029, (1, states.len(), states)));
+        }
+        rpm_header(
+            &entries
+                .into_iter()
+                .map(|(tag, (kind, count, data))| (tag, kind, count, data))
+                .collect::<Vec<_>>(),
+        )
+    }
+}
+
+/// A header blob with the given entries (tag, type, count, data), each
+/// aligned as rpm aligns its type.
+pub fn rpm_header(entries: &[(u32, u32, usize, Vec<u8>)]) -> Vec<u8> {
+    let mut index = Vec::new();
+    let mut data = Vec::new();
+    for (tag, kind, count, bytes) in entries {
+        let align = match kind {
+            3 => 2,
+            4 => 4,
+            5 => 8,
+            _ => 1,
+        };
+        while data.len() % align != 0 {
+            data.push(0);
+        }
+        index.extend(tag.to_be_bytes());
+        index.extend(kind.to_be_bytes());
+        index.extend((data.len() as u32).to_be_bytes());
+        index.extend((*count as u32).to_be_bytes());
+        data.extend(bytes);
+    }
+    let mut out = Vec::new();
+    out.extend(((index.len() / 16) as u32).to_be_bytes());
+    out.extend((data.len() as u32).to_be_bytes());
+    out.extend(index);
+    out.extend(data);
+    out
+}
+
+/// An `rpmdb.sqlite` holding the packages, in order.
+pub fn rpm_database(packages: &[Rpm]) -> Vec<u8> {
+    rpm_database_of_headers(&packages.iter().map(Rpm::header).collect::<Vec<_>>())
+}
+
+/// An `rpmdb.sqlite` holding the header blobs, in order.
+pub fn rpm_database_of_headers(headers: &[Vec<u8>]) -> Vec<u8> {
+    use crate::sqlite::Value;
+    let mut b = crate::sqlite::tests::Builder::new(4096);
+    let rows: Vec<(i64, Vec<Value>)> = headers
+        .iter()
+        .enumerate()
+        .map(|(i, h)| (i as i64 + 1, vec![Value::Null, Value::Blob(h.clone())]))
+        .collect();
+    // One row per leaf: a header with files fills most of a page.
+    let root = b.table(&rows, 1);
+    b.finish(&[("Packages", root)])
+}

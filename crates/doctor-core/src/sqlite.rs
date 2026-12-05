@@ -398,7 +398,10 @@ fn record(payload: &[u8]) -> Result<Vec<Value>, Error> {
     Ok(values)
 }
 
-#[cfg(test)]
+// The builders are also test helpers of the rpm database for the crates
+// that depend on this one (`testing` feature, see `testutil`).
+#[cfg(any(test, feature = "testing"))]
+#[allow(dead_code)]
 pub(crate) mod tests {
     use super::*;
 

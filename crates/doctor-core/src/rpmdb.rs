@@ -4,8 +4,11 @@
 //! Each row of the database's `Packages` table holds one installed
 //! package's header: an index of tagged entries followed by their data,
 //! as `headerExport` writes it (no lead, no magic). The doctor reads the
-//! name, epoch, version, release, architecture, what the package provides
-//! and the files it installed.
+//! name, epoch, version, release, architecture, vendor, install time, what
+//! the package provides, requires, recommends and supplements, and the
+//! files it installed; [`read_files`] adds, for the packages a caller
+//! picks, what rpm recorded of each file (flags, mode, digest, link
+//! target), which `rpm -V` compares with the disk.
 
 use std::io;
 
@@ -23,15 +26,24 @@ const TAG_NAME: u32 = 1000;
 const TAG_VERSION: u32 = 1001;
 const TAG_RELEASE: u32 = 1002;
 const TAG_EPOCH: u32 = 1003;
+const TAG_INSTALLTIME: u32 = 1008;
+const TAG_VENDOR: u32 = 1011;
 const TAG_FILEMODES: u32 = 1030;
 const TAG_FILESTATES: u32 = 1029;
+const TAG_FILEDIGESTS: u32 = 1035;
+const TAG_FILELINKTOS: u32 = 1036;
+const TAG_FILEFLAGS: u32 = 1037;
 const TAG_ARCH: u32 = 1022;
 const TAG_PROVIDENAME: u32 = 1047;
+const TAG_REQUIRENAME: u32 = 1049;
 const TAG_PROVIDEFLAGS: u32 = 1112;
 const TAG_PROVIDEVERSION: u32 = 1113;
 const TAG_DIRINDEXES: u32 = 1116;
 const TAG_BASENAMES: u32 = 1117;
 const TAG_DIRNAMES: u32 = 1118;
+const TAG_RECOMMENDNAME: u32 = 5046;
+const TAG_SUPPLEMENTNAME: u32 = 5052;
+const TAG_FILEDIGESTALGO: u32 = 5011;
 
 const TYPE_CHAR: u32 = 1;
 const TYPE_INT8: u32 = 2;
@@ -49,6 +61,13 @@ const SENSE_EQUAL: i64 = 0x08;
 /// `RPMFILE_STATE_NOTINSTALLED`, `_NETSHARED` and `_WRONGCOLOR`.
 const STATES_NOT_ON_DISK: [i64; 3] = [2, 3, 4];
 
+/// `RPMFILE_CONFIG`: a configuration file (`%config`).
+pub const FILE_CONFIG: u32 = 1 << 0;
+/// `RPMFILE_MISSINGOK`: a file that may be missing (`%config(missingok)`).
+pub const FILE_MISSINGOK: u32 = 1 << 3;
+/// `RPMFILE_GHOST`: a file the package owns but does not ship (`%ghost`).
+pub const FILE_GHOST: u32 = 1 << 6;
+
 /// One installed package.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RpmPackage {
@@ -62,8 +81,21 @@ pub struct RpmPackage {
     pub release: String,
     /// `Arch`; `None` for packages without one, such as `gpg-pubkey`.
     pub arch: Option<String>,
+    /// `Vendor`, when the header has one: COPR writes `Fedora Copr -
+    /// group @<group>` (or `- user <user>`) there.
+    pub vendor: Option<String>,
+    /// When rpm installed it, in seconds since the Unix epoch.
+    pub install_time: Option<i64>,
     /// What it provides: names, with the version of an `=` provide.
     pub provides: Vec<(String, Option<String>)>,
+    /// What it requires, as written (a name, a path or a rich
+    /// dependency), without versions; rpm's own `rpmlib(…)` features are
+    /// left out.
+    pub requires: Vec<String>,
+    /// What it recommends, as written, without versions.
+    pub recommends: Vec<String>,
+    /// What it supplements, as written, without versions.
+    pub supplements: Vec<String>,
     /// The paths of the files it put on disk, directories left out.
     pub files: Vec<String>,
 }
@@ -75,6 +107,65 @@ impl RpmPackage {
             Some(epoch) => format!("{epoch}:{}-{}", self.version, self.release),
             None => format!("{}-{}", self.version, self.release),
         }
+    }
+
+    /// `name.arch`, as dnf names an installed package in its state files;
+    /// the name alone without an architecture.
+    pub fn name_arch(&self) -> String {
+        match &self.arch {
+            Some(arch) => format!("{}.{arch}", self.name),
+            None => self.name.clone(),
+        }
+    }
+}
+
+/// The digest algorithm of a package's file digests (`FILEDIGESTALGO`,
+/// OpenPGP hash numbers; MD5 when the header does not say).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DigestAlgo {
+    /// MD5 (1), rpm's default before 4.6.
+    Md5,
+    /// SHA-256 (8), Fedora's.
+    Sha256,
+    /// Any other algorithm, by its number; the doctor cannot compute it.
+    Other(i64),
+}
+
+/// What rpm recorded of one file of a package.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RpmFile {
+    /// The path.
+    pub path: String,
+    /// `st_mode`: the file type and the permission bits.
+    pub mode: u32,
+    /// `RPMFILE_*` flags ([`FILE_CONFIG`], [`FILE_MISSINGOK`],
+    /// [`FILE_GHOST`] …).
+    pub flags: u32,
+    /// The digest of a regular file's contents, in lower-case hex; empty
+    /// for anything else.
+    pub digest: String,
+    /// Where a symbolic link points; empty for anything else.
+    pub link: String,
+    /// `RPMFILE_STATE_*`: 0 normal, 1 replaced by another package's file,
+    /// 2 not installed (`--excludedocs`, `%_install_langs`), 3 netshared,
+    /// 4 of the wrong colour (the other architecture of a multilib pair).
+    pub state: i64,
+}
+
+impl RpmFile {
+    /// Whether rpm recorded a regular file.
+    pub fn is_regular(&self) -> bool {
+        self.mode & 0o170_000 == 0o100_000
+    }
+
+    /// Whether rpm recorded a symbolic link.
+    pub fn is_link(&self) -> bool {
+        self.mode & 0o170_000 == 0o120_000
+    }
+
+    /// Whether it is a `%config` file.
+    pub fn is_config(&self) -> bool {
+        self.flags & FILE_CONFIG != 0
     }
 }
 
@@ -121,37 +212,86 @@ impl Entry<'_> {
     }
 }
 
+/// A header blob's index and data store.
+struct Header<'a> {
+    blob: &'a [u8],
+    index_len: usize,
+    data: &'a [u8],
+}
+
+impl<'a> Header<'a> {
+    fn new(blob: &'a [u8]) -> Option<Header<'a>> {
+        let word = |at: usize| -> Option<u32> {
+            Some(u32::from_be_bytes(blob.get(at..at + 4)?.try_into().ok()?))
+        };
+        let index_len = word(0)? as usize;
+        let data_len = word(4)? as usize;
+        let store = 8usize.checked_add(index_len.checked_mul(16)?)?;
+        let data = blob.get(store..store.checked_add(data_len)?)?;
+        Some(Header {
+            blob,
+            index_len,
+            data,
+        })
+    }
+
+    fn word(&self, at: usize) -> Option<u32> {
+        Some(u32::from_be_bytes(
+            self.blob.get(at..at + 4)?.try_into().ok()?,
+        ))
+    }
+
+    fn entry(&self, tag: u32) -> Option<Entry<'a>> {
+        (0..self.index_len).find_map(|i| {
+            let at = 8 + 16 * i;
+            if self.word(at)? != tag {
+                return None;
+            }
+            let offset = self.word(at + 8)? as usize;
+            Some(Entry {
+                kind: self.word(at + 4)?,
+                count: self.word(at + 12)? as usize,
+                data: self.data.get(offset..)?,
+            })
+        })
+    }
+
+    fn strings(&self, tag: u32) -> Vec<String> {
+        self.entry(tag).map(|e| e.strings()).unwrap_or_default()
+    }
+
+    fn integers(&self, tag: u32) -> Vec<i64> {
+        self.entry(tag).map(|e| e.integers()).unwrap_or_default()
+    }
+
+    fn string(&self, tag: u32) -> Option<String> {
+        self.entry(tag).and_then(|e| e.string())
+    }
+
+    /// The full paths of the header's files, in header order.
+    fn paths(&self) -> Vec<Option<String>> {
+        let dirs = self.strings(TAG_DIRNAMES);
+        let dir_index = self.integers(TAG_DIRINDEXES);
+        self.strings(TAG_BASENAMES)
+            .into_iter()
+            .enumerate()
+            .map(|(i, base)| {
+                let dir = dirs.get(usize::try_from(*dir_index.get(i)?).ok()?)?;
+                Some(format!("{dir}{base}"))
+            })
+            .collect()
+    }
+}
+
 /// The package a header blob describes; `None` when the blob is not a
 /// header or has no name.
 pub fn parse_header(blob: &[u8]) -> Option<RpmPackage> {
-    let word = |at: usize| -> Option<u32> {
-        Some(u32::from_be_bytes(blob.get(at..at + 4)?.try_into().ok()?))
-    };
-    let index_len = word(0)? as usize;
-    let data_len = word(4)? as usize;
-    let store = 8usize.checked_add(index_len.checked_mul(16)?)?;
-    let data = blob.get(store..store.checked_add(data_len)?)?;
-    let entry = |tag: u32| -> Option<Entry<'_>> {
-        (0..index_len).find_map(|i| {
-            let at = 8 + 16 * i;
-            if word(at)? != tag {
-                return None;
-            }
-            let offset = word(at + 8)? as usize;
-            Some(Entry {
-                kind: word(at + 4)?,
-                count: word(at + 12)? as usize,
-                data: data.get(offset..)?,
-            })
-        })
-    };
-    let strings = |tag| entry(tag).map(|e| e.strings()).unwrap_or_default();
-    let integers = |tag| entry(tag).map(|e| e.integers()).unwrap_or_default();
-
-    let name = entry(TAG_NAME)?.string()?;
-    let provide_versions = strings(TAG_PROVIDEVERSION);
-    let provide_flags = integers(TAG_PROVIDEFLAGS);
-    let provides = strings(TAG_PROVIDENAME)
+    let header = Header::new(blob)?;
+    let name = header.string(TAG_NAME)?;
+    let provide_versions = header.strings(TAG_PROVIDEVERSION);
+    let provide_flags = header.integers(TAG_PROVIDEFLAGS);
+    let provides = header
+        .strings(TAG_PROVIDENAME)
         .into_iter()
         .enumerate()
         .map(|(i, provided)| {
@@ -166,11 +306,10 @@ pub fn parse_header(blob: &[u8]) -> Option<RpmPackage> {
         })
         .collect();
 
-    let dirs = strings(TAG_DIRNAMES);
-    let dir_index = integers(TAG_DIRINDEXES);
-    let modes = integers(TAG_FILEMODES);
-    let states = integers(TAG_FILESTATES);
-    let files = strings(TAG_BASENAMES)
+    let modes = header.integers(TAG_FILEMODES);
+    let states = header.integers(TAG_FILESTATES);
+    let files = header
+        .paths()
         .into_iter()
         .enumerate()
         .filter(|(i, _)| {
@@ -180,27 +319,66 @@ pub fn parse_header(blob: &[u8]) -> Option<RpmPackage> {
                 .is_some_and(|s| STATES_NOT_ON_DISK.contains(s));
             !directory && !absent
         })
-        .filter_map(|(i, base)| {
-            let dir = dirs.get(usize::try_from(*dir_index.get(i)?).ok()?)?;
-            Some(format!("{dir}{base}"))
-        })
+        .filter_map(|(_, path)| path)
         .collect();
 
     Some(RpmPackage {
         name,
-        epoch: integers(TAG_EPOCH)
+        epoch: header
+            .integers(TAG_EPOCH)
             .first()
             .and_then(|&e| u32::try_from(e).ok()),
-        version: entry(TAG_VERSION)
-            .and_then(|e| e.string())
-            .unwrap_or_default(),
-        release: entry(TAG_RELEASE)
-            .and_then(|e| e.string())
-            .unwrap_or_default(),
-        arch: entry(TAG_ARCH).and_then(|e| e.string()),
+        version: header.string(TAG_VERSION).unwrap_or_default(),
+        release: header.string(TAG_RELEASE).unwrap_or_default(),
+        arch: header.string(TAG_ARCH),
+        vendor: header.string(TAG_VENDOR).filter(|v| !v.is_empty()),
+        install_time: header.integers(TAG_INSTALLTIME).first().copied(),
         provides,
+        requires: header
+            .strings(TAG_REQUIRENAME)
+            .into_iter()
+            .filter(|r| !r.starts_with("rpmlib("))
+            .collect(),
+        recommends: header.strings(TAG_RECOMMENDNAME),
+        supplements: header.strings(TAG_SUPPLEMENTNAME),
         files,
     })
+}
+
+/// What rpm recorded of every file of a header, and the algorithm of its
+/// digests; `None` when the blob is not a header.
+pub fn parse_files(blob: &[u8]) -> Option<(DigestAlgo, Vec<RpmFile>)> {
+    let header = Header::new(blob)?;
+    let algo = match header.integers(TAG_FILEDIGESTALGO).first() {
+        None | Some(1) => DigestAlgo::Md5,
+        Some(8) => DigestAlgo::Sha256,
+        Some(&other) => DigestAlgo::Other(other),
+    };
+    let modes = header.integers(TAG_FILEMODES);
+    let flags = header.integers(TAG_FILEFLAGS);
+    let states = header.integers(TAG_FILESTATES);
+    let digests = header.strings(TAG_FILEDIGESTS);
+    let links = header.strings(TAG_FILELINKTOS);
+    let files = header
+        .paths()
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, path)| {
+            Some(RpmFile {
+                path: path?,
+                // FILEMODES is an unsigned 16-bit value read as signed.
+                mode: modes.get(i).map_or(0, |&m| (m as u32) & 0xffff),
+                flags: flags.get(i).map_or(0, |&f| f as u32),
+                digest: digests
+                    .get(i)
+                    .map(|d| d.to_ascii_lowercase())
+                    .unwrap_or_default(),
+                link: links.get(i).cloned().unwrap_or_default(),
+                state: states.get(i).copied().unwrap_or(0),
+            })
+        })
+        .collect();
+    Some((algo, files))
 }
 
 /// The installed packages of an opened database, in the order rpm
@@ -223,9 +401,9 @@ pub fn locate(fs: &RootFs) -> Result<Option<&'static str>, FsError> {
     Ok(None)
 }
 
-/// The installed packages; `None` when the root has no rpm database. A
-/// database that is not valid is an error.
-pub fn read(fs: &RootFs) -> Result<Option<Vec<RpmPackage>>, FsError> {
+/// The opened database; `None` when the root has none. A database that
+/// is not valid is an error.
+fn open(fs: &RootFs) -> Result<Option<(&'static str, Database)>, FsError> {
     let Some(path) = locate(fs)? else {
         return Ok(None);
     };
@@ -233,12 +411,48 @@ pub fn read(fs: &RootFs) -> Result<Option<Vec<RpmPackage>>, FsError> {
         return Ok(None);
     };
     let wal = fs.read(format!("{path}-wal"))?;
-    let invalid = |e: sqlite::Error| FsError::Io {
+    let db = Database::open(main, wal).map_err(|e| invalid(path, e))?;
+    Ok(Some((path, db)))
+}
+
+fn invalid(path: &str, e: sqlite::Error) -> FsError {
+    FsError::Io {
         path: path.into(),
         source: io::Error::new(io::ErrorKind::InvalidData, e.to_string()),
+    }
+}
+
+/// The installed packages; `None` when the root has no rpm database. A
+/// database that is not valid is an error.
+pub fn read(fs: &RootFs) -> Result<Option<Vec<RpmPackage>>, FsError> {
+    let Some((path, db)) = open(fs)? else {
+        return Ok(None);
     };
-    let db = Database::open(main, wal).map_err(invalid)?;
-    packages(&db).map(Some).map_err(invalid)
+    packages(&db).map(Some).map_err(|e| invalid(path, e))
+}
+
+/// The packages `wanted` accepts, each with what rpm recorded of its
+/// files ([`parse_files`]), in database order; empty when the root has no
+/// rpm database. Reading the file details of every package would hold a
+/// desktop's whole database in memory, so callers pick the few they
+/// judge.
+pub fn read_files(
+    fs: &RootFs,
+    wanted: impl Fn(&RpmPackage) -> bool,
+) -> Result<Vec<(RpmPackage, DigestAlgo, Vec<RpmFile>)>, FsError> {
+    let Some((path, db)) = open(fs)? else {
+        return Ok(Vec::new());
+    };
+    let rows = db.table("Packages").map_err(|e| invalid(path, e))?;
+    Ok(rows
+        .iter()
+        .filter_map(|row| {
+            let blob = row.values.get(1)?.as_bytes()?;
+            let package = parse_header(blob).filter(&wanted)?;
+            let (algo, files) = parse_files(blob)?;
+            Some((package, algo, files))
+        })
+        .collect())
 }
 
 #[cfg(test)]
@@ -437,5 +651,74 @@ pub(crate) mod tests {
         assert_eq!(read[2].files, ["/etc/c.conf"]);
         tree.file(PATHS[0], "not a database");
         assert!(super::read(&fs).is_err());
+    }
+
+    #[test]
+    fn vendor_dependencies_and_file_details() {
+        use crate::testutil::{Rpm, RpmFile, rpm_database};
+        let mut wm = Rpm::regolith("regolith-wm-config").with_files(vec![
+            RpmFile::dir("/etc/regolith/i3"),
+            RpmFile::config("/etc/regolith/i3/config", "x\n"),
+            RpmFile::regular("/usr/bin/tool", "y"),
+            RpmFile::link("/usr/bin/alias", "tool"),
+            RpmFile::regular("/usr/share/doc/wm/README", "z").with_state(2),
+            RpmFile::regular("/var/lib/wm/state", "").with_flags(FILE_GHOST),
+        ]);
+        wm.install_time = Some(1_764_900_000);
+        wm.requires = vec![
+            "regolith-desktop-session".into(),
+            "/usr/bin/sh".into(),
+            "(a or b)".into(),
+        ];
+        wm.recommends = vec!["regolith-wm-ftue".into()];
+        wm.supplements = vec!["(sway and gtklock)".into()];
+        let mut md5 = Rpm::new("old").with_files(vec![RpmFile::regular("/usr/bin/old", "o")]);
+        md5.digest_algo = None;
+        md5.arch = None;
+        let tree = TempTree::new();
+        let fs = RootFs::new(tree.root()).unwrap();
+        tree.file(PATHS[0], rpm_database(&[wm, Rpm::new("bash"), md5]));
+        let read = read(&fs).unwrap().unwrap();
+        let wm = &read[0];
+        assert_eq!(wm.vendor.as_deref(), Some("Fedora Copr - group @regolith"));
+        assert_eq!(wm.install_time, Some(1_764_900_000));
+        assert_eq!(wm.name_arch(), "regolith-wm-config.x86_64");
+        assert_eq!(read[2].name_arch(), "old");
+        // rpm's own features are not dependencies on packages.
+        assert_eq!(
+            wm.requires,
+            ["regolith-desktop-session", "/usr/bin/sh", "(a or b)"]
+        );
+        assert_eq!(wm.recommends, ["regolith-wm-ftue"]);
+        assert_eq!(wm.supplements, ["(sway and gtklock)"]);
+        assert_eq!(
+            wm.files,
+            [
+                "/etc/regolith/i3/config",
+                "/usr/bin/tool",
+                "/usr/bin/alias",
+                "/var/lib/wm/state"
+            ]
+        );
+        assert_eq!(read[1].vendor.as_deref(), Some("Fedora Project"));
+
+        let detailed = read_files(&fs, |p| p.name != "bash").unwrap();
+        let names: Vec<&str> = detailed.iter().map(|(p, _, _)| p.name.as_str()).collect();
+        assert_eq!(names, ["regolith-wm-config", "old"]);
+        let (_, algo, files) = &detailed[0];
+        assert_eq!(*algo, DigestAlgo::Sha256);
+        assert_eq!(files.len(), 6);
+        assert!(files[0].mode & 0o170_000 == 0o040_000 && !files[0].is_regular());
+        assert!(files[1].is_config() && files[1].is_regular());
+        assert_eq!(files[1].digest, crate::sha256::hex(b"x\n"));
+        assert_eq!(files[1].mode, 0o100_644);
+        assert!(!files[2].is_config());
+        assert!(files[3].is_link() && files[3].link == "tool" && files[3].digest.is_empty());
+        assert_eq!(files[4].state, 2);
+        assert_eq!(files[5].flags, FILE_GHOST);
+        // Without FILEDIGESTALGO the digests are MD5, as rpm before 4.6 wrote.
+        assert_eq!(detailed[1].1, DigestAlgo::Md5);
+        std::fs::remove_file(tree.path(PATHS[0])).unwrap();
+        assert!(read_files(&fs, |_| true).unwrap().is_empty());
     }
 }
