@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=Regolith Doctor
+GenericName=System Diagnostics
+Comment=Find and fix problems in a Regolith Desktop installation
+Exec=regolith-doctor-gtk
+TryExec=regolith-doctor-gtk
+Icon=applications-system
+Terminal=false
+Categories=Settings;System;
+Keywords=regolith;doctor;diagnose;repair;fix;problem;
+StartupNotify=true
+StartupWMClass=regolith-doctor-gtk

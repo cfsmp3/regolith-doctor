@@ -66,6 +66,8 @@ target/release/regolith-doctor-gtk --session sway
 target/release/regolith-doctor-gtk --snapshot ~/doctor-snapshot
 ```
 
+Its desktop entry, `crates/regolith-doctor-gtk/data/org.regolith.Doctor.desktop`, is named for the window's GTK application id; a package installs it in `/usr/share/applications` so that launchers list "Regolith Doctor". The Fedora packages do.
+
 ### From a text console or over ssh
 
 When the session does not start, or starts to a black screen, switch to a text console (Ctrl+Alt+F3, then log in) or log in from another machine with `ssh`, and start the console front end:

@@ -23,11 +23,15 @@ use crate::view::{self, Detail, Filter, Grouping, Key, Row};
 /// The window's title and its name on the accessibility bus.
 const TITLE: &str = "Regolith Doctor";
 
+/// The GTK application id: the Wayland app id, and the name of the desktop
+/// entry in `data/` that launchers show.
+pub const APP_ID: &str = "org.regolith.Doctor";
+
 /// Runs the application until its window is closed; returns the exit
 /// status of the main loop.
 pub fn run(target: Target, session: Option<Session>) -> u8 {
     let app = gtk::Application::builder()
-        .application_id("org.regolith.Doctor")
+        .application_id(APP_ID)
         .flags(gio::ApplicationFlags::NON_UNIQUE)
         .build();
     let target = Arc::new(target);

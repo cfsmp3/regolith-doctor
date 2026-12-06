@@ -132,6 +132,25 @@ mod tests {
     }
 
     #[test]
+    fn the_desktop_entry_is_named_for_the_application_id_and_starts_this_program() {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("data")
+            .join(format!("{}.desktop", window::APP_ID));
+        let text = std::fs::read_to_string(&path).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.first(), Some(&"[Desktop Entry]"), "{text}");
+        for line in [
+            "Type=Application",
+            "Exec=regolith-doctor-gtk",
+            "TryExec=regolith-doctor-gtk",
+            "StartupWMClass=regolith-doctor-gtk",
+            "Name=Regolith Doctor",
+        ] {
+            assert!(lines.contains(&line), "{line} missing: {text}");
+        }
+    }
+
+    #[test]
     fn defaults_to_the_root_and_both_sessions() {
         let cli = parse(&[]).unwrap();
         assert_eq!(cli.root, PathBuf::from("/"));

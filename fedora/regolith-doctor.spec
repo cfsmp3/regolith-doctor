@@ -12,6 +12,7 @@ Source0:        %{name}-%{version}.tar.gz
 BuildRequires:  make
 BuildRequires:  cargo
 BuildRequires:  rust
+BuildRequires:  desktop-file-utils
 BuildRequires:  pkgconfig(gtk4)
 
 
@@ -41,16 +42,22 @@ GTK and keeps working when the graphical stack is what is broken.
 
 %check
 make -f fedora/Makefile check
+desktop-file-validate %{buildroot}/usr/share/applications/org.regolith.Doctor.desktop
 
 %install
 %make_install -f fedora/Makefile PREFIX=%{_prefix} LIBDIR=%{_libdir} SYSCONFDIR=%{_sysconfdir}
 
 %files
+%license LICENSE
+%doc README.md docs
 /usr/bin/regolith-doctor
 
 %files -n regolith-doctor-gtk
+%license LICENSE
+%doc README.md
 /usr/bin/regolith-doctor-gtk
+/usr/share/applications/org.regolith.Doctor.desktop
 
 %changelog
-* Sat Dec 05 2026 Joseph Moon <joemoonmeta@meta.com> - 0.1.0-1
+* Sun Dec 06 2026 Joseph Moon <joemoonmeta@meta.com> - 0.1.0-1
 - Initial Fedora packaging generated from repos.json (Regolith Fedora POC)

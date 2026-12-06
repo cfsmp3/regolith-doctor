@@ -38,6 +38,8 @@ install-regolith-doctor:
 install-regolith-doctor-gtk:
 	$(INSTALL) -d "$(DESTDIR)/usr/bin"
 	$(CP) target/release/regolith-doctor-gtk "$(DESTDIR)/usr/bin/"
+	$(INSTALL) -d "$(DESTDIR)/usr/share/applications"
+	$(CP) crates/regolith-doctor-gtk/data/org.regolith.Doctor.desktop "$(DESTDIR)/usr/share/applications/"
 	@$(MAKE) -f fedora/Makefile post-install
 
 .PHONY: install post-install
