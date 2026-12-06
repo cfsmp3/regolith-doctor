@@ -1021,6 +1021,75 @@ fn a_crash_report_of_another_user_fails_no_check() {
     assert_eq!(code, 0, "{closed}");
 }
 
+#[test]
+fn a_compositor_crash_names_only_the_session_that_runs_the_compositor() {
+    let tree = Tree::new("crash-session");
+    // Regolith's i3 partial starts the compositor's init, which runs picom;
+    // the sway session hides picom's autostart entry.
+    tree.file(
+        "/usr/share/regolith/i3/config.d/80_compositor",
+        "set_from_resource $wm.program.compositor wm.program.compositor /usr/share/regolith-compositor/init\nexec_always --no-startup-id $wm.program.compositor\n",
+    )
+    .program("/usr/share/regolith-compositor/init")
+    .file(
+        "/usr/share/regolith-compositor/init",
+        "#!/bin/bash\nexec /usr/bin/picom --config /etc/regolith/picom/config\n",
+    )
+    .file(
+        "/var/crash/_usr_bin_picom.1000.crash",
+        "ProblemType: Crash\nExecutablePath: /usr/bin/picom\nPackage: picom 12.5-1\nSignal: 6\n",
+    )
+    .file(
+        "/var/crash/_usr_bin_rofication-daemon.1000.crash",
+        "ProblemType: Crash\nExecutablePath: /usr/bin/rofication-daemon\nPackage: regolith-rofication 1.6.0-1\n",
+    );
+    let sessions = |args: &[&str]| -> Vec<(String, String)> {
+        let mut all = vec!["check", "--id", "SES-009"];
+        all.extend_from_slice(args);
+        let (_, json) = tree.json(&all);
+        let mut out: Vec<(String, String)> = json["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| {
+                let names: Vec<&str> = f["sessions"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|s| s.as_str().unwrap())
+                    .collect();
+                (
+                    f["message"]
+                        .as_str()
+                        .unwrap()
+                        .split(' ')
+                        .next()
+                        .unwrap()
+                        .to_owned(),
+                    names.join(","),
+                )
+            })
+            .collect();
+        out.sort();
+        out
+    };
+    assert_eq!(
+        sessions(&[]),
+        [
+            ("/usr/bin/picom".to_owned(), "i3".to_owned()),
+            // Started by a common partial: both sessions run it.
+            (
+                "/usr/bin/rofication-daemon".to_owned(),
+                "i3,sway".to_owned()
+            ),
+        ]
+    );
+    assert_eq!(
+        sessions(&["--session", "sway"]),
+        [("/usr/bin/rofication-daemon".to_owned(), "sway".to_owned())]
+    );
+}
+
 const MACHINE: &str = "9c3b3d5554084989a752c32291c948bd";
 
 /// A systemd-coredump entry: crash time in seconds, executable, pid, and

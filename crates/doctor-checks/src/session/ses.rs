@@ -580,9 +580,187 @@ fn is_component(package: &str, system: PackageSystem) -> bool {
         || (system == PackageSystem::Rpm && FEDORA_COMPONENTS.contains(&package))
 }
 
+/// The most of a started script the doctor reads to see what it runs.
+const SCRIPT_LIMIT: u64 = 256 * 1024;
+
+/// A program a session starts.
+struct Started {
+    /// Where it leads inside the root, links followed.
+    path: String,
+    /// The installed package that ships it.
+    owner: Option<String>,
+    /// Its text when it is a script (`#!`), comment lines left out.
+    script: Option<String>,
+}
+
+/// The programs each installed session starts, by the session model: the
+/// session's launcher, its session script and its window manager, the
+/// programs the window manager's partials start with `exec`, and the
+/// autostart entries that start in the session.
+struct Starts(Vec<(Session, Vec<Started>)>);
+
+impl Starts {
+    fn read(world: &World) -> Result<Starts, CheckError> {
+        let fs = &world.inputs.fs;
+        let fallback = dm_path(world)?;
+        let autostart = world.autostart()?;
+        let mut out = Vec::new();
+        for model in &world.models {
+            let spec = model.spec;
+            let wm_path = model.wm_path().unwrap_or_else(|| fallback.clone());
+            let session_path = model.session_path().unwrap_or_else(|| fallback.clone());
+            let mut named: Vec<(String, &[String])> = vec![
+                (spec.launcher.to_owned(), &session_path),
+                (spec.session_script.to_owned(), &session_path),
+                (spec.wm.to_owned(), &wm_path),
+            ];
+            for exec in programs::partial_execs(fs, spec.wm)? {
+                named.push((exec.program, &wm_path));
+            }
+            for (session, items) in &autostart {
+                if *session != spec.session {
+                    continue;
+                }
+                for item in items.iter().filter(|i| i.started()) {
+                    if let Some(program) = item.winner.as_ref().and_then(|e| e.program()) {
+                        named.push((program, &session_path));
+                    }
+                }
+            }
+            let mut started: Vec<Started> = Vec::new();
+            for (name, search) in named {
+                let Resolution::Found(found) = programs::resolve(fs, &name, Some(search))? else {
+                    continue;
+                };
+                let path = canonical(world, &found)?.unwrap_or(found);
+                if started.iter().any(|s| s.path == path) {
+                    continue;
+                }
+                started.push(Started {
+                    owner: world.inputs.owner(&path)?,
+                    script: script(world, &path)?,
+                    path,
+                });
+            }
+            out.push((spec.session, started));
+        }
+        Ok(Starts(out))
+    }
+
+    /// The sessions that run a crashed program: those that start the
+    /// executable, start a script that runs it by its path, or start a
+    /// program of the package that crashed. Every session when none is
+    /// known to run it.
+    fn running(&self, executables: &[String], package: &str) -> Vec<Session> {
+        let runs = |s: &Started| {
+            executables.iter().any(|exe| {
+                s.path == *exe || s.script.as_deref().is_some_and(|t| names_path(t, exe))
+            }) || s.owner.as_deref() == Some(package)
+        };
+        let found: Vec<Session> = self
+            .0
+            .iter()
+            .filter(|(_, started)| started.iter().any(runs))
+            .map(|(session, _)| *session)
+            .collect();
+        if found.is_empty() {
+            self.0.iter().map(|(session, _)| *session).collect()
+        } else {
+            found
+        }
+    }
+}
+
+/// Where a path leads inside the root, links followed; `None` when it
+/// leads nowhere or the doctor may not look.
+fn canonical(world: &World, path: &str) -> Result<Option<String>, CheckError> {
+    match world.inputs.fs.canonical(path) {
+        Ok(found) => Ok(found.map(|p| p.to_string_lossy().into_owned())),
+        Err(FsError::Io { source, .. }) if source.kind() == ErrorKind::PermissionDenied => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// A program's text when it is a script, comment lines left out; `None`
+/// for a binary or a file the doctor may not read.
+fn script(world: &World, path: &str) -> Result<Option<String>, CheckError> {
+    use std::io::Read;
+    let mut file = match world.inputs.fs.open(path) {
+        Ok(Some(file)) => file,
+        Ok(None) => return Ok(None),
+        Err(FsError::Io { source, .. }) if source.kind() == ErrorKind::PermissionDenied => {
+            return Ok(None);
+        }
+        Err(e) => return Err(e.into()),
+    };
+    let mut bytes = Vec::new();
+    if (&mut file).take(2).read_to_end(&mut bytes).is_err() || bytes != b"#!" {
+        return Ok(None);
+    }
+    if file.take(SCRIPT_LIMIT).read_to_end(&mut bytes).is_err() {
+        return Ok(None);
+    }
+    let text = String::from_utf8_lossy(&bytes);
+    Ok(Some(
+        text.lines()
+            .filter(|l| !l.trim_start().starts_with('#'))
+            .collect::<Vec<_>>()
+            .join("\n"),
+    ))
+}
+
+/// Whether `text` names `path` as a whole word: `/usr/bin/picom`, not
+/// `/usr/bin/picom-trans` or `/opt/usr/bin/picom`.
+fn names_path(text: &str, path: &str) -> bool {
+    let word = |c: char| c.is_ascii_alphanumeric() || "._+-/".contains(c);
+    !path.is_empty()
+        && text.match_indices(path).any(|(i, _)| {
+            !text[..i].chars().next_back().is_some_and(word)
+                && !text[i + path.len()..].chars().next().is_some_and(word)
+        })
+}
+
+/// The sessions crashes are tagged with, worked out once a component's
+/// crash turns up.
+struct Running<'w> {
+    world: &'w World,
+    starts: Option<Starts>,
+}
+
+impl<'w> Running<'w> {
+    fn new(world: &'w World) -> Self {
+        Running {
+            world,
+            starts: None,
+        }
+    }
+
+    /// The sessions that run the program a crash record names.
+    fn sessions(
+        &mut self,
+        executable: Option<&str>,
+        package: &str,
+    ) -> Result<Vec<Session>, CheckError> {
+        let mut executables = Vec::new();
+        if let Some(exe) = executable {
+            executables.push(exe.to_owned());
+            if let Some(path) = canonical(self.world, exe)? {
+                if path != exe {
+                    executables.push(path);
+                }
+            }
+        }
+        if self.starts.is_none() {
+            self.starts = Some(Starts::read(self.world)?);
+        }
+        let starts = self.starts.as_ref().expect("read above");
+        Ok(starts.running(&executables, package))
+    }
+}
+
 /// SES-009.
 pub(super) fn crashes(world: &World) -> Result<Vec<Finding>, CheckError> {
-    let sessions: Vec<Session> = world.models.iter().map(|m| m.spec.session).collect();
+    let mut running = Running::new(world);
     let system = world.inputs.system;
     let mut out = Vec::new();
     for report in apport::reports(&world.inputs.fs)? {
@@ -624,6 +802,7 @@ pub(super) fn crashes(world: &World) -> Result<Vec<Finding>, CheckError> {
         let mut evidence = Evidence::file(&report.path)
             .with_note(format!("recorded {recorded}, installed {installed}"));
         evidence.package = Some(package.clone());
+        let sessions = running.sessions(report.executable.as_deref(), &package)?;
         out.push(finding(
             CrashReports::ID,
             Severity::Warning,
@@ -636,8 +815,8 @@ pub(super) fn crashes(world: &World) -> Result<Vec<Finding>, CheckError> {
     }
     if system == PackageSystem::Rpm {
         let problems = abrt::problems(&world.inputs.fs)?;
-        abrt_reports(world, &sessions, &problems, &mut out)?;
-        coredumps(world, &sessions, &problems, &mut out)?;
+        abrt_reports(world, &mut running, &problems, &mut out)?;
+        coredumps(world, &mut running, &problems, &mut out)?;
     }
     Ok(out)
 }
@@ -664,7 +843,7 @@ fn date(seconds: i64) -> String {
 /// SES-009 on rpm systems: ABRT's problem directories.
 fn abrt_reports(
     world: &World,
-    sessions: &[Session],
+    running: &mut Running<'_>,
     problems: &[abrt::Problem],
     out: &mut Vec<Finding>,
 ) -> Result<(), CheckError> {
@@ -711,10 +890,11 @@ fn abrt_reports(
         let mut evidence = Evidence::file(&problem.dir)
             .with_note(format!("recorded {recorded}, installed {installed}"));
         evidence.package = Some(package.clone());
+        let sessions = running.sessions(problem.executable.as_deref(), &package)?;
         out.push(finding(
             CrashReports::ID,
             Severity::Warning,
-            sessions,
+            &sessions,
             message,
             vec![evidence],
             CrashReports::FIX_CLASS,
@@ -733,7 +913,7 @@ fn abrt_reports(
 /// ABRT made a report of is reported as that report.
 fn coredumps(
     world: &World,
-    sessions: &[Session],
+    running: &mut Running<'_>,
     problems: &[abrt::Problem],
     out: &mut Vec<Finding>,
 ) -> Result<(), CheckError> {
@@ -799,10 +979,11 @@ fn coredumps(
             "COREDUMP_PID={pid}, recorded {recorded}, installed {installed}"
         ));
         evidence.package = Some(package.clone());
+        let sessions = running.sessions(last.executable.as_deref(), &package)?;
         out.push(finding(
             CrashReports::ID,
             Severity::Warning,
-            sessions,
+            &sessions,
             message,
             vec![evidence],
             CrashReports::FIX_CLASS,
@@ -871,4 +1052,198 @@ pub(super) fn oomd(world: &World) -> Result<Vec<Finding>, CheckError> {
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    use doctor_core::rpmdb;
+    use doctor_core::session::coredump::MESSAGE_ID;
+    use doctor_core::testutil::{Rpm, RpmFile, TempTree, journal_file, rpm_database};
+    use doctor_core::{Check, Context, RootFs};
+
+    use super::*;
+
+    const MACHINE: &str = "9c3b3d5554084989a752c32291c948bd";
+
+    /// The i3 partial regolith-wm-config ships to start the compositor.
+    const COMPOSITOR_PARTIAL: &str = "set_from_resource $wm.program.compositor wm.program.compositor /usr/share/regolith-compositor/init\nexec_always --no-startup-id regolith-compositor-stop-replaced; $wm.program.compositor\n";
+
+    /// A Fedora system with both Regolith sessions, `extra` installed,
+    /// and the window managers on disk.
+    fn fedora(extra: Vec<Rpm>) -> TempTree {
+        let mut packages = vec![
+            Rpm::regolith("regolith-session-flashback")
+                .with_files(vec![RpmFile::regular("/usr/bin/regolith-session-x11", "")]),
+            Rpm::regolith("regolith-session-sway").with_files(vec![RpmFile::regular(
+                "/usr/bin/regolith-session-wayland",
+                "",
+            )]),
+            Rpm::new("i3").with_files(vec![
+                RpmFile::regular("/usr/bin/i3", ""),
+                RpmFile::regular("/usr/bin/i3bar", ""),
+            ]),
+            Rpm::regolith("sway-regolith").with_files(vec![RpmFile::regular("/usr/bin/sway", "")]),
+        ];
+        packages.extend(extra);
+        let tree = TempTree::new();
+        tree.file("/etc/os-release", "ID=fedora\nVERSION_ID=44\n")
+            .file(rpmdb::PATHS[0], rpm_database(&packages))
+            .file("/etc/machine-id", format!("{MACHINE}\n"));
+        program(&tree, "/usr/bin/i3", "\x7fELF");
+        program(&tree, "/usr/bin/i3bar", "\x7fELF");
+        program(&tree, "/usr/bin/sway", "\x7fELF");
+        tree
+    }
+
+    fn program(tree: &TempTree, path: &str, text: &str) {
+        tree.file(path, text);
+        std::fs::set_permissions(tree.path(path), std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    /// systemd-coredump records of these executables, one second apart.
+    fn crashed(tree: &TempTree, exes: &[&str]) {
+        let entries: Vec<(u64, Vec<(&str, String)>)> = exes
+            .iter()
+            .enumerate()
+            .map(|(i, exe)| {
+                let micros = (1_000 + i as u64) * 1_000_000;
+                (
+                    micros,
+                    vec![
+                        ("MESSAGE_ID", MESSAGE_ID.to_owned()),
+                        ("COREDUMP_EXE", (*exe).to_owned()),
+                        ("COREDUMP_PID", (100 + i).to_string()),
+                        ("COREDUMP_SIGNAL_NAME", "SIGABRT".to_owned()),
+                        ("COREDUMP_TIMESTAMP", micros.to_string()),
+                    ],
+                )
+            })
+            .collect();
+        tree.file(
+            &format!("/var/log/journal/{MACHINE}/system.journal"),
+            journal_file(&entries, false, &[]),
+        );
+    }
+
+    /// `(executable, sessions)` of every SES-009 finding.
+    fn tagged(tree: &TempTree) -> Vec<(String, Vec<Session>)> {
+        let cx = Context::new(RootFs::new(tree.root()).unwrap());
+        let mut out: Vec<(String, Vec<Session>)> = super::super::CrashReports
+            .run(&cx)
+            .unwrap()
+            .into_iter()
+            .map(|f| {
+                let exe = f.message.split(' ').next().unwrap().to_owned();
+                (exe, f.sessions)
+            })
+            .collect();
+        out.sort();
+        out
+    }
+
+    #[test]
+    fn picom_started_by_the_i3_compositor_partial_is_an_i3_crash() {
+        let tree = fedora(vec![
+            Rpm::new("picom").with_files(vec![RpmFile::regular("/usr/bin/picom", "")]),
+            Rpm::regolith("regolith-compositor-picom-glx").with_files(vec![RpmFile::regular(
+                "/usr/share/regolith-compositor/init",
+                "",
+            )]),
+        ]);
+        tree.file(
+            "/usr/share/regolith/i3/config.d/80_compositor",
+            COMPOSITOR_PARTIAL,
+        );
+        program(&tree, "/usr/bin/picom", "\x7fELF");
+        program(
+            &tree,
+            "/usr/share/regolith-compositor/init",
+            "#!/bin/bash\n# picom runs in regolith-compositor-picom.service\nif [[ \"${1-}\" == \"--foreground\" ]]; then\n  exec /usr/bin/picom --config \"$config\"\nfi\n",
+        );
+        crashed(&tree, &["/usr/bin/picom", "/usr/bin/picom"]);
+        assert_eq!(
+            tagged(&tree),
+            [("/usr/bin/picom".to_owned(), vec![Session::I3])]
+        );
+    }
+
+    #[test]
+    fn a_window_manager_and_its_own_programs_crash_in_their_session() {
+        let tree = fedora(Vec::new());
+        crashed(&tree, &["/usr/bin/i3bar", "/usr/bin/sway", "/usr/bin/i3"]);
+        assert_eq!(
+            tagged(&tree),
+            [
+                ("/usr/bin/i3".to_owned(), vec![Session::I3]),
+                // Not started by name; the i3 package ships it.
+                ("/usr/bin/i3bar".to_owned(), vec![Session::I3]),
+                ("/usr/bin/sway".to_owned(), vec![Session::Sway]),
+            ]
+        );
+    }
+
+    #[test]
+    fn common_partials_run_in_both_and_unknown_programs_count_for_both() {
+        let tree = fedora(vec![
+            Rpm::regolith("regolith-rofication")
+                .with_files(vec![RpmFile::regular("/usr/bin/rofication-daemon", "")]),
+            Rpm::regolith("regolith-powerd")
+                .with_files(vec![RpmFile::regular("/usr/libexec/regolith-powerd", "")]),
+        ]);
+        tree.file(
+            "/usr/share/regolith/common/config.d/82_rofication-ilia",
+            "set_from_resource $wm.program.notifications wm.program.notifications /usr/bin/rofication-daemon\nexec --no-startup-id $wm.program.notifications\n",
+        );
+        program(&tree, "/usr/bin/rofication-daemon", "\x7fELF");
+        program(&tree, "/usr/libexec/regolith-powerd", "\x7fELF");
+        crashed(
+            &tree,
+            &["/usr/bin/rofication-daemon", "/usr/libexec/regolith-powerd"],
+        );
+        assert_eq!(
+            tagged(&tree),
+            [
+                (
+                    "/usr/bin/rofication-daemon".to_owned(),
+                    vec![Session::I3, Session::Sway]
+                ),
+                // No session is known to start it: every session.
+                (
+                    "/usr/libexec/regolith-powerd".to_owned(),
+                    vec![Session::I3, Session::Sway]
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_autostart_entry_counts_where_it_starts() {
+        let tree = fedora(vec![
+            Rpm::regolith("regolith-inputd")
+                .with_files(vec![RpmFile::regular("/usr/bin/regolith-inputd", "")]),
+        ]);
+        program(&tree, "/usr/bin/regolith-inputd", "\x7fELF");
+        tree.file(
+            "/etc/xdg/autostart/regolith-inputd.desktop",
+            "[Desktop Entry]\nType=Application\nName=inputd\nExec=regolith-inputd\nOnlyShowIn=sway;\n",
+        );
+        crashed(&tree, &["/usr/bin/regolith-inputd"]);
+        assert_eq!(
+            tagged(&tree),
+            [("/usr/bin/regolith-inputd".to_owned(), vec![Session::Sway])]
+        );
+    }
+
+    #[test]
+    fn a_path_is_named_as_a_whole_word() {
+        let text = "exec /usr/bin/picom --config x\nfoo=\"/usr/bin/picom\"";
+        assert!(names_path(text, "/usr/bin/picom"));
+        assert!(names_path("/usr/bin/picom", "/usr/bin/picom"));
+        assert!(!names_path("exec /usr/bin/picom-trans", "/usr/bin/picom"));
+        assert!(!names_path("exec /opt/usr/bin/picom", "/usr/bin/picom"));
+        assert!(!names_path("exec /usr/bin/picom.real", "/usr/bin/picom"));
+        assert!(!names_path("anything", ""));
+    }
 }
