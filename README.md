@@ -2,7 +2,7 @@
 
 A tool that diagnoses problems in a [Regolith Desktop](https://regolith-desktop.com) installation and fixes them where that is safe. It knows the common ways a Regolith system goes wrong (apt sources, package sets, window manager partials, Xresources, looks, session environment, bars, displays, keyboard, power) and explains each finding with the file and line it comes from.
 
-It has a command-line interface and a GTK 4 window, `regolith-doctor-gtk`, on top of the same core.
+It has a command-line interface, a full-screen console front end (`regolith-doctor tui`) for when the desktop does not come up, and a GTK 4 window, `regolith-doctor-gtk`, all on top of the same core.
 
 ## Status
 
@@ -66,13 +66,25 @@ target/release/regolith-doctor-gtk --session sway
 target/release/regolith-doctor-gtk --snapshot ~/doctor-snapshot
 ```
 
+### From a text console or over ssh
+
+When the session does not start, or starts to a black screen, switch to a text console (Ctrl+Alt+F3, then log in) or log in from another machine with `ssh`, and start the console front end:
+
+```sh
+regolith-doctor tui
+regolith-doctor tui --session sway
+ssh -t broken-machine regolith-doctor tui
+```
+
+It shows the findings worst first with their evidence and documentation (`1`), the fixes with the patch of every file before anything is written (`2`), and the transactions to undo (`3`); `?` lists the keys and `q` quits. It needs a terminal on standard input and output (hence `ssh -t`), and works without colour (`NO_COLOR=1` or `--no-color`) and without a UTF-8 locale. To fix files that belong to root, run it with `sudo`, or run the `sudo regolith-doctor fix --id <ID>` line it shows.
+
 ## Layout
 
 | Path | Contents |
 |---|---|
 | `crates/doctor-core` | Check ids, findings, reports, the check registry, file access under `--root` |
 | `crates/doctor-checks` | The checks and their compiled-in documentation |
-| `crates/regolith-doctor` | The command-line program |
+| `crates/regolith-doctor` | The command-line program and its console front end |
 | `crates/regolith-doctor-gtk` | The GTK 4 window |
 | `data/` | Tables the checks use, with the source of each fact |
 | `docs/` | Design, command line and per-check documentation |
