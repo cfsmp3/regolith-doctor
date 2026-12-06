@@ -1,5 +1,6 @@
 //! The `fix`, `undo` and `history` commands: confirmation and output on top
-//! of the engine in `doctor_core::fix`.
+//! of the engine in `doctor_core::fix`. The console front end shares the
+//! order of asking, the writing of the accepted fixes and the result text.
 
 use std::io::{self, BufRead, Write};
 use std::path::Path;
@@ -31,7 +32,7 @@ fn open(global: &Global) -> Result<RootFs, Failure> {
 }
 
 /// The transaction stores: the root's and, with a home, the home's.
-fn stores(global: &Global, fs: RootFs) -> Stores {
+pub(crate) fn stores(global: &Global, fs: RootFs) -> Stores {
     let home = crate::home(global);
     Stores::new(fs, home.as_deref().and_then(Path::to_str))
 }
@@ -233,23 +234,18 @@ fn apply(
     yes: bool,
     json: bool,
 ) -> Result<ExitStatus, Failure> {
-    let items = plan.items();
-    let mut accepted = vec![false; items.len()];
     let mut answers = io::stdin().lock();
-    for index in plan.confirmation_order() {
-        let item = &items[index];
-        accepted[index] = !item.is_guided() || yes || confirm(plan, index, &mut answers)?;
-    }
-    let applied = match plan.apply(state, &accepted) {
-        Ok(applied) => applied,
+    let accepted = accept_in_order(plan, |index| {
+        if yes {
+            Ok(true)
+        } else {
+            confirm(plan, index, &mut answers)
+        }
+    })?;
+    let mut report = match write_accepted(plan, state, &accepted) {
+        Ok(report) => report,
         Err(e) => return refused(&e, json),
     };
-    let declined: Vec<usize> = plan
-        .confirmation_order()
-        .into_iter()
-        .filter(|&i| !accepted[i])
-        .collect();
-    let mut report = ApplyReport::new(plan, &applied, &declined);
     report.actions = perform_actions(plan, cx);
     if json {
         print_json(&report)?;
@@ -267,6 +263,46 @@ fn apply(
     } else {
         ExitStatus::Warnings
     })
+}
+
+/// Which items of the plan are applied: every item with edits whose fix is
+/// not guided, and each guided one `accept` agrees to. `accept` is asked
+/// about the guided items in the order `fix` confirms them.
+pub(crate) fn accept_in_order<E>(
+    plan: &Plan,
+    mut accept: impl FnMut(usize) -> Result<bool, E>,
+) -> Result<Vec<bool>, E> {
+    let items = plan.items();
+    let mut accepted = vec![false; items.len()];
+    for index in plan.confirmation_order() {
+        accepted[index] = !items[index].is_guided() || accept(index)?;
+    }
+    Ok(accepted)
+}
+
+/// Writes the accepted items' changes and reports what was written and
+/// what was not, the declined fixes included. Actions are not performed.
+pub(crate) fn write_accepted(
+    plan: &Plan,
+    state: &Stores,
+    accepted: &[bool],
+) -> Result<ApplyReport, FixError> {
+    let applied = plan.apply(state, accepted)?;
+    let declined: Vec<usize> = plan
+        .confirmation_order()
+        .into_iter()
+        .filter(|&i| !accepted[i])
+        .collect();
+    Ok(ApplyReport::new(plan, &applied, &declined))
+}
+
+/// The patch of one plan item alone: what `fix` shows when it asks about
+/// that item's fix.
+pub(crate) fn item_patch(plan: &Plan, index: usize) -> Result<Vec<u8>, String> {
+    let mut only = vec![false; plan.items().len()];
+    only[index] = true;
+    let changes = plan.changes(&only).map_err(|e| e.to_string())?;
+    Ok(Plan::diff(&changes))
 }
 
 /// Whether a skip is a file the doctor would not create where the fix
@@ -297,11 +333,7 @@ fn not_created_detail(reason: Reason, what: &str, root: &str, id: CheckId) -> St
 /// end of input decline.
 fn confirm(plan: &Plan, index: usize, answers: &mut impl BufRead) -> Result<bool, Failure> {
     let item = &plan.items()[index];
-    let mut only = vec![false; plan.items().len()];
-    only[index] = true;
-    let changes = plan
-        .changes(&only)
-        .map_err(|e| Failure::Error(e.to_string()))?;
+    let patch = item_patch(plan, index).map_err(Failure::Error)?;
     let mut err = io::stderr().lock();
     let (path, line) = item.location();
     let place = match (path, line) {
@@ -310,7 +342,7 @@ fn confirm(plan: &Plan, index: usize, answers: &mut impl BufRead) -> Result<bool
         _ => String::new(),
     };
     let _ = writeln!(err, "{} {place}{}", item.finding.id, item.finding.message);
-    let _ = err.write_all(&Plan::diff(&changes));
+    let _ = err.write_all(&patch);
     let _ = write!(err, "Apply this fix? [y/N] ");
     let _ = err.flush();
     let mut answer = String::new();
@@ -383,7 +415,7 @@ struct SkipDoc {
 
 /// The result of `fix`.
 #[derive(Debug, Serialize)]
-struct ApplyReport {
+pub(crate) struct ApplyReport {
     schema_version: u32,
     root: String,
     transaction: Option<String>,
@@ -447,43 +479,79 @@ impl ApplyReport {
         }
     }
 
-    fn print_text(&self) {
+    /// One line per change written: what happened to which file.
+    pub(crate) fn applied_lines(&self) -> Vec<String> {
         let ids = |ids: &[CheckId]| {
             ids.iter()
                 .map(ToString::to_string)
                 .collect::<Vec<_>>()
                 .join(", ")
         };
-        for change in &self.applied {
-            let verb = match change.action {
-                doctor_core::fix::Action::Edit => "changed",
-                doctor_core::fix::Action::Remove => "removed",
-                doctor_core::fix::Action::Create => "created",
-                doctor_core::fix::Action::Move => "moved",
-            };
-            match &change.destination {
-                Some(to) => println!("{verb} {} to {to} ({})", change.path, ids(&change.ids)),
-                None => println!("{verb} {} ({})", change.path, ids(&change.ids)),
-            }
-        }
-        for txid in &self.transactions {
-            println!(
-                "transaction {txid}; `{}` reverses it",
-                undo_command(&self.root, txid)
-            );
-        }
-        for skip in &self.skipped {
-            match (&skip.command, &skip.detail) {
-                (Some(command), _) => println!(
+        self.applied
+            .iter()
+            .map(|change| {
+                let verb = match change.action {
+                    doctor_core::fix::Action::Edit => "changed",
+                    doctor_core::fix::Action::Remove => "removed",
+                    doctor_core::fix::Action::Create => "created",
+                    doctor_core::fix::Action::Move => "moved",
+                };
+                match &change.destination {
+                    Some(to) => format!("{verb} {} to {to} ({})", change.path, ids(&change.ids)),
+                    None => format!("{verb} {} ({})", change.path, ids(&change.ids)),
+                }
+            })
+            .collect()
+    }
+
+    /// One line per transaction written, with the command that reverses it.
+    pub(crate) fn transaction_lines(&self) -> Vec<String> {
+        self.transactions
+            .iter()
+            .map(|txid| {
+                format!(
+                    "transaction {txid}; `{}` reverses it",
+                    undo_command(&self.root, txid)
+                )
+            })
+            .collect()
+    }
+
+    /// One line per fix not applied: its reason, and the command to run as
+    /// root or what to do by hand when there is one.
+    pub(crate) fn skipped_lines(&self) -> Vec<String> {
+        self.skipped
+            .iter()
+            .map(|skip| match (&skip.command, &skip.detail) {
+                (Some(command), _) => format!(
                     "skipped {} {} ({}): run `{command}`",
                     skip.id, skip.path, skip.reason
                 ),
-                (None, Some(detail)) => println!(
+                (None, Some(detail)) => format!(
                     "skipped {} {} ({}): not created: {detail}",
                     skip.id, skip.path, skip.reason
                 ),
-                (None, None) => println!("skipped {} {} ({})", skip.id, skip.path, skip.reason),
-            }
+                (None, None) => format!("skipped {} {} ({})", skip.id, skip.path, skip.reason),
+            })
+            .collect()
+    }
+
+    /// Whether a file of apt's sources was written, so apt must read them
+    /// again.
+    pub(crate) fn sources_changed(&self) -> bool {
+        self.applied
+            .iter()
+            .any(|c| c.path.starts_with("/etc/apt/sources.list"))
+    }
+
+    fn print_text(&self) {
+        let lines = [
+            self.applied_lines(),
+            self.transaction_lines(),
+            self.skipped_lines(),
+        ];
+        for line in lines.iter().flatten() {
+            println!("{line}");
         }
         for item in &self.manual {
             for line in manual_lines(item, &self.root) {
@@ -503,12 +571,8 @@ impl ApplyReport {
                 done.outcome.as_str()
             );
         }
-        let sources_changed = self
-            .applied
-            .iter()
-            .any(|c| c.path.starts_with("/etc/apt/sources.list"));
-        if sources_changed {
-            println!("Run `apt update` so that apt reads the changed sources.");
+        if self.sources_changed() {
+            println!("{APT_UPDATE_NOTE}");
         }
         if self.applied.is_empty()
             && self.skipped.is_empty()
@@ -517,6 +581,17 @@ impl ApplyReport {
         {
             println!("nothing to fix");
         }
+    }
+}
+
+/// What `fix` prints after changing apt's sources.
+pub(crate) const APT_UPDATE_NOTE: &str = "Run `apt update` so that apt reads the changed sources.";
+
+/// A refusal or a rolled-back failure for people, with its reason word.
+pub(crate) fn refusal(error: &FixError) -> String {
+    match error.reason() {
+        Some(reason) => format!("{error} ({reason})"),
+        None => error.to_string(),
     }
 }
 
@@ -539,10 +614,7 @@ fn refused(error: &FixError, json: bool) -> Result<ExitStatus, Failure> {
         FixError::RollbackFailed { transaction, .. } => Some(transaction.as_str()),
         _ => None,
     };
-    match error.reason() {
-        Some(reason) => eprintln!("regolith-doctor: {error} ({reason})"),
-        None => eprintln!("regolith-doctor: {error}"),
-    }
+    eprintln!("regolith-doctor: {}", refusal(error));
     if json {
         print_json(&ErrorDoc {
             error: ErrorBody {
@@ -561,7 +633,7 @@ fn recover(state: &Stores, json: bool) -> Result<(), Failure> {
     match state.recover() {
         Ok(recovered) => {
             for txid in recovered {
-                eprintln!("regolith-doctor: rolled back the interrupted transaction {txid}");
+                eprintln!("regolith-doctor: {}", rolled_back(&txid));
             }
             Ok(())
         }
@@ -570,6 +642,22 @@ fn recover(state: &Stores, json: bool) -> Result<(), Failure> {
             Err(Failure::Reported)
         }
     }
+}
+
+/// The note about an interrupted transaction that was rolled back.
+pub(crate) fn rolled_back(txid: &str) -> String {
+    format!("rolled back the interrupted transaction {txid}")
+}
+
+/// What `undo` reports for a transaction it undid: the files restored, in
+/// the order they were restored, then the transaction.
+pub(crate) fn undone_lines(tx: &Transaction) -> Vec<String> {
+    tx.paths
+        .iter()
+        .rev()
+        .map(|path| format!("restored {path}"))
+        .chain(std::iter::once(format!("transaction {} undone", tx.txid)))
+        .collect()
 }
 
 /// A transaction in the output of `undo` and `history`.
@@ -600,10 +688,9 @@ pub fn undo(global: &Global, txid: Option<&str>) -> Result<ExitStatus, Failure> 
             if global.json {
                 print_json(&TransactionDoc::from(&tx))?;
             } else {
-                for path in tx.paths.iter().rev() {
-                    println!("restored {path}");
+                for line in undone_lines(&tx) {
+                    println!("{line}");
                 }
-                println!("transaction {} undone", tx.txid);
             }
             Ok(ExitStatus::Clean)
         }
