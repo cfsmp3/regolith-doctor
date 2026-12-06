@@ -14,10 +14,19 @@ doctor-checks.workspace = true
 clap.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+# The console front end: ratatui draws through crossterm; rustix sets the
+# line settings, waits for input and reads the window size on the
+# terminal the program was given; signal-hook turns signals into events.
+ratatui.workspace = true
+rustix.workspace = true
+signal-hook.workspace = true
+unicode-width.workspace = true
 
 [dev-dependencies]
 doctor-core = { workspace = true, features = ["testing"] }
 serde_json.workspace = true
+# The console's tests run it on a pseudo-terminal.
+rustix = { workspace = true, features = ["fs", "pty"] }
 
 [lints]
 workspace = true
