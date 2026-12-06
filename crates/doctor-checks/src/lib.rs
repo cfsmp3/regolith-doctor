@@ -46,6 +46,7 @@ pub fn registry() -> Registry {
         .chain(xres::checks())
         .chain(wm::checks())
         .chain(bar::checks())
+        .chain(bar::program_checks())
         .chain(display::checks())
         .chain(keyboard::checks())
         .chain(programs::checks())

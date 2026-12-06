@@ -1,6 +1,8 @@
 //! The bar checks: what i3xrocks loads on X11 (BAR-001), programs the
-//! blocks start (BAR-002), battery and network devices they watch (BAR-003)
-//! and the i3status-rs configuration and doubled bars (BAR-005).
+//! blocks start (BAR-002), battery and network devices they watch
+//! (BAR-003), the i3status-rs configuration and doubled bars (BAR-005),
+//! what the sway bar's own i3status-rs reports (BAR-006) and an
+//! i3status-rs too old to report anything (BAR-007).
 //!
 //! The models the checks share, also behind the `bar` command:
 //!
@@ -9,19 +11,26 @@
 //!   [`doctor_core::i3xrocks`]; any other command is not modelled.
 //! - **sway:** the configuration named by the effective
 //!   `wm.bar.status_config` resource, judged by
-//!   [`doctor_core::i3status_rs`].
+//!   [`doctor_core::i3status_rs`], and the i3status-rs the bars start
+//!   ([`program`]).
 
 mod config;
 mod devices;
+mod doctor;
 mod files;
+pub mod program;
 mod programs;
+mod version;
 
 use doctor_core::i3status_rs::StatusConfig;
 use doctor_core::i3xrocks::{self, Bar};
 use doctor_core::resources::Resources;
-use doctor_core::{CheckError, FsError, RootFs, Session};
+use doctor_core::{Check, CheckError, Evidence, FsError, RootFs, Session};
 
-use crate::desktop::{Desktop, desktop_checks};
+pub use doctor::BarDoctor;
+use program::StatusProgram;
+
+use crate::desktop::{Desktop, at, desktop_checks};
 
 /// The default of `wm.bar.status_command` in the i3 session.
 pub const I3_STATUS_COMMAND: &str =
@@ -87,7 +96,38 @@ impl Desktop<'_> {
     }
 }
 
+/// The evidence for the bar block that starts a status program: the
+/// shipped sway bar partial, or the block itself with its line.
+fn launch_evidence(program: &StatusProgram) -> Evidence {
+    let partial = shipped_bar_partial(Session::Sway);
+    if program.bar_path == partial {
+        at(
+            partial,
+            None,
+            "the shipped bar partial starting i3status-rs",
+        )
+    } else if program.user {
+        at(
+            &program.bar_path,
+            Some(program.bar_line),
+            "a user bar block starting i3status-rs",
+        )
+    } else {
+        at(
+            &program.bar_path,
+            Some(program.bar_line),
+            "the bar block starting i3status-rs",
+        )
+    }
+}
+
+/// The bar checks that ask the bar's own status program.
+pub fn program_checks() -> Vec<Box<dyn Check>> {
+    vec![Box::new(BarDoctor)]
+}
+
 const I3: &[Session] = &[Session::I3];
+const SWAY: &[Session] = &[Session::Sway];
 const BOTH: &[Session] = &[Session::I3, Session::Sway];
 
 desktop_checks! {
@@ -102,4 +142,7 @@ desktop_checks! {
     /// BAR-005: the Wayland bar's configuration and doubled bars. See
     /// `docs/checks/BAR-005.md`.
     BarConfig = Bar 5, Guided, BOTH, files: false, commands: true, "Bar settings changed by copying the bar partial instead of using resources", config::evaluate;
+    /// BAR-007: an i3status-rs older than 0.40.0, without `--doctor`. See
+    /// `docs/checks/BAR-007.md`.
+    BarVersion = Bar 7, Guided, SWAY, files: false, commands: false, "The sway bar's i3status-rs is too old to have a doctor", version::evaluate;
 }

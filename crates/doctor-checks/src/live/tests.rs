@@ -130,9 +130,9 @@ fn live_checks_are_skipped_without_session_data() {
     // The checks that start programs are skipped too: the root is not `/`.
     assert_eq!(
         skipped(&report, "needs-programs"),
-        ["CFG-011", "LOOK-004", "SES-005"]
+        ["BAR-006", "CFG-011", "LOOK-004", "SES-005"]
     );
-    assert_eq!(report.skipped.len(), 16);
+    assert_eq!(report.skipped.len(), 17);
     // A snapshot without a session is session data: no live check is
     // skipped, but nothing is started for a snapshot.
     let cx = context(&tree, None, &[]);
@@ -140,7 +140,7 @@ fn live_checks_are_skipped_without_session_data() {
     assert!(skipped(&report, "needs-session").is_empty());
     assert_eq!(
         skipped(&report, "needs-programs"),
-        ["CFG-011", "LOOK-004", "SES-005"]
+        ["BAR-006", "CFG-011", "LOOK-004", "SES-005"]
     );
 }
 
