@@ -20,7 +20,7 @@ pub struct Cli {
 }
 
 /// Options shared by every command.
-#[derive(Debug, Args)]
+#[derive(Debug, Clone, Args)]
 pub struct Global {
     /// Inspect the system rooted at DIR; every file is read relative to it
     #[arg(long, global = true, value_name = "DIR", default_value = "/")]
@@ -215,6 +215,12 @@ pub enum Command {
         /// The directory holding the target release's `*_Packages` lists, on this machine
         #[arg(long, value_name = "DIR")]
         lists: Option<PathBuf>,
+    },
+    /// Browse findings, review and apply fixes, and undo them on a full-screen text console
+    Tui {
+        /// Session filter to start with
+        #[arg(long, value_enum, default_value_t = SessionArg::Both)]
+        session: SessionArg,
     },
     /// Print a support report for bug reports: what regolith-diagnostic prints, then the findings, with private data replaced
     Report {

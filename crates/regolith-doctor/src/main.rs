@@ -15,6 +15,7 @@ mod report;
 mod session;
 mod settings;
 mod snapshot;
+mod tui;
 mod upgrade;
 mod validate;
 
@@ -23,6 +24,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 
+use clap::error::ErrorKind;
 use clap::parser::ValueSource;
 use clap::{ArgMatches, CommandFactory, FromArgMatches};
 use doctor_core::probe::{LiveEnv, Probes};
@@ -30,7 +32,7 @@ use doctor_core::report::Skipped;
 use doctor_core::{CheckId, Context, ExitStatus, Report, RootFs, Selection, Severity};
 use serde::Serialize;
 
-use cli::{Cli, Command, Global, SnapshotAction};
+use cli::{Cli, Command, Global, SessionArg, SnapshotAction};
 
 /// Why a command did not produce a normal result.
 #[derive(Debug)]
@@ -67,8 +69,27 @@ fn main() -> ExitCode {
             };
         }
     };
+    if let Command::Tui { session } = &cli.command {
+        if cli.global.json {
+            // The console draws screens; there is no JSON form of it.
+            let _ = Cli::command()
+                .error(
+                    ErrorKind::ArgumentConflict,
+                    "the argument '--json' cannot be used with 'tui'",
+                )
+                .print();
+            return ExitCode::from(ExitStatus::Failure.code());
+        }
+        return ExitCode::from(tui_status(&cli.global, &cli.command, *session));
+    }
     let root_or_snapshot_given = given(&matches, "root") || given(&matches, "snapshot");
-    let status = match run(&cli, root_or_snapshot_given) {
+    ExitCode::from(exit_status(run(&cli, root_or_snapshot_given)).code())
+}
+
+/// The exit status of a command's result, with any failure reported on
+/// standard error.
+fn exit_status(result: Result<ExitStatus, Failure>) -> ExitStatus {
+    match result {
         Ok(status) => status,
         Err(Failure::NotImplemented(what)) => {
             eprintln!("regolith-doctor: {what} is not implemented yet");
@@ -79,8 +100,21 @@ fn main() -> ExitCode {
             ExitStatus::Failure
         }
         Err(Failure::Reported) => ExitStatus::Failure,
-    };
-    ExitCode::from(status.code())
+    }
+}
+
+/// Runs the console front end. Its exit status says how the session ended,
+/// not what was found, so it is a plain process status.
+fn tui_status(global: &Global, command: &Command, session: SessionArg) -> u8 {
+    if global.user.is_some() {
+        let failure = Failure::NotImplemented("`--user`".into());
+        return exit_status(Err(failure)).code();
+    }
+    let started = probes(global, command).and_then(|probes| tui::run(global, probes, session));
+    match started {
+        Ok(code) => code,
+        Err(failure) => exit_status(Err(failure)).code(),
+    }
 }
 
 fn run(cli: &Cli, root_or_snapshot_given: bool) -> Result<ExitStatus, Failure> {
@@ -209,9 +243,9 @@ fn run(cli: &Cli, root_or_snapshot_given: bool) -> Result<ExitStatus, Failure> {
         Command::Config { session } => config::config(global, *session),
         Command::History => fix::history(global),
         Command::Validate { session } => validate::validate(global, *session),
-        // Both returned above, before the probes.
-        Command::Compare { .. } | Command::UpgradeCheck { .. } => {
-            unreachable!("compare and upgrade-check run before the probes are read")
+        // Each returned or was run before the probes.
+        Command::Compare { .. } | Command::UpgradeCheck { .. } | Command::Tui { .. } => {
+            unreachable!("compare, upgrade-check and tui run before the probes are read")
         }
     }
 }
@@ -225,8 +259,8 @@ pub(crate) fn is_live_root(global: &Global) -> bool {
 /// command (an unusable recording is a usage error). Otherwise the running
 /// session, for the commands that judge it and only for the root `/`;
 /// the journal is read only by the commands that report it (`check`,
-/// `live`, `snapshot save` and `report`, never `fix`). Every other run
-/// asks nothing.
+/// `live`, `snapshot save` and `report`, never `fix` or `tui`). Every
+/// other run asks nothing.
 fn probes(global: &Global, command: &Command) -> Result<Arc<Probes>, Failure> {
     if let Some(dir) = &global.snapshot {
         let recording =
@@ -238,7 +272,7 @@ fn probes(global: &Global, command: &Command) -> Result<Arc<Probes>, Failure> {
         | Command::Live { .. }
         | Command::Snapshot { .. }
         | Command::Report { .. } => true,
-        Command::Fix { .. } => false,
+        Command::Fix { .. } | Command::Tui { .. } => false,
         _ => return Ok(Arc::new(Probes::off())),
     };
     if !is_live_root(global) {
