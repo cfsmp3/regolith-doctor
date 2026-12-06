@@ -21,7 +21,10 @@
 //!   Regolith's packages ship a configuration that sets it.
 //!
 //! Block keys and their types are not checked: i3status-rs reports those
-//! inside the block alone.
+//! inside the block alone. What the program itself reports about a
+//! configuration is read by [`doctor`].
+
+pub mod doctor;
 
 use std::collections::BTreeMap;
 use std::ops::Range;
