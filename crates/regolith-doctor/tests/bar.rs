@@ -463,3 +463,96 @@ fn the_sway_bar_configuration_may_follow_the_regolith_look() {
         "{messages:?}"
     );
 }
+
+#[test]
+fn the_sway_bar_program_is_versioned_from_its_package() {
+    let tree = Tree::new("program");
+    let binary = "/usr/bin/i3status-rs";
+    tree.file(
+        "/usr/share/wayland-sessions/regolith-wayland.desktop",
+        "[Desktop Entry]\nName=Regolith on Wayland\n",
+    )
+    .file(
+        "/etc/regolith/sway/config",
+        "include /usr/share/regolith/sway/config.d/*\n",
+    )
+    .file(
+        "/usr/share/regolith/sway/config.d/70_bar_i3status-rs",
+        "bar {\n  status_command i3status-rs /etc/regolith/i3status-rust/config.toml\n}\n",
+    )
+    .file("/etc/regolith/i3status-rust/config.toml", "")
+    .file(binary, "")
+    .file("/var/lib/dpkg/info/i3status-rs.list", format!("{binary}\n"));
+    std::fs::set_permissions(tree.host(binary), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let status = |version: &str| {
+        tree.file(
+            "/var/lib/dpkg/status",
+            format!("Package: i3status-rs\nStatus: install ok installed\nArchitecture: amd64\nVersion: {version}\n\n"),
+        );
+    };
+
+    status("0.32.1-2-1regolith-resolute");
+    let doc = tree.json(&["bar", "--session", "sway"]);
+    assert_eq!(
+        doc["sway"]["program"],
+        serde_json::json!({
+            "command": "i3status-rs",
+            "path": binary,
+            "package": "i3status-rs",
+            "version": "0.32.1",
+            "version_source": "package",
+            "doctor": false
+        })
+    );
+    let doc = tree.json(&["check", "--id", "BAR-006", "--id", "BAR-007"]);
+    assert_eq!(
+        doc["skipped"],
+        serde_json::json!([{ "id": "BAR-006", "reason": "needs-programs" }])
+    );
+    let findings = doc["findings"].as_array().unwrap();
+    assert_eq!(findings.len(), 1, "{findings:?}");
+    assert_eq!(findings[0]["id"], "BAR-007");
+    assert_eq!(findings[0]["severity"], "warning");
+    let message = findings[0]["message"].as_str().unwrap();
+    assert!(
+        message.contains("0.32.1") && message.contains("the package i3status-rs"),
+        "{message}"
+    );
+    assert_eq!(findings[0]["evidence"][0]["path"], binary);
+
+    // Regolith's 0.40.0: the Debian upstream part carries a revision.
+    status("0.40.0-4-1regolith-resolute");
+    let doc = tree.json(&["bar", "--session", "sway"]);
+    assert_eq!(doc["sway"]["program"]["version"], "0.40.0");
+    assert_eq!(doc["sway"]["program"]["doctor"], true);
+    let doc = tree.json(&["check", "--id", "BAR-007"]);
+    assert_eq!(doc["findings"], serde_json::json!([]));
+
+    // A binary no package owns is not asked under another root.
+    tree.file("/var/lib/dpkg/info/i3status-rs.list", "");
+    let doc = tree.json(&["bar", "--session", "sway"]);
+    let program = &doc["sway"]["program"];
+    assert_eq!(program["path"], binary);
+    assert_eq!(
+        (
+            &program["package"],
+            &program["version"],
+            &program["version_source"],
+            &program["doctor"]
+        ),
+        (
+            &serde_json::Value::Null,
+            &serde_json::Value::Null,
+            &serde_json::Value::Null,
+            &serde_json::Value::Null
+        )
+    );
+
+    // Another bar program: no status program at all.
+    tree.file(
+        "/usr/share/regolith/sway/config.d/70_bar_i3status-rs",
+        "bar {\n  status_command i3status\n}\n",
+    );
+    let doc = tree.json(&["bar", "--session", "sway"]);
+    assert_eq!(doc["sway"]["program"], serde_json::Value::Null);
+}

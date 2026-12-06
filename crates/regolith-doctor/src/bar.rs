@@ -1,13 +1,16 @@
-//! The `bar` command: what each session's bar loads, read from files only.
-//! It writes nothing.
+//! The `bar` command: what each session's bar loads, read from files, and
+//! the status program the sway bar starts. It writes nothing; at the root
+//! `/` without a snapshot it asks a status program no package owns its
+//! `--version`.
 
 use std::collections::BTreeMap;
 
+use doctor_checks::bar::program::{StatusProgram, sway_programs};
 use doctor_checks::bar::{I3Bar, i3_bar, sway_bar};
 use doctor_core::i3status_rs::StatusConfig;
 use doctor_core::i3xrocks::Outcome;
 use doctor_core::resources::Resources;
-use doctor_core::{ExitStatus, RootFs, Session};
+use doctor_core::{Context, ExitStatus, RootFs, Session};
 use serde::Serialize;
 
 use crate::Failure;
@@ -126,16 +129,42 @@ struct StatusBlockDoc<'a> {
     settings: serde_json::Value,
 }
 
+/// The status program of the bar: `null` when the bar does not start
+/// i3status-rs.
+#[derive(Serialize)]
+struct ProgramDoc<'a> {
+    command: &'a str,
+    path: Option<&'a str>,
+    package: Option<&'a str>,
+    version: Option<String>,
+    version_source: Option<&'static str>,
+    doctor: Option<bool>,
+}
+
+impl<'a> From<&'a StatusProgram> for ProgramDoc<'a> {
+    fn from(program: &'a StatusProgram) -> Self {
+        ProgramDoc {
+            command: &program.command,
+            path: program.path.as_deref(),
+            package: program.package.as_deref(),
+            version: program.version.map(|v| v.to_string()),
+            version_source: program.source.map(|s| s.as_str()),
+            doctor: program.has_doctor(),
+        }
+    }
+}
+
 #[derive(Serialize)]
 struct SwayDoc<'a> {
     config: &'a str,
     outcome: &'static str,
     error: Option<StatusErrorDoc<'a>>,
     blocks: Vec<StatusBlockDoc<'a>>,
+    program: Option<ProgramDoc<'a>>,
 }
 
-impl<'a> From<&'a StatusConfig> for SwayDoc<'a> {
-    fn from(config: &'a StatusConfig) -> Self {
+impl<'a> SwayDoc<'a> {
+    fn new(config: &'a StatusConfig, program: Option<&'a StatusProgram>) -> Self {
         SwayDoc {
             config: config.path.as_deref().unwrap_or(&config.name),
             outcome: config.outcome.as_str(),
@@ -154,6 +183,7 @@ impl<'a> From<&'a StatusConfig> for SwayDoc<'a> {
                     settings: b.settings_json(),
                 })
                 .collect(),
+            program: program.map(ProgramDoc::from),
         }
     }
 }
@@ -184,21 +214,44 @@ pub fn bar(global: &Global, session: SessionArg) -> Result<ExitStatus, Failure> 
         .then(|| sway_bar(&fs, &resources, home))
         .transpose()
         .map_err(error)?;
+    // The bar whose configuration `sway.config` shows: the first sway bar
+    // that starts i3status-rs.
+    let program = match sway {
+        Some(_) => sway_programs(&program_context(global, fs))
+            .map_err(|e| Failure::Error(e.to_string()))?
+            .into_iter()
+            .next(),
+        None => None,
+    };
     if global.json {
         crate::print_json(&Document {
             schema_version: SCHEMA_VERSION,
             i3: i3.as_ref().map(|model| model.as_ref().map(I3Doc::from)),
-            sway: sway.as_ref().map(SwayDoc::from),
+            sway: sway
+                .as_ref()
+                .map(|config| SwayDoc::new(config, program.as_ref())),
         })?;
     } else {
         if let Some(model) = &i3 {
             print_i3(model.as_ref());
         }
         if let Some(config) = &sway {
-            print_sway(config);
+            print_sway(config, program.as_ref());
         }
     }
     Ok(ExitStatus::Clean)
+}
+
+/// The context the status program is looked up in: it may be asked its
+/// version only at the root `/` and without a snapshot.
+fn program_context(global: &Global, fs: RootFs) -> Context {
+    let mut cx = Context::new(fs);
+    cx.home = crate::home(global);
+    cx.user = global.user.clone();
+    if global.snapshot.is_some() {
+        cx = cx.without_programs();
+    }
+    cx
 }
 
 fn print_i3(model: Option<&I3Bar>) {
@@ -237,12 +290,31 @@ fn print_i3(model: Option<&I3Bar>) {
     }
 }
 
-fn print_sway(config: &StatusConfig) {
+fn print_sway(config: &StatusConfig, program: Option<&StatusProgram>) {
     println!(
         "sway: {} ({})",
         config.path.as_deref().unwrap_or(&config.name),
         config.outcome.as_str()
     );
+    match program {
+        None => println!("  program: the status command does not start i3status-rs"),
+        Some(program) => {
+            let path = program.path.as_deref().unwrap_or("not found");
+            let version = match program.version {
+                Some(version) => format!("version {version} from {}", program.version_origin()),
+                None => "version unknown".to_owned(),
+            };
+            let doctor = match program.has_doctor() {
+                Some(true) => "has --doctor",
+                Some(false) => "no --doctor",
+                None => "--doctor unknown",
+            };
+            println!(
+                "  program: {} -> {path}, {version}, {doctor}",
+                program.command
+            );
+        }
+    }
     if let Some(refusal) = &config.refusal {
         match refusal.line {
             Some(line) => println!("  {}:{line}: {}", refusal.path, refusal.message),
