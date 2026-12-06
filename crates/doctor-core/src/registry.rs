@@ -10,6 +10,7 @@ use crate::installed::PackageSystem;
 use crate::probe::{Probes, Source};
 use crate::report::{CheckFailure, Report, Skipped};
 use crate::rootfs::{FsError, RootFs};
+use crate::spawn::Runs;
 
 /// Static description of a check.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,6 +38,9 @@ pub struct Context {
     pub user: Option<String>,
     /// What the running session answers, live or from a snapshot.
     pub probes: Arc<Probes>,
+    /// The programs this command has run, shared by its checks (see
+    /// [`spawn::Runs`](crate::spawn::Runs)).
+    pub runs: Arc<Runs>,
 }
 
 impl Context {
@@ -47,15 +51,25 @@ impl Context {
             home: None,
             user: None,
             probes: Arc::new(Probes::off()),
+            runs: Arc::default(),
         }
     }
 
     /// Whether the doctor may start programs (see
-    /// [`spawn`](crate::spawn)): only for the root `/`, and never
-    /// while a snapshot is replayed.
+    /// [`spawn`](crate::spawn)): only for the root `/`, never while a
+    /// snapshot is replayed, and not for a command that starts none.
     pub fn programs_allowed(&self) -> bool {
-        self.probes.source() != Some(Source::Snapshot)
+        self.runs.allowed()
+            && self.probes.source() != Some(Source::Snapshot)
             && std::fs::canonicalize(self.fs.root()).is_ok_and(|r| r == Path::new("/"))
+    }
+
+    /// The same context for a command that starts no program.
+    pub fn without_programs(&self) -> Context {
+        Context {
+            runs: Arc::new(Runs::forbidden()),
+            ..self.clone()
+        }
     }
 }
 
@@ -121,6 +135,13 @@ pub trait Check: Send + Sync {
     fn needs_programs(&self) -> bool {
         false
     }
+
+    /// Once every selected check has run, lets a check that ran settle
+    /// what the run found: a check whose program run outranks another
+    /// check's static verdict removes that verdict from `findings` here.
+    /// It reads what the run learnt from [`Context::runs`] and starts
+    /// nothing. By default nothing changes.
+    fn reconcile(&self, _cx: &Context, _findings: &mut Vec<Finding>) {}
 
     /// Runs the check for `fix`: every finding [`Check::run`] reports, each
     /// with the file edits that fix it. It may read more than `run` to work
@@ -278,9 +299,20 @@ impl Registry {
     /// that needs a session is skipped, and listed as such, when there is
     /// no session data at all. A check that could not judge a session the
     /// selection covers is listed as skipped too, with the reason it gives
-    /// ([`Check::judge`]), its findings about the other sessions kept.
+    /// ([`Check::judge`]), its findings about the other sessions kept. Once
+    /// all have run, each check that ran reconciles the findings
+    /// ([`Check::reconcile`]).
     pub fn run(&self, cx: &Context, selection: &Selection) -> Report {
+        let quiet;
+        let cx = if selection.skip_programs {
+            quiet = cx.without_programs();
+            &quiet
+        } else {
+            cx
+        };
         let mut report = Report::default();
+        let mut ran = Vec::new();
+        let mut findings = Vec::new();
         let installed = installed_sessions(&cx.fs);
         let system = PackageSystem::of(&cx.fs).ok();
         for check in self.iter().filter(|c| selection.matches(&c.info())) {
@@ -315,12 +347,7 @@ impl Registry {
             }
             match check.judge(cx) {
                 Ok(judged) => {
-                    report.findings.extend(
-                        judged
-                            .findings
-                            .into_iter()
-                            .filter_map(|f| selection.scope(only_installed(f, &installed))),
-                    );
+                    findings.extend(judged.findings);
                     let reason = judged
                         .unjudged
                         .iter()
@@ -332,6 +359,7 @@ impl Registry {
                             reason: reason.to_owned(),
                         });
                     }
+                    ran.push(check);
                 }
                 Err(e) => report.failures.push(CheckFailure {
                     id,
@@ -339,6 +367,13 @@ impl Registry {
                 }),
             }
         }
+        for check in ran {
+            check.reconcile(cx, &mut findings);
+        }
+        report.findings = findings
+            .into_iter()
+            .filter_map(|f| selection.scope(only_installed(f, &installed)))
+            .collect();
         report.finish();
         report
     }
@@ -468,6 +503,48 @@ mod tests {
         assert_eq!(outcome(&slash, &report), skipped);
         // Another root: the programs would read the real system.
         assert_eq!(outcome(&context(), &Selection::default()), skipped);
+    }
+
+    /// A check that withdraws APT-001's findings once everything has run.
+    struct Overrules;
+
+    impl Check for Overrules {
+        fn info(&self) -> CheckInfo {
+            CheckInfo {
+                id: CheckId::new(Area::Apt, 3),
+                title: "overrules",
+                sessions: &[Session::I3, Session::Sway],
+                fix_class: FixClass::ReportOnly,
+            }
+        }
+
+        fn run(&self, _cx: &Context) -> Result<Vec<Finding>, CheckError> {
+            Ok(Vec::new())
+        }
+
+        fn reconcile(&self, _cx: &Context, findings: &mut Vec<Finding>) {
+            findings.retain(|f| f.id != CheckId::new(Area::Apt, 1));
+        }
+    }
+
+    #[test]
+    fn checks_that_ran_reconcile_the_findings_of_the_run() {
+        let mut r = registry();
+        r.register(Box::new(Overrules));
+        let ids = |selection: &Selection| -> Vec<String> {
+            r.run(&context(), selection)
+                .findings
+                .iter()
+                .map(|f| f.id.to_string())
+                .collect()
+        };
+        assert_eq!(ids(&Selection::default()), ["PWR-001"]);
+        // Not selected, it reconciles nothing.
+        let apt1 = Selection {
+            ids: vec![CheckId::new(Area::Apt, 1)],
+            ..Selection::default()
+        };
+        assert_eq!(ids(&apt1), ["APT-001"]);
     }
 
     /// A check whose findings name different sessions.

@@ -40,6 +40,7 @@ pub fn validate(global: &Global, session: SessionArg) -> Result<ExitStatus, Fail
         home: crate::home(global),
         user: global.user.clone(),
         probes: std::sync::Arc::new(Probes::off()),
+        runs: std::sync::Arc::default(),
     };
     let sessions: Vec<Session> = match session.session() {
         Some(one) => vec![one],

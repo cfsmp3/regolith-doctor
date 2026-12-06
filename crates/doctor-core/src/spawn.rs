@@ -1,7 +1,7 @@
 //! The programs the doctor may start besides the journal reader, and how
 //! it starts them.
 //!
-//! Exactly five programs, each in one shape:
+//! Exactly six programs, each in a fixed shape:
 //!
 //! | Program | Arguments | Environment |
 //! |---|---|---|
@@ -10,6 +10,7 @@
 //! | `/usr/bin/bash` | `-n <file>` | none |
 //! | `/usr/bin/dash` | `-n <file>` | none |
 //! | `/usr/bin/fc-match` | `[-f <format>] <pattern>` | `HOME`, `XDG_CACHE_HOME=<private dir>` |
+//! | the sway bar's i3status-rs | `--version`, or `--doctor --doctor-skip-live --noicons --font=<font> <configuration>` | `HOME`, `PATH=/usr/bin:/bin`, `XDG_CACHE_HOME=<private dir>` |
 //!
 //! No shell carries a command line. A checker reads either the root
 //! configuration where it is or files the caller has written into the
@@ -20,17 +21,20 @@
 //! window managers sort glob matches by bytes), and is killed after
 //! [`TIMEOUT`]. Programs run only for the root `/` and never for a
 //! snapshot; callers decide that ([`crate::Context::programs_allowed`]).
+//! [`Runs`] keeps what one command's runs answered, so that a run is made
+//! once and checks can reconcile with each other's runs.
 
+use std::collections::BTreeMap;
 use std::collections::hash_map::RandomState;
 use std::fs::DirBuilder;
 use std::hash::{BuildHasher, Hasher};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStderr, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc;
+use std::sync::{Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -84,11 +88,16 @@ pub enum RunError {
     #[error("cannot start {program}: {error}")]
     Spawn {
         /// The program.
-        program: &'static str,
+        program: String,
         /// What went wrong.
         error: io::Error,
     },
 }
+
+/// The search path the sway bar's i3status-rs runs with: it starts
+/// fontconfig's `fc-match` and `fc-list` from `PATH`, and without them its
+/// font check silently does nothing.
+pub const I3STATUS_RS_PATH: &str = "/usr/bin:/bin";
 
 /// What a run gave.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -209,6 +218,139 @@ pub fn fc_match(
     })
 }
 
+/// Runs the sway bar's i3status-rs at `binary` with `args`, as the user
+/// with home `home`: [`I3STATUS_RS_PATH`] lets it find fontconfig's tools,
+/// and fontconfig's cache goes to the private directory. Callers pass
+/// [`i3status_rs::doctor::version_args`](crate::i3status_rs::doctor::version_args)
+/// or [`i3status_rs::doctor::doctor_args`](crate::i3status_rs::doctor::doctor_args).
+///
+/// Unlike the other programs, this one is wherever the bar finds it,
+/// possibly a user's own build. With root's rights the doctor starts it
+/// only when no one but root could have replaced it ([`root_may_start`]),
+/// by its real path; otherwise the run fails as a program that cannot be
+/// started does.
+pub fn i3status_rs(binary: &str, args: &[String], home: Option<&str>) -> Result<Output, RunError> {
+    let mut binary = binary.to_owned();
+    if running_as_root()? {
+        match root_may_start(Path::new(&binary)) {
+            Some(real) => binary = real.to_string_lossy().into_owned(),
+            None => {
+                return Err(RunError::Spawn {
+                    program: binary,
+                    error: io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "not started with root's rights: a user other than root could have replaced it",
+                    ),
+                });
+            }
+        }
+    }
+    launch(&binary, args, None, |command, private| {
+        if let Some(home) = home {
+            command.env("HOME", home);
+        }
+        command
+            .env("PATH", I3STATUS_RS_PATH)
+            .env("XDG_CACHE_HOME", private);
+    })
+}
+
+/// Whether the doctor runs with root's rights: a private directory it makes
+/// belongs to its effective user (this needs no `/proc`). When the owner
+/// cannot be read, it counts as root, the stricter case.
+fn running_as_root() -> Result<bool, RunError> {
+    let probe = PrivateDir::new()?;
+    Ok(!std::fs::metadata(probe.path()).is_ok_and(|m| m.uid() != 0))
+}
+
+/// The real path of `binary` when root may start it: that file and every
+/// directory above it belong to root, and none of them may be written by
+/// its group or by others. `None` otherwise, as for a user's own build in
+/// `~/.cargo/bin`, which a doctor run with root's rights must not start.
+pub fn root_may_start(binary: &Path) -> Option<PathBuf> {
+    let real = std::fs::canonicalize(binary).ok()?;
+    real.ancestors()
+        .all(|path| std::fs::metadata(path).is_ok_and(|m| m.uid() == 0 && m.mode() & 0o022 == 0))
+        .then_some(real)
+}
+
+/// What one command's program runs answered, shared by its checks; and
+/// whether the command may start programs at all (`report` starts none
+/// but the journal reader).
+///
+/// A run is keyed by its program and arguments: the environment is the
+/// same for every run of one command. A program that could not be started
+/// is kept as such, so it is not tried again.
+#[derive(Debug)]
+pub struct Runs {
+    allowed: bool,
+    done: Mutex<BTreeMap<Vec<String>, Result<Output, String>>>,
+}
+
+impl Default for Runs {
+    fn default() -> Self {
+        Runs {
+            allowed: true,
+            done: Mutex::new(BTreeMap::new()),
+        }
+    }
+}
+
+impl Runs {
+    /// The runs of a command that starts no program.
+    pub fn forbidden() -> Runs {
+        Runs {
+            allowed: false,
+            ..Runs::default()
+        }
+    }
+
+    /// Whether the command may start programs.
+    pub fn allowed(&self) -> bool {
+        self.allowed
+    }
+
+    /// What `run` answers for `key` (the program and its arguments, the
+    /// program first), running it only when no earlier run of the command
+    /// has the same key.
+    pub fn once(
+        &self,
+        key: Vec<String>,
+        run: impl FnOnce() -> Result<Output, RunError>,
+    ) -> Result<Output, RunError> {
+        let program = key.first().cloned().unwrap_or_default();
+        let spawn_error = |error: String| RunError::Spawn {
+            program: program.clone(),
+            error: io::Error::other(error),
+        };
+        if let Some(done) = self.lock().get(&key) {
+            return done.clone().map_err(spawn_error);
+        }
+        let done = match run() {
+            Ok(output) => Ok(output),
+            Err(RunError::Spawn { error, .. }) => Err(error.to_string()),
+            Err(e) => return Err(e),
+        };
+        self.lock().insert(key, done.clone());
+        done.map_err(spawn_error)
+    }
+
+    /// Every run of the command that started, with what it answered, by
+    /// key.
+    pub fn outputs(&self) -> Vec<(Vec<String>, Output)> {
+        self.lock()
+            .iter()
+            .filter_map(|(key, done)| Some((key.clone(), done.clone().ok()?)))
+            .collect()
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, BTreeMap<Vec<String>, Result<Output, String>>> {
+        self.done
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
 /// A private directory, removed with its contents when dropped.
 #[derive(Debug)]
 struct PrivateDir(PathBuf);
@@ -277,7 +419,7 @@ fn run(
     args: &[&str],
     env: impl FnOnce(&mut Command, &Path),
 ) -> Result<Output, RunError> {
-    checker_or_run(program, args, None, env)
+    launch(program.path(), args, None, env)
 }
 
 /// Runs a window manager's checker: `args`, then the configuration path
@@ -288,17 +430,19 @@ fn checker(
     config: Input<'_>,
     env: impl FnOnce(&mut Command, &Path),
 ) -> Result<Output, RunError> {
-    checker_or_run(program, args, Some(config), env)
+    launch(program.path(), args, Some(config), env)
 }
 
-fn checker_or_run(
-    program: Program,
-    args: &[&str],
+/// Runs the program at `path` as [`run`] and [`checker`] do: `args`, then
+/// the configuration path `config` gives once staged, if any.
+fn launch<S: AsRef<std::ffi::OsStr>>(
+    path: &str,
+    args: &[S],
     config: Option<Input<'_>>,
     env: impl FnOnce(&mut Command, &Path),
 ) -> Result<Output, RunError> {
     let private = PrivateDir::new()?;
-    let mut command = Command::new(program.path());
+    let mut command = Command::new(path);
     command.args(args);
     if let Some(config) = config {
         // A staged file that cannot be written is a /tmp without room.
@@ -313,7 +457,7 @@ fn checker_or_run(
         .process_group(0);
     env(&mut command, private.path());
     let child = command.spawn().map_err(|error| RunError::Spawn {
-        program: program.path(),
+        program: path.to_owned(),
         error,
     })?;
     let mut output = supervise(child, TIMEOUT);
@@ -400,6 +544,59 @@ mod tests {
         assert_eq!(a.len(), 6);
         assert!(a.bytes().all(|c| c.is_ascii_alphanumeric()));
         assert_ne!(a, b);
+    }
+
+    #[test]
+    fn root_starts_no_binary_another_user_could_replace() {
+        let tree = crate::testutil::TempTree::new();
+        let dir = tree.root().join("bin");
+        std::fs::create_dir(&dir).unwrap();
+        let binary = dir.join("i3status-rs");
+        std::fs::write(&binary, "").unwrap();
+        // A directory anyone may write to, as /tmp is, whoever owns it.
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert_eq!(root_may_start(&binary), None);
+        assert_eq!(root_may_start(&dir.join("missing")), None);
+    }
+
+    #[test]
+    fn a_command_makes_each_run_once() {
+        let runs = Runs::default();
+        assert!(runs.allowed() && !Runs::forbidden().allowed());
+        let mut calls = 0;
+        let version = vec!["/usr/bin/i3status-rs".to_owned(), "--version".to_owned()];
+        for _ in 0..2 {
+            let output = runs.once(version.clone(), || {
+                calls += 1;
+                Ok(Output {
+                    status: Some(0),
+                    timed_out: false,
+                    stdout: b"i3status-rs 0.40.0\n".to_vec(),
+                    stderr: Vec::new(),
+                    private: PathBuf::new(),
+                })
+            });
+            assert_eq!(output.unwrap().status, Some(0));
+        }
+        // A program that cannot start is not tried again either.
+        let missing = vec![
+            "/nonexistent/i3status-rs".to_owned(),
+            "--version".to_owned(),
+        ];
+        for _ in 0..2 {
+            let output = runs.once(missing.clone(), || {
+                calls += 1;
+                Err(RunError::Spawn {
+                    program: "/nonexistent/i3status-rs".to_owned(),
+                    error: io::Error::other("not found"),
+                })
+            });
+            assert!(matches!(output, Err(RunError::Spawn { .. })));
+        }
+        assert_eq!(calls, 2);
+        let outputs = runs.outputs();
+        assert_eq!(outputs.len(), 1);
+        assert_eq!(outputs[0].0, version);
     }
 
     #[test]

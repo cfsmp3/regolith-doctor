@@ -157,6 +157,7 @@ fn run(cli: &Cli, root_or_snapshot_given: bool) -> Result<ExitStatus, Failure> {
                 home: home(global),
                 user: global.user.clone(),
                 probes,
+                runs: Arc::default(),
             };
             let selection = Selection {
                 ids: id.clone(),

@@ -86,6 +86,7 @@ pub fn fix(
         home: crate::home(global),
         user: global.user.clone(),
         probes,
+        runs: Arc::default(),
     };
     let ids = stored.as_ref().map_or(args.ids, |doc| doc.ids.as_slice());
     let registry = doctor_checks::registry();
@@ -206,6 +207,7 @@ fn perform(planned: &SessionAction, env: &LiveEnv, cx: &Context) -> action::Verd
                 home: cx.home.clone(),
                 user: cx.user.clone(),
                 probes: Arc::new(Probes::live(env.clone(), cx.home.clone(), false)),
+                runs: Arc::clone(&cx.runs),
             };
             match doctor_checks::live::RunningConfig.run(&fresh) {
                 Ok(findings) if findings.is_empty() => verdict,

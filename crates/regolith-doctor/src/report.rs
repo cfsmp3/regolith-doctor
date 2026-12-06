@@ -124,6 +124,7 @@ pub fn report(
         home: home.clone(),
         user: global.user.clone(),
         probes: Arc::clone(&probes),
+        runs: Arc::default(),
     };
     let selection = Selection {
         session: match sessions.as_slice() {

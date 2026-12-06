@@ -39,7 +39,8 @@
 //! - [`i3xrocks`]: the blocks of the X11 bar from its configuration
 //!   folders, read the way i3xrocks reads them; [`i3status_rs`]: the
 //!   configuration of the Wayland bar, located and judged the way
-//!   i3status-rs does.
+//!   i3status-rs does, and the program's version and the report of its
+//!   own `--doctor`.
 //! - [`kanshi`]: monitor profiles, judged the way kanshi reads them.
 //! - [`program`]: the program a command line starts, found inside the root.
 //! - [`invocation`]: what the doctor's programs share about their options:
@@ -65,7 +66,8 @@
 //!   by [`deflate`]; [`utc`]: calendar times.
 //! - [`spawn`]: the programs the doctor may start besides the journal
 //!   reader (the two configuration checkers, the two shells in parse-only
-//!   mode and `fc-match`), each in a private directory under a timeout;
+//!   mode, `fc-match` and the sway bar's i3status-rs), each in a private
+//!   directory under a timeout;
 //!   [`fonts`]: Pango font descriptions and fontconfig family names.
 //!
 //! Checks never read the system's files directly; they go through

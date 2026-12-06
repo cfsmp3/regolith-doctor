@@ -74,6 +74,7 @@ impl Target {
             home: self.home.clone(),
             user: None,
             probes: Arc::new(probes),
+            runs: Arc::default(),
         }
     }
 

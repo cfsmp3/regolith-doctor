@@ -259,6 +259,7 @@ fn context(side: &Side, fs: &RootFs, home: Option<&Path>) -> Context {
         home: home.map(Path::to_path_buf),
         user: None,
         probes: Arc::clone(&side.probes),
+        runs: Arc::default(),
     }
 }
 

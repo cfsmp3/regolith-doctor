@@ -188,6 +188,7 @@ fn scan(global: &Global, probes: &Arc<Probes>) -> Scan {
         home: crate::home(global),
         user: global.user.clone(),
         probes,
+        runs: Arc::default(),
     };
     let registry = doctor_checks::registry();
     let report = registry.run(&cx, &Selection::default());
