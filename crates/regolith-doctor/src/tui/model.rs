@@ -335,6 +335,9 @@ fn skip_reason(reason: &str) -> &'static str {
         }
         Skipped::NEEDS_DPKG => "it reads dpkg and apt, and this system's packages are rpm's.",
         Skipped::NEEDS_RPM => "it reads rpm and dnf, and this system's packages are dpkg's.",
+        Skipped::RUNS_COMMANDS => {
+            "an include line would run a command, so the window manager's checker was not started; `validate` names the line."
+        }
         _ => "the check was not run.",
     }
 }
@@ -587,6 +590,7 @@ mod tests {
             (Skipped::NEEDS_PROGRAMS, "real programs"),
             (Skipped::NEEDS_DPKG, "dpkg and apt"),
             (Skipped::NEEDS_RPM, "rpm and dnf"),
+            (Skipped::RUNS_COMMANDS, "run a command"),
         ] {
             let shown = Shown {
                 skipped: vec![Skipped {

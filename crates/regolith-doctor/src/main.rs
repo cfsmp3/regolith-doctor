@@ -371,6 +371,10 @@ pub(crate) fn findings_text(report: &Report) -> String {
             Skipped::NEEDS_PROGRAMS,
             "no programs are started for another root, a snapshot or a report",
         ),
+        (
+            Skipped::RUNS_COMMANDS,
+            "an include line would run a command, so the window manager's checker was not started (`validate` names the line)",
+        ),
     ] {
         let ids: Vec<String> = report
             .skipped

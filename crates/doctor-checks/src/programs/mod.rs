@@ -5,7 +5,9 @@
 //! The programs run only for the root `/` and never for a snapshot (see
 //! [`doctor_core::spawn`]); elsewhere these checks are skipped with the
 //! reason `needs-programs`. A `/tmp` the doctor cannot make its private
-//! directories in makes them fail to run.
+//! directories in makes them fail to run. CFG-011 is also skipped, with
+//! the reason `runs-commands`, when a session it covers was not validated
+//! because an include line would run a command.
 
 mod fonts;
 mod login;
@@ -14,7 +16,7 @@ mod wm;
 use doctor_core::fix::Proposal;
 use doctor_core::spawn::RunError;
 use doctor_core::{
-    Area, Check, CheckError, CheckId, CheckInfo, Context, Finding, FixClass, Session,
+    Area, Check, CheckError, CheckId, CheckInfo, Context, Finding, FixClass, Judged, Session,
 };
 
 pub use wm::validate;
@@ -26,7 +28,7 @@ fn run_error(e: RunError) -> CheckError {
 }
 
 macro_rules! program_checks {
-    ($($(#[$doc:meta])* $name:ident = $area:ident $number:literal, $class:ident, $title:literal, $fixes:path $(, $extra:ident)*;)*) => {
+    ($($(#[$doc:meta])* $name:ident = $area:ident $number:literal, $class:ident, $title:literal, $fixes:path $(=> $judge:path)? $(, $extra:ident)*;)*) => {
         $(
             $(#[$doc])*
             #[derive(Debug, Clone, Copy, Default)]
@@ -64,6 +66,17 @@ macro_rules! program_checks {
                     $fixes(cx).map_err(run_error)
                 }
 
+                $(fn judge(&self, cx: &Context) -> Result<Judged, CheckError> {
+                    if !cx.programs_allowed() {
+                        return Ok(Judged::default());
+                    }
+                    let (proposals, unjudged) = $judge(cx).map_err(run_error)?;
+                    Ok(Judged {
+                        findings: proposals.into_iter().map(|p| p.finding).collect(),
+                        unjudged,
+                    })
+                })?
+
                 $(fn $extra(&self) -> bool {
                     true
                 })*
@@ -80,7 +93,7 @@ macro_rules! program_checks {
 program_checks! {
     /// CFG-011: what i3 and sway themselves reject or warn about. See
     /// `docs/checks/CFG-011.md`.
-    WmRejects = Cfg 11, ReportOnly, "The window manager itself rejects or warns about the config", wm::rejects;
+    WmRejects = Cfg 11, ReportOnly, "The window manager itself rejects or warns about the config", wm::rejects => wm::judge;
     /// SES-005: login scripts that abort the session. See
     /// `docs/checks/SES-005.md`.
     LoginScripts = Ses 5, ReportOnly, "Login scripts that abort the session", login::scripts;

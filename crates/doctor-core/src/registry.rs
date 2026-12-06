@@ -128,6 +128,26 @@ pub trait Check: Send + Sync {
     fn fixes(&self, cx: &Context) -> Result<Vec<Proposal>, CheckError> {
         Ok(self.run(cx)?.into_iter().map(Proposal::manual).collect())
     }
+
+    /// Runs the check for a report: the findings [`Check::run`] reports,
+    /// and the sessions the check ran for but could not judge, which only
+    /// running it can tell. By default it judges every session.
+    fn judge(&self, cx: &Context) -> Result<Judged, CheckError> {
+        Ok(Judged {
+            findings: self.run(cx)?,
+            unjudged: Vec::new(),
+        })
+    }
+}
+
+/// What a check gave a report ([`Check::judge`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Judged {
+    /// The findings.
+    pub findings: Vec<Finding>,
+    /// Each session the check could not judge, with the reason: one of
+    /// [`Skipped`]'s.
+    pub unjudged: Vec<(Session, &'static str)>,
 }
 
 /// Which checks a run should include. Empty lists mean "all".
@@ -256,7 +276,9 @@ impl Registry {
     /// finding names only the Regolith sessions installed under the root
     /// (see [`installed_sessions`]), then the selection scopes it. A check
     /// that needs a session is skipped, and listed as such, when there is
-    /// no session data at all.
+    /// no session data at all. A check that could not judge a session the
+    /// selection covers is listed as skipped too, with the reason it gives
+    /// ([`Check::judge`]), its findings about the other sessions kept.
     pub fn run(&self, cx: &Context, selection: &Selection) -> Report {
         let mut report = Report::default();
         let installed = installed_sessions(&cx.fs);
@@ -291,12 +313,26 @@ impl Registry {
                 });
                 continue;
             }
-            match check.run(cx) {
-                Ok(findings) => report.findings.extend(
-                    findings
-                        .into_iter()
-                        .filter_map(|f| selection.scope(only_installed(f, &installed))),
-                ),
+            match check.judge(cx) {
+                Ok(judged) => {
+                    report.findings.extend(
+                        judged
+                            .findings
+                            .into_iter()
+                            .filter_map(|f| selection.scope(only_installed(f, &installed))),
+                    );
+                    let reason = judged
+                        .unjudged
+                        .iter()
+                        .find(|(session, _)| selection.session.is_none_or(|s| s == *session))
+                        .map(|(_, reason)| *reason);
+                    if let Some(reason) = reason {
+                        report.skipped.push(Skipped {
+                            id,
+                            reason: reason.to_owned(),
+                        });
+                    }
+                }
                 Err(e) => report.failures.push(CheckFailure {
                     id,
                     message: e.to_string(),
@@ -607,6 +643,77 @@ mod tests {
         fn run(&self, _cx: &Context) -> Result<Vec<Finding>, CheckError> {
             Ok(vec![Finding::new(self.0, Severity::Info, "ran")])
         }
+    }
+
+    /// A check that judged i3 and could not judge sway.
+    struct HalfJudged;
+
+    impl Check for HalfJudged {
+        fn info(&self) -> CheckInfo {
+            CheckInfo {
+                id: CheckId::new(Area::Cfg, 11),
+                title: "half judged",
+                sessions: &[Session::I3, Session::Sway],
+                fix_class: FixClass::ReportOnly,
+            }
+        }
+
+        fn run(&self, cx: &Context) -> Result<Vec<Finding>, CheckError> {
+            Ok(self.judge(cx)?.findings)
+        }
+
+        fn judge(&self, _cx: &Context) -> Result<Judged, CheckError> {
+            Ok(Judged {
+                findings: vec![
+                    Finding::new(self.info().id, Severity::Error, "i3 says no")
+                        .with_sessions(&[Session::I3]),
+                ],
+                unjudged: vec![(Session::Sway, Skipped::RUNS_COMMANDS)],
+            })
+        }
+    }
+
+    #[test]
+    fn a_session_a_check_could_not_judge_lists_it_as_skipped() {
+        let mut r = Registry::new();
+        r.register(Box::new(HalfJudged));
+        let run = |session| {
+            let report = r.run(
+                &context(),
+                &Selection {
+                    session,
+                    ..Selection::default()
+                },
+            );
+            let found: Vec<String> = report.findings.iter().map(|f| f.message.clone()).collect();
+            let skipped: Vec<(String, String)> = report
+                .skipped
+                .iter()
+                .map(|s| (s.id.to_string(), s.reason.clone()))
+                .collect();
+            (report.checks.len(), found, skipped)
+        };
+        let skipped = vec![("CFG-011".to_owned(), "runs-commands".to_owned())];
+        // Both sessions: the findings about i3 and the skip for sway.
+        assert_eq!(
+            run(None),
+            (1, vec!["i3 says no".to_owned()], skipped.clone())
+        );
+        assert_eq!(run(Some(Session::Sway)), (1, Vec::new(), skipped));
+        // i3 alone was judged.
+        assert_eq!(
+            run(Some(Session::I3)),
+            (1, vec!["i3 says no".to_owned()], Vec::new())
+        );
+        // A skip does not change the exit status.
+        let report = r.run(
+            &context(),
+            &Selection {
+                session: Some(Session::Sway),
+                ..Selection::default()
+            },
+        );
+        assert_eq!(report.exit_status(), crate::report::ExitStatus::Clean);
     }
 
     #[test]

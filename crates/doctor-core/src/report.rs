@@ -57,6 +57,10 @@ impl Skipped {
     /// The check asks the real programs, which run only for the root `/`
     /// and never for a snapshot.
     pub const NEEDS_PROGRAMS: &'static str = "needs-programs";
+    /// The check asks a window manager's own checker, which was not
+    /// started for a session because an include line of its configuration
+    /// would run a command (`validate`'s `runs-commands`).
+    pub const RUNS_COMMANDS: &'static str = "runs-commands";
 }
 
 impl Default for Report {

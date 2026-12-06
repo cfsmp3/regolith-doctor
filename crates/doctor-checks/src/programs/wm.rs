@@ -4,6 +4,7 @@
 use std::path::Path;
 
 use doctor_core::fix::Proposal;
+use doctor_core::report::Skipped;
 use doctor_core::spawn::RunError;
 use doctor_core::wm::World;
 use doctor_core::wm::validate::{self as wmv, Kind, Message, Status, Validation};
@@ -74,6 +75,17 @@ fn reported_by(statics: &[Finding], session: Session, message: &Message) -> Opti
 /// CFG-011: one finding per message of a checked, installed session that
 /// no static check reports and that does not depend on resource defaults.
 pub(super) fn rejects(cx: &Context) -> Result<Vec<Proposal>, RunError> {
+    judge(cx).map(|(proposals, _)| proposals)
+}
+
+/// CFG-011's findings, and each installed session it could not judge with
+/// the reason.
+type Judgement = (Vec<Proposal>, Vec<(Session, &'static str)>);
+
+/// CFG-011's findings, and the installed sessions it could not judge: those
+/// whose checker was not started because an include line would run a
+/// command, with the reason `runs-commands`.
+pub(super) fn judge(cx: &Context) -> Result<Judgement, RunError> {
     let home = cx.home.as_deref().and_then(Path::to_str);
     let world = World::read(&cx.fs, home);
     let sessions: Vec<Session> = [Session::I3, Session::Sway]
@@ -81,7 +93,11 @@ pub(super) fn rejects(cx: &Context) -> Result<Vec<Proposal>, RunError> {
         .filter(|s| world.is_installed(*s))
         .collect();
     let mut proposals = Vec::new();
+    let mut unjudged = Vec::new();
     for result in validate(cx, &sessions)? {
+        if result.installed && result.status == Status::NotRun && result.reason.is_some() {
+            unjudged.push((result.session, Skipped::RUNS_COMMANDS));
+        }
         if result.status != Status::Checked || !result.installed {
             continue;
         }
@@ -92,7 +108,7 @@ pub(super) fn rejects(cx: &Context) -> Result<Vec<Proposal>, RunError> {
             proposals.push(Proposal::manual(finding(&result, message)));
         }
     }
-    Ok(proposals)
+    Ok((proposals, unjudged))
 }
 
 fn finding(result: &Validation, message: &Message) -> Finding {
@@ -135,4 +151,66 @@ fn finding(result: &Validation, message: &Message) -> Finding {
         Kind::BarId => "Give each bar block an id of its own.",
     };
     finding.with_fix(FixClass::ReportOnly, summary)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use doctor_core::RootFs;
+    use doctor_core::testutil::TempTree;
+    use std::os::unix::fs::PermissionsExt;
+
+    const STATUS: &str = "\
+Package: regolith-session-flashback
+Status: install ok installed
+Architecture: all
+Version: 1
+
+Package: regolith-session-sway
+Status: install ok installed
+Architecture: all
+Version: 1
+";
+
+    /// Both sessions installed with their checkers present; nothing here is
+    /// started, since validate stops before it would start a checker.
+    fn tree(i3: &str, sway: &str) -> TempTree {
+        let t = TempTree::new();
+        t.file("/var/lib/dpkg/status", STATUS)
+            .file("/usr/bin/i3", "")
+            .file("/usr/bin/sway", "")
+            .file("/etc/regolith/i3/config", i3)
+            .file("/etc/regolith/sway/config", sway)
+            .dir("/home/u");
+        for program in ["/usr/bin/i3", "/usr/bin/sway"] {
+            std::fs::set_permissions(t.path(program), std::fs::Permissions::from_mode(0o755))
+                .unwrap();
+        }
+        t
+    }
+
+    fn judged(t: &TempTree) -> Vec<(Session, &'static str)> {
+        let mut cx = Context::new(RootFs::new(t.root()).unwrap());
+        cx.home = Some("/home/u".into());
+        let (proposals, unjudged) = judge(&cx).unwrap();
+        assert!(proposals.is_empty());
+        unjudged
+    }
+
+    #[test]
+    fn sessions_validate_does_not_run_are_unjudged() {
+        let runs = "include $(echo /etc/regolith/extra)\n";
+        assert_eq!(
+            judged(&tree(runs, runs)),
+            [
+                (Session::I3, Skipped::RUNS_COMMANDS),
+                (Session::Sway, Skipped::RUNS_COMMANDS)
+            ]
+        );
+        // A session validate looks at otherwise is not, here one without
+        // a root configuration (which starts nothing either).
+        let t = tree(runs, runs);
+        std::fs::remove_file(t.path("/etc/regolith/i3/config")).unwrap();
+        assert_eq!(judged(&t), [(Session::Sway, Skipped::RUNS_COMMANDS)]);
+    }
 }
