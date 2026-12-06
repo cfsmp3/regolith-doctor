@@ -594,7 +594,7 @@ The exit status is 0 without warnings or errors, 1 with warnings only, 2 with an
 Each session comes out with one status:
 
 - `checked`: the checker ran and its messages were read;
-- `not-run`: the session is not installed, or an include line of its configuration (the `config` model's files) has an argument containing `$(` or a backquote, as written or once variables are replaced, which both window managers would run as a command, other than the partials helper line the doctor expands itself (see [The partials helper line](#the-partials-helper-line)); then the reason is `runs-commands` with that include line;
+- `not-run`: the session is not installed, or an include line of its configuration (the `config` model's files) has an argument containing `$(` or a backquote, as written or once variables are replaced, which both window managers would run as a command, other than the two lines of regolith-wm-config the doctor expands itself (see [The partials helper line](#the-partials-helper-line) and [The terminal key line](#the-terminal-key-line)); then the reason is `runs-commands` with that include line;
 - `unavailable`: `/usr/bin/i3` or `/usr/bin/sway` is not an executable regular file;
 - `timeout`: the checker ran longer than 10 seconds;
 - `no-config`: the session has no root configuration.
@@ -612,6 +612,24 @@ regolith-wm-config's root configurations include the partials through a command,
 Any other include line holding `$(` or a backquote, including the same command anywhere else, in another form or with something added, still makes the session `not-run` with `runs-commands`, as does a helper line when the last condition fails.
 
 For an expanded line the doctor writes two files into the private directory, which is the checker's `XDG_RUNTIME_DIR`: `regolith3/wm-partials/<wm>`, the partials in force (the ones `config` lists for the helper line) one after the other, each under a comment naming its source and ended by a newline, byte for byte what the helper writes there; and `config`, the root configuration with each expanded line replaced by `include <private dir>/regolith3/wm-partials/<wm>`, every other byte and so every line number unchanged. The checker is run on the copy. What it says about the copy is about the root configuration; a message about a line of the rendered file belongs to the partial and the line it came from (no file or line for the comment lines). Paths of the copy in a message's text are replaced by the root configuration's, and the private directory in it by `$XDG_RUNTIME_DIR`. As on the real system, sway's own `include $XDG_RUNTIME_DIR/regolith3/wm-partials/sway` line reads the same file.
+
+### The terminal key line
+
+regolith-wm-config's launcher partials, `/usr/share/regolith/i3/config.d/15_base_launchers` and its sway counterpart, bind a second terminal key (Ctrl+Alt+T unless the `wm.binding.terminal_alt` resource names another combination or `none`) through a command: `include $(/usr/bin/regolith-terminal-alt binding i3 '$wm.binding.terminal_alt')` in i3's and `include "$(/usr/bin/regolith-terminal-alt binding sway '$wm.binding.terminal_alt')"` in sway's. On every load the helper decides whether Regolith binds the key and writes the file the line includes. `validate` does not let the checker run it either: when it expands the partials helper line, it also expands this line, and only this line:
+
+- the first include line of a partial in force for the expanded helper line (shipped or the user's), outside any block;
+- one physical line whose bytes are exactly the line above for the session's window manager, the i3 one unquoted and the sway one in double quotes: no other blank, no carriage return, no other command, path, argument or quoting, nothing after it;
+- whose combination, the variable's value once variables are replaced (with every resource at its default, as the checker reads it), holds no `'`, `"`, `\`, backquote, `$(` or control character, so that it reaches the helper as one quoted word. An unset variable stays as written, which the helper takes as no combination.
+
+Any other include line holding `$(` or a backquote, including the same command anywhere else, in another form, with another argument or with something added, or a second such line, still makes the session `not-run` with `runs-commands`.
+
+For the expanded line the doctor works out what the helper would write and stages it at `regolith3/terminal-alt/<wm>` in the private directory, where the helper writes it under `XDG_RUNTIME_DIR`; in the rendered partials the line becomes `include <private dir>/regolith3/terminal-alt/<wm>`, every other byte unchanged. The file is a comment `# regolith-terminal-alt: bound` or `# regolith-terminal-alt: not bound`, for i3 a comment `# regolith-terminal-alt command: ` with the binding's command, and, when the key is bound, `bindsym <combination> exec --no-startup-id systemd-run --user --scope $wm.program.terminal`, the command Super+Enter runs; i3 gets the modifiers `Alt`, `Super` and `Logo` as `Mod1` and `Mod4`. The key is bound, as the helper decides it from the GSettings the doctor reads for the session (its desktop list, the schema directories and the dconf databases, see [Settings](#settings)):
+
+- never for `none`, an unset variable or anything that is not a combination: binding options (`--name` or `--name=value`) and one combination of `+`-joined words of letters, digits and `_`, optionally ending in `++`;
+- never when the media-keys schema `org.gnome.settings-daemon.plugins.media-keys` has a `terminal` key, the desktop's own terminal shortcut, whatever its value;
+- otherwise always, unless a custom shortcut the schema's `custom-keybindings` list names has its `binding` on the same keys: modifiers compare by the X modifier they stand for (`<Primary>`, `<Control>`, `Ctrl` and `control` are one), in any order and case, and the key without case; an empty binding counts for nothing. Without that schema, or settings the doctor cannot read, the key is bound.
+
+A follower the helper starts in a running session keeps its own copy of the custom shortcuts; `validate` reads the settings instead, which that copy follows. A message about the staged file belongs to the include line; in a message's text the private directory reads `$XDG_RUNTIME_DIR`.
 
 ### Messages
 
@@ -634,7 +652,7 @@ A message printed again collapses into the first: i3 prints a duplicate binding 
 Every message gets a `path` and a `line`, the file and the first physical line of the construct it concerns, or `null` where the doctor cannot tell; `wm_line` is the number the program printed.
 
 - Parse errors name their file. i3 counts logical lines (a trailing `\` joins a line with the next one, except on a comment; a carriage return before a newline counts one more line); sway numbers a continued line by its last physical line. Either way the doctor names the first physical line.
-- Duplicates and overwrites are matched against the configuration as the checkers judged it, with every resource at its default. An i3 duplicate names no file: it is the default-mode binding with `same_as` whose modifiers make the printed state mask, whose key is the printed keysym (case aside) and whose command, expanded with the resource defaults, is the printed command. A sway overwrite is the binding with `same_as` whose key and expanded command are the new ones and whose earlier binding has the old command. The earlier binding is `related`. Without exactly one such binding, `path` and `line` are `null`.
+- Duplicates and overwrites are matched against the configuration as the checkers judged it, with every resource at its default, and with the binding of an expanded terminal key line, when the key is bound, read at that line (its variables at the values they have at the end of the configuration). An i3 duplicate names no file: it is the default-mode binding with `same_as` whose modifiers make the printed state mask, whose key is the printed keysym (case aside) and whose command, expanded with the resource defaults, is the printed command. A sway overwrite is the binding with `same_as` whose key and expanded command are the new ones and whose earlier binding has the old command. The earlier binding is `related`. Without exactly one such binding, `path` and `line` are `null`.
 - An i3 variable message names no file either: it belongs to the file of the last `Including config file` line before it (the root configuration before any), and the n-th such message of a file is the n-th `set` or `set_from_resource` line of that file that i3 rejects.
 - For `directory` and `unreadable`, `path` is where the include led, `line` is `null`, and the include line is `related`.
 - A sway `bar-id` is the `id` line inside the bar block.
@@ -678,7 +696,7 @@ The text form prints one block per session: a line with the session and its stat
 ```
 
 - `sessions` holds the selected sessions, `i3` first. `root` is `null` without a root configuration; `program` is the checker's path; `reason` is `{ "kind": "runs-commands", "path", "line" }` or `null`; `exit_status` is the checker's, or `null` when it did not run or was killed.
-- `files` lists the files the checker read, in order: the root configuration, then the files of i3's `Including config file` lines, or the files of sway's `Loading config from` lines. When the doctor expanded the helper line, the copy is listed as the root configuration and the rendered file as the partials in it.
+- `files` lists the files the checker read, in order: the root configuration, then the files of i3's `Including config file` lines, or the files of sway's `Loading config from` lines. When the doctor expanded the helper line, the copy is listed as the root configuration and the rendered file as the partials in it; the staged file of an expanded terminal key line is listed as `$XDG_RUNTIME_DIR/regolith3/terminal-alt/<wm>`.
 - `messages` are in the program's order, repeats collapsed.
 
 Exit status: 0 when every selected installed session is `checked` and no message is a warning or an error; 1 for warnings only, or when an installed session is `not-run`, `unavailable`, `timeout` or `no-config`; 2 for at least one error message; 3 for a usage error, a root other than `/`, `--snapshot`, or no writable `/tmp`.

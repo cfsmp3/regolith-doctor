@@ -33,6 +33,7 @@
 pub mod bind;
 pub mod lines;
 pub mod partials;
+pub mod terminal_alt;
 pub mod validate;
 pub mod vars;
 

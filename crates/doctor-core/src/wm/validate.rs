@@ -22,13 +22,21 @@
 //!   reached it is the related place.
 //!
 //! An include line whose argument would run a command stops the run
-//! ([`runs_commands`]), except the `regolith-wm-partials` line
-//! regolith-wm-config ships ([`helper_lines`]): the doctor expands that one
-//! itself, as the [`super`] model does, and the checker reads a copy of the
-//! root configuration in the private directory whose helper line includes
-//! the partials in force, rendered the way the helper renders them. What
-//! the checker says about the copy and the rendered file is mapped back to
-//! the root configuration and the partials.
+//! ([`runs_commands`]), except two lines regolith-wm-config ships, which
+//! the doctor expands itself and never lets the checker run:
+//!
+//! - The `regolith-wm-partials` line of the root configuration
+//!   ([`helper_lines`]), as the [`super`] model does: the checker reads a
+//!   copy of the root configuration in the private directory whose helper
+//!   line includes the partials in force, rendered the way the helper
+//!   renders them.
+//! - Then the `regolith-terminal-alt` line of a partial in force
+//!   ([`terminal_alt_line`]): in the rendered partials it includes the file
+//!   the helper would write, which [`terminal_alt`](super::terminal_alt)
+//!   works out from the desktop's settings.
+//!
+//! What the checker says about the copy and the rendered files is mapped
+//! back to the root configuration, the partials and the include line.
 //!
 //! The exit statuses decide nothing: only the messages do. Whether a static
 //! check already reports a message is decided by the checks crate, which
@@ -41,8 +49,11 @@ use serde::Serialize;
 
 use super::bind::{self, BindKind, Identity};
 use super::lines::{self, Line};
-use super::{Config, HELPER, Model, Origin, Role, VarKind, Wm};
+use super::terminal_alt;
+use super::vars::Table;
+use super::{Binding, Config, HELPER, Model, Origin, Role, VarKind, Wm, link_same_keys};
 use crate::finding::{Session, Severity};
+use crate::gsettings::{self, Settings};
 use crate::id::CheckId;
 use crate::rootfs::RootFs;
 use crate::spawn::{self, Input, Output, Program, RunError};
@@ -81,7 +92,8 @@ impl std::fmt::Display for Status {
 pub struct Reason {
     /// Always `runs-commands`: an include argument holds `$(` or a
     /// backquote, which both window managers would run, and the line is
-    /// not a helper line the doctor expands ([`helper_lines`]).
+    /// not one the doctor expands ([`helper_lines`],
+    /// [`terminal_alt_line`]).
     pub kind: &'static str,
     /// The include line's file.
     pub path: String,
@@ -218,16 +230,30 @@ pub fn validate(
         result.status = Status::Unavailable;
         return Ok(result);
     }
-    if let Some(origin) = runs_commands(config) {
+    let refuse = |mut result: Validation, origin: Origin| {
         result.reason = Some(Reason {
             kind: "runs-commands",
             path: origin.path,
             line: origin.line,
         });
-        return Ok(result);
+        Ok(result)
+    };
+    if let Some(origin) = runs_commands(config) {
+        return refuse(result, origin);
     }
+    let alt = match terminal_alt_line(config)
+        .map(|index| TerminalAlt::new(fs, config, defaults, home, index))
+        .transpose()
+    {
+        Ok(alt) => alt,
+        Err(origin) => return refuse(result, origin),
+    };
+    // Duplicates and overwrites of the key the doctor binds for the helper
+    // are matched against its binding too.
+    let with_alt = alt.as_ref().and_then(|alt| alt.judged(defaults));
+    let defaults = with_alt.as_ref().unwrap_or(defaults);
     let helpers = helper_lines(config);
-    let staging = (!helpers.is_empty()).then(|| Staging::new(config, &helpers));
+    let staging = (!helpers.is_empty()).then(|| Staging::new(config, &helpers, alt));
     let stage = |private: &Path| {
         staging
             .as_ref()
@@ -311,18 +337,21 @@ pub fn validate(
 
 /// The first include line of the session's files whose argument holds `$(`
 /// or a backquote, as written or once variables are replaced, leaving out
-/// the helper lines the doctor expands ([`helper_lines`]).
+/// the lines the doctor expands ([`helper_lines`], [`terminal_alt_line`]).
 pub fn runs_commands(config: &Config) -> Option<Origin> {
     let helpers = helper_lines(config);
+    let alt = terminal_alt_line(config);
     config
         .statements
         .iter()
-        .find(|s| {
+        .enumerate()
+        .find(|(index, s)| {
             s.keyword == "include"
                 && !(s.file == 0 && helpers.contains(&s.line))
+                && alt != Some(*index)
                 && would_run(config, s)
         })
-        .map(|s| config.origin(s.file, s.line))
+        .map(|(_, s)| config.origin(s.file, s.line))
 }
 
 /// Whether an include line's argument, as written or after variables,
@@ -406,6 +435,142 @@ fn names_absolute_place(wm: Wm, text: &str) -> bool {
     .any(|prefix| arg.starts_with(prefix))
 }
 
+/// The `regolith-terminal-alt` line the doctor expands, as an index into
+/// the statements. Only the first include line qualifies that sits in a
+/// partial the expanded helper line puts in force ([`helper_lines`]),
+/// outside any block, and is one physical line whose bytes are exactly the
+/// line regolith-wm-config ships for the session's window manager
+/// ([`terminal_alt::form`](super::terminal_alt::form)); after variables, the
+/// combination it passes must be one word the shell cannot leave
+/// ([`terminal_alt::combination`](super::terminal_alt::combination)). Any
+/// other such line still runs a command.
+pub fn terminal_alt_line(config: &Config) -> Option<usize> {
+    let wm = Wm::of(config.session);
+    let first = config.origin(0, *helper_lines(config).first()?);
+    let form = terminal_alt::form(wm);
+    config.statements.iter().position(|s| {
+        let file = &config.files[s.file];
+        let line = &file.lines[s.line];
+        s.keyword == "include"
+            && !s.in_block
+            && file.folder.is_some()
+            && file.included_from.as_ref() == Some(&first)
+            && line.first == line.last
+            && file.bytes.get(line.range.clone()) == Some(form.as_bytes())
+            && terminal_alt::combination(wm, &s.text).is_some()
+    })
+}
+
+/// The expanded `regolith-terminal-alt` line: where it is, and the file
+/// the helper would write for the checker's run.
+struct TerminalAlt {
+    /// The partial holding the line, as an index into `config.files`.
+    file: usize,
+    /// The line, as an index into the partial's lines.
+    line: usize,
+    origin: Origin,
+    /// The helper's file.
+    bytes: Vec<u8>,
+    /// The binding in it, when the key is bound.
+    binding: Option<String>,
+}
+
+impl TerminalAlt {
+    /// The line at statement `index` of `config`. The checker reads every
+    /// resource at its default, so the combination comes from the same
+    /// line in `defaults`; the line's origin is the error when that one
+    /// does not qualify.
+    fn new(
+        fs: &RootFs,
+        config: &Config,
+        defaults: &Config,
+        home: Option<&str>,
+        index: usize,
+    ) -> Result<TerminalAlt, Origin> {
+        let wm = Wm::of(config.session);
+        let statement = &config.statements[index];
+        let origin = config.origin(statement.file, statement.line);
+        let Some(combination) = defaults
+            .statements
+            .iter()
+            .find(|s| s.keyword == "include" && defaults.origin(s.file, s.line) == origin)
+            .and_then(|s| terminal_alt::combination(wm, &s.text))
+        else {
+            return Err(origin);
+        };
+        let settings = Settings::load(fs, home).ok();
+        let desktops = gsettings::sessions(fs)
+            .ok()
+            .and_then(|all| all.into_iter().find(|s| s.session == config.session))
+            .map(|s| s.desktops)
+            .unwrap_or_default();
+        let bound = terminal_alt::bound(settings.as_ref(), &desktops, combination);
+        Ok(TerminalAlt {
+            file: statement.file,
+            line: statement.line,
+            origin,
+            bytes: terminal_alt::render(wm, combination, bound),
+            binding: terminal_alt::binding(wm, combination).filter(|_| bound),
+        })
+    }
+
+    /// `defaults` with the helper's binding read where the include line
+    /// is, and every binding's earlier binding of the same key found
+    /// again; `None` when the key is not bound. The binding's variables
+    /// take the values they have at the end of `defaults`.
+    fn judged(&self, defaults: &Config) -> Option<Config> {
+        let wm = Wm::of(defaults.session);
+        let line = self.binding.as_deref()?;
+        let mut table = Table::default();
+        for variable in &defaults.variables {
+            let name = format!("${}", variable.name);
+            match wm {
+                Wm::I3 => table.define_i3(&name, &variable.value),
+                Wm::Sway => table.define_sway(&name, &variable.value),
+            }
+        }
+        let parsed = match wm {
+            Wm::I3 => bind::parse_i3(
+                BindKind::Bindsym,
+                lines::first_word(&table.expand_i3(line)).1,
+            ),
+            Wm::Sway => bind::parse_sway(&lines::split_args(&table.expand_sway(line))),
+        }?;
+        let order: HashMap<Origin, usize> = defaults
+            .statements
+            .iter()
+            .enumerate()
+            .map(|(at, s)| (defaults.origin(s.file, s.line), at))
+            .collect();
+        let at = *order.get(&self.origin)?;
+        let statement = &defaults.statements[at];
+        let insert = defaults
+            .bindings
+            .iter()
+            .position(|b| order.get(&b.origin).is_some_and(|&p| p > at))
+            .unwrap_or(defaults.bindings.len());
+        let mut judged = defaults.clone();
+        judged.bindings.insert(
+            insert,
+            Binding {
+                mode: "default".to_owned(),
+                kind: parsed.kind,
+                flags: parsed.flags,
+                modifiers: parsed.modifiers,
+                key: parsed.key,
+                command: parsed.command,
+                origin: self.origin.clone(),
+                same_as: None,
+                file: statement.file,
+                line: statement.line,
+                identity: parsed.identity,
+            },
+        );
+        link_same_keys(&mut judged, wm);
+        Some(judged)
+    }
+}
+
 /// Where the rendered partials go in the private directory, which is the
 /// checker's `XDG_RUNTIME_DIR`: where the helper writes them.
 const RENDERED_DIR: &str = "regolith3/wm-partials";
@@ -418,25 +583,33 @@ struct Names {
     private: String,
     copy: String,
     rendered: String,
+    terminal_alt: String,
 }
 
 /// What the checker reads when the doctor expands the helper lines: a copy
 /// of the root configuration whose helper lines include the rendered file,
 /// and that file, the partials in force one after the other, each under a
-/// comment naming its source, byte for byte what the helper writes.
+/// comment naming its source, byte for byte what the helper writes. When a
+/// `regolith-terminal-alt` line is expanded too, the rendered file includes
+/// the helper's file in its place, and that file is staged where the helper
+/// writes it.
 struct Staging<'a> {
     config: &'a Config,
     helpers: Vec<usize>,
     /// The partials in force, as indexes into `config.files`, in order.
     partials: Vec<usize>,
+    /// The rendered partials, the `regolith-terminal-alt` line as written.
     rendered: Vec<u8>,
     /// For each partial, the rendered file's physical line its first line
     /// lands on, and its number of lines there.
     spans: Vec<(u32, u32)>,
+    /// The expanded `regolith-terminal-alt` line, and its bytes in
+    /// `rendered`.
+    alt: Option<(TerminalAlt, std::ops::Range<usize>)>,
 }
 
 impl<'a> Staging<'a> {
-    fn new(config: &'a Config, helpers: &[usize]) -> Staging<'a> {
+    fn new(config: &'a Config, helpers: &[usize], alt: Option<TerminalAlt>) -> Staging<'a> {
         let first = config.origin(0, helpers[0]);
         let partials: Vec<usize> = config
             .files
@@ -447,6 +620,7 @@ impl<'a> Staging<'a> {
             .collect();
         let mut rendered = Vec::new();
         let mut spans = Vec::new();
+        let mut alt_range = None;
         let mut line = 1u32;
         for &index in &partials {
             let file = &config.files[index];
@@ -458,6 +632,10 @@ impl<'a> Staging<'a> {
             rendered.extend_from_slice(b"# ");
             rendered.extend_from_slice(source.as_bytes());
             rendered.push(b'\n');
+            if let Some(alt) = alt.as_ref().filter(|a| a.file == index) {
+                let range = &file.lines[alt.line].range;
+                alt_range = Some(rendered.len() + range.start..rendered.len() + range.end);
+            }
             rendered.extend_from_slice(&file.bytes);
             if !file.bytes.ends_with(b"\n") {
                 rendered.push(b'\n');
@@ -473,17 +651,33 @@ impl<'a> Staging<'a> {
             partials,
             rendered,
             spans,
+            alt: alt.zip(alt_range),
         }
     }
 
     fn names(&self, private: &Path) -> Names {
         let private = private.to_string_lossy().into_owned();
-        let wm = Wm::of(self.config.session);
+        let wm = Wm::of(self.config.session).name();
         Names {
             copy: format!("{private}/{COPY_NAME}"),
-            rendered: format!("{private}/{RENDERED_DIR}/{}", wm.name()),
+            rendered: format!("{private}/{RENDERED_DIR}/{wm}"),
+            terminal_alt: format!("{private}/{}/{wm}", terminal_alt::OUTPUT_DIR),
             private,
         }
+    }
+
+    /// The rendered partials with the `regolith-terminal-alt` line, if
+    /// any, replaced by an include of the helper's file: the same lines,
+    /// only those bytes changed.
+    fn rendered_file(&self, names: &Names) -> Vec<u8> {
+        let mut bytes = self.rendered.clone();
+        if let Some((_, range)) = &self.alt {
+            bytes.splice(
+                range.clone(),
+                format!("include {}", names.terminal_alt).into_bytes(),
+            );
+        }
+        bytes
     }
 
     /// The root configuration with each helper line replaced by an include
@@ -502,31 +696,42 @@ impl<'a> Staging<'a> {
     /// first.
     fn files(&self, private: &Path) -> Vec<(String, Vec<u8>)> {
         let names = self.names(private);
-        let wm = Wm::of(self.config.session);
-        vec![
+        let wm = Wm::of(self.config.session).name();
+        let mut files = vec![
             (COPY_NAME.to_owned(), self.copy(&names)),
-            (
-                format!("{RENDERED_DIR}/{}", wm.name()),
-                self.rendered.clone(),
-            ),
-        ]
+            (format!("{RENDERED_DIR}/{wm}"), self.rendered_file(&names)),
+        ];
+        if let Some((alt, _)) = &self.alt {
+            files.push((
+                format!("{}/{wm}", terminal_alt::OUTPUT_DIR),
+                alt.bytes.clone(),
+            ));
+        }
+        files
     }
 
     /// The staged files' contents by path, for attribution.
     fn contents(&self, names: &Names) -> HashMap<String, Vec<u8>> {
-        HashMap::from([
+        let mut contents = HashMap::from([
             (names.copy.clone(), self.copy(names)),
-            (names.rendered.clone(), self.rendered.clone()),
-        ])
+            (names.rendered.clone(), self.rendered_file(names)),
+        ]);
+        if let Some((alt, _)) = &self.alt {
+            contents.insert(names.terminal_alt.clone(), alt.bytes.clone());
+        }
+        contents
     }
 
     /// The files the checker read, with the copy named as the root
-    /// configuration and the rendered file as the partials in it.
+    /// configuration, the rendered file as the partials in it and the
+    /// helper's file under `$XDG_RUNTIME_DIR`.
     fn files_read(&self, names: &Names, files: Vec<String>) -> Vec<String> {
         let mut out = Vec::new();
         for file in files {
             if file == names.copy {
                 out.push(self.config.files[0].path.clone());
+            } else if file == names.terminal_alt {
+                out.push(file.replace(&format!("{}/", names.private), "$XDG_RUNTIME_DIR/"));
             } else if file == names.rendered {
                 out.extend(
                     self.partials
@@ -550,13 +755,20 @@ impl<'a> Staging<'a> {
             .map(|(&index, (start, _))| (self.config.files[index].path.clone(), line - start + 1))
     }
 
-    /// Names the root configuration for its copy and the partials for the
-    /// rendered file, in the message's place and text; the private
-    /// directory in the text becomes `$XDG_RUNTIME_DIR`, the helper's
-    /// output directory.
+    /// Names the root configuration for its copy, the partials for the
+    /// rendered file and the include line for the helper's file, in the
+    /// message's place and text; the private directory in the text becomes
+    /// `$XDG_RUNTIME_DIR`, the helpers' output directory.
     fn map_back(&self, names: &Names, message: &mut Message) {
         if message.path.as_deref() == Some(names.copy.as_str()) {
             message.path = Some(self.config.files[0].path.clone());
+        } else if let Some((alt, _)) = self
+            .alt
+            .as_ref()
+            .filter(|_| message.path.as_deref() == Some(names.terminal_alt.as_str()))
+        {
+            message.path = Some(alt.origin.path.clone());
+            message.line = Some(alt.origin.line);
         } else if message.path.as_deref() == Some(names.rendered.as_str()) {
             match message.line.and_then(|line| self.place(line)) {
                 Some((path, line)) => {
@@ -1482,7 +1694,7 @@ Version: 1
         let config = config_of(&t, Session::I3);
         let helpers = helper_lines(&config);
         assert_eq!(helpers, [1]);
-        let staging = Staging::new(&config, &helpers);
+        let staging = Staging::new(&config, &helpers, None);
         let names = staging.names(Path::new("/tmp/regolith-doctor-AbC123"));
         assert_eq!(names.copy, "/tmp/regolith-doctor-AbC123/config");
         assert_eq!(
@@ -1556,7 +1768,7 @@ bad line
         );
         let fs = RootFs::new(t.root()).unwrap();
         let config = config_of(&t, Session::I3);
-        let staging = Staging::new(&config, &helper_lines(&config));
+        let staging = Staging::new(&config, &helper_lines(&config), None);
         let names = staging.names(Path::new("/tmp/regolith-doctor-AbC123"));
         let out = output(
             &format!(
@@ -1654,7 +1866,7 @@ bad line
             let helpers = helper_lines(&config);
             assert_eq!(helpers.len(), 1);
             assert_eq!(config.origin(0, helpers[0]).line, line);
-            let staging = Staging::new(&config, &helpers);
+            let staging = Staging::new(&config, &helpers, None);
             let names = staging.names(Path::new("/tmp/regolith-doctor-AbC123"));
             let copy = String::from_utf8(staging.copy(&names)).unwrap();
             let wm = Wm::of(session).name();
@@ -1681,6 +1893,352 @@ bad line
                     .rendered
                     .starts_with(b"# /usr/share/regolith/common/config.d/10_a\n")
             );
+        }
+    }
+
+    const ALT_I3: &str =
+        "include $(/usr/bin/regolith-terminal-alt binding i3 '$wm.binding.terminal_alt')";
+    const ALT_SWAY: &str =
+        "include \"$(/usr/bin/regolith-terminal-alt binding sway '$wm.binding.terminal_alt')\"";
+
+    fn alt_line(session: Session) -> &'static str {
+        match session {
+            Session::Sway => ALT_SWAY,
+            _ => ALT_I3,
+        }
+    }
+
+    /// [`tree`] with a root configuration of the replacement model, the
+    /// common launcher partial defining the variables, and the session's
+    /// launcher partial with `line` as its second line.
+    fn alt_tree(session: Session, line: &str) -> crate::testutil::TempTree {
+        let t = tree();
+        let wm = Wm::of(session).name();
+        let helper = match session {
+            Session::Sway => SWAY_LINE,
+            _ => I3_LINE,
+        };
+        t.file(root_of(session), format!("set $mod Mod4\n{helper}\n"))
+            .file(
+                "/usr/share/regolith/common/config.d/15_base_launchers",
+                "set_from_resource $wm.binding.terminal_alt wm.binding.terminal_alt Ctrl+Alt+t\n\
+                 set_from_resource $wm.program.terminal wm.program.terminal /usr/bin/x-terminal-emulator\n",
+            )
+            .file(
+                &format!("/usr/share/regolith/{wm}/config.d/15_base_launchers"),
+                format!("# alt\n{line}\nexec_always --no-startup-id /usr/bin/regolith-terminal-alt follow {wm}\n"),
+            );
+        t
+    }
+
+    fn alt_partial(session: Session) -> String {
+        format!(
+            "/usr/share/regolith/{}/config.d/15_base_launchers",
+            Wm::of(session).name()
+        )
+    }
+
+    #[test]
+    fn the_shipped_terminal_alt_lines_are_expanded() {
+        for session in [Session::I3, Session::Sway] {
+            let t = alt_tree(session, alt_line(session));
+            let config = config_of(&t, session);
+            let index = terminal_alt_line(&config).expect("expanded");
+            let s = &config.statements[index];
+            assert_eq!(
+                config.origin(s.file, s.line),
+                Origin {
+                    path: alt_partial(session),
+                    line: 2
+                }
+            );
+            assert_eq!(runs_commands(&config), None, "{session:?}");
+        }
+    }
+
+    #[test]
+    fn a_changed_or_unknown_terminal_alt_command_still_refuses() {
+        let i3 = Session::I3;
+        let refused = |session: Session, line: &str| {
+            let t = alt_tree(session, line);
+            runs_commands(&config_of(&t, session))
+        };
+        let at_line_2 = |session| {
+            Some(Origin {
+                path: alt_partial(session),
+                line: 2,
+            })
+        };
+        for line in [
+            "include  $(/usr/bin/regolith-terminal-alt binding i3 '$wm.binding.terminal_alt')",
+            "include $(/usr/bin/regolith-terminal-alt binding i3 '$wm.binding.terminal_alt') ",
+            "include $(/usr/bin/regolith-terminal-alt binding i3 '$wm.binding.terminal_alt')\r",
+            "include $(/usr/bin/regolith-terminal-alt binding i3 $wm.binding.terminal_alt)",
+            "include $(/usr/bin/regolith-terminal-alt binding i3 \"$wm.binding.terminal_alt\")",
+            "include $(/usr/bin/regolith-terminal-alt binding i3 'Ctrl+Alt+t')",
+            "include $(/usr/bin/regolith-terminal-alt binding sway '$wm.binding.terminal_alt')",
+            "include $(/usr/bin/regolith-terminal-alt follow i3 '$wm.binding.terminal_alt')",
+            "include $(/usr/local/bin/regolith-terminal-alt binding i3 '$wm.binding.terminal_alt')",
+            "include $(regolith-terminal-alt binding i3 '$wm.binding.terminal_alt')",
+            "include $(/usr/bin/regolith-terminal-alt binding i3 '$wm.binding.terminal_alt'; touch /tmp/x)",
+            "include $(/usr/bin/regolith-terminal-alt binding i3 '$wm.binding.terminal_alt')/../x",
+            "include `/usr/bin/regolith-terminal-alt binding i3 '$wm.binding.terminal_alt'`",
+            "include \"$(/usr/bin/regolith-terminal-alt binding i3 '$wm.binding.terminal_alt')\"",
+            "include $(echo /etc/regolith/i3/extra)",
+        ] {
+            assert_eq!(refused(i3, line), at_line_2(i3), "{line:?}");
+        }
+        // The sway line is sway's alone, quoted.
+        assert_eq!(refused(Session::Sway, ALT_I3), at_line_2(Session::Sway));
+        assert_eq!(
+            refused(
+                Session::Sway,
+                "include $(/usr/bin/regolith-terminal-alt binding sway '$wm.binding.terminal_alt')"
+            ),
+            at_line_2(Session::Sway)
+        );
+        // A combination that would leave the quoted word, through the
+        // variable.
+        let t = alt_tree(i3, ALT_I3);
+        t.file(
+            "/usr/share/regolith/common/config.d/15_base_launchers",
+            "set $wm.binding.terminal_alt x'; touch /tmp/x; '\n",
+        );
+        assert_eq!(runs_commands(&config_of(&t, i3)), at_line_2(i3));
+        // Inside a block.
+        let t = alt_tree(i3, &format!("mode \"m\" {{\n{ALT_I3}\n}}"));
+        assert_eq!(
+            runs_commands(&config_of(&t, i3)),
+            Some(Origin {
+                path: alt_partial(i3),
+                line: 3
+            })
+        );
+        // In the root configuration rather than in a partial.
+        let t = alt_tree(i3, "# none here");
+        t.file(root_of(i3), format!("set $mod Mod4\n{I3_LINE}\n{ALT_I3}\n"));
+        assert_eq!(
+            runs_commands(&config_of(&t, i3)),
+            Some(Origin {
+                path: root_of(i3).into(),
+                line: 3
+            })
+        );
+        // Without the helper line expanded there is nothing to expand it in.
+        let t = alt_tree(i3, ALT_I3);
+        t.file(
+            root_of(i3),
+            "include /usr/share/regolith/common/config.d/*\ninclude /usr/share/regolith/i3/config.d/*\n",
+        );
+        assert_eq!(runs_commands(&config_of(&t, i3)), at_line_2(i3));
+        // Only the first such line: a second one in another partial runs.
+        let t = alt_tree(i3, ALT_I3);
+        t.file(
+            "/usr/share/regolith/i3/config.d/90_again",
+            format!("{ALT_I3}\n"),
+        );
+        assert_eq!(
+            runs_commands(&config_of(&t, i3)),
+            Some(Origin {
+                path: "/usr/share/regolith/i3/config.d/90_again".into(),
+                line: 1
+            })
+        );
+    }
+
+    #[test]
+    fn the_helpers_file_is_staged_where_the_line_includes_it() {
+        let t = alt_tree(Session::I3, ALT_I3);
+        t.file(
+            "/home/u/.config/regolith3/i3/config.d/50_mine",
+            "bindsym Ctrl+Mod1+t nop mine\n",
+        );
+        let fs = RootFs::new(t.root()).unwrap();
+        let config = config_of(&t, Session::I3);
+        let world = super::super::World::read(&fs, Some(HOME));
+        let defaults = world.config_at_defaults(&fs, Session::I3);
+        let index = terminal_alt_line(&config).unwrap();
+        // No settings in the tree: the key is Regolith's.
+        let alt = TerminalAlt::new(&fs, &config, &defaults, Some(HOME), index).unwrap();
+        let file = "\
+# regolith-terminal-alt: bound
+# regolith-terminal-alt command: exec --no-startup-id systemd-run --user --scope $wm.program.terminal
+bindsym Ctrl+Mod1+t exec --no-startup-id systemd-run --user --scope $wm.program.terminal
+";
+        assert_eq!(String::from_utf8(alt.bytes.clone()).unwrap(), file);
+        // The user's binding of the same key is a duplicate of the helper's
+        // binding, read at the include line.
+        let judged = alt.judged(&defaults).unwrap();
+        let mine = judged
+            .bindings
+            .iter()
+            .find(|b| b.command == "nop mine")
+            .unwrap();
+        assert_eq!(
+            mine.same_as,
+            Some(Origin {
+                path: alt_partial(Session::I3),
+                line: 2
+            })
+        );
+        let helper_binding = judged
+            .bindings
+            .iter()
+            .find(|b| b.origin.path == alt_partial(Session::I3))
+            .unwrap();
+        assert_eq!(
+            helper_binding.command,
+            "exec --no-startup-id systemd-run --user --scope /usr/bin/x-terminal-emulator"
+        );
+        assert_eq!(helper_binding.same_as, None);
+        let helpers = helper_lines(&config);
+        let staging = Staging::new(&config, &helpers, Some(alt));
+        let private = Path::new("/tmp/regolith-doctor-AbC123");
+        let names = staging.names(private);
+        assert_eq!(
+            names.terminal_alt,
+            "/tmp/regolith-doctor-AbC123/regolith3/terminal-alt/i3"
+        );
+        let files = staging.files(private);
+        let staged: Vec<&str> = files.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(
+            staged,
+            [
+                "config",
+                "regolith3/wm-partials/i3",
+                "regolith3/terminal-alt/i3"
+            ]
+        );
+        assert_eq!(String::from_utf8(files[2].1.clone()).unwrap(), file);
+        // In the rendered partials only the line changes.
+        let rendered = String::from_utf8(files[1].1.clone()).unwrap();
+        let template = String::from_utf8(staging.rendered.clone()).unwrap();
+        let changed: Vec<(&str, &str)> = template
+            .lines()
+            .zip(rendered.lines())
+            .filter(|(a, b)| a != b)
+            .collect();
+        assert_eq!(
+            changed,
+            [(
+                ALT_I3,
+                "include /tmp/regolith-doctor-AbC123/regolith3/terminal-alt/i3"
+            )]
+        );
+        assert_eq!(template.lines().count(), rendered.lines().count());
+        assert_eq!(
+            staging.files_read(&names, vec![names.terminal_alt.clone()]),
+            ["$XDG_RUNTIME_DIR/regolith3/terminal-alt/i3"]
+        );
+        // A message about the helper's file names the include line.
+        let mut m = Message {
+            kind: Kind::ParseError,
+            severity: Severity::Error,
+            text: format!("Error on line 3 'bindsym': x ({})", names.terminal_alt),
+            path: Some(names.terminal_alt.clone()),
+            line: Some(3),
+            wm_line: Some(3),
+            related: Vec::new(),
+            reported_by: None,
+            resource_defaults: false,
+        };
+        staging.map_back(&names, &mut m);
+        assert_eq!(m.path.as_deref(), Some(alt_partial(Session::I3).as_str()));
+        assert_eq!(m.line, Some(2));
+        assert_eq!(
+            m.text,
+            "Error on line 3 'bindsym': x ($XDG_RUNTIME_DIR/regolith3/terminal-alt/i3)"
+        );
+    }
+
+    #[test]
+    fn a_key_the_helper_leaves_unbound_has_no_binding() {
+        let t = alt_tree(Session::Sway, ALT_SWAY);
+        t.file(
+            "/usr/share/regolith/common/config.d/15_base_launchers",
+            "set $wm.binding.terminal_alt none\n",
+        );
+        let fs = RootFs::new(t.root()).unwrap();
+        let config = config_of(&t, Session::Sway);
+        let index = terminal_alt_line(&config).unwrap();
+        let alt = TerminalAlt::new(&fs, &config, &config, Some(HOME), index).unwrap();
+        assert_eq!(
+            String::from_utf8(alt.bytes.clone()).unwrap(),
+            "# regolith-terminal-alt: not bound\n"
+        );
+        assert!(alt.judged(&config).is_none());
+    }
+
+    #[test]
+    fn the_shipped_launcher_partials_are_checked() {
+        let fixtures = [
+            (
+                "/usr/share/regolith/common/config.d/15_base_launchers",
+                include_str!(
+                    "../../../../tests/fixtures/regolith-wm-config/common/config.d/15_base_launchers"
+                ),
+            ),
+            (
+                "/usr/share/regolith/i3/config.d/15_base_launchers",
+                include_str!(
+                    "../../../../tests/fixtures/regolith-wm-config/i3/config.d/15_base_launchers"
+                ),
+            ),
+            (
+                "/usr/share/regolith/sway/config.d/15_base_launchers",
+                include_str!(
+                    "../../../../tests/fixtures/regolith-wm-config/sway/config.d/15_base_launchers"
+                ),
+            ),
+        ];
+        for (session, shipped, line) in [
+            (
+                Session::I3,
+                include_str!("../../../../tests/fixtures/regolith-wm-config/i3/config"),
+                7,
+            ),
+            (
+                Session::Sway,
+                include_str!("../../../../tests/fixtures/regolith-wm-config/sway/config"),
+                9,
+            ),
+        ] {
+            let t = tree();
+            t.file(root_of(session), shipped);
+            for (path, bytes) in fixtures {
+                t.file(path, bytes);
+            }
+            let config = config_of(&t, session);
+            // Before this, the launcher partial's line stopped validate.
+            assert_eq!(runs_commands(&config), None, "{session:?}");
+            let index = terminal_alt_line(&config).unwrap();
+            let s = &config.statements[index];
+            assert_eq!(
+                config.origin(s.file, s.line),
+                Origin {
+                    path: alt_partial(session),
+                    line
+                }
+            );
+            let fs = RootFs::new(t.root()).unwrap();
+            let world = super::super::World::read(&fs, Some(HOME));
+            let defaults = world.config_at_defaults(&fs, session);
+            let alt = TerminalAlt::new(&fs, &config, &defaults, Some(HOME), index).unwrap();
+            let binding = match session {
+                Session::Sway => "bindsym Ctrl+Alt+t ",
+                _ => "bindsym Ctrl+Mod1+t ",
+            };
+            assert!(
+                String::from_utf8(alt.bytes.clone())
+                    .unwrap()
+                    .contains(&format!("{binding}{}\n", terminal_alt::COMMAND))
+            );
+            let helpers = helper_lines(&config);
+            let staging = Staging::new(&config, &helpers, Some(alt));
+            let names = staging.names(Path::new("/tmp/regolith-doctor-AbC123"));
+            let rendered = String::from_utf8(staging.rendered_file(&names)).unwrap();
+            assert!(rendered.contains(&format!("\ninclude {}\n", names.terminal_alt)));
+            assert!(!rendered.contains("$(/usr/bin/regolith-terminal-alt"));
         }
     }
 }
