@@ -126,12 +126,12 @@ pub fn resolve(fs: &RootFs, command: &str, home: Option<&str>) -> Result<Program
 
 /// Whether `path` leads to a regular file with an execute bit.
 pub fn is_executable(fs: &RootFs, path: &str) -> Result<bool, FsError> {
-    if fs.kind(path)? != FileKind::File {
-        return Ok(false);
-    }
     let Some(real) = fs.canonical(path)? else {
         return Ok(false);
     };
+    if fs.kind(&real)? != FileKind::File {
+        return Ok(false);
+    }
     let host = fs.host_path(&real)?;
     Ok(std::fs::metadata(host).is_ok_and(|m| m.permissions().mode() & 0o111 != 0))
 }
@@ -147,6 +147,15 @@ mod tests {
     fn words_split_with_quotes() {
         assert_eq!(split_words("a \"b c\" 'd' e\\f"), ["a", "b c", "d", "e\\f"]);
         assert_eq!(split_words("xkb_variant ''"), ["xkb_variant", ""]);
+        // Blanks around words; inside double quotes a backslash quotes `"`
+        // and itself, and stays before anything else; inside single quotes
+        // it is a plain character.
+        assert_eq!(split_words("  a\t\tb  "), ["a", "b"]);
+        assert_eq!(
+            split_words(r#""a\"b" "c\\d" "e\f" 'g\'"#),
+            ["a\"b", "c\\d", "e\\f", "g\\"]
+        );
+        assert_eq!(split_words(r#""end\"#), ["end\\"]);
     }
 
     #[test]
@@ -174,6 +183,8 @@ mod tests {
         );
         assert_eq!(resolve("/bin/tool"), Program::Found("/bin/tool".into()));
         assert_eq!(resolve("plain"), Program::Missing("plain".into()));
+        assert!(!is_executable(&fs, "/usr/bin").unwrap());
+        assert!(!is_executable(&fs, "/usr/bin/none").unwrap());
         assert_eq!(
             resolve("/usr/bin/plain"),
             Program::Missing("/usr/bin/plain".into())

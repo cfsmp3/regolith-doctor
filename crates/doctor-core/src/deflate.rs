@@ -606,10 +606,9 @@ pub(crate) mod tests {
             let kind = r.bits(2);
             let (litlen, dist) = match kind {
                 0 => {
-                    if r.bit != 0 {
-                        r.bit = 0;
-                        r.pos += 1;
-                    }
+                    // Stored bytes start at the next byte boundary.
+                    r.pos += usize::from(r.bit != 0);
+                    r.bit = 0;
                     let len = usize::from(u16::from_le_bytes([data[r.pos], data[r.pos + 1]]));
                     let nlen = u16::from_le_bytes([data[r.pos + 2], data[r.pos + 3]]);
                     assert_eq!(!(len as u16), nlen);
@@ -621,7 +620,8 @@ pub(crate) mod tests {
                     continue;
                 }
                 1 => fixed_lengths(),
-                2 => {
+                _ => {
+                    assert_eq!(kind, 2, "reserved block type");
                     let hlit = r.bits(5) as usize + 257;
                     let hdist = r.bits(5) as usize + 1;
                     let hclen = r.bits(4) as usize + 4;
@@ -645,7 +645,6 @@ pub(crate) mod tests {
                     }
                     (lengths[..hlit].to_vec(), lengths[hlit..].to_vec())
                 }
-                _ => panic!("reserved block type"),
             };
             let (lt, dt) = (table(&litlen), table(&dist));
             loop {
@@ -715,7 +714,8 @@ pub(crate) mod tests {
             b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_vec(),
             (0..=255u8).collect(),
             vec![0u8; 100_000],
-            sample(150_000),
+            // More symbols than one block holds: several compressed blocks.
+            sample(400_000),
         ] {
             let packed = compress(&data);
             assert_eq!(inflate(&packed), data, "{} bytes", data.len());

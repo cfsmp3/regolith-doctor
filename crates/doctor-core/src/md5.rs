@@ -236,4 +236,44 @@ mod tests {
         assert_eq!(md5.finish_hex(), whole);
         assert_eq!(hex_digest(&data[..]).unwrap(), whole);
     }
+
+    /// A reader that is interrupted once, then gives `data`, then fails
+    /// when `fail` is set.
+    struct Flaky {
+        interrupted: bool,
+        data: Option<&'static [u8]>,
+        fail: bool,
+    }
+
+    impl Read for Flaky {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if !self.interrupted {
+                self.interrupted = true;
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            let data = self.data.take().unwrap_or_default();
+            buf[..data.len()].copy_from_slice(data);
+            if data.is_empty() && self.fail {
+                return Err(io::ErrorKind::Other.into());
+            }
+            Ok(data.len())
+        }
+    }
+
+    #[test]
+    fn an_interrupted_read_is_retried_and_a_failed_one_is_an_error() {
+        let reader = |fail| Flaky {
+            interrupted: false,
+            data: Some(b"abc"),
+            fail,
+        };
+        assert_eq!(
+            hex_digest(reader(false)).unwrap(),
+            "900150983cd24fb0d6963f7d28e17f72"
+        );
+        assert_eq!(
+            hex_digest(reader(true)).unwrap_err().kind(),
+            io::ErrorKind::Other
+        );
+    }
 }

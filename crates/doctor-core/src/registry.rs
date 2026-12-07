@@ -461,6 +461,52 @@ mod tests {
         assert_eq!(r.run(&context(), &one).findings.len(), 1);
     }
 
+    /// A check that judges the running session.
+    struct NeedsSession;
+
+    impl Check for NeedsSession {
+        fn info(&self) -> CheckInfo {
+            CheckInfo {
+                id: CheckId::new(Area::Cfg, 12),
+                title: "needs a session",
+                sessions: &[Session::I3, Session::Sway],
+                fix_class: FixClass::ReportOnly,
+            }
+        }
+
+        fn needs_session(&self) -> bool {
+            true
+        }
+
+        fn run(&self, _cx: &Context) -> Result<Vec<Finding>, CheckError> {
+            Ok(vec![Finding::new(self.info().id, Severity::Info, "judged")])
+        }
+    }
+
+    #[test]
+    fn checks_of_the_session_run_only_with_session_data() {
+        let mut r = Registry::new();
+        r.register(Box::new(NeedsSession));
+        assert_eq!(format!("{r:?}"), "[CheckId { area: Cfg, number: 12 }]");
+        let outcome = |cx: &Context| {
+            let report = r.run(cx, &Selection::default());
+            let skipped: Vec<String> = report.skipped.iter().map(|s| s.reason.clone()).collect();
+            (report.findings.len(), skipped)
+        };
+        assert_eq!(
+            outcome(&context()),
+            (0, vec![Skipped::NEEDS_SESSION.to_owned()])
+        );
+        let mut cx = context();
+        cx.probes = Arc::new(crate::probe::Probes::replay(crate::probe::Recording {
+            session: Some(Session::Sway),
+            socket: None,
+            recorded_at: None,
+            probes: std::collections::BTreeMap::new(),
+        }));
+        assert_eq!(outcome(&cx), (1, vec![]));
+    }
+
     /// A check that says it asks the real programs (it starts none).
     struct AsksPrograms;
 
@@ -791,6 +837,10 @@ mod tests {
             },
         );
         assert_eq!(report.exit_status(), crate::report::ExitStatus::Clean);
+        // Run alone, it reports what it judged.
+        let found = HalfJudged.run(&context()).unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].message, "i3 says no");
     }
 
     #[test]

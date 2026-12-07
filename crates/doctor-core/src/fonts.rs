@@ -250,6 +250,12 @@ mod tests {
     }
 
     #[test]
+    fn an_empty_description_has_no_family() {
+        assert!(families("").is_empty());
+        assert!(families(" , ").is_empty());
+    }
+
+    #[test]
     fn pango_prefix_and_core_names() {
         assert_eq!(description("pango:Hack 10"), Some("Hack 10"));
         assert_eq!(description(" Hack 10 "), Some("Hack 10"));

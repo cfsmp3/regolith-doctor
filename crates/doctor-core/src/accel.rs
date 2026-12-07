@@ -205,5 +205,24 @@ mod tests {
             Accel::parse("<Shift><Super>space").unwrap().label(),
             "<Shift><Super>space"
         );
+        for (option, label) in [
+            ("grp:alt_space_toggle", "<Alt>space"),
+            ("grp:ctrl_space_toggle", "<Control>space"),
+        ] {
+            assert_eq!(Accel::of_xkb_option(option).unwrap().label(), label);
+        }
+        // Every modifier in GTK's order and canonical spelling.
+        assert_eq!(
+            Accel::parse("<Meta><Hyper><Super><Alt><Control><Lock><Shift>a")
+                .unwrap()
+                .label(),
+            "<Shift><Lock><Control><Alt><Super><Hyper><Meta>a"
+        );
+        // A key with no name in the table is written as its number.
+        let unnamed = Accel {
+            keysym: 0x1234567,
+            mods: 0,
+        };
+        assert_eq!(unnamed.label(), "0x1234567");
     }
 }

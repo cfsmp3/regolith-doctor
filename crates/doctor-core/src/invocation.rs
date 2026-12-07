@@ -21,12 +21,17 @@ pub fn is_live_root(root: &Path) -> bool {
 /// running system's (`live`); otherwise there is none. `.` and `..` are
 /// resolved lexically, and a relative `given` is taken from the root.
 pub fn home(given: Option<&Path>, live: bool) -> Option<PathBuf> {
+    let env_home = std::env::var_os("HOME").filter(|_| live);
+    resolve_home(given, env_home.map(PathBuf::from))
+}
+
+/// [`home`], with `env_home` standing for the process's `$HOME` on a live
+/// root.
+fn resolve_home(given: Option<&Path>, env_home: Option<PathBuf>) -> Option<PathBuf> {
     let given = match given {
         Some(home) => home.to_owned(),
         None => {
-            let home = std::env::var_os("HOME")
-                .filter(|_| live)
-                .map(PathBuf::from)?;
+            let home = env_home?;
             if !home.is_absolute() {
                 return None;
             }
@@ -90,6 +95,16 @@ mod tests {
             Some(PathBuf::from("/home/user"))
         );
         assert_eq!(home(None, false), None);
+        // On the running system the process's own `$HOME`, which must be
+        // absolute.
+        let process = std::env::var_os("HOME").map(PathBuf::from);
+        assert_eq!(home(None, true), resolve_home(None, process));
+        assert_eq!(
+            resolve_home(None, Some(PathBuf::from("/home/u/../v"))),
+            Some(PathBuf::from("/home/v"))
+        );
+        assert_eq!(resolve_home(None, Some(PathBuf::from("home/u"))), None);
+        assert_eq!(resolve_home(None, None), None);
     }
 
     #[test]

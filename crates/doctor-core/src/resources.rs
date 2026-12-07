@@ -199,6 +199,7 @@ mod tests {
         assert_eq!(resources.get("a").unwrap().value, "3");
         assert_eq!(resources.get("a").unwrap().line, 3);
         assert_eq!(resources.value_or("c", "d"), "d");
+        assert_eq!(resources.value_or("b", "d"), "2");
     }
 
     #[test]
@@ -228,6 +229,11 @@ mod tests {
             "/h/.config/environment.d/.30-c.conf",
             "XKB_DEFAULT_LAYOUT=it\n",
         );
+        // Only `.conf` files are read.
+        tree.file(
+            "/h/.config/environment.d/40-d.txt",
+            "XKB_DEFAULT_LAYOUT=pl\n",
+        );
         let fs = RootFs::new(tree.root()).unwrap();
         let env = xkb_environment(&fs, Some("/h")).unwrap();
         assert_eq!(env["XKB_DEFAULT_LAYOUT"].value, "cz");
@@ -236,5 +242,10 @@ mod tests {
         tree.file("/h/.config/regolith3/sway/env", "XKB_DEFAULT_LAYOUT='us'\n");
         let env = xkb_environment(&fs, Some("/h")).unwrap();
         assert_eq!(env["XKB_DEFAULT_LAYOUT"].value, "us");
+        // A home without environment.d reads the system file alone.
+        let env = xkb_environment(&fs, Some("/other")).unwrap();
+        assert_eq!(env["XKB_DEFAULT_LAYOUT"].value, "fr");
+        // Without a home, the system file alone too.
+        assert_eq!(xkb_environment(&fs, None).unwrap(), env);
     }
 }

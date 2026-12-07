@@ -207,4 +207,18 @@ mod tests {
         assert!(json["evidence"][0].get("package").is_none());
         assert_eq!(json["fixes"][0]["class"], "report-only");
     }
+
+    #[test]
+    fn sessions_and_fix_classes_display_their_names() {
+        let sessions: Vec<String> = [Session::I3, Session::Sway, Session::Gnome]
+            .iter()
+            .map(Session::to_string)
+            .collect();
+        assert_eq!(sessions, ["i3", "sway", "gnome"]);
+        let classes: Vec<String> = [FixClass::Auto, FixClass::Guided, FixClass::ReportOnly]
+            .iter()
+            .map(FixClass::to_string)
+            .collect();
+        assert_eq!(classes, ["auto", "guided", "report-only"]);
+    }
 }

@@ -668,22 +668,54 @@ Suites: noble
         assert_eq!(first.deb_combinations().count(), 4);
         let second = &entries[1];
         assert!(second.is_enabled());
-        let Some(Located {
-            value:
-                SignedByField {
-                    keys: SignedBy::Inline(block),
-                    ..
-                },
-            line: 15,
-        }) = &second.options.signed_by
-        else {
-            panic!("inline key expected: {:?}", second.options.signed_by);
-        };
+        let signed_by = second.options.signed_by.as_ref().unwrap();
+        assert_eq!(signed_by.line, 15);
         assert_eq!(
-            block,
-            "-----BEGIN PGP PUBLIC KEY BLOCK-----\n\nmQ==\n-----END PGP PUBLIC KEY BLOCK-----"
+            signed_by.value.keys,
+            SignedBy::Inline(
+                "-----BEGIN PGP PUBLIC KEY BLOCK-----\n\nmQ==\n-----END PGP PUBLIC KEY BLOCK-----"
+                    .into()
+            )
         );
         assert_eq!(second.options.allow_weak.as_ref().unwrap().line, 20);
+    }
+
+    #[test]
+    fn one_line_options_apt_reads_and_one_it_does_not_know() {
+        let entries = parse_one_line(
+            "/x.list",
+            "deb [allow-insecure=yes allow-weak=no pdiffs=no] http://x noble main\n",
+        );
+        let options = &entries[0].options;
+        assert_eq!(options.allow_insecure.as_ref().unwrap().value, "yes");
+        assert_eq!(options.allow_weak.as_ref().unwrap().value, "no");
+        assert_eq!(options.keys, ["allow-insecure", "allow-weak", "pdiffs"]);
+    }
+
+    #[test]
+    fn what_apt_would_not_read_as_an_entry_or_a_field() {
+        // An entry without a component; a marker not followed by a
+        // codename's blank.
+        assert!(parse_one_line("/x.list", "deb http://x noble\n").is_empty());
+        let marked = parse_one_line(
+            "/x.list",
+            "# deb http://x noble main # disabled on upgrade tonight\n",
+        );
+        assert_eq!(marked.len(), 1);
+        assert_eq!(
+            marked[0].state,
+            State::Commented {
+                upgrade_marker: None
+            }
+        );
+        // In deb822, a continuation before any field and a line without a
+        // colon are passed over.
+        let entries = parse_deb822(
+            "/y.sources",
+            " stray\nnot a field\nTypes: deb\nURIs: http://x/\nSuites: s\nComponents: c\n",
+        );
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].suites.value, ["s"]);
     }
 
     #[test]

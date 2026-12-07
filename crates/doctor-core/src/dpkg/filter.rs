@@ -340,6 +340,33 @@ mod tests {
     }
 
     #[test]
+    fn character_classes_match_as_glibc_fnmatch_does() {
+        // Each case as glibc's fnmatch(3) answers it.
+        for (pattern, name, glibc) in [
+            ("/[[:alnum:]]", "/a", true),
+            ("/[[:alpha:]]", "/7", false),
+            ("/[[:blank:]]", "/\t", true),
+            ("/[[:cntrl:]]", "/\u{1}", true),
+            ("/[[:graph:]]", "/ ", false),
+            ("/[[:graph:]]", "/x", true),
+            ("/[[:lower:]]", "/A", false),
+            ("/[[:print:]]", "/ ", true),
+            ("/[[:punct:]]", "/!", true),
+            ("/[[:space:]]", "/ ", true),
+            ("/[[:upper:]]", "/A", true),
+            ("/[[:xdigit:]]", "/f", true),
+            ("/[[:xdigit:]]", "/g", false),
+            ("/[[:nope:]]", "/n", false),
+            // `[:` without `:]` is no class: `[`, `:` and `a` are in the set.
+            ("/[[:a]", "/:", true),
+            ("/[[:a]", "/a", true),
+            ("/[[:a]", "/[", true),
+        ] {
+            assert_eq!(fnmatch(pattern, name), glibc, "{pattern} {name:?}");
+        }
+    }
+
+    #[test]
     fn the_last_matching_rule_decides() {
         let mut filters = PathFilters::default();
         filters.add_config(

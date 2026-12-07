@@ -781,9 +781,7 @@ pub fn map_json_strings(json: &str, mut f: impl FnMut(&str) -> String) -> String
         out.push_str(&json[copied..start]);
         match serde_json::from_str::<String>(literal) {
             Ok(decoded) => {
-                let encoded =
-                    serde_json::to_string(&f(&decoded)).unwrap_or_else(|_| literal.to_owned());
-                out.push_str(&encoded);
+                out.push_str(&serde_json::Value::from(f(&decoded)).to_string());
             }
             Err(_) => out.push_str(literal),
         }
@@ -872,6 +870,11 @@ mod tests {
             "unix:path=/run/user/1001/bus,guid=<redacted>"
         );
         assert_eq!(one("no guid=here"), "no guid=here");
+        // Each guid of an address list; an empty one is left.
+        assert_eq!(
+            one("unix:abstract=/tmp/a,guid=0123;unix:path=/b,guid=4567,guid=,x"),
+            "unix:abstract=/tmp/a,guid=<redacted>;unix:path=/b,guid=<redacted>,guid=,x"
+        );
         // A scheme needs a letter; a slash ends the userinfo.
         assert_eq!(one("1://a@b and http://a/b@c"), "1://a@b and http://a/b@c");
         let (_, counts) = redact(&["password: a", "token=a", "https://u@x"]);
@@ -1011,5 +1014,42 @@ mod tests {
             json_strings(json),
             ["jroe", "line\njroe\"quoted\" /home/jroe", "n"]
         );
+    }
+
+    #[test]
+    fn a_string_that_is_no_json_string_is_kept() {
+        assert_eq!(
+            map_json_strings(r#"["\q", "ok"]"#, |s| s.to_uppercase()),
+            r#"["\q", "OK"]"#
+        );
+    }
+
+    #[test]
+    fn homes_that_cannot_be_matched_and_no_machine_id() {
+        let user = |number, name: &str, home: Option<&str>| User {
+            number,
+            name: name.into(),
+            replace_name: false,
+            home: home.map(Into::into),
+        };
+        let subjects = Subjects {
+            users: vec![
+                user(1, "a", Some("/home/a")),
+                // The same home again, a relative one and none.
+                user(2, "b", Some("/home/a/")),
+                user(3, "c", Some("home/c")),
+                user(4, "d", None),
+            ],
+            hostnames: Vec::new(),
+            spared: Vec::new(),
+            machine_id: None,
+        };
+        let text = "/home/a/x home/c/y 8f3c2a1b9d4e4f6a8b0c1d2e3f4a5b6c";
+        let r = Redactor::plan(&subjects, [text]);
+        assert_eq!(
+            r.apply(text),
+            "<home-1>/x home/c/y 8f3c2a1b9d4e4f6a8b0c1d2e3f4a5b6c"
+        );
+        assert_eq!(r.counts().home, 1);
     }
 }
