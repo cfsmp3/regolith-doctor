@@ -6,7 +6,8 @@
 //! from `/dev/null`, killed when it runs longer than the timeout.
 
 use std::ffi::OsString;
-use std::io::Read;
+use std::io::{self, Read};
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::Duration;
@@ -38,10 +39,15 @@ pub enum Outcome {
     Malformed(String),
 }
 
-/// Runs `journalctl` with only `home` and `runtime_dir` in its
-/// environment, waiting at most `timeout`.
-pub fn read(home: Option<&OsString>, runtime_dir: Option<&OsString>, timeout: Duration) -> Outcome {
-    let mut command = Command::new(PROGRAM);
+/// Runs `program` ([`PROGRAM`], or a stand-in in tests) with only `home`
+/// and `runtime_dir` in its environment, waiting at most `timeout`.
+pub fn read(
+    program: &Path,
+    home: Option<&OsString>,
+    runtime_dir: Option<&OsString>,
+    timeout: Duration,
+) -> Outcome {
+    let mut command = Command::new(program);
     command
         .args(ARGS)
         .env_clear()
@@ -57,15 +63,18 @@ pub fn read(home: Option<&OsString>, runtime_dir: Option<&OsString>, timeout: Du
     let Ok(mut child) = command.spawn() else {
         return Outcome::Unavailable;
     };
-    let Some(mut stdout) = child.stdout.take() else {
-        let _ = child.kill();
-        let _ = child.wait();
-        return Outcome::Unavailable;
-    };
+    // Standard output is piped, so it is there; without it the read fails
+    // and the journal is unavailable.
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or(io::Error::from(io::ErrorKind::BrokenPipe));
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
-        let mut out = Vec::new();
-        let result = stdout.read_to_end(&mut out).map(|_| out);
+        let result = stdout.and_then(|mut stdout| {
+            let mut out = Vec::new();
+            stdout.read_to_end(&mut out).map(|_| out)
+        });
         let _ = tx.send(result);
     });
     let output = match rx.recv_timeout(timeout) {
@@ -125,7 +134,7 @@ fn text(value: &Value) -> Option<String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use serde_json::json;
 
@@ -146,6 +155,85 @@ mod tests {
         assert_eq!(field(&entry, "MISSING"), None);
         assert_eq!(field(&entry, "CODE_LINE").as_deref(), Some("12"));
         assert_eq!(field(&entry, "NESTED").as_deref(), Some("hi"));
+        let entry = json!({
+            "SYSLOG_RAW": [104, 300],
+            "FLAG": true,
+            "OBJECT": { "a": 1 },
+            "EMPTY": [],
+        });
+        // A byte above 255 is no byte sequence; an object and an empty
+        // array are no text.
+        assert_eq!(field(&entry, "SYSLOG_RAW"), None);
+        assert_eq!(field(&entry, "FLAG").as_deref(), Some("true"));
+        assert_eq!(field(&entry, "OBJECT"), None);
+        assert_eq!(field(&entry, "EMPTY"), None);
+    }
+
+    /// An executable shell script standing in for `journalctl`.
+    pub(crate) fn program(dir: &crate::testutil::TempTree, script: &str) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.path("journalctl");
+        dir.file("journalctl", format!("#!/bin/sh\n{script}\n"));
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    #[test]
+    fn the_program_runs_with_its_arguments_and_two_variables() {
+        let dir = crate::testutil::TempTree::new();
+        let journalctl = program(
+            &dir,
+            r#"printf '{"HOME":"%s","XDG_RUNTIME_DIR":"%s","ARGS":"%s"}\n' "$HOME" "$XDG_RUNTIME_DIR" "$*""#,
+        );
+        let home = OsString::from("/home/user");
+        let runtime = OsString::from("/run/user/1000");
+        assert_eq!(
+            read(
+                &journalctl,
+                Some(&home),
+                Some(&runtime),
+                Duration::from_secs(5)
+            ),
+            Outcome::Entries(vec![json!({
+                "HOME": "/home/user",
+                "XDG_RUNTIME_DIR": "/run/user/1000",
+                "ARGS": ARGS.join(" "),
+            })])
+        );
+        assert_eq!(
+            read(&journalctl, None, None, Duration::from_secs(5)),
+            Outcome::Entries(vec![json!({
+                "HOME": "",
+                "XDG_RUNTIME_DIR": "",
+                "ARGS": ARGS.join(" "),
+            })])
+        );
+    }
+
+    #[test]
+    fn a_program_that_is_missing_fails_runs_too_long_or_prints_no_json() {
+        let dir = crate::testutil::TempTree::new();
+        let timeout = Duration::from_secs(5);
+        assert_eq!(
+            read(&dir.path("missing"), None, None, timeout),
+            Outcome::Unavailable
+        );
+        let failing = program(&dir, r#"printf '{"MESSAGE":"a"}\n'; exit 1"#);
+        assert_eq!(read(&failing, None, None, timeout), Outcome::Unavailable);
+        let dir = crate::testutil::TempTree::new();
+        let slow = program(&dir, "exec sleep 10");
+        let started = std::time::Instant::now();
+        assert_eq!(
+            read(&slow, None, None, Duration::from_millis(300)),
+            Outcome::Unavailable
+        );
+        assert!(started.elapsed() < Duration::from_secs(5));
+        let dir = crate::testutil::TempTree::new();
+        let text = program(&dir, "echo not json");
+        assert_eq!(
+            read(&text, None, None, timeout),
+            Outcome::Malformed("line 1 is not a JSON object".to_owned())
+        );
     }
 
     #[test]

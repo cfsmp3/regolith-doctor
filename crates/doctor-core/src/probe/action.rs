@@ -337,4 +337,196 @@ mod tests {
         let dir = crate::testutil::TempTree::new();
         assert_eq!(reload(&dir.path("missing.sock")).outcome, Outcome::Failed);
     }
+
+    use super::super::dbus::Message;
+    use super::super::fake::{self, Body, Out};
+
+    #[test]
+    fn kinds_outcomes_and_descriptions() {
+        assert_eq!(Kind::Reload.to_string(), "reload");
+        assert_eq!(Kind::RestartUnit.to_string(), "restart-unit");
+        let words: Vec<&str> = [Outcome::Done, Outcome::Failed, Outcome::Timeout]
+            .into_iter()
+            .map(Outcome::as_str)
+            .collect();
+        assert_eq!(words, ["done", "failed", "timeout"]);
+        assert_eq!(
+            SessionAction::reload(Session::Sway, "/run/user/1000/sway-ipc.sock").describe(),
+            "reload the running sway configuration through /run/user/1000/sway-ipc.sock"
+        );
+        let restart = SessionAction::restart_unit(Session::I3, "/run/i3.sock", COMPOSITOR);
+        assert_eq!(restart.target, COMPOSITOR);
+        assert_eq!(restart.socket, "/run/i3.sock");
+        assert_eq!(
+            restart.describe(),
+            "restart the user unit regolith-compositor-picom.service"
+        );
+    }
+
+    const COMPOSITOR: &str = "regolith-compositor-picom.service";
+
+    #[test]
+    fn the_session_at_a_socket_is_told_by_its_version() {
+        let (_sway, sway) = fake::wm(|_, _| Some(br#"{"variant":"sway"}"#.to_vec()));
+        assert_eq!(session_at(&sway), Some(Session::Sway));
+        let (_i3, i3) = fake::wm(|_, _| Some(br#"{"major":4}"#.to_vec()));
+        assert_eq!(session_at(&i3), Some(Session::I3));
+        let dir = crate::testutil::TempTree::new();
+        assert_eq!(session_at(&dir.path("missing.sock")), None);
+    }
+
+    /// A reload of a window manager that closes the connection instead of
+    /// answering a request of type `fails`.
+    fn reload_failing(fails: u32) -> Verdict {
+        let (_wm, socket) = fake::wm(move |kind, _| match kind {
+            _ if kind == fails => None,
+            ipc::SUBSCRIBE => Some(br#"{"success":true}"#.to_vec()),
+            _ => Some(br#"[{"success":true}]"#.to_vec()),
+        });
+        reload(&socket)
+    }
+
+    #[test]
+    fn a_reload_whose_subscription_or_command_fails() {
+        let closed = Verdict::failed("the window manager closed the connection");
+        assert_eq!(reload_failing(ipc::SUBSCRIBE), closed);
+        assert_eq!(reload_failing(ipc::RUN_COMMAND), closed);
+    }
+
+    #[test]
+    fn a_reload_without_its_event_times_out() {
+        // Every request is answered, but no reload event ever comes.
+        let started = Instant::now();
+        assert_eq!(reload_failing(u32::MAX), Verdict::timeout());
+        assert!(started.elapsed() >= CONFIRM_TIMEOUT);
+    }
+
+    const JOB: &str = "/org/freedesktop/systemd1/job/7";
+
+    /// The `JobRemoved` signal of job `job` with `result`, or without a
+    /// result.
+    fn job_removed(job: &'static str, result: Option<&'static str>) -> Out {
+        let body = Body::new().u(7).o(job).s(COMPOSITOR);
+        let body = match result {
+            Some(result) => body.s(result),
+            None => body,
+        };
+        Out::Signal(SYSTEMD_PATH, SYSTEMD_MANAGER, "JobRemoved", body)
+    }
+
+    /// A restart on a bus whose `StartUnit` gets `start`, and whose other
+    /// calls get an empty return unless `change` says otherwise.
+    fn restart_with(
+        start: Vec<Out>,
+        change: impl Fn(&Message) -> Option<Vec<Out>> + Send + Sync + 'static,
+    ) -> Verdict {
+        let (dir, _) = fake::bus(move |call| {
+            change(call).unwrap_or_else(|| match fake::member(call) {
+                "StartUnit" => {
+                    assert_eq!(fake::arg(call, 0), COMPOSITOR);
+                    assert_eq!(fake::arg(call, 1), "replace");
+                    start.clone()
+                }
+                _ => vec![Out::Return(Body::new())],
+            })
+        });
+        let env = LiveEnv {
+            bus_address: Some(fake::address_variable(&dir)),
+            ..LiveEnv::default()
+        };
+        restart_unit(&env, COMPOSITOR)
+    }
+
+    fn started(signals: Vec<Out>) -> Vec<Out> {
+        let mut out = vec![Out::Return(Body::new().o(JOB))];
+        out.extend(signals);
+        out
+    }
+
+    #[test]
+    fn a_restart_waits_for_its_own_job_and_reports_its_result() {
+        let done = restart_with(
+            started(vec![
+                job_removed("/org/freedesktop/systemd1/job/6", Some("failed")),
+                job_removed(JOB, Some("done")),
+            ]),
+            |_| None,
+        );
+        assert_eq!(
+            done,
+            Verdict {
+                outcome: Outcome::Done,
+                detail: Some("done".to_owned()),
+            }
+        );
+        assert_eq!(
+            restart_with(started(vec![job_removed(JOB, Some("failed"))]), |_| None),
+            Verdict::failed("failed")
+        );
+        assert_eq!(
+            restart_with(started(vec![job_removed(JOB, None)]), |_| None),
+            Verdict::failed("JobRemoved carried no result")
+        );
+        assert_eq!(
+            restart_with(started(vec![Out::HangUp]), |_| None),
+            Verdict::failed("the bus closed the connection")
+        );
+    }
+
+    #[test]
+    fn a_restart_that_cannot_start_its_job() {
+        assert_eq!(
+            restart_with(vec![Out::Return(Body::new().u(7))], |_| None),
+            Verdict::failed("StartUnit returned no job")
+        );
+        assert_eq!(
+            restart_with(
+                vec![Out::Error("org.freedesktop.systemd1.NoSuchUnit", "no unit")],
+                |_| None
+            ),
+            Verdict::failed("org.freedesktop.systemd1.NoSuchUnit: no unit")
+        );
+        let add_match = |out: Vec<Out>| {
+            move |call: &Message| (fake::member(call) == "AddMatch").then(|| out.clone())
+        };
+        assert_eq!(
+            restart_with(
+                Vec::new(),
+                add_match(vec![Out::Error(
+                    "org.freedesktop.DBus.Error.MatchRuleInvalid",
+                    ""
+                )])
+            ),
+            Verdict::failed("org.freedesktop.DBus.Error.MatchRuleInvalid")
+        );
+        assert_eq!(
+            restart_with(Vec::new(), add_match(Vec::new())),
+            Verdict::timeout()
+        );
+    }
+
+    #[test]
+    fn a_restart_without_a_bus() {
+        assert_eq!(
+            restart_unit(&LiveEnv::default(), COMPOSITOR),
+            Verdict::failed("no session bus address")
+        );
+        let (dir, _) = fake::refusing_bus();
+        let env = LiveEnv {
+            bus_address: Some(fake::address_variable(&dir)),
+            ..LiveEnv::default()
+        };
+        assert_eq!(
+            restart_unit(&env, COMPOSITOR),
+            Verdict::failed(
+                "the bus refused the connection: authentication failed: REJECTED EXTERNAL"
+            )
+        );
+        let (dir, _) = fake::silent_bus();
+        let env = LiveEnv {
+            bus_address: Some(fake::address_variable(&dir)),
+            ..LiveEnv::default()
+        };
+        assert_eq!(restart_unit(&env, COMPOSITOR), Verdict::timeout());
+    }
 }

@@ -319,7 +319,7 @@ fn read_exact(stream: &mut UnixStream, buf: &mut [u8], deadline: Instant) -> Res
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::thread;
 
@@ -393,65 +393,70 @@ mod tests {
     /// A server that accepts the setup and answers one `GetProperty`.
     fn serve(value: Option<&'static [u8]>, chunk: usize) -> UnixStream {
         let (client, mut server) = UnixStream::pair().unwrap();
-        thread::spawn(move || {
-            let mut setup = [0u8; 12];
-            server.read_exact(&mut setup).unwrap();
-            assert_eq!(setup[0], b'l');
-            let (name, data) = (
-                u16::from_le_bytes([setup[6], setup[7]]) as usize,
-                u16::from_le_bytes([setup[8], setup[9]]) as usize,
-            );
-            let mut auth = vec![0u8; name.div_ceil(4) * 4 + data.div_ceil(4) * 4];
-            server.read_exact(&mut auth).unwrap();
-            assert_eq!(&auth[..name], MIT_MAGIC_COOKIE);
-            // Success: 32 fixed bytes, a 4-byte vendor, one format, one
-            // screen whose root is 0x1e6.
-            let mut body = vec![0u8; 32];
-            body[16..18].copy_from_slice(&4u16.to_le_bytes());
-            body[20] = 1;
-            body[21] = 1;
-            body.extend_from_slice(b"Test");
-            body.extend_from_slice(&[0u8; 8]);
-            body.extend_from_slice(&0x1e6u32.to_le_bytes());
-            body.extend_from_slice(&[0u8; 36]);
-            let mut head = vec![1u8, 0, 11, 0, 0, 0];
-            head.extend_from_slice(&((body.len() / 4) as u16).to_le_bytes());
-            server.write_all(&head).unwrap();
-            server.write_all(&body).unwrap();
-            let all = value.unwrap_or_default();
-            let mut offset = 0usize;
-            loop {
-                let mut request = [0u8; 24];
-                if server.read_exact(&mut request).is_err() {
-                    return;
-                }
-                assert_eq!(request[0], 20);
-                assert_eq!(u32::from_le_bytes(request[4..8].try_into().unwrap()), 0x1e6);
-                assert_eq!(
-                    u32::from_le_bytes(request[8..12].try_into().unwrap()),
-                    RESOURCE_MANAGER
-                );
-                assert_eq!(
-                    u32::from_le_bytes(request[16..20].try_into().unwrap()) as usize,
-                    offset / 4
-                );
-                // An event first, which the client skips.
-                server.write_all(&[12u8; 32]).unwrap();
-                let part = &all[offset..all.len().min(offset + chunk)];
-                let after = (all.len() - offset - part.len()) as u32;
-                let mut reply = vec![1u8, 8, 1, 0];
-                reply.extend_from_slice(&(part.len().div_ceil(4) as u32).to_le_bytes());
-                reply.extend_from_slice(&(if value.is_some() { STRING } else { 0 }).to_le_bytes());
-                reply.extend_from_slice(&after.to_le_bytes());
-                reply.extend_from_slice(&(part.len() as u32).to_le_bytes());
-                reply.extend_from_slice(&[0u8; 12]);
-                reply.extend_from_slice(part);
-                pad4(&mut reply);
-                server.write_all(&reply).unwrap();
-                offset += part.len();
-            }
-        });
+        thread::spawn(move || serve_on(&mut server, value, chunk));
         client
+    }
+
+    /// Accepts the setup on `server` and answers `GetProperty` requests for
+    /// `RESOURCE_MANAGER`, `chunk` bytes at a time, until the client hangs
+    /// up.
+    pub(crate) fn serve_on(server: &mut UnixStream, value: Option<&'static [u8]>, chunk: usize) {
+        let mut setup = [0u8; 12];
+        server.read_exact(&mut setup).unwrap();
+        assert_eq!(setup[0], b'l');
+        let (name, data) = (
+            u16::from_le_bytes([setup[6], setup[7]]) as usize,
+            u16::from_le_bytes([setup[8], setup[9]]) as usize,
+        );
+        let mut auth = vec![0u8; name.div_ceil(4) * 4 + data.div_ceil(4) * 4];
+        server.read_exact(&mut auth).unwrap();
+        assert_eq!(&auth[..name], MIT_MAGIC_COOKIE);
+        // Success: 32 fixed bytes, a 4-byte vendor, one format, one
+        // screen whose root is 0x1e6.
+        let mut body = vec![0u8; 32];
+        body[16..18].copy_from_slice(&4u16.to_le_bytes());
+        body[20] = 1;
+        body[21] = 1;
+        body.extend_from_slice(b"Test");
+        body.extend_from_slice(&[0u8; 8]);
+        body.extend_from_slice(&0x1e6u32.to_le_bytes());
+        body.extend_from_slice(&[0u8; 36]);
+        let mut head = vec![1u8, 0, 11, 0, 0, 0];
+        head.extend_from_slice(&((body.len() / 4) as u16).to_le_bytes());
+        server.write_all(&head).unwrap();
+        server.write_all(&body).unwrap();
+        let all = value.unwrap_or_default();
+        let mut offset = 0usize;
+        loop {
+            let mut request = [0u8; 24];
+            if server.read_exact(&mut request).is_err() {
+                return;
+            }
+            assert_eq!(request[0], 20);
+            assert_eq!(u32::from_le_bytes(request[4..8].try_into().unwrap()), 0x1e6);
+            assert_eq!(
+                u32::from_le_bytes(request[8..12].try_into().unwrap()),
+                RESOURCE_MANAGER
+            );
+            assert_eq!(
+                u32::from_le_bytes(request[16..20].try_into().unwrap()) as usize,
+                offset / 4
+            );
+            // An event first, which the client skips.
+            server.write_all(&[12u8; 32]).unwrap();
+            let part = &all[offset..all.len().min(offset + chunk)];
+            let after = (all.len() - offset - part.len()) as u32;
+            let mut reply = vec![1u8, 8, 1, 0];
+            reply.extend_from_slice(&(part.len().div_ceil(4) as u32).to_le_bytes());
+            reply.extend_from_slice(&(if value.is_some() { STRING } else { 0 }).to_le_bytes());
+            reply.extend_from_slice(&after.to_le_bytes());
+            reply.extend_from_slice(&(part.len() as u32).to_le_bytes());
+            reply.extend_from_slice(&[0u8; 12]);
+            reply.extend_from_slice(part);
+            pad4(&mut reply);
+            server.write_all(&reply).unwrap();
+            offset += part.len();
+        }
     }
 
     #[test]

@@ -92,8 +92,8 @@ impl Connection {
         let remaining = remaining(deadline)?;
         self.stream
             .set_write_timeout(Some(remaining))
-            .map_err(failed)?;
-        self.stream.write_all(&message).map_err(|e| io_error(&e))
+            .and_then(|()| self.stream.write_all(&message))
+            .map_err(|e| io_error(&e))
     }
 
     /// Reads exactly `buf.len()` bytes before the deadline.
@@ -101,10 +101,11 @@ impl Connection {
         let mut filled = 0;
         while filled < buf.len() {
             let remaining = remaining(deadline)?;
-            self.stream
+            let read = self
+                .stream
                 .set_read_timeout(Some(remaining))
-                .map_err(failed)?;
-            match self.stream.read(&mut buf[filled..]) {
+                .and_then(|()| self.stream.read(&mut buf[filled..]));
+            match read {
                 Ok(0) => {
                     return Err(IpcError::Failed(
                         "the window manager closed the connection".to_owned(),
@@ -166,8 +167,8 @@ impl Connection {
     /// Subscribes this connection to events by name (`"workspace"`,
     /// `"output"`); the subscribe reply must say `success`.
     pub fn subscribe(&mut self, events: &[&str], timeout: Duration) -> Result<(), IpcError> {
-        let payload = serde_json::to_vec(events).map_err(|e| IpcError::Failed(e.to_string()))?;
-        let reply = self.request(SUBSCRIBE, &payload, timeout)?;
+        let payload = Value::from(events.to_vec()).to_string();
+        let reply = self.request(SUBSCRIBE, payload.as_bytes(), timeout)?;
         if reply.get("success").and_then(Value::as_bool) == Some(true) {
             Ok(())
         } else {
@@ -204,10 +205,6 @@ fn remaining(deadline: Instant) -> Result<Duration, IpcError> {
     }
 }
 
-fn failed(e: io::Error) -> IpcError {
-    IpcError::Failed(e.to_string())
-}
-
 fn io_error(e: &io::Error) -> IpcError {
     match e.kind() {
         io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => IpcError::Timeout,
@@ -232,14 +229,19 @@ pub(crate) mod tests {
 
     /// Reads one framed request: its type and payload.
     pub(crate) fn read_request(stream: &mut UnixStream) -> (u32, Vec<u8>) {
+        try_read_request(stream).unwrap()
+    }
+
+    /// The next request, or `None` when the client hung up.
+    pub(crate) fn try_read_request(stream: &mut UnixStream) -> Option<(u32, Vec<u8>)> {
         let mut header = [0u8; 14];
-        stream.read_exact(&mut header).unwrap();
+        stream.read_exact(&mut header).ok()?;
         assert_eq!(&header[..6], MAGIC);
         let length = u32::from_ne_bytes(header[6..10].try_into().unwrap()) as usize;
         let kind = u32::from_ne_bytes(header[10..14].try_into().unwrap());
         let mut payload = vec![0u8; length];
         stream.read_exact(&mut payload).unwrap();
-        (kind, payload)
+        Some((kind, payload))
     }
 
     #[test]
@@ -346,5 +348,65 @@ pub(crate) mod tests {
             Connection::connect(&dir.path("missing.sock")),
             Err(IpcError::Unavailable(_))
         ));
+    }
+
+    #[test]
+    fn errors_read_as_sentences() {
+        assert_eq!(
+            IpcError::Unavailable("/run/i3.sock: refused".into()).to_string(),
+            "cannot connect: /run/i3.sock: refused"
+        );
+        assert_eq!(IpcError::Timeout.to_string(), "no answer in time");
+        assert_eq!(IpcError::Failed("bad".into()).to_string(), "bad");
+    }
+
+    #[test]
+    fn oversized_and_malformed_payloads_fail() {
+        let deadline = || Instant::now() + Duration::from_secs(5);
+        let (client, mut server) = UnixStream::pair().unwrap();
+        let mut header = MAGIC.to_vec();
+        header.extend_from_slice(&((MAX_PAYLOAD + 1) as u32).to_ne_bytes());
+        header.extend_from_slice(&GET_VERSION.to_ne_bytes());
+        server.write_all(&header).unwrap();
+        let mut connection = Connection { stream: client };
+        assert_eq!(
+            connection.next_message(deadline()),
+            Err(IpcError::Failed(format!(
+                "a reply of {} bytes is too large",
+                MAX_PAYLOAD + 1
+            )))
+        );
+        let (client, mut server) = UnixStream::pair().unwrap();
+        server.write_all(&frame(GET_VERSION, b"{not json")).unwrap();
+        let mut connection = Connection { stream: client };
+        let reply = connection.next_message(deadline());
+        assert!(
+            matches!(&reply, Err(IpcError::Failed(why)) if why.starts_with("malformed reply: ")),
+            "{reply:?}"
+        );
+    }
+
+    #[test]
+    fn a_refused_subscription_fails_and_a_past_deadline_times_out() {
+        let (client, mut server) = UnixStream::pair().unwrap();
+        let peer = thread::spawn(move || {
+            assert_eq!(read_request(&mut server).0, SUBSCRIBE);
+            server
+                .write_all(&frame(SUBSCRIBE, br#"{"success":false}"#))
+                .unwrap();
+            server
+        });
+        let mut connection = Connection { stream: client };
+        assert_eq!(
+            connection.subscribe(&["output"], Duration::from_secs(5)),
+            Err(IpcError::Failed(
+                r#"the subscription was refused: {"success":false}"#.to_owned()
+            ))
+        );
+        let _server = peer.join().unwrap();
+        assert_eq!(
+            connection.wait_event(EVENT_OUTPUT, Instant::now(), |_| true),
+            Err(IpcError::Timeout)
+        );
     }
 }

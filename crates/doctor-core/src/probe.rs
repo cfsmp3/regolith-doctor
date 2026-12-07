@@ -20,6 +20,8 @@
 
 pub mod action;
 pub mod dbus;
+#[cfg(test)]
+pub(crate) mod fake;
 pub mod ipc;
 pub mod journal;
 pub mod snapshot;
@@ -367,6 +369,11 @@ impl Probes {
     /// home (the `XAUTHORITY` fallback); the journal is read only when
     /// `journal` is set.
     pub fn live(env: LiveEnv, home: Option<PathBuf>, journal: bool) -> Probes {
+        Probes::live_reading(env, home, journal.then(|| PathBuf::from(journal::PROGRAM)))
+    }
+
+    /// [`Probes::live`], reading the journal with `journal`, when set.
+    fn live_reading(env: LiveEnv, home: Option<PathBuf>, journal: Option<PathBuf>) -> Probes {
         Probes {
             mode: Mode::Live(Box::new(Live {
                 env,
@@ -475,7 +482,8 @@ struct Version {
 struct Live {
     env: LiveEnv,
     home: Option<PathBuf>,
-    journal: bool,
+    /// The journal reader, when the journal is read.
+    journal: Option<PathBuf>,
     version: OnceLock<Version>,
     wm: OnceLock<BTreeMap<&'static str, Answer>>,
     resources: OnceLock<[Answer; 2]>,
@@ -523,10 +531,11 @@ impl Live {
                 }
             }
             JOURNAL => self.journal_answer.get_or_init(|| {
-                if !self.journal {
+                let Some(program) = &self.journal else {
                     return Answer::unavailable();
-                }
+                };
                 match journal::read(
+                    program,
                     self.env.home.as_ref(),
                     self.env.runtime_dir.as_ref(),
                     JOURNAL_TIMEOUT,
@@ -628,15 +637,14 @@ struct WmClient<'a> {
 
 impl WmClient<'_> {
     fn ask(&mut self, kind: u32, payload: &[u8]) -> Answer {
-        if self.connection.is_none() {
-            match ipc::Connection::connect(self.path) {
-                Ok(c) => self.connection = Some(c),
+        let connection = match self.connection.take() {
+            Some(connection) => connection,
+            None => match ipc::Connection::connect(self.path) {
+                Ok(connection) => connection,
                 Err(e) => return ipc_answer(e),
-            }
-        }
-        let Some(connection) = self.connection.as_mut() else {
-            return Answer::unavailable();
+            },
         };
+        let connection = self.connection.insert(connection);
         match connection.request(kind, payload, IPC_TIMEOUT) {
             Ok(value) => Answer::ok(value),
             Err(e) => {
@@ -1160,6 +1168,15 @@ mod tests {
     }
 
     #[test]
+    fn interface_names_skip_what_they_cannot_read() {
+        // A name attribute after another attribute that contains "name";
+        // a tag without a name; an attribute that only ends in "name"; an
+        // unquoted value; a tag that never closes.
+        let xml = r#"<interface namespace="x" name="c"><interface xname="d"/><interface name=e/><interface><interface name="f""#;
+        assert_eq!(interface_names(xml), ["c"]);
+    }
+
+    #[test]
     fn replayed_probes_and_missing_ones() {
         let mut probes = BTreeMap::new();
         probes.insert(WM_OUTPUTS.to_owned(), Answer::ok(json!([])));
@@ -1179,5 +1196,599 @@ mod tests {
         let off = Probes::off();
         assert!(!off.has_session_data());
         assert_eq!(off.session(), None);
+    }
+
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Instant;
+
+    use super::dbus::Message;
+    use super::fake::{self, Body, Out, X};
+
+    const NO_OWNER: &str = "org.freedesktop.DBus.Error.NameHasNoOwner";
+
+    /// A change to the stand-in bus's replies.
+    type Change = Box<dyn Fn(&Message) -> Option<Vec<Out>> + Send + Sync>;
+
+    /// The replies of a sway 1.11 session; i3 when `sway` is false.
+    fn wm_reply(sway: bool, kind: u32, payload: &[u8]) -> Option<Vec<u8>> {
+        Some(match kind {
+            ipc::GET_VERSION if sway => br#"{"variant":"sway","human_readable":"1.11"}"#.to_vec(),
+            ipc::GET_VERSION => br#"{"major":4,"minor":25,"human_readable":"4.25"}"#.to_vec(),
+            ipc::GET_OUTPUTS => br#"[{"name":"eDP-1"}]"#.to_vec(),
+            ipc::GET_WORKSPACES => br#"[{"num":1}]"#.to_vec(),
+            ipc::GET_CONFIG => br#"{"config":"bar {}"}"#.to_vec(),
+            ipc::GET_BINDING_STATE => br#"{"name":"default"}"#.to_vec(),
+            _ if payload.is_empty() && sway => br#"["bar-0","bar-1"]"#.to_vec(),
+            _ if payload.is_empty() => b"[]".to_vec(),
+            _ => format!(r#"{{"id":"{}"}}"#, String::from_utf8_lossy(payload)).into_bytes(),
+        })
+    }
+
+    /// The replies of a session bus with a notification daemon queued
+    /// behind another, a portal that is activatable but not running, and
+    /// the compositor unit failed. `info` counts the server information
+    /// calls: the first daemon answers it, the second does not in full.
+    fn bus_reply(call: &Message, info: &AtomicUsize) -> Vec<Out> {
+        let ok = |body: Body| vec![Out::Return(body)];
+        match (fake::member(call), fake::arg(call, 0), fake::arg(call, 1)) {
+            ("Query", ..) => ok(Body::new().s("*.background: #1d1f21\n")),
+            ("GetNameOwner", NOTIFICATIONS, _) => ok(Body::new().s(":1.7")),
+            ("GetNameOwner", ..) => vec![Out::Error(NO_OWNER, "no owner")],
+            ("ListQueuedOwners", ..) => ok(Body::new().strings(&[":1.7", ":1.9", ":1.11"])),
+            ("GetConnectionUnixProcessID", ":1.7", _) => ok(Body::new().u(4242)),
+            ("GetConnectionUnixProcessID", ..) => vec![Out::Error(NO_OWNER, "gone")],
+            ("GetServerInformation", ..) => match info.fetch_add(1, Ordering::Relaxed) {
+                0 => ok(Body::new().s("mako").s("emersion").s("1.9").s("1.2")),
+                1 => ok(Body::new().s("dunst")),
+                _ => vec![Out::Error("org.freedesktop.DBus.Error.UnknownMethod", "no")],
+            },
+            ("ListActivatableNames", ..) => ok(Body::new().strings(&["org.example.Other", PORTAL])),
+            ("Introspect", ..) => ok(Body::new()
+                .s(r#"<node><interface name="org.freedesktop.portal.Settings"/></node>"#)),
+            ("Get", "org.freedesktop.portal.Settings", _) => ok(Body::new().variant_u(2, 0)),
+            ("ReadOne", ..) => ok(Body::new().variant_u(1, 1)),
+            ("GetUnit", ..) => ok(Body::new().o("/org/freedesktop/systemd1/unit/picom")),
+            ("Get", SYSTEMD_MANAGER, _) => ok(Body::new().variant_strings(&["DISPLAY=:0"])),
+            ("Get", _, "LoadState") => ok(Body::new().variant_s("loaded")),
+            ("Get", _, "ActiveState" | "SubState") => ok(Body::new().variant_s("failed")),
+            ("Get", _, "NRestarts") => ok(Body::new().variant_u(3, 0)),
+            _ => vec![Out::Error(
+                "org.freedesktop.DBus.Error.UnknownProperty",
+                "no such property",
+            )],
+        }
+    }
+
+    /// A bus answering as [`bus_reply`] does, except for the calls
+    /// `change` answers; and the environment that names it.
+    fn bus_with(
+        change: impl Fn(&Message) -> Option<Vec<Out>> + Send + Sync + 'static,
+    ) -> (crate::testutil::TempTree, LiveEnv) {
+        let info = Arc::new(AtomicUsize::new(0));
+        let (dir, _) =
+            fake::bus(move |call| change(call).unwrap_or_else(|| bus_reply(call, &info)));
+        let env = LiveEnv {
+            bus_address: Some(fake::address_variable(&dir)),
+            ..LiveEnv::default()
+        };
+        (dir, env)
+    }
+
+    /// A change to one member's reply.
+    fn on(
+        member: &'static str,
+        out: Vec<Out>,
+    ) -> impl Fn(&Message) -> Option<Vec<Out>> + Send + Sync + 'static {
+        move |call| (fake::member(call) == member).then(|| out.clone())
+    }
+
+    /// An authority file with the cookie of display `number`.
+    fn authority(number: u32) -> Vec<u8> {
+        let mut out = 256u16.to_be_bytes().to_vec();
+        let number = number.to_string();
+        for field in [
+            &b"box"[..],
+            number.as_bytes(),
+            b"MIT-MAGIC-COOKIE-1",
+            b"0123456789abcdef",
+        ] {
+            out.extend_from_slice(&(field.len() as u16).to_be_bytes());
+            out.extend_from_slice(field);
+        }
+        out
+    }
+
+    #[test]
+    fn a_live_sway_session_answers_every_probe() {
+        let (_wm, socket) = fake::wm(|kind, payload| wm_reply(true, kind, payload));
+        let (_bus, bus_env) = bus_with(|_| None);
+        let env = LiveEnv {
+            swaysock: Some(socket.clone().into_os_string()),
+            ..bus_env
+        };
+        let probes = Probes::live(env.clone(), None, false);
+        assert_eq!(format!("{probes:?}"), "Probes(live)");
+        assert_eq!(probes.env(), Some(&env));
+        assert!(probes.has_session_data());
+        assert_eq!(probes.source(), Some(Source::Live));
+        assert_eq!(probes.session(), Some(Session::Sway));
+        assert_eq!(probes.socket(), socket.to_str());
+        assert_eq!(probes.answer("no.such.probe").status, Status::Unavailable);
+        let recording = probes.record();
+        let data = |name: &str| recording.probes[name].data().cloned();
+        assert_eq!(data(WM_VERSION).unwrap()["variant"], "sway");
+        assert_eq!(data(WM_OUTPUTS), Some(json!([{ "name": "eDP-1" }])));
+        assert_eq!(data(WM_WORKSPACES), Some(json!([{ "num": 1 }])));
+        assert_eq!(data(WM_CONFIG), Some(json!({ "config": "bar {}" })));
+        assert_eq!(data(WM_BINDING_STATE), Some(json!({ "name": "default" })));
+        assert_eq!(data(WM_BAR_IDS), Some(json!(["bar-0", "bar-1"])));
+        assert_eq!(
+            data(WM_BARS),
+            Some(json!({ "bar-0": { "id": "bar-0" }, "bar-1": { "id": "bar-1" } }))
+        );
+        // sway's resources come from the resource daemon, not the X server.
+        assert_eq!(
+            data(TRAWL_RESOURCES),
+            Some(json!("*.background: #1d1f21\n"))
+        );
+        assert_eq!(recording.probes[X11_RESOURCES].status, Status::Unavailable);
+        assert_eq!(
+            data(BUS_NOTIFICATIONS),
+            Some(json!({
+                "owner": ":1.7",
+                "queue": [
+                    { "name": ":1.7", "pid": 4242, "server": ["mako", "emersion", "1.9", "1.2"] },
+                    { "name": ":1.9", "pid": null, "server": null },
+                    { "name": ":1.11", "pid": null, "server": null },
+                ],
+            }))
+        );
+        assert_eq!(
+            data(BUS_PORTAL),
+            Some(json!({
+                "owner": null,
+                "activatable": true,
+                "interfaces": ["org.freedesktop.portal.Settings"],
+                "settings_version": 2,
+                "color_scheme": { "value": 1 },
+            }))
+        );
+        assert_eq!(
+            data(SYSTEMD_UNITS),
+            Some(json!([{
+                "unit": COMPOSITOR_UNIT,
+                "load_state": "loaded",
+                "active_state": "failed",
+                "sub_state": "failed",
+                "result": null,
+                "n_restarts": 3,
+            }]))
+        );
+        assert_eq!(data(SYSTEMD_ENVIRONMENT), Some(json!(["DISPLAY=:0"])));
+        // The journal is read only when asked for.
+        assert_eq!(recording.probes[JOURNAL].status, Status::Unavailable);
+    }
+
+    #[test]
+    fn a_live_i3_session_reads_its_resources_from_the_x_server() {
+        let (_wm, socket) = fake::wm(|kind, payload| wm_reply(false, kind, payload));
+        let number = fake::x_server(X::Property(Some(b"Xft.dpi:\t96\n")));
+        let home = crate::testutil::TempTree::new();
+        home.file("/.Xauthority", authority(number));
+        let env = LiveEnv {
+            i3sock: Some(socket.into_os_string()),
+            display: Some(format!(":{number}").into()),
+            xauthority: Some("".into()),
+            ..LiveEnv::default()
+        };
+        let probes = Probes::live(env, Some(home.root().to_owned()), false);
+        assert_eq!(probes.session(), Some(Session::I3));
+        assert_eq!(probes.data(WM_BAR_IDS), Some(&json!([])));
+        assert_eq!(probes.data(WM_BARS), Some(&json!({})));
+        assert_eq!(probes.data(X11_RESOURCES), Some(&json!("Xft.dpi:\t96\n")));
+        assert_eq!(probes.answer(TRAWL_RESOURCES).status, Status::Unavailable);
+    }
+
+    #[test]
+    fn the_x_server_without_the_property_a_display_or_a_working_server() {
+        let i3 = Version {
+            session: Some(Session::I3),
+            socket: None,
+            answer: Answer::unavailable(),
+        };
+        let x = |mode: Option<X>| {
+            let dir = crate::testutil::TempTree::new();
+            let display = match mode {
+                Some(mode) => fake::x_server(mode),
+                // No server listens on this display.
+                None => 39999,
+            };
+            dir.file("/auth", authority(display));
+            let env = LiveEnv {
+                display: Some(format!(":{display}").into()),
+                xauthority: Some(dir.path("/auth").into_os_string()),
+                ..LiveEnv::default()
+            };
+            let [x11, trawl] = ask_resources(&env, None, &i3);
+            assert_eq!(trawl.status, Status::Unavailable);
+            x11
+        };
+        assert_eq!(x(Some(X::Property(None))), Answer::ok(Value::Null));
+        assert_eq!(
+            x(Some(X::Close)),
+            Answer::error("the X server closed the connection")
+        );
+        assert_eq!(x(None), Answer::unavailable());
+        let started = Instant::now();
+        assert_eq!(x(Some(X::Silent)), Answer::timeout());
+        assert!(started.elapsed() >= X11_TIMEOUT);
+        // Without DISPLAY nothing is asked, and without a session neither
+        // resource is.
+        assert_eq!(
+            ask_resources(&LiveEnv::default(), None, &i3),
+            [Answer::unavailable(), Answer::unavailable()]
+        );
+        let none = Version {
+            session: None,
+            ..i3
+        };
+        assert_eq!(
+            ask_resources(&LiveEnv::default(), None, &none),
+            [Answer::unavailable(), Answer::unavailable()]
+        );
+    }
+
+    #[test]
+    fn a_window_manager_that_fails_its_version_is_no_session() {
+        let (_wm, socket) = fake::wm(|_, _| None);
+        let env = LiveEnv {
+            i3sock: Some(socket.into_os_string()),
+            ..LiveEnv::default()
+        };
+        let probes = Probes::live(env, None, false);
+        assert_eq!(
+            probes.answer(WM_VERSION),
+            &Answer::error("the window manager closed the connection")
+        );
+        assert!(!probes.has_session_data());
+        assert_eq!(probes.answer(WM_OUTPUTS).status, Status::Unavailable);
+    }
+
+    /// The window manager answers of a sway session whose replies `change`
+    /// alters.
+    fn wm_with(
+        change: impl Fn(u32, &[u8]) -> Option<Option<Vec<u8>>> + Send + Sync + 'static,
+    ) -> BTreeMap<&'static str, Answer> {
+        let (_wm, socket) = fake::wm(move |kind, payload| {
+            change(kind, payload).unwrap_or_else(|| wm_reply(true, kind, payload))
+        });
+        let version = Version {
+            session: Some(Session::Sway),
+            socket: Some(socket.to_string_lossy().into_owned()),
+            answer: Answer::unavailable(),
+        };
+        ask_wm(&version)
+    }
+
+    #[test]
+    fn bar_ids_that_are_not_strings_and_a_bar_that_fails() {
+        let bar = |kind: u32, payload: &[u8]| -> Option<Option<Vec<u8>>> {
+            (kind == ipc::GET_BAR_CONFIG && payload.is_empty()).then(|| Some(b"[1,2]".to_vec()))
+        };
+        let answers = wm_with(bar);
+        assert_eq!(answers[WM_BAR_IDS].data(), Some(&json!([1, 2])));
+        assert_eq!(
+            answers[WM_BARS],
+            Answer::error("the bar id list is not a list of strings")
+        );
+        // The second bar's request closes the connection: the bars answer
+        // with that failure, and the ids still answer.
+        let answers = wm_with(|kind, payload| {
+            (kind == ipc::GET_BAR_CONFIG && payload == b"bar-1").then_some(None)
+        });
+        assert_eq!(answers[WM_BAR_IDS].data(), Some(&json!(["bar-0", "bar-1"])));
+        let closed = Answer::error("the window manager closed the connection");
+        assert_eq!(answers[WM_BARS], closed);
+        // The id list fails: both answers carry its failure.
+        let answers = wm_with(|kind, payload| {
+            (kind == ipc::GET_BAR_CONFIG && payload.is_empty()).then_some(None)
+        });
+        assert_eq!(answers[WM_BAR_IDS], closed);
+        assert_eq!(answers[WM_BARS], closed);
+    }
+
+    #[test]
+    fn a_request_that_times_out_is_retried_on_a_new_connection() {
+        let answers = wm_with(|kind, _| {
+            (kind == ipc::GET_OUTPUTS).then(|| {
+                std::thread::sleep(IPC_TIMEOUT + Duration::from_secs(1));
+                None
+            })
+        });
+        assert_eq!(answers[WM_OUTPUTS], Answer::timeout());
+        assert_eq!(answers[WM_WORKSPACES].data(), Some(&json!([{ "num": 1 }])));
+        assert_eq!(answers[WM_BAR_IDS].data(), Some(&json!(["bar-0", "bar-1"])));
+    }
+
+    #[test]
+    fn a_window_manager_gone_after_its_version_and_no_session() {
+        let dir = crate::testutil::TempTree::new();
+        let gone = Version {
+            session: Some(Session::I3),
+            socket: Some(dir.path("gone.sock").to_string_lossy().into_owned()),
+            answer: Answer::unavailable(),
+        };
+        let answers = ask_wm(&gone);
+        assert_eq!(answers.len(), 6);
+        assert!(answers.values().all(|a| a.status == Status::Unavailable));
+        let none = Version {
+            session: None,
+            ..gone
+        };
+        assert!(ask_wm(&none).is_empty());
+    }
+
+    #[test]
+    fn a_bus_that_refuses_or_never_answers_fails_every_bus_probe() {
+        let (dir, _) = fake::refusing_bus();
+        let env = LiveEnv {
+            bus_address: Some(fake::address_variable(&dir)),
+            ..LiveEnv::default()
+        };
+        let refused = Answer::error("authentication failed: REJECTED EXTERNAL");
+        assert_eq!(ask_bus(&env), [refused.clone(), refused.clone()]);
+        assert_eq!(ask_systemd(&env), [refused.clone(), refused.clone()]);
+        assert_eq!(ask_trawl(&env), refused);
+        let (dir, _) = fake::silent_bus();
+        let env = LiveEnv {
+            bus_address: Some(fake::address_variable(&dir)),
+            ..LiveEnv::default()
+        };
+        assert_eq!(ask_bus(&env), [Answer::timeout(), Answer::timeout()]);
+    }
+
+    #[test]
+    fn the_resource_daemon_without_a_string_with_an_error_and_silent() {
+        let (_bus, env) = bus_with(on("Query", vec![Out::Return(Body::new().u(7))]));
+        assert_eq!(ask_trawl(&env), Answer::error("Query returned no string"));
+        let (_bus, env) = bus_with(on(
+            "Query",
+            vec![Out::Error(
+                "org.freedesktop.DBus.Error.ServiceUnknown",
+                "no trawl",
+            )],
+        ));
+        assert_eq!(
+            ask_trawl(&env),
+            Answer::error("org.freedesktop.DBus.Error.ServiceUnknown: no trawl")
+        );
+        let (_bus, env) = bus_with(on("Query", Vec::new()));
+        assert_eq!(ask_trawl(&env), Answer::timeout());
+    }
+
+    #[test]
+    fn notification_queues_that_fail() {
+        let notifications = |change: Change| {
+            let (_bus, env) = bus_with(change);
+            let [notifications, _] = ask_bus(&env);
+            notifications
+        };
+        assert_eq!(
+            notifications(Box::new(on(
+                "ListQueuedOwners",
+                vec![Out::Return(Body::new().s(":1.7"))]
+            ))),
+            Answer::error("ListQueuedOwners returned no list")
+        );
+        // The owner left between the two calls: an empty queue.
+        assert_eq!(
+            notifications(Box::new(on(
+                "ListQueuedOwners",
+                vec![Out::Error(NO_OWNER, "")]
+            ))),
+            Answer::ok(json!({ "owner": ":1.7", "queue": [] }))
+        );
+        assert_eq!(
+            notifications(Box::new(on(
+                "ListQueuedOwners",
+                vec![Out::Error("org.freedesktop.DBus.Error.AccessDenied", "")]
+            ))),
+            Answer::error("org.freedesktop.DBus.Error.AccessDenied")
+        );
+        let closed = Answer::error("the bus closed the connection");
+        for member in ["GetConnectionUnixProcessID", "GetServerInformation"] {
+            assert_eq!(
+                notifications(Box::new(on(member, vec![Out::HangUp]))),
+                closed,
+                "{member}"
+            );
+        }
+        // Nobody owns the name: no queue is asked for.
+        assert_eq!(
+            notifications(Box::new(|call: &Message| {
+                (fake::arg(call, 0) == NOTIFICATIONS).then(|| vec![Out::Error(NO_OWNER, "")])
+            })),
+            Answer::ok(json!({ "owner": null, "queue": [] }))
+        );
+        assert_eq!(
+            notifications(Box::new(on(
+                "GetNameOwner",
+                vec![Out::Error(
+                    "org.freedesktop.DBus.Error.AccessDenied",
+                    "denied"
+                )]
+            ))),
+            Answer::error("org.freedesktop.DBus.Error.AccessDenied: denied")
+        );
+    }
+
+    #[test]
+    fn portal_calls_that_fail() {
+        let portal = |change: Change| {
+            let (_bus, env) = bus_with(change);
+            let [_, portal] = ask_bus(&env);
+            portal
+        };
+        let denied = || {
+            vec![Out::Error(
+                "org.freedesktop.DBus.Error.AccessDenied",
+                "denied",
+            )]
+        };
+        let error = Answer::error("org.freedesktop.DBus.Error.AccessDenied: denied");
+        let closed = Answer::error("the bus closed the connection");
+        assert_eq!(
+            portal(Box::new(on("ListActivatableNames", denied()))),
+            error
+        );
+        for member in ["Introspect", "ReadOne"] {
+            assert_eq!(
+                portal(Box::new(on(member, vec![Out::HangUp]))),
+                closed,
+                "{member}"
+            );
+        }
+        let get_version = |out: Vec<Out>| {
+            move |call: &Message| {
+                (fake::member(call) == "Get"
+                    && fake::arg(call, 0) == "org.freedesktop.portal.Settings")
+                    .then(|| out.clone())
+            }
+        };
+        assert_eq!(portal(Box::new(get_version(vec![Out::HangUp]))), closed);
+        // An error reply leaves that part out; the rest still answers.
+        let answer = portal(Box::new(on("Introspect", denied())));
+        assert_eq!(answer.data().unwrap()["interfaces"], Value::Null);
+        let answer = portal(Box::new(get_version(denied())));
+        assert_eq!(answer.data().unwrap()["settings_version"], Value::Null);
+        let answer = portal(Box::new(on("ReadOne", denied())));
+        assert_eq!(
+            answer.data().unwrap()["color_scheme"],
+            json!({ "error": { "name": "org.freedesktop.DBus.Error.AccessDenied", "message": "denied" } })
+        );
+        let answer = portal(Box::new(on("ReadOne", Vec::new())));
+        assert_eq!(
+            answer.data().unwrap()["color_scheme"],
+            json!({ "timeout": true })
+        );
+    }
+
+    #[test]
+    fn user_units_that_are_not_loaded_or_fail() {
+        let systemd = |change: Change| {
+            let (_bus, env) = bus_with(change);
+            ask_systemd(&env)
+        };
+        let [units, environment] = systemd(Box::new(on(
+            "GetUnit",
+            vec![Out::Error(
+                "org.freedesktop.systemd1.NoSuchUnit",
+                "not loaded",
+            )],
+        )));
+        assert_eq!(
+            units.data(),
+            Some(&json!([{
+                "unit": COMPOSITOR_UNIT,
+                "load_state": null,
+                "active_state": "inactive",
+                "sub_state": "dead",
+                "result": null,
+                "n_restarts": null,
+            }]))
+        );
+        assert_eq!(environment.data(), Some(&json!(["DISPLAY=:0"])));
+        let [units, _] = systemd(Box::new(on("GetUnit", vec![Out::Return(Body::new().u(1))])));
+        assert_eq!(units, Answer::error("GetUnit returned no object path"));
+        let [units, _] = systemd(Box::new(on(
+            "GetUnit",
+            vec![Out::Error("org.freedesktop.DBus.Error.AccessDenied", "")],
+        )));
+        assert_eq!(
+            units,
+            Answer::error("org.freedesktop.DBus.Error.AccessDenied")
+        );
+        // The connection drops while the properties are read: the units
+        // and the environment both fail.
+        let [units, environment] = systemd(Box::new(|call: &Message| {
+            (fake::arg(call, 1) == "SubState").then(|| vec![Out::HangUp])
+        }));
+        let closed = Answer::error("the bus closed the connection");
+        assert_eq!((units, environment.status), (closed, Status::Error));
+        let environment = |out: Vec<Out>| {
+            let [_, environment] = systemd(Box::new(move |call: &Message| {
+                (fake::arg(call, 1) == "Environment").then(|| out.clone())
+            }));
+            environment
+        };
+        assert_eq!(
+            environment(vec![Out::Return(Body::new().variant_s("DISPLAY=:0"))]),
+            Answer::error("Environment is not a list of strings")
+        );
+        assert_eq!(
+            environment(vec![Out::Error(
+                "org.freedesktop.DBus.Error.AccessDenied",
+                "no"
+            )]),
+            Answer::error("org.freedesktop.DBus.Error.AccessDenied: no")
+        );
+    }
+
+    #[test]
+    fn the_journal_is_read_once_and_its_failures_are_answers() {
+        let dir = crate::testutil::TempTree::new();
+        let reader = |script: &str| {
+            let journalctl = super::journal::tests::program(&dir, script);
+            Probes::live_reading(LiveEnv::default(), None, Some(journalctl))
+        };
+        let probes = reader(r#"printf '{"MESSAGE":"picom crashed"}\n'"#);
+        assert_eq!(
+            probes.data(JOURNAL),
+            Some(&json!([{ "MESSAGE": "picom crashed" }]))
+        );
+        let probes = reader("echo nothing like json");
+        assert_eq!(
+            probes.answer(JOURNAL),
+            &Answer::error("line 1 is not a JSON object")
+        );
+        let probes = reader("exit 1");
+        assert_eq!(probes.answer(JOURNAL), &Answer::unavailable());
+        // The default reader is journalctl itself.
+        let probes = Probes::live(LiveEnv::default(), None, true);
+        assert!(matches!(
+            &probes.mode,
+            Mode::Live(live) if live.journal.as_deref() == Some(Path::new(journal::PROGRAM))
+        ));
+    }
+
+    #[test]
+    fn status_words_and_the_other_modes_debug_forms() {
+        let words: Vec<&str> = [
+            Status::Ok,
+            Status::Unavailable,
+            Status::Timeout,
+            Status::Error,
+        ]
+        .into_iter()
+        .map(Status::as_str)
+        .collect();
+        assert_eq!(words, ["ok", "unavailable", "timeout", "error"]);
+        assert_eq!(format!("{:?}", Probes::default()), "Probes(off)");
+        let replay = Probes::replay(Recording {
+            session: None,
+            socket: None,
+            recorded_at: None,
+            probes: BTreeMap::new(),
+        });
+        assert_eq!(format!("{replay:?}"), "Probes(snapshot)");
+        assert_eq!(replay.env(), None);
+        assert_eq!(replay.session(), None);
+        assert_eq!(replay.socket(), None);
+        // Without a socket variable no window manager is asked.
+        let alone = Probes::live(LiveEnv::default(), None, false);
+        assert_eq!(alone.session(), None);
+        assert_eq!(alone.answer(WM_VERSION), &Answer::unavailable());
+        assert_eq!(Probes::off().socket(), None);
     }
 }

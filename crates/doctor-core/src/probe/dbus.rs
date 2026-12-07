@@ -1218,12 +1218,17 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn read_call(stream: &mut UnixStream) -> Message {
+        try_read_call(stream).unwrap()
+    }
+
+    /// The next message, or `None` when the client hung up.
+    pub(crate) fn try_read_call(stream: &mut UnixStream) -> Option<Message> {
         let mut buf = vec![0u8; 16];
-        stream.read_exact(&mut buf).unwrap();
+        stream.read_exact(&mut buf).ok()?;
         let total = message_length(&buf).unwrap().unwrap();
         buf.resize(total, 0);
         stream.read_exact(&mut buf[16..]).unwrap();
-        parse_message(&buf).unwrap()
+        Some(parse_message(&buf).unwrap())
     }
 
     #[test]
