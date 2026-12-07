@@ -64,3 +64,51 @@ pub fn services(inputs: &Inputs) -> Result<Vec<Service>, FsError> {
 
 /// The well-known name of the notification service.
 pub const NOTIFICATIONS: &str = "org.freedesktop.Notifications";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use super::super::tests::{read_inputs, sway_tree};
+
+    #[test]
+    fn services_by_file_name_the_first_directory_winning() {
+        let tree = sway_tree();
+        tree.file(
+            "/home/u/.local/share/dbus-1/services/n.service",
+            "[D-BUS Service]\nName=org.freedesktop.Notifications\nExec=/usr/bin/dunst --startup\n",
+        )
+        .file(
+            "/usr/share/dbus-1/services/n.service",
+            "[D-BUS Service]\nName=other\n",
+        )
+        .file(
+            "/usr/share/dbus-1/services/noname.service",
+            "[D-BUS Service]\nExec=x\n",
+        )
+        .file(
+            "/usr/local/share/dbus-1/services/noexec.service",
+            "[D-BUS Service]\nName= a.b \n",
+        )
+        .dir("/usr/share/dbus-1/services/dir.service")
+        .file("/usr/share/dbus-1/services/readme", "");
+        let inputs = read_inputs(&tree, Some("/home/u"), None);
+        assert_eq!(
+            services(&inputs).unwrap(),
+            [
+                Service {
+                    path: "/home/u/.local/share/dbus-1/services/n.service".into(),
+                    name: NOTIFICATIONS.into(),
+                    line: 2,
+                    program: Some("/usr/bin/dunst".into()),
+                },
+                Service {
+                    path: "/usr/local/share/dbus-1/services/noexec.service".into(),
+                    name: "a.b".into(),
+                    line: 2,
+                    program: None,
+                },
+            ]
+        );
+    }
+}

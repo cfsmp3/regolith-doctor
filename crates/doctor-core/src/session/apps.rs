@@ -148,3 +148,85 @@ pub fn evaluate(inputs: &Inputs, model: &SessionModel) -> Result<Vec<App>, FsErr
     }
     Ok(apps)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use super::super::SPECS;
+    use super::super::tests::{read_inputs, sway_tree};
+
+    /// A desktop entry's text with `extra` lines.
+    fn entry(extra: &str) -> String {
+        format!("[Desktop Entry]\nType=Application\nName=x\nExec=x\n{extra}")
+    }
+
+    #[test]
+    fn the_application_list_of_a_session() {
+        let tree = sway_tree();
+        let deep = format!("/usr/share/applications/{}deep.desktop", "d/".repeat(9));
+        tree.file(
+            "/home/u/.profile",
+            "export XDG_DATA_DIRS=/usr/share:/usr/share/\n",
+        )
+        .file("/home/u/.local/share/applications/a.desktop", entry(""))
+        .file("/usr/share/applications/a.desktop", entry("Hidden=true\n"))
+        .file(
+            "/usr/share/applications/sub/b.desktop",
+            entry("Hidden=true\n"),
+        )
+        .file(
+            "/usr/share/applications/c.desktop",
+            entry("NoDisplay=true\n"),
+        )
+        .file(
+            "/usr/share/applications/d.desktop",
+            entry("OnlyShowIn=KDE;\n"),
+        )
+        .file(
+            "/usr/share/applications/e.desktop",
+            entry("TryExec=no-such-program\n"),
+        )
+        .file(
+            "/usr/share/applications/f.desktop",
+            "[Desktop Entry]\nType=Link\n",
+        )
+        .file("/usr/share/applications/notes.txt", "")
+        .file(&deep, entry(""));
+        let inputs = read_inputs(&tree, Some("/home/u"), None);
+        let model = SessionModel::build(&inputs, &SPECS[1]).unwrap();
+        assert_eq!(
+            dirs(&inputs, &model),
+            [
+                "/home/u/.local/share/applications",
+                "/usr/share/applications"
+            ]
+        );
+        let apps = evaluate(&inputs, &model).unwrap();
+        let verdicts: Vec<(&str, Verdict)> =
+            apps.iter().map(|a| (a.id.as_str(), a.verdict)).collect();
+        assert_eq!(
+            verdicts,
+            [
+                ("a.desktop", Verdict::Listed),
+                ("c.desktop", Verdict::NoDisplay),
+                ("d.desktop", Verdict::NotShown),
+                ("e.desktop", Verdict::TryExec),
+                ("f.desktop", Verdict::NotLoaded),
+                ("sub-b.desktop", Verdict::Hidden),
+            ]
+        );
+        // The first file of an id wins; the others are kept in order.
+        assert_eq!(
+            apps[0].files,
+            [
+                "/home/u/.local/share/applications/a.desktop",
+                "/usr/share/applications/a.desktop"
+            ]
+        );
+        assert_eq!(
+            apps[0].entry.path,
+            "/home/u/.local/share/applications/a.desktop"
+        );
+    }
+}

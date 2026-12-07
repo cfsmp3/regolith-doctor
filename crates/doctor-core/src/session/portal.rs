@@ -493,4 +493,86 @@ mod tests {
             Some("gnome")
         );
     }
+
+    #[test]
+    fn settings_gather_every_backend_and_empty_entries_are_skipped() {
+        let b = installed();
+        let x11 = desktops("Regolith:GNOME");
+        let gathered = choose(
+            "Settings",
+            &[config("/c", &[("Settings", "*;none")])],
+            &b,
+            &x11,
+        );
+        // `*` gathers every backend for Settings; the `none` after it no
+        // longer counts.
+        assert_eq!(gathered.backends, ["gnome", "gtk"]);
+        assert_eq!(gathered.via, Via::Config("/c".into(), 2));
+        let skipped = choose(
+            "FileChooser",
+            &[config("/c", &[("FileChooser", ";gtk")])],
+            &b,
+            &x11,
+        );
+        assert_eq!(skipped.backend(), Some("gtk"));
+    }
+
+    #[test]
+    fn backends_and_configuration_files_from_the_tree() {
+        use super::super::tests::{read_inputs, sway_tree};
+        let tree = sway_tree();
+        tree.file(
+            "/home/u/.local/share/xdg-desktop-portal/portals/wlr.portal",
+            "[portal]\nDBusName=org.freedesktop.impl.portal.desktop.wlr\nInterfaces=org.freedesktop.impl.portal.Screenshot;\nUseIn=sway\n",
+        )
+        .file("/usr/share/xdg-desktop-portal/portals/wlr.portal", "[portal]\nInterfaces=\n")
+        .file("/usr/share/xdg-desktop-portal/portals/broken.portal", "junk\n")
+        .file("/usr/share/xdg-desktop-portal/portals/readme", "")
+        .dir("/usr/share/xdg-desktop-portal/portals/dir.portal")
+        .file(
+            "/usr/share/xdg-desktop-portal/regolith-wayland-portals.conf",
+            "[preferred]\ndefault=wlr\n",
+        )
+        .file("/usr/share/xdg-desktop-portal/portals.conf", "[preferred]\ndefault=gtk\n")
+        .file("/usr/local/share/xdg-desktop-portal/portals.conf", "[preferred]\ndefault=gtk\n")
+        .file(
+            "/usr/share/wayland-sessions/regolith-wayland.desktop",
+            "[Desktop Entry]\nDesktopNames=Regolith-Wayland;\n",
+        )
+        .file("/home/u/.profile", "export XDG_DATA_DIRS=/usr/share:/usr/share:/usr/local/share\n");
+        let inputs = read_inputs(&tree, Some("/home/u"), None);
+        let model = super::super::SessionModel::build(&inputs, &super::super::SPECS[1]).unwrap();
+        let portals = evaluate(&inputs, &model).unwrap();
+        assert_eq!(portals.backends.len(), 1);
+        let wlr = &portals.backends["wlr"];
+        assert_eq!(
+            wlr.path,
+            "/home/u/.local/share/xdg-desktop-portal/portals/wlr.portal"
+        );
+        assert_eq!(
+            wlr.dbus_name.as_deref(),
+            Some("org.freedesktop.impl.portal.desktop.wlr")
+        );
+        assert_eq!(wlr.use_in, ["sway"]);
+        // The desktop's own file first in each directory; a file read once
+        // is not read again.
+        let paths: Vec<&str> = portals.configs.iter().map(|c| c.path.as_str()).collect();
+        assert_eq!(
+            paths,
+            [
+                "/usr/share/xdg-desktop-portal/regolith-wayland-portals.conf",
+                "/usr/local/share/xdg-desktop-portal/portals.conf"
+            ]
+        );
+        assert_eq!(portals.config(), Some(paths[0]));
+        assert!(!portals.fallback());
+        assert_eq!(portals.choices["Screenshot"].backend(), Some("wlr"));
+        // Without any file: the fallback.
+        let bare = sway_tree();
+        let inputs = read_inputs(&bare, Some("/home/u"), None);
+        let model = super::super::SessionModel::build(&inputs, &super::super::SPECS[1]).unwrap();
+        let portals = evaluate(&inputs, &model).unwrap();
+        assert!(portals.fallback());
+        assert_eq!(portals.config(), None);
+    }
 }

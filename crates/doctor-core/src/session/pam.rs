@@ -71,9 +71,8 @@ pub fn parse_conf(text: &str) -> Vec<Setting> {
             continue;
         }
         let mut words = split_words(line).into_iter();
-        let Some(name) = words.next() else {
-            continue;
-        };
+        // A line with something on it has a first word.
+        let name = words.next().unwrap_or_default();
         if !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') || name.is_empty() {
             continue;
         }
@@ -120,9 +119,8 @@ fn split_words(line: &str) -> Vec<String> {
             _ => word.push(c),
         }
     }
-    if !word.is_empty() {
-        words.push(word);
-    }
+    // A trimmed line ends in a word.
+    words.extend((!word.is_empty()).then_some(word));
     words
 }
 
@@ -171,6 +169,18 @@ mod tests {
                 ("B".into(), Some("b c".into())),
                 ("C".into(), None),
             ]
+        );
+    }
+
+    #[test]
+    fn conf_lines_with_odd_names_and_words() {
+        assert_eq!(
+            parse_conf("BAD-NAME DEFAULT=x\nA  JUNK DEFAULT=\"a b\"\n"),
+            [Setting {
+                name: "A".into(),
+                value: Some("a b".into()),
+                line: 2
+            }]
         );
     }
 }

@@ -131,3 +131,100 @@ pub fn candidates(
     out.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(out)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use super::super::autostart;
+    use super::super::tests::{read_inputs, sway_tree};
+    use super::super::{SPECS, SessionModel};
+
+    #[test]
+    fn notification_daemons_from_services_autostart_and_partials() {
+        let tree = sway_tree();
+        tree.file(
+            "/usr/share/dbus-1/services/n.service",
+            "[D-BUS Service]\nName=org.freedesktop.Notifications\nExec=/usr/bin/mako\n",
+        )
+        .file(
+            "/usr/share/dbus-1/services/m.service",
+            "[D-BUS Service]\nName=org.freedesktop.Notifications\n",
+        )
+        .file(
+            "/usr/share/dbus-1/services/o.service",
+            "[D-BUS Service]\nName=org.other\nExec=x\n",
+        )
+        .file(
+            "/etc/xdg/autostart/dunst.desktop",
+            "[Desktop Entry]\nType=Application\nExec=/usr/bin/dunst\n",
+        )
+        .file(
+            "/etc/xdg/autostart/noexec.desktop",
+            "[Desktop Entry]\nType=Application\n",
+        )
+        .file(
+            "/etc/xdg/autostart/other.desktop",
+            "[Desktop Entry]\nType=Application\nExec=picom\n",
+        )
+        .file(
+            "/etc/xdg/autostart/off.desktop",
+            "[Desktop Entry]\nType=Application\nExec=dunst\nHidden=true\n",
+        )
+        .file(ROFICATION_PARTIAL, "");
+        let inputs = read_inputs(&tree, Some("/home/u"), None);
+        let model = SessionModel::build(&inputs, &SPECS[1]).unwrap();
+        let items = autostart::evaluate(&inputs, &model).unwrap();
+        let found = candidates(&inputs, Session::Sway, &items).unwrap();
+        let summary: Vec<(&str, &str, &str, Option<u32>)> = found
+            .iter()
+            .map(|c| (c.source.as_str(), c.path.as_str(), c.name.as_str(), c.line))
+            .collect();
+        assert_eq!(
+            summary,
+            [
+                (
+                    "autostart",
+                    "/etc/xdg/autostart/dunst.desktop",
+                    "dunst",
+                    None
+                ),
+                (
+                    "service",
+                    "/usr/share/dbus-1/services/m.service",
+                    "",
+                    Some(2)
+                ),
+                (
+                    "service",
+                    "/usr/share/dbus-1/services/n.service",
+                    "mako",
+                    Some(2)
+                ),
+                ("partial", ROFICATION_PARTIAL, ROFICATION, None),
+            ]
+        );
+        assert_eq!(found[0].id.as_deref(), Some("dunst.desktop"));
+        // The i3 session also has its own partial; GNOME has none.
+        assert_eq!(rofication_partials(Session::I3).len(), 2);
+        assert!(rofication_partials(Session::Gnome).is_empty());
+        assert_eq!(base("/usr/bin/dunst"), "dunst");
+    }
+
+    #[test]
+    fn an_autostart_item_without_a_winner_is_passed_over() {
+        let tree = sway_tree();
+        let inputs = read_inputs(&tree, Some("/home/u"), None);
+        let item = autostart::Item {
+            id: "x.desktop".into(),
+            winner: None,
+            reason: None,
+            shadowed: Vec::new(),
+        };
+        assert!(
+            candidates(&inputs, Session::I3, &[item])
+                .unwrap()
+                .is_empty()
+        );
+    }
+}

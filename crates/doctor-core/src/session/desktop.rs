@@ -362,4 +362,43 @@ mod tests {
         );
         assert_eq!(exec_program("  "), None);
     }
+
+    #[test]
+    fn key_files_stop_at_what_they_cannot_read() {
+        let file = |text: &[u8]| KeyFile::parse(text);
+        // Not UTF-8, a group header without its `]`, a line without `=`,
+        // a key before any group: nothing after them is read.
+        assert!(!file(b"\xff[Desktop Entry]\nType=Application\n").valid);
+        assert_eq!(
+            file(b"[Desktop Entry\nType=Application\n").first_group,
+            None
+        );
+        assert!(
+            file(b"[Desktop Entry]\njunk\nType=Application\n")
+                .string("Type")
+                .is_none()
+        );
+        assert!(
+            file(b"Type=Application\n[Desktop Entry]\n")
+                .first_group
+                .is_none()
+        );
+        // A TryExec that resolves loads.
+        let entry = DesktopEntry::new(
+            "/x",
+            b"[Desktop Entry]\nType=Application\nTryExec=x\nExec=\"/opt/a\\\"b\" -x\n",
+        );
+        assert_eq!(entry.load(&|_| true), Ok(()));
+        assert_eq!(entry.program().as_deref(), Some("/opt/a\"b"));
+        assert_eq!(exec_program("\"/opt/a\\").as_deref(), Some("/opt/a"));
+    }
+
+    #[test]
+    fn escapes_in_strings_and_lists() {
+        assert_eq!(
+            unescape("a\\sb\\nc\\td\\re\\\\f\\xg\\"),
+            "a b\nc\td\re\\f\\xg"
+        );
+        assert_eq!(string_list("a\\xb;c\\"), ["a\\xb", "c"]);
+    }
 }

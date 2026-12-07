@@ -140,4 +140,48 @@ mod tests {
         assert_eq!(r.package_version(), Some("4.25.1-1"));
         assert_eq!(r.signal.as_deref(), Some("11"));
     }
+
+    use crate::testutil::TempTree;
+
+    #[test]
+    fn reports_in_the_crash_directory_with_their_upload_marks() {
+        let tree = TempTree::new();
+        tree.file(
+            "/var/crash/_usr_bin_i3.1000.crash",
+            " stray continuation\nno colon\nPackage: i3-wm\nSignal: 6\nOther: x\n",
+        )
+        .file("/var/crash/_usr_bin_i3.1000.upload", "")
+        .file("/var/crash/_usr_bin_i3.1000.uploaded", "")
+        .file(
+            "/var/crash/_usr_bin_sway.1000.crash",
+            "ExecutablePath: /usr/bin/sway\n",
+        )
+        .file("/var/crash/notes.txt", "")
+        .dir("/var/crash/dir.crash");
+        let fs = RootFs::new(tree.root()).unwrap();
+        let reports = reports(&fs).unwrap();
+        assert_eq!(reports.len(), 2);
+        assert_eq!(reports[0].package_name(), Some("i3-wm"));
+        assert_eq!(reports[0].package_version(), None);
+        assert_eq!(reports[0].signal.as_deref(), Some("6"));
+        assert!(reports[0].upload && reports[0].uploaded);
+        assert_eq!(reports[1].executable.as_deref(), Some("/usr/bin/sway"));
+        assert!(!reports[1].upload && !reports[1].uploaded);
+    }
+
+    #[test]
+    fn another_users_report_is_passed_over_and_a_link_loop_is_an_error() {
+        use std::os::unix::fs::PermissionsExt;
+        let tree = TempTree::new();
+        tree.file("/var/crash/_usr_bin_i3.0.crash", "Package: i3-wm\n");
+        let closed = tree.path("/var/crash/_usr_bin_i3.0.crash");
+        std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // Root may read it anyway; then there is nothing to check.
+        let denied = std::fs::read(&closed).is_err();
+        let fs = RootFs::new(tree.root()).unwrap();
+        let found = reports(&fs).unwrap();
+        assert_eq!(found.is_empty(), denied);
+        tree.link("/var/crash/loop.crash", "loop.crash");
+        assert!(matches!(reports(&fs), Err(FsError::TooManyLinks(_))));
+    }
 }
