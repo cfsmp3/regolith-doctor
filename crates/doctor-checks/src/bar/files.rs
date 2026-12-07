@@ -6,6 +6,9 @@
 //!   empty;
 //! - warning: a user file whose last line is lost for want of a newline
 //!   (fixed by adding it);
+//! - warning: a user file with no section that sets a global an earlier
+//!   file set, so every later block gets its value (a block written without
+//!   its `[name]` line);
 //! - warning: a leftover name in a folder that is read (a user one is moved
 //!   to `~/.config/regolith3/i3xrocks/disabled/`, which also settles a lost
 //!   last line in it; a shipped one needs root);
@@ -43,6 +46,7 @@ pub(super) fn evaluate(desktop: &mut Desktop<'_>) -> Result<Vec<Proposal>, Check
             out.push(broken_file(bar, broken, failure));
         }
     }
+    out.extend(sectionless_globals(bar));
     let user_read = bar.read.contains(&bar.user_dir);
     let user_complete = user_read
         && !user_files
@@ -173,6 +177,59 @@ pub(super) fn evaluate(desktop: &mut Desktop<'_>) -> Result<Vec<Proposal>, Check
         }
     }
     Ok(out)
+}
+
+/// Globals of user files that define no block and replace a global an
+/// earlier file of the folder set, with the blocks after them that take the
+/// new value: one warning per line.
+fn sectionless_globals(bar: &Bar) -> Vec<Proposal> {
+    let mut out = Vec::new();
+    for (index, global) in bar.globals.iter().enumerate() {
+        if !global.user || bar.blocks.iter().any(|b| b.path == global.path) {
+            continue;
+        }
+        let Some(earlier) = bar.globals[..index]
+            .iter()
+            .rev()
+            .find(|e| e.user == global.user && e.key == global.key && e.path != global.path)
+        else {
+            continue;
+        };
+        let taken: Vec<String> = bar
+            .blocks
+            .iter()
+            .filter(|b| b.origin(&global.key) == Some((global.path.as_str(), global.line)))
+            .map(|b| format!("[{}]", b.name))
+            .collect();
+        if taken.is_empty() {
+            continue;
+        }
+        let name = global.path.rsplit('/').next().unwrap_or(&global.path);
+        let earlier_name = earlier.path.rsplit('/').next().unwrap_or(&earlier.path);
+        out.push(Proposal::manual(finding(
+            BarFiles::ID,
+            Severity::Warning,
+            FixClass::Auto,
+            &[Session::I3],
+            format!(
+                "{name} sets `{}={}` outside any section, so it replaces `{}` of {earlier_name} for every block after it: {}",
+                global.key,
+                global.value,
+                global.key,
+                taken.join(", ")
+            ),
+            vec![
+                at(
+                    &global.path,
+                    Some(global.line),
+                    "a property before any [section] line, which i3xrocks makes global",
+                ),
+                at(&earlier.path, Some(earlier.line), "the global it replaces"),
+            ],
+            "If the lines belong to one block, put its `[name]` line above them; if they are meant for every block, put them in the folder's first file.",
+        )));
+    }
+    out
 }
 
 fn move_repair(entry: &Entry, to: &str) -> Repair {

@@ -313,6 +313,57 @@ fn an_empty_user_folder_warns_and_tells_what_it_hides() {
 }
 
 #[test]
+fn a_user_file_without_a_section_that_changes_every_later_block() {
+    // The user's own folder: the setup file, then a file meant as a block
+    // but written without its [section] line, then the clock.
+    let tree = Tree::new("sectionless");
+    tree.file(
+        &format!("{CONF_D}/01_setup"),
+        "command=/usr/share/i3xrocks/scripts/$BLOCK_NAME\nseparator_block_width=25\n",
+    )
+    .file(&format!("{CONF_D}/20_test"), "command=echo TEST\n")
+    .file(&format!("{CONF_D}/40_time"), "[time]\ninterval=1\n");
+    let warnings = |tree: &Tree| -> Vec<(String, u64, String, String)> {
+        let report = tree.json(&["check", "--id", "BAR-001"]);
+        report["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|f| f["severity"] == "warning")
+            .map(|f| {
+                (
+                    f["evidence"][0]["path"].as_str().unwrap().to_owned(),
+                    f["evidence"][0]["line"].as_u64().unwrap_or(0),
+                    f["evidence"][1]["path"].as_str().unwrap_or("").to_owned(),
+                    f["message"].as_str().unwrap().to_owned(),
+                )
+            })
+            .collect()
+    };
+    let found = warnings(&tree);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(
+        (found[0].0.as_str(), found[0].1, found[0].2.as_str()),
+        (
+            "/home/user/.config/regolith3/i3xrocks/conf.d/20_test",
+            1,
+            "/home/user/.config/regolith3/i3xrocks/conf.d/01_setup"
+        )
+    );
+    assert!(found[0].3.contains("[time]"), "{found:?}");
+    // With its section line the file is a block of its own.
+    tree.file(&format!("{CONF_D}/20_test"), "[test]\ncommand=echo TEST\n");
+    assert_eq!(warnings(&tree), []);
+    // A new global no earlier file sets, or one no block comes after, is
+    // left alone: setting globals is how i3xrocks is configured.
+    tree.file(&format!("{CONF_D}/20_test"), "color=#ffffff\n");
+    assert_eq!(warnings(&tree), []);
+    tree.file(&format!("{CONF_D}/20_test"), "[test]\ncommand=echo TEST\n")
+        .file(&format!("{CONF_D}/90_last"), "command=echo LAST\n");
+    assert_eq!(warnings(&tree), []);
+}
+
+#[test]
 fn a_taken_destination_leaves_only_that_move_to_the_user() {
     let tree = Tree::new("taken");
     tree.file(&format!("{CONF_D}/10_time"), "[time]\ninterval=5")

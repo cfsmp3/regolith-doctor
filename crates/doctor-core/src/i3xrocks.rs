@@ -146,6 +146,21 @@ impl Block {
 /// A global property: key, value, file and line.
 type Global = (String, String, String, u32);
 
+/// A property set outside any section, as i3xrocks read it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GlobalDef {
+    /// The key.
+    pub key: String,
+    /// The value.
+    pub value: String,
+    /// The file.
+    pub path: String,
+    /// The line.
+    pub line: u32,
+    /// Whether the file is in the user folder.
+    pub user: bool,
+}
+
 /// What i3xrocks loads from its two folders.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Bar {
@@ -163,6 +178,9 @@ pub struct Bar {
     pub files: Vec<Entry>,
     /// The blocks, in bar order.
     pub blocks: Vec<Block>,
+    /// Every property set outside a section, in the order read (each
+    /// folder's globals apply to the blocks after them in that folder).
+    pub globals: Vec<GlobalDef>,
     /// Whether the bar shows the fatal error entry in front.
     pub fatal: bool,
 }
@@ -178,6 +196,7 @@ impl Bar {
             read: Vec::new(),
             files: Vec::new(),
             blocks: Vec::new(),
+            globals: Vec::new(),
             fatal: false,
         };
         let user = list(fs, user_dir)?;
@@ -330,7 +349,16 @@ impl Bar {
                         block.origins.insert(key.clone(), (path.to_owned(), number));
                         block.properties.insert(key, value);
                     }
-                    None => globals.push((key, value, path.to_owned(), number)),
+                    None => {
+                        self.globals.push(GlobalDef {
+                            key: key.clone(),
+                            value: value.clone(),
+                            path: path.to_owned(),
+                            line: number,
+                            user,
+                        });
+                        globals.push((key, value, path.to_owned(), number));
+                    }
                 },
                 Line::Error(reason) => {
                     entry.outcome = fail(number, reason);
@@ -357,6 +385,7 @@ impl Bar {
             read: Vec::new(),
             files: Vec::new(),
             blocks: Vec::new(),
+            globals: Vec::new(),
             fatal: false,
         };
         bar.folder(fs, package_dir, &names, false)?;
