@@ -10,7 +10,8 @@
 //! package whose `Depends` are not all installed is a warning naming what
 //! to install. On an rpm system the advice for a missing i3xrocks block
 //! script names its package when the enabled Regolith repositories offer
-//! it.
+//! it, and a bare package name such as `i3xrocks-time`, which is no
+//! command, gets the path of the package's script.
 
 use std::cell::OnceCell;
 
@@ -144,18 +145,21 @@ pub(super) fn evaluate(desktop: &mut Desktop<'_>) -> Result<Vec<Proposal>, Check
                     ),
                 )))
             }
-            Program::Missing(name) => out.push(Proposal::manual(finding(
-                BarPrograms::ID,
-                Severity::Error,
-                FixClass::ReportOnly,
-                &[c.session],
-                format!(
-                    "The {} of the bar block {} runs {name}, which is not installed",
-                    c.key, c.block
-                ),
-                vec![c.evidence],
-                missing_advice(desktop.cx, &name, c.key, &offer),
-            ))),
+            Program::Missing(name) => {
+                let script = installed_script(desktop, &name)?;
+                out.push(Proposal::manual(finding(
+                    BarPrograms::ID,
+                    Severity::Error,
+                    FixClass::ReportOnly,
+                    &[c.session],
+                    format!(
+                        "The {} of the bar block {} runs {name}, which is not installed",
+                        c.key, c.block
+                    ),
+                    vec![c.evidence],
+                    missing_advice(desktop.cx, &name, c.key, &offer, script.as_ref()),
+                )))
+            }
             Program::Found(path) => {
                 let Some(package) = desktop.owner(&path)? else {
                     continue;
@@ -197,27 +201,84 @@ fn i3xrocks_package(path: &str) -> Option<String> {
     Some(format!("i3xrocks-{name}"))
 }
 
+/// The block script a bare `i3xrocks-<name>` stands for: Regolith's
+/// i3xrocks packages are named so, but have no command of that name; their
+/// script is `/usr/share/i3xrocks/scripts/<name>`.
+fn i3xrocks_script(name: &str) -> Option<String> {
+    let block = name.strip_prefix("i3xrocks-")?;
+    if block.is_empty() || block.contains('/') {
+        return None;
+    }
+    let script = match block {
+        "next-workspace" => "next-workspace-widget",
+        other => other,
+    };
+    Some(format!("/usr/share/i3xrocks/scripts/{script}"))
+}
+
+/// On an rpm system, for a bare `i3xrocks-<name>`: its block script and
+/// the installed package that has it, when the script is there to run.
+fn installed_script(
+    desktop: &mut Desktop<'_>,
+    name: &str,
+) -> Result<Option<(String, String)>, CheckError> {
+    if Packager::of(&desktop.cx.fs).0 != PackageSystem::Rpm {
+        return Ok(None);
+    }
+    let Some(script) = i3xrocks_script(name) else {
+        return Ok(None);
+    };
+    if !matches!(
+        program::resolve(&desktop.cx.fs, &script, None)?,
+        Program::Found(_)
+    ) {
+        return Ok(None);
+    }
+    Ok(desktop.owner(&script)?.map(|package| (script, package)))
+}
+
 /// The advice for a program that is not there. On an rpm system, a block
 /// script of a Regolith i3xrocks package names the package when the
 /// enabled Regolith repositories offer it, and says how to check when the
-/// doctor cannot know.
-fn missing_advice(cx: &Context, name: &str, key: &str, offer: &OnceCell<Offer>) -> String {
+/// doctor cannot know. A bare `i3xrocks-<name>` is that package's name,
+/// not a command: the advice points to the script, which `installed`
+/// gives with its package when an installed package has it.
+fn missing_advice(
+    cx: &Context,
+    name: &str,
+    key: &str,
+    offer: &OnceCell<Offer>,
+    installed: Option<&(String, String)>,
+) -> String {
     let generic = format!("Install the package that provides {name}, or change the block's {key}.");
     if Packager::of(&cx.fs).0 != PackageSystem::Rpm {
         return generic;
     }
-    let Some(package) = i3xrocks_package(name) else {
-        return generic;
+    if let Some((script, package)) = installed {
+        return format!(
+            "{name} is no command: {package}, which is installed, has the block's script at {script}; make that the block's {key}."
+        );
+    }
+    let (package, then) = match (i3xrocks_package(name), i3xrocks_script(name)) {
+        (Some(package), _) => (package, String::new()),
+        (None, Some(script)) => (
+            name.to_owned(),
+            format!(" and make {script} the block's {key}"),
+        ),
+        (None, None) => return generic,
     };
     match offer.get_or_init(|| Offer::read(cx)).offers(&package) {
-        Offered::Yes => {
+        Offered::Yes if then.is_empty() => {
             format!("Install it with `sudo dnf install {package}`, or change the block's {key}.")
         }
+        Offered::Yes => format!(
+            "{name} is no command: install the package with `sudo dnf install {package}`{then}."
+        ),
         Offered::No => format!(
             "The enabled Regolith repositories have no {package}: change the block's {key}."
         ),
         Offered::Unknown => format!(
-            "If `dnf list {package}` finds the package, install it with `sudo dnf install {package}`; otherwise change the block's {key}."
+            "If `dnf list {package}` finds the package, install it with `sudo dnf install {package}`{then}; otherwise change the block's {key}."
         ),
     }
 }
@@ -255,10 +316,62 @@ mod tests {
     }
 
     #[test]
+    fn bare_package_names_stand_for_their_script() {
+        assert_eq!(
+            i3xrocks_script("i3xrocks-time").as_deref(),
+            Some("/usr/share/i3xrocks/scripts/time")
+        );
+        assert_eq!(
+            i3xrocks_script("i3xrocks-next-workspace").as_deref(),
+            Some("/usr/share/i3xrocks/scripts/next-workspace-widget")
+        );
+        assert_eq!(i3xrocks_script("i3xrocks-"), None);
+        assert_eq!(i3xrocks_script("i3xrocks-a/b"), None);
+        assert_eq!(i3xrocks_script("i3xrocks"), None);
+        assert_eq!(i3xrocks_script("/usr/share/i3xrocks/scripts/time"), None);
+    }
+
+    #[test]
+    fn bare_package_names_get_the_script_on_rpm() {
+        let advice = |tree: &TempTree, name: &str, installed: Option<(&str, &str)>| {
+            let cx = Context::new(RootFs::new(tree.root()).unwrap());
+            let installed = installed.map(|(s, p)| (s.to_owned(), p.to_owned()));
+            missing_advice(&cx, name, "command", &OnceCell::new(), installed.as_ref())
+        };
+        let script = "/usr/share/i3xrocks/scripts/time";
+        let offered = TempTree::new();
+        fedora_with_copr(&offered, Some(&["i3xrocks-time"]));
+        assert_eq!(
+            advice(&offered, "i3xrocks-time", Some((script, "i3xrocks-time"))),
+            "i3xrocks-time is no command: i3xrocks-time, which is installed, has the block's script at /usr/share/i3xrocks/scripts/time; make that the block's command."
+        );
+        assert_eq!(
+            advice(&offered, "i3xrocks-time", None),
+            "i3xrocks-time is no command: install the package with `sudo dnf install i3xrocks-time` and make /usr/share/i3xrocks/scripts/time the block's command."
+        );
+        assert_eq!(
+            advice(&offered, "i3xrocks-date", None),
+            "The enabled Regolith repositories have no i3xrocks-date: change the block's command."
+        );
+        // A script path keeps its advice.
+        assert_eq!(
+            advice(&offered, script, None),
+            "Install it with `sudo dnf install i3xrocks-time`, or change the block's command."
+        );
+        // dpkg: as before, whatever is installed.
+        let debian = TempTree::new();
+        debian.file("/etc/os-release", "ID=ubuntu\n");
+        assert_eq!(
+            advice(&debian, "i3xrocks-time", Some((script, "i3xrocks-time"))),
+            "Install the package that provides i3xrocks-time, or change the block's command."
+        );
+    }
+
+    #[test]
     fn missing_scripts_get_package_aware_advice_on_rpm() {
         let advice = |tree: &TempTree, name: &str| {
             let cx = Context::new(RootFs::new(tree.root()).unwrap());
-            missing_advice(&cx, name, "command", &OnceCell::new())
+            missing_advice(&cx, name, "command", &OnceCell::new(), None)
         };
         let script = "/usr/share/i3xrocks/scripts/bluetooth";
         let offered = TempTree::new();

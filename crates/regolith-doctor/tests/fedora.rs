@@ -431,3 +431,69 @@ fn program_resources_are_reported_in_one_sentence() {
     ubuntu.file(XRES, "wm.program.terminal: /snap/bin/ghostty\n");
     assert!(ubuntu.messages("CFG-016").is_empty());
 }
+
+#[test]
+fn bare_i3xrocks_package_names_point_to_the_installed_script() {
+    // Blocks that name the packages as commands, as old configurations do.
+    let blocks =
+        "[DATE]\ncommand=i3xrocks-date\ninterval=1\n\n[TIME]\ncommand=i3xrocks-time\ninterval=1\n";
+    let conf = "/home/user/.config/regolith3/i3xrocks/conf.d/config";
+    let script = "/usr/share/i3xrocks/scripts/time";
+    let fedora = Tree::new("bar002-bare", System::Fedora);
+    fedora
+        .rpms(vec![
+            Rpm::regolith("i3xrocks-time")
+                .with_files(vec![RpmFile::regular(script, "#!/bin/sh\n")]),
+        ])
+        .program(script)
+        .cache(&["i3xrocks-time"])
+        .file(conf, blocks);
+    let mut found = fedora.findings("BAR-002");
+    found.sort();
+    assert_eq!(
+        found,
+        [
+            (
+                format!("{conf}:2"),
+                "the command of the block [DATE]".to_owned(),
+                "The enabled Regolith repositories have no i3xrocks-date: change the block's command."
+                    .to_owned()
+            ),
+            (
+                format!("{conf}:6"),
+                "the command of the block [TIME]".to_owned(),
+                "i3xrocks-time is no command: i3xrocks-time, which is installed, has the block's script at /usr/share/i3xrocks/scripts/time; make that the block's command."
+                    .to_owned()
+            ),
+        ]
+    );
+    // Not installed but offered: install it, then name the script.
+    fedora.rpms(Vec::new());
+    std::fs::remove_file(fedora.host(script)).unwrap();
+    let found = fedora.findings("BAR-002");
+    assert_eq!(
+        found[1].2,
+        "i3xrocks-time is no command: install the package with `sudo dnf install i3xrocks-time` and make /usr/share/i3xrocks/scripts/time the block's command."
+    );
+    // Without dnf's cache the doctor cannot know.
+    std::fs::remove_dir_all(fedora.host("/var/cache/libdnf5")).unwrap();
+    let found = fedora.findings("BAR-002");
+    assert_eq!(
+        found[1].2,
+        "If `dnf list i3xrocks-time` finds the package, install it with `sudo dnf install i3xrocks-time` and make /usr/share/i3xrocks/scripts/time the block's command; otherwise change the block's command."
+    );
+
+    // Ubuntu: the advice as before, even with the script installed.
+    let ubuntu = Tree::new("bar002-bare-ubuntu", System::Ubuntu);
+    ubuntu.program(script).file(conf, blocks);
+    let mut found = ubuntu.findings("BAR-002");
+    found.sort();
+    let fixes: Vec<&str> = found.iter().map(|(_, _, fix)| fix.as_str()).collect();
+    assert_eq!(
+        fixes,
+        [
+            "Install the package that provides i3xrocks-date, or change the block's command.",
+            "Install the package that provides i3xrocks-time, or change the block's command.",
+        ]
+    );
+}
