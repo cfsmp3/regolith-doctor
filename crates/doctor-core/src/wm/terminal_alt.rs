@@ -494,4 +494,74 @@ mod tests {
             Some("--release super+Logo++")
         );
     }
+
+    #[test]
+    fn every_modifier_name_and_option_value() {
+        assert_eq!(
+            wm_keys("Mod2+Mod3+Mod5+Lock+Hyper+t"),
+            Some((
+                vec![
+                    "hyper".into(),
+                    "lock".into(),
+                    "mod2".into(),
+                    "mod3".into(),
+                    "mod5".into()
+                ],
+                "t".into()
+            ))
+        );
+        assert_eq!(wm_keys("Caps+t"), wm_keys("Lock+t"));
+        assert_eq!(
+            wm_keys("--input-device=1:1:kbd Ctrl+t"),
+            Some((vec!["control".into()], "t".into()))
+        );
+        assert!(!is_option("input-device"));
+        // An unknown desktop modifier counts under its own name.
+        assert_eq!(
+            desktop_keys("<Shft><Mod2><Mod3><Mod5><Foo>t"),
+            Some((
+                vec![
+                    "foo".into(),
+                    "mod2".into(),
+                    "mod3".into(),
+                    "mod5".into(),
+                    "shift".into()
+                ],
+                "t".into()
+            ))
+        );
+        assert_eq!(desktop_keys("<Shift>t"), wm_keys("Shift+t"));
+        assert_eq!(split_combination("++"), (Vec::new(), "plus"));
+    }
+
+    /// Settings from one schema file and no values.
+    fn schemas(xml: &str) -> Settings {
+        let tree = crate::testutil::TempTree::new();
+        tree.file(&format!("{SCHEMAS}/gschemas.compiled"), "")
+            .file(&format!("{SCHEMAS}/media-keys.gschema.xml"), xml);
+        let fs = crate::rootfs::RootFs::new(tree.root()).unwrap();
+        Settings::load(&fs, Some("/home/u")).unwrap()
+    }
+
+    #[test]
+    fn custom_shortcuts_that_cannot_be_read_take_no_key() {
+        let desktops = ["Regolith".to_owned()];
+        let media = format!(
+            "<schema id='{MEDIA_KEYS}' path='/org/gnome/settings-daemon/plugins/media-keys/'>
+    <key name='custom-keybindings' type='as'><default>['/c/a/']</default></key>
+  </schema>"
+        );
+        // No schema for the custom shortcuts.
+        let alone = schemas(&format!("<schemalist>{media}</schemalist>"));
+        assert!(bound(Some(&alone), &desktops, "Ctrl+Alt+t"));
+        // A binding that is not a string.
+        let odd = schemas(&format!(
+            "<schemalist>{media}
+  <schema id='{CUSTOM_KEYBINDING}'>
+    <key name='binding' type='as'><default>['&lt;Primary&gt;&lt;Alt&gt;t']</default></key>
+  </schema>
+</schemalist>"
+        ));
+        assert!(bound(Some(&odd), &desktops, "Ctrl+Alt+t"));
+    }
 }

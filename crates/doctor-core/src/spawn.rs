@@ -558,7 +558,7 @@ fn supervise(mut child: Child, timeout: Duration) -> Output {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::cell::RefCell;
 
@@ -566,11 +566,12 @@ mod tests {
         static STAND_INS: RefCell<Vec<(Program, String)>> = const { RefCell::new(Vec::new()) };
     }
 
-    /// The stand-in this thread's test set for `program`.
+    /// The stand-in this thread's test set last for `program`.
     pub(super) fn stand_in_for(program: Program) -> Option<String> {
         STAND_INS.with(|s| {
             s.borrow()
                 .iter()
+                .rev()
                 .find(|(p, _)| *p == program)
                 .map(|(_, path)| path.clone())
         })
@@ -585,9 +586,9 @@ mod tests {
     /// variables the doctor may set, its working directory and the
     /// configuration file after `-c`, if any.
     fn stand_in(tree: &crate::testutil::TempTree, program: Program) -> String {
-        let path = script(
+        stand_in_script(
             tree,
-            &format!("{program:?}"),
+            program,
             r#"echo "args=$*"
 echo "HOME=${HOME-unset}"
 echo "XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR-unset}"
@@ -599,7 +600,17 @@ echo "cwd=$(pwd)"
 while [ $# -gt 1 ]; do shift; done
 [ -f "$1" ] && cat "$1"
 echo "stderr of $0" >&2"#,
-        );
+        )
+    }
+
+    /// Starts `program`, on this thread, from a script in `tree` running
+    /// `body`, until another stand-in for it is set.
+    pub(crate) fn stand_in_script(
+        tree: &crate::testutil::TempTree,
+        program: Program,
+        body: &str,
+    ) -> String {
+        let path = script(tree, &format!("{program:?}"), body);
         STAND_INS.with(|s| s.borrow_mut().push((program, path.clone())));
         path
     }

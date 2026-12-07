@@ -682,13 +682,12 @@ impl World {
             read: HashSet::new(),
             table: Table::default(),
         };
-        if let Some(real) = fs.canonical(root).ok().flatten() {
-            walker.read.insert(real.clone());
-        }
+        let real = fs.canonical(root).ok().flatten();
+        walker.read.extend(real.clone());
         walker.unit(vec![Member {
             path: root.to_owned(),
             entry: root.to_owned(),
-            real: fs.canonical(root).ok().flatten(),
+            real,
             role: Role::Root,
             folder: None,
             included_from: None,
@@ -760,9 +759,7 @@ impl Walker<'_> {
     }
 
     fn push(&mut self, member: Member) -> usize {
-        if let Some(real) = &member.real {
-            self.read.insert(real.clone());
-        }
+        self.read.extend(member.real.clone());
         let package = match member.role {
             Role::Root => None,
             _ => self.world.owner(&member.path).map(str::to_owned),
@@ -821,15 +818,12 @@ impl Walker<'_> {
     /// default.
     fn resource(&self, key: &str, default: &str) -> (String, bool) {
         let key_bytes = key.as_bytes();
-        if self.defaults || self.resolved.uses_default(key_bytes) {
-            return (default.to_owned(), true);
-        }
         match self.resolved.lookup(key_bytes) {
-            Some(entry) => (
+            Some(entry) if !self.defaults && !self.resolved.uses_default(key_bytes) => (
                 String::from_utf8_lossy(&entry.definition.value).into_owned(),
                 false,
             ),
-            None => (default.to_owned(), true),
+            _ => (default.to_owned(), true),
         }
     }
 
@@ -1161,7 +1155,7 @@ impl Walker<'_> {
                 .canonical(&holder.path)
                 .ok()
                 .flatten()
-                .unwrap_or_else(|| PathBuf::from(&holder.path));
+                .unwrap_or(PathBuf::from(&holder.path));
             let dir = real
                 .parent()
                 .unwrap_or(Path::new("/"))
@@ -1242,10 +1236,13 @@ impl Walker<'_> {
             });
         }
         let mut members = Vec::new();
-        for partial in selection.in_force {
-            let Some(bytes) = self.fs.read(&partial.path).ok().flatten() else {
-                continue;
-            };
+        // A partial that can no longer be read is left out.
+        let fs = self.fs;
+        let readable = selection.in_force.into_iter().filter_map(|partial| {
+            let bytes = fs.read(&partial.path).ok().flatten()?;
+            Some((partial, bytes))
+        });
+        for (partial, bytes) in readable {
             members.push(Member {
                 real: self.fs.canonical(&partial.path).ok().flatten(),
                 role: if partial.folder.is_shipped() {
