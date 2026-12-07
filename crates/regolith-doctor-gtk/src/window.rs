@@ -385,11 +385,8 @@ impl Ui {
 
         let weak = Rc::downgrade(&ui);
         rescan.connect_clicked(move |_| {
-            if let Some(ui) = weak.upgrade() {
-                if !ui.state.borrow().busy {
-                    ui.enqueue(Job::Scan);
-                }
-            }
+            let Some(ui) = weak.upgrade() else { return };
+            ui.enqueue(Job::Scan);
         });
         for (button, value) in sessions.iter().zip(session_values) {
             let weak = Rc::downgrade(&ui);
@@ -411,49 +408,41 @@ impl Ui {
         }
         let weak = Rc::downgrade(&ui);
         info.connect_active_notify(move |switch| {
-            if let Some(ui) = weak.upgrade() {
-                ui.state.borrow_mut().filter.info = switch.is_active();
-                ui.show_findings();
-            }
+            let Some(ui) = weak.upgrade() else { return };
+            ui.state.borrow_mut().filter.info = switch.is_active();
+            ui.show_findings();
         });
         let weak = Rc::downgrade(&ui);
         findings.connect_row_selected(move |_, _| {
-            if let Some(ui) = weak.upgrade() {
-                ui.selection_changed();
-            }
+            let Some(ui) = weak.upgrade() else { return };
+            ui.selection_changed();
         });
         let weak = Rc::downgrade(&ui);
         changes.connect_row_selected(move |list, _| {
-            if let Some(ui) = weak.upgrade() {
-                let state = ui.state.borrow();
-                let text = selected_index(list)
-                    .and_then(|i| state.patches.get(i))
-                    .map_or("", String::as_str);
-                ui.patch.set_text(text);
-            }
+            let Some(ui) = weak.upgrade() else { return };
+            let state = ui.state.borrow();
+            let text = selected_index(list)
+                .and_then(|i| state.patches.get(i))
+                .map_or("", String::as_str);
+            ui.patch.set_text(text);
         });
         let weak = Rc::downgrade(&ui);
         apply.connect_clicked(move |_| {
-            if let Some(ui) = weak.upgrade() {
-                ui.apply_clicked();
-            }
+            let Some(ui) = weak.upgrade() else { return };
+            ui.apply_clicked();
         });
         let weak = Rc::downgrade(&ui);
         undo.connect_clicked(move |_| {
-            if let Some(ui) = weak.upgrade() {
-                let txid = {
-                    let state = ui.state.borrow();
-                    // A second click while the first undo runs would undo
-                    // one more transaction than the user saw.
-                    if state.busy {
-                        return;
-                    }
-                    selected_index(&ui.transactions)
-                        .and_then(|i| state.history.get(i))
-                        .map(|tx| tx.txid.clone())
-                };
-                ui.enqueue(Job::Undo(txid));
-            }
+            let Some(ui) = weak.upgrade() else { return };
+            let txid = {
+                let state = ui.state.borrow();
+                selected_index(&ui.transactions)
+                    .and_then(|i| state.history.get(i))
+                    .map(|tx| tx.txid.clone())
+            };
+            // A second click while the first undo runs would undo one more
+            // transaction than the user saw: `enqueue` drops it.
+            ui.enqueue(Job::Undo(txid));
         });
 
         // The window keeps the interface alive until it is closed.
@@ -466,18 +455,18 @@ impl Ui {
         ui.enqueue(Job::Scan);
     }
 
-    /// Queues a job and starts working through the queue unless that is
-    /// already happening.
+    /// Starts a job, unless another one is in progress: Rescan, Apply and
+    /// Undo do nothing while work is in progress.
     fn enqueue(self: &Rc<Self>, job: Job) {
-        let start = {
+        {
             let mut state = self.state.borrow_mut();
+            if std::mem::replace(&mut state.busy, true) {
+                return;
+            }
             state.queue.push_back(job);
-            !std::mem::replace(&mut state.busy, true)
-        };
-        if start {
-            self.set_sensitive();
-            glib::spawn_future_local(Rc::clone(self).work());
         }
+        self.set_sensitive();
+        glib::spawn_future_local(Rc::clone(self).work());
     }
 
     async fn work(self: Rc<Self>) {
@@ -488,19 +477,19 @@ impl Ui {
                 Some(Job::Scan) => self.scan().await,
                 Some(Job::Apply(planned, chosen)) => {
                     let target = Arc::clone(&self.target);
+                    let failed = vec!["refused: the fix failed unexpectedly".to_owned()];
                     let lines = gio::spawn_blocking(move || target.apply(&planned.plan, &chosen))
                         .await
-                        .unwrap_or_else(|_| {
-                            vec!["refused: the fix failed unexpectedly".to_owned()]
-                        });
+                        .unwrap_or(failed);
                     show_result(&self.apply_result, &lines.join("\n"));
                     self.scan().await;
                 }
                 Some(Job::Undo(txid)) => {
                     let target = Arc::clone(&self.target);
+                    let failed = "refused: the undo failed unexpectedly".to_owned();
                     let line = gio::spawn_blocking(move || target.undo(txid.as_deref()))
                         .await
-                        .unwrap_or_else(|_| "refused: the undo failed unexpectedly".to_owned());
+                        .unwrap_or(failed);
                     show_result(&self.undo_result, &line);
                     self.scan().await;
                 }
@@ -609,9 +598,6 @@ impl Ui {
     fn apply_clicked(self: &Rc<Self>) {
         let job = {
             let state = self.state.borrow();
-            if state.busy {
-                return;
-            }
             match &state.planned {
                 Ok(planned) => {
                     let chosen = state
@@ -753,4 +739,418 @@ fn finding_row(item: &glib::Object) -> gtk::Widget {
     }
     name(&row, &label);
     row.upcast()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+    use std::time::{Duration, Instant};
+
+    use doctor_core::testutil::TempTree;
+
+    use super::*;
+    use crate::fixtures::{self, LIST, TRUSTED, USER_FILE, read};
+
+    /// Every widget under `widget`, depth first.
+    fn descendants(widget: &gtk::Widget) -> Vec<gtk::Widget> {
+        let mut all = Vec::new();
+        let mut child = widget.first_child();
+        while let Some(current) = child {
+            all.push(current.clone());
+            all.extend(descendants(&current));
+            child = current.next_sibling();
+        }
+        all
+    }
+
+    /// The first widget of type `T` under `widget` that `pick` accepts.
+    fn find<T: IsA<gtk::Widget>>(widget: &impl IsA<gtk::Widget>, pick: impl Fn(&T) -> bool) -> T {
+        descendants(widget.upcast_ref())
+            .into_iter()
+            .filter_map(|w| w.downcast::<T>().ok())
+            .find(|w| pick(w))
+            .unwrap()
+    }
+
+    fn button(window: &gtk::ApplicationWindow, label: &str) -> gtk::Button {
+        find(window, |b: &gtk::Button| {
+            b.label().as_deref() == Some(label)
+        })
+    }
+
+    /// The text a row shows: its label, the label of its expander, or the
+    /// label of its toggle button.
+    fn row_text(row: &gtk::ListBoxRow) -> String {
+        let child = row.child().unwrap();
+        let label = child
+            .clone()
+            .downcast::<gtk::TreeExpander>()
+            .map_or(child.clone(), |expander| expander.child().unwrap());
+        match label.downcast::<gtk::Label>() {
+            Ok(label) => label.text().to_string(),
+            Err(other) => other
+                .downcast::<gtk::Button>()
+                .unwrap()
+                .label()
+                .unwrap()
+                .to_string(),
+        }
+    }
+
+    fn rows(list: &gtk::ListBox) -> Vec<String> {
+        (0..)
+            .map_while(|i| list.row_at_index(i))
+            .map(|row| row_text(&row))
+            .collect()
+    }
+
+    /// The labels of the findings list for `report` under `filter` and
+    /// `grouping`, every group expanded, and the findings of the rows.
+    fn expected(
+        report: &Report,
+        filter: Filter,
+        grouping: Grouping,
+    ) -> (Vec<String>, Vec<Option<Finding>>) {
+        let registry = doctor_checks::registry();
+        let shown = view::shown(report, &registry, filter);
+        let groups = view::groups(&shown, grouping, &report.skipped, &report.failures);
+        let mut labels = Vec::new();
+        let mut findings = Vec::new();
+        for group in groups {
+            labels.push(group.label);
+            findings.push(None);
+            for row in group.rows {
+                labels.push(row.label);
+                findings.push(row.finding);
+            }
+        }
+        (labels, findings)
+    }
+
+    /// The window's widgets the test drives.
+    struct Widgets {
+        window: gtk::ApplicationWindow,
+        rescan: gtk::Button,
+        summary: gtk::Label,
+        findings: gtk::ListBox,
+        detail: Vec<gtk::Label>,
+        evidence: gtk::ListBox,
+        fixes: gtk::ListBox,
+        explanation: gtk::TextView,
+        changes: gtk::ListBox,
+        guided: gtk::ListBox,
+        manual: gtk::ListBox,
+        patch: gtk::TextView,
+        apply: gtk::Button,
+        apply_result: gtk::Label,
+        transactions: gtk::ListBox,
+        undo: gtk::Button,
+        undo_result: gtk::Label,
+    }
+
+    impl Widgets {
+        fn of(window: gtk::ApplicationWindow) -> Widgets {
+            let stack: gtk::Stack = find(&window, |_: &gtk::Stack| true);
+            let page = |name: &str| stack.child_by_name(name).unwrap();
+            let findings_page = page("findings").downcast::<gtk::Paned>().unwrap();
+            let detail_area = findings_page.end_child().unwrap();
+            let lists = |widget: &gtk::Widget| -> Vec<gtk::ListBox> {
+                descendants(widget)
+                    .into_iter()
+                    .filter_map(|w| w.downcast::<gtk::ListBox>().ok())
+                    .collect()
+            };
+            let labels = |widget: &gtk::Widget| -> Vec<gtk::Label> {
+                descendants(widget)
+                    .into_iter()
+                    .filter_map(|w| w.downcast::<gtk::Label>().ok())
+                    .collect()
+            };
+            let detail_lists = lists(&detail_area);
+            let fixes_page = page("fixes").downcast::<gtk::Paned>().unwrap();
+            let fixes_left = fixes_page.start_child().unwrap();
+            let fixes_lists = lists(&fixes_left);
+            let history = page("history");
+            let rescan = button(&window, "Rescan");
+            Widgets {
+                summary: rescan
+                    .parent()
+                    .unwrap()
+                    .last_child()
+                    .and_downcast()
+                    .unwrap(),
+                findings: lists(&findings_page.start_child().unwrap())[0].clone(),
+                detail: labels(&detail_area)[..4].to_vec(),
+                evidence: detail_lists[0].clone(),
+                fixes: detail_lists[1].clone(),
+                explanation: find(&detail_area, |_: &gtk::TextView| true),
+                changes: fixes_lists[0].clone(),
+                guided: fixes_lists[1].clone(),
+                manual: fixes_lists[2].clone(),
+                patch: find(&fixes_page.end_child().unwrap(), |_: &gtk::TextView| true),
+                apply: button(&window, "Apply"),
+                apply_result: fixes_left.last_child().and_downcast().unwrap(),
+                transactions: lists(&history)[0].clone(),
+                undo: button(&window, "Undo"),
+                undo_result: history.last_child().and_downcast().unwrap(),
+                rescan,
+                window,
+            }
+        }
+
+        /// Runs the main loop until the window's work is done.
+        fn settle(&self) {
+            let context = glib::MainContext::default();
+            let deadline = Instant::now() + Duration::from_secs(120);
+            while !self.rescan.is_sensitive() || self.summary.text() == "Scanning…" {
+                assert!(Instant::now() < deadline, "the window never settled");
+                context.iteration(true);
+            }
+            while context.iteration(false) {}
+        }
+
+        fn toggle(&self, label: &str) {
+            find(&self.window, |b: &gtk::ToggleButton| {
+                b.label().as_deref() == Some(label)
+            })
+            .set_active(true);
+        }
+
+        fn select(&self, list: &gtk::ListBox, index: Option<i32>) {
+            list.select_row(index.and_then(|i| list.row_at_index(i)).as_ref());
+        }
+
+        fn detail(&self) -> Vec<String> {
+            self.detail.iter().map(|l| l.text().to_string()).collect()
+        }
+    }
+
+    fn text(view: &gtk::TextView) -> String {
+        let buffer = view.buffer();
+        buffer
+            .text(&buffer.start_iter(), &buffer.end_iter(), false)
+            .to_string()
+    }
+
+    fn drive(tree: &TempTree, checker: &Target) {
+        // The window is up: the application activated before going idle.
+        let window = gtk::Window::list_toplevels()
+            .into_iter()
+            .find_map(|w| w.downcast::<gtk::ApplicationWindow>().ok())
+            .unwrap();
+        assert_eq!(window.title().as_deref(), Some(TITLE));
+        let w = Widgets::of(window.clone());
+        w.settle();
+        let scan = checker.scan();
+        let report = &scan.report;
+
+        // The findings, as the session the window started with shows them.
+        let sway = Filter {
+            session: Some(Session::Sway),
+            info: true,
+        };
+        let (labels, findings) = expected(report, sway, Grouping::Area);
+        assert_eq!(rows(&w.findings), labels);
+        let shown = view::shown(report, &doctor_checks::registry(), sway);
+        assert_eq!(w.summary.text(), view::summary(&shown));
+        // By severity, then for both sessions, for i3, and without info.
+        w.toggle("By severity");
+        assert_eq!(
+            rows(&w.findings),
+            expected(report, sway, Grouping::Severity).0
+        );
+        w.toggle("Both sessions");
+        let both = Filter {
+            session: None,
+            ..sway
+        };
+        assert_eq!(
+            rows(&w.findings),
+            expected(report, both, Grouping::Severity).0
+        );
+        w.toggle("i3");
+        let i3 = Filter {
+            session: Some(Session::I3),
+            ..sway
+        };
+        assert_eq!(
+            rows(&w.findings),
+            expected(report, i3, Grouping::Severity).0
+        );
+        let info: gtk::Switch = find(&window, |_: &gtk::Switch| true);
+        info.set_active(false);
+        let no_info = Filter { info: false, ..i3 };
+        assert_eq!(
+            rows(&w.findings),
+            expected(report, no_info, Grouping::Severity).0
+        );
+        info.set_active(true);
+        w.toggle("Both sessions");
+        w.toggle("By area");
+        let (labels, findings_both) = expected(report, both, Grouping::Area);
+        assert_eq!(rows(&w.findings), labels);
+        drop(findings);
+
+        // A finding's detail; a group row shows none.
+        let index = findings_both.iter().position(Option::is_some).unwrap();
+        let finding = findings_both[index].clone().unwrap();
+        let detail = Detail::of(&finding);
+        w.select(&w.findings, Some(index as i32));
+        assert_eq!(
+            w.detail(),
+            [
+                detail.check.clone(),
+                detail.severity.clone(),
+                detail.sessions.clone(),
+                detail.message.clone()
+            ]
+        );
+        assert_eq!(rows(&w.evidence), detail.evidence);
+        assert_eq!(rows(&w.fixes), detail.fixes);
+        assert_eq!(text(&w.explanation), detail.explanation);
+        w.select(&w.findings, Some(0));
+        assert_eq!(w.detail(), ["", "", "", ""]);
+        // A rescan keeps the selected finding; a second click meanwhile
+        // starts nothing, and a filter changed meanwhile says it scans.
+        w.select(&w.findings, Some(index as i32));
+        w.rescan.emit_clicked();
+        w.rescan.emit_clicked();
+        // The scan starts on a later turn of the main loop, never at once.
+        while w.summary.text() != "Scanning…" {
+            glib::MainContext::default().iteration(true);
+        }
+        w.toggle("By severity");
+        assert_eq!(w.summary.text(), "Scanning…");
+        w.settle();
+        w.toggle("By area");
+        assert_eq!(w.detail()[0], detail.check);
+
+        // The plan: its changes with their patches, the manual items and the
+        // guided fixes to choose.
+        let planned = scan.plan.as_ref().unwrap();
+        let change_rows: Vec<String> = planned.changes.iter().map(view::change_row).collect();
+        assert_eq!(rows(&w.changes), change_rows);
+        let diffs = Plan::file_diffs(&planned.changes);
+        w.select(&w.changes, Some(1));
+        assert_eq!(text(&w.patch), String::from_utf8_lossy(&diffs[1]));
+        w.select(&w.changes, None);
+        assert_eq!(text(&w.patch), "");
+        let manual: Vec<String> = planned
+            .plan
+            .manual_docs()
+            .iter()
+            .map(view::manual_row)
+            .collect();
+        assert_eq!(rows(&w.manual), manual);
+        let guided = rows(&w.guided);
+        assert_eq!(guided.len(), 2, "{guided:?}");
+        assert!(
+            guided
+                .iter()
+                .all(|g| g.ends_with(LIST) || g.ends_with(TRUSTED)),
+            "{guided:?}"
+        );
+
+        // Apply the first guided fix and decline the other; a second click
+        // meanwhile applies nothing more.
+        let first = w
+            .guided
+            .row_at_index(0)
+            .unwrap()
+            .child()
+            .and_downcast::<gtk::ToggleButton>()
+            .unwrap();
+        first.set_active(true);
+        w.apply.emit_clicked();
+        w.apply.emit_clicked();
+        w.settle();
+        let result = w.apply_result.text().to_string();
+        let lines: Vec<&str> = result.lines().collect();
+        assert_eq!(lines.len(), 3, "{result}");
+        assert!(
+            lines[0].starts_with("transaction ") && lines[1].starts_with("transaction "),
+            "{result}"
+        );
+        assert!(
+            lines[2].starts_with("skipped ") && lines[2].ends_with(" (declined)"),
+            "{result}"
+        );
+        assert!(!read(tree, USER_FILE).contains("i3-wm."));
+        let history = checker.scan().history;
+        let history_rows: Vec<String> = history.iter().map(view::transaction_row).collect();
+        assert_eq!(rows(&w.transactions), history_rows);
+
+        // Undo the selected transaction, then the newest left, then none.
+        w.select(&w.transactions, Some(0));
+        w.undo.emit_clicked();
+        w.undo.emit_clicked();
+        w.settle();
+        assert_eq!(w.undo_result.text(), format!("undone {}", history[0].txid));
+        w.select(&w.transactions, None);
+        w.undo.emit_clicked();
+        w.settle();
+        assert_eq!(w.undo_result.text(), format!("undone {}", history[1].txid));
+        assert_eq!(read(tree, USER_FILE), "i3-wm.gaps.inner.size: 8\n");
+        assert!(read(tree, LIST).contains(" plucky v3.5"));
+        w.undo.emit_clicked();
+        w.settle();
+        assert_eq!(w.undo_result.text(), "refused: changed");
+
+        // A check that cannot run leaves no plan: its error shows, and
+        // Apply shows it again.
+        let sources = tree.path("/etc/apt/sources.list.d");
+        let mode = |mode: u32| {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&sources, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        mode(0o000);
+        w.rescan.emit_clicked();
+        w.settle();
+        mode(0o755);
+        let error = w.apply_result.text().to_string();
+        assert!(error.contains("failed to run"), "{error}");
+        assert!(rows(&w.changes).is_empty() && rows(&w.guided).is_empty());
+        w.apply_result.set_text("");
+        w.apply.emit_clicked();
+        assert_eq!(w.apply_result.text(), error);
+
+        // Activating again presents the one window; closing it ends the run.
+        let app = window.application().unwrap();
+        app.activate();
+        let windows = gtk::Window::list_toplevels()
+            .into_iter()
+            .filter(|w| w.is::<gtk::ApplicationWindow>())
+            .count();
+        assert_eq!(windows, 1);
+        window.close();
+    }
+
+    /// The window for the fixture tree, driven to the end and closed.
+    fn window_runs() {
+        let tree = fixtures::tree();
+        let home = Some(Path::new("/home/user"));
+        let checker = Target::new(tree.root(), home, None).unwrap();
+        let root = tree.root().to_str().unwrap().to_owned();
+        let cli =
+            crate::tests::parse(&["--root", &root, "--home", "/home/user", "--session", "sway"])
+                .unwrap();
+        glib::idle_add_local_once(move || drive(&tree, &checker));
+        assert_eq!(
+            crate::start(cli, gtk::init),
+            std::process::ExitCode::SUCCESS
+        );
+    }
+
+    #[test]
+    fn the_window_scans_filters_shows_applies_and_undoes() {
+        // Without a display there is no window to test, as without a
+        // pseudo-terminal there is no console to test.
+        let display = gtk::init().is_ok();
+        let what = [
+            "no display: the window is not tested",
+            "display: the window is tested",
+        ];
+        eprintln!("{}", what[usize::from(display)]);
+        display.then(window_runs).unwrap_or_default();
+    }
 }
