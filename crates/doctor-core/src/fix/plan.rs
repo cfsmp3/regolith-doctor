@@ -1457,4 +1457,1067 @@ mod tests {
         let after = render(b"", false, &[&end]).unwrap();
         assert_eq!(after.as_deref(), Some(&b""[..]));
     }
+
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::Arc;
+
+    use crate::finding::{Evidence, Severity};
+    use crate::fix::{Command as Run, FileEdit, Proposal, Repair, Stores};
+    use crate::id::Area;
+    use crate::probe::{LiveEnv, Probes};
+    use crate::registry::{Check, CheckError, CheckInfo};
+    use crate::rootfs::RootFs;
+    use crate::testutil::TempTree;
+
+    /// A check whose fixes are the proposals it was given.
+    struct Fixes {
+        id: CheckId,
+        proposals: Vec<Proposal>,
+        file_fixes: bool,
+        fail: bool,
+    }
+
+    impl Check for Fixes {
+        fn info(&self) -> CheckInfo {
+            CheckInfo {
+                id: self.id,
+                title: "fixes",
+                sessions: &[Session::I3, Session::Sway],
+                fix_class: FixClass::Auto,
+            }
+        }
+
+        fn run(&self, cx: &Context) -> Result<Vec<Finding>, crate::registry::CheckError> {
+            Ok(self.fixes(cx)?.into_iter().map(|p| p.finding).collect())
+        }
+
+        fn has_file_fixes(&self) -> bool {
+            self.file_fixes
+        }
+
+        fn fixes(&self, _cx: &Context) -> Result<Vec<Proposal>, CheckError> {
+            if self.fail {
+                return Err(CheckError::Other("broken".into()));
+            }
+            Ok(self.proposals.clone())
+        }
+    }
+
+    fn id(n: u16) -> CheckId {
+        CheckId::new(Area::Cfg, n)
+    }
+
+    fn check(n: u16, proposals: Vec<Proposal>) -> Fixes {
+        Fixes {
+            id: id(n),
+            proposals,
+            file_fixes: true,
+            fail: false,
+        }
+    }
+
+    /// A finding of check `n` with message `message`, about `path` at line 1
+    /// when given.
+    fn found(n: u16, message: &str, path: Option<&str>) -> Finding {
+        let finding = Finding::new(id(n), Severity::Warning, message);
+        match path {
+            Some(path) => finding.with_evidence(Evidence::file(path).at_line(1)),
+            None => finding,
+        }
+    }
+
+    fn proposal(finding: Finding, repair: Repair) -> Proposal {
+        Proposal { finding, repair }
+    }
+
+    fn edit(path: &str, edit: Edit) -> FileEdit {
+        FileEdit {
+            path: path.to_owned(),
+            edit,
+        }
+    }
+
+    /// Edits of check `n` with message `message`.
+    fn fix(n: u16, message: &str, edits: Vec<FileEdit>) -> Proposal {
+        proposal(found(n, message, None), Repair::Edits(edits))
+    }
+
+    fn splice(range: std::ops::Range<usize>, expect: &str, with: &str) -> Edit {
+        Edit::Splice {
+            range,
+            expect: expect.into(),
+            with: with.into(),
+        }
+    }
+
+    fn context(tree: &TempTree) -> Context {
+        Context::new(RootFs::new(tree.root()).unwrap())
+    }
+
+    fn registry(checks: Vec<Fixes>) -> Registry {
+        let mut registry = Registry::new();
+        for check in checks {
+            registry.register(Box::new(check));
+        }
+        registry
+    }
+
+    fn build(tree: &TempTree, checks: Vec<Fixes>) -> Result<Plan, FixError> {
+        Plan::build(&context(tree), &registry(checks), &[])
+    }
+
+    fn reasons(plan: &Plan) -> Vec<Option<Reason>> {
+        plan.items()
+            .iter()
+            .map(|item| match item.outcome {
+                Outcome::Manual(reason) => Some(reason),
+                Outcome::Edits(_) | Outcome::Action(_) => None,
+            })
+            .collect()
+    }
+
+    fn manual_reasons(plan: &Plan) -> Vec<Reason> {
+        plan.manual_docs().iter().map(|m| m.reason).collect()
+    }
+
+    #[test]
+    fn each_repair_becomes_an_item() {
+        let tree = TempTree::new();
+        tree.file("/etc/a", "a\n");
+        let proposals = vec![
+            proposal(found(1, "1 by hand", None), Repair::None),
+            proposal(found(1, "2 locked", None), Repair::Refused(Reason::Locked)),
+            proposal(
+                found(1, "3 command", Some("/etc/a")).with_fix(FixClass::Guided, "run it"),
+                Repair::Command(Run {
+                    command: "gsettings set a b c".into(),
+                    undo: Some("gsettings reset a b".into()),
+                }),
+            ),
+            proposal(
+                found(1, "4 action", None),
+                Repair::Action(SessionAction::reload(Session::Sway, "/run/sway.sock")),
+            ),
+            proposal(
+                found(1, "5 resources", None),
+                Repair::Resources(vec!["Xft.dpi: 96".into()]),
+            ),
+            fix(1, "6 edit", vec![edit("/etc/a", splice(0..1, "a", "b"))]),
+        ];
+        let plan = build(&tree, vec![check(1, proposals)]).unwrap();
+        // Findings without evidence come first, by message.
+        assert_eq!(
+            reasons(&plan),
+            [
+                Some(Reason::Manual),
+                Some(Reason::Locked),
+                // A snapshot or another root has no session to act on.
+                Some(Reason::NeedsSession),
+                Some(Reason::Manual),
+                None,
+                Some(Reason::Manual)
+            ]
+        );
+        let manual = plan.manual_docs();
+        assert_eq!(manual[3].resources, Some(vec!["Xft.dpi: 96".to_owned()]));
+        assert_eq!(manual[4].command.as_deref(), Some("gsettings set a b c"));
+        assert_eq!(
+            manual[4].undo_command.as_deref(),
+            Some("gsettings reset a b")
+        );
+        assert_eq!(
+            (manual[4].path.as_deref(), manual[4].line),
+            (Some("/etc/a"), Some(1))
+        );
+        let items = plan.items();
+        assert!(items[5].is_guided() && !items[0].is_guided());
+        assert!(items[0].paths().is_empty());
+        assert_eq!(items[4].paths(), ["/etc/a"]);
+        assert_eq!(items[0].location(), (None, None));
+        assert_eq!(
+            plan.root(),
+            fs::canonicalize(tree.root()).unwrap().to_str().unwrap()
+        );
+        assert!(plan.warnings().is_empty());
+        assert_eq!(plan.doc(&[]).ids, [id(1)]);
+    }
+
+    #[test]
+    fn checks_are_chosen_by_id_or_by_having_fixes_and_a_failed_one_stops_the_plan() {
+        let tree = TempTree::new();
+        let without = Fixes {
+            file_fixes: false,
+            ..check(2, vec![proposal(found(2, "x", None), Repair::None)])
+        };
+        let cx = context(&tree);
+        assert_eq!(without.run(&cx).unwrap().len(), 1);
+        let registry = registry(vec![
+            check(1, vec![proposal(found(1, "y", None), Repair::None)]),
+            without,
+        ]);
+        let all = Plan::build(&cx, &registry, &[]).unwrap();
+        assert_eq!(all.doc(&[]).ids, [id(1)]);
+        let chosen = Plan::build(&cx, &registry, &[id(2)]).unwrap();
+        assert_eq!(chosen.doc(&[]).ids, [id(2)]);
+        assert_eq!(chosen.items().len(), 1);
+        // A root that is gone by the time the plan is made is named as
+        // given.
+        let gone = TempTree::new();
+        let cx = context(&gone);
+        let root = gone.root().to_owned();
+        drop(gone);
+        let plan = Plan::build(&cx, &Registry::new(), &[]).unwrap();
+        assert_eq!(plan.root(), root.to_str().unwrap());
+        let broken = Fixes {
+            fail: true,
+            ..check(3, Vec::new())
+        };
+        assert_eq!(
+            build(&tree, vec![broken]).unwrap_err().to_string(),
+            format!("{} failed to run: broken", id(3))
+        );
+    }
+
+    #[test]
+    fn actions_in_a_live_session_are_planned_once_per_check_and_target() {
+        let tree = TempTree::new();
+        let mut cx = context(&tree);
+        cx.probes = Arc::new(Probes::live(LiveEnv::default(), None, false));
+        let reload = SessionAction::reload(Session::I3, "/run/i3.sock");
+        let restart = SessionAction::restart_unit(Session::I3, "/run/i3.sock", "picom.service");
+        let registry = registry(vec![check(
+            1,
+            vec![
+                proposal(found(1, "a", None), Repair::Action(reload.clone())),
+                proposal(found(1, "b", None), Repair::Action(reload.clone())),
+                proposal(found(1, "c", None), Repair::Action(restart.clone())),
+            ],
+        )]);
+        let mut plan = Plan::build(&cx, &registry, &[]).unwrap();
+        let docs = plan.action_docs();
+        assert_eq!(docs.len(), 2);
+        assert_eq!(docs[0].action(), reload);
+        assert_eq!(docs[1].action(), restart);
+        assert_eq!(docs[0].message, reload.describe());
+        assert_eq!(plan.doc(&[]).actions, docs);
+        assert!(plan.manual_docs().is_empty());
+        // The session went away: every action is left to the user, and so
+        // is an action of a stored plan.
+        plan.without_session();
+        assert_eq!(manual_reasons(&plan), [Reason::NeedsSession; 3]);
+        plan.leave_to_user(&docs[1]);
+        let manual = plan.manual_docs();
+        assert_eq!(manual.len(), 4);
+        assert_eq!(manual[3].message, restart.describe());
+        assert_eq!((manual[3].path.as_ref(), manual[3].line), (None, None));
+        assert!(plan.action_docs().is_empty());
+    }
+
+    #[test]
+    fn files_that_cannot_be_edited_are_left_to_the_user_or_stop_the_plan() {
+        let tree = TempTree::new();
+        tree.dir("/etc/d").file("/etc/a", "a\n");
+        fs::hard_link(tree.path("/etc/a"), tree.path("/etc/hard")).unwrap();
+        let plan = build(
+            &tree,
+            vec![check(
+                1,
+                vec![
+                    fix(1, "1", vec![edit("/etc/missing", Edit::EndWithNewline)]),
+                    fix(1, "2", vec![edit("/etc/d", Edit::EndWithNewline)]),
+                    fix(1, "3", vec![edit("/etc/hard", Edit::EndWithNewline)]),
+                ],
+            )],
+        )
+        .unwrap();
+        assert_eq!(
+            reasons(&plan),
+            [
+                Some(Reason::Manual),
+                Some(Reason::Manual),
+                Some(Reason::Hardlinked)
+            ]
+        );
+        assert_eq!(
+            plan.warnings(),
+            [format!(
+                "{}: /etc/missing cannot be edited: it does not lead to a file",
+                id(1)
+            )]
+        );
+        tree.file("/etc/secret", "s\n").link("/loop", "/loop");
+        fs::set_permissions(tree.path("/etc/secret"), fs::Permissions::from_mode(0o000)).unwrap();
+        let error = |path: &str, what: Edit| {
+            build(
+                &tree,
+                vec![check(1, vec![fix(1, "x", vec![edit(path, what)])])],
+            )
+            .unwrap_err()
+            .to_string()
+        };
+        assert_eq!(
+            error("/etc/secret", Edit::EndWithNewline),
+            "cannot read /etc/secret: Permission denied (os error 13)"
+        );
+        assert!(error("/loop/a", Edit::EndWithNewline).contains("too many levels"));
+        let create = Edit::Create {
+            bytes: b"x".to_vec(),
+        };
+        assert!(error("/loop/a/b", create).contains("too many levels"));
+        assert!(error("/loop/a", Edit::Move { to: "/b".into() }).contains("too many levels"));
+        assert!(
+            error(
+                "/etc/a",
+                Edit::Move {
+                    to: "/loop/x/y".into()
+                }
+            )
+            .contains("too many levels")
+        );
+    }
+
+    #[test]
+    fn moves_need_a_plain_path_and_a_free_destination() {
+        let tree = TempTree::new();
+        tree.file("/home/u/a", "a\n")
+            .file("/home/u/taken", "")
+            .file("/home/u/file", "")
+            .dir("/data")
+            .link("/home/u/link", "/data")
+            .file("/data/b", "b\n");
+        let move_to = |n: &str, path: &str, to: &str| {
+            fix(1, n, vec![edit(path, Edit::Move { to: to.into() })])
+        };
+        let plan = build(
+            &tree,
+            vec![check(
+                1,
+                vec![
+                    move_to("1", "/home/u/link/b", "/home/u/b"),
+                    move_to("2", "/home/u/gone", "/home/u/b"),
+                    move_to("3", "/home/u/a", "/home/u/taken"),
+                    move_to("4", "/home/u/a", "/"),
+                    move_to("5", "/home/u/a", "/home/u/file/x/y"),
+                    move_to("6", "/home/u/a", "/home/u/link/new/a"),
+                ],
+            )],
+        )
+        .unwrap();
+        assert_eq!(
+            reasons(&plan),
+            [
+                Some(Reason::ThroughLink),
+                Some(Reason::Manual),
+                Some(Reason::DestinationExists),
+                Some(Reason::DestinationExists),
+                Some(Reason::Occupied),
+                None
+            ]
+        );
+        // The destination's links are resolved; the missing directory is
+        // made.
+        let changes = plan.changes(&plan.all()).unwrap();
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].destination.as_deref(), Some("/data/new/a"));
+        assert_eq!(changes[0].dirs, ["/data/new"]);
+        let doc = changes[0].doc();
+        assert_eq!(doc.kind, Some(Action::Move));
+        assert_eq!(doc.source.as_deref(), Some("/home/u/a"));
+        assert_eq!(doc.directories, Some(vec!["/data/new".to_owned()]));
+        assert!(doc.dirs.is_empty());
+        assert_eq!(doc.mode.as_deref().map(str::len), Some(4));
+    }
+
+    #[test]
+    fn a_file_moved_by_one_fix_takes_no_other() {
+        let tree = TempTree::new();
+        tree.file("/home/u/a", "a\n").file("/home/u/b", "b\n");
+        let moving =
+            |n: &str, to: &str| fix(1, n, vec![edit("/home/u/a", Edit::Move { to: to.into() })]);
+        let plan = build(
+            &tree,
+            vec![check(
+                1,
+                vec![
+                    moving("1", "/home/u/x"),
+                    moving("2", "/home/u/x"),
+                    moving("3", "/home/u/y"),
+                    fix(
+                        1,
+                        "4",
+                        vec![
+                            edit("/home/u/b", Edit::EndWithNewline),
+                            edit("/home/u/a", Edit::EndWithNewline),
+                        ],
+                    ),
+                ],
+            )],
+        )
+        .unwrap();
+        assert_eq!(
+            reasons(&plan),
+            [None, None, Some(Reason::FileMoved), Some(Reason::FileMoved)]
+        );
+        let changes = plan.changes(&plan.all()).unwrap();
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].ids, [id(1)]);
+    }
+
+    #[test]
+    fn an_edit_that_no_longer_fits_its_file_is_dropped_with_a_warning() {
+        let tree = TempTree::new();
+        tree.file("/etc/a", "a\n").file("/etc/b", "b\n");
+        let plan = build(
+            &tree,
+            vec![check(
+                1,
+                vec![
+                    fix(1, "1", vec![edit("/etc/a", splice(0..1, "z", "y"))]),
+                    fix(
+                        1,
+                        "2",
+                        vec![
+                            edit("/etc/b", Edit::EndWithNewline),
+                            edit("/etc/a", Edit::EndWithNewline),
+                        ],
+                    ),
+                    fix(1, "3", vec![edit("/etc/b", splice(0..1, "b", "B"))]),
+                ],
+            )],
+        )
+        .unwrap();
+        assert_eq!(
+            reasons(&plan),
+            [Some(Reason::Manual), Some(Reason::Manual), None]
+        );
+        let warning = format!(
+            "{}: cannot edit /etc/a: the text the fix is about is no longer there",
+            id(1)
+        );
+        assert_eq!(plan.warnings(), [warning.clone(), warning]);
+        let changes = plan.changes(&plan.all()).unwrap();
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].after.as_deref(), Some(&b"B\n"[..]));
+    }
+
+    const LIST: &str = "/etc/apt/sources.list.d";
+
+    fn uri_fix(finding: Finding, path: &str, from: &str, to: &str) -> Proposal {
+        proposal(
+            finding,
+            Repair::Edits(vec![edit(
+                path,
+                Edit::Source {
+                    format: Format::OneLine,
+                    line: 1,
+                    ops: vec![source_edit::SourceOp::Replace {
+                        field: source_edit::Field::Uris,
+                        from: from.into(),
+                        to: to.into(),
+                    }],
+                },
+            )]),
+        )
+    }
+
+    #[test]
+    fn source_fixes_that_would_make_apt_refuse_its_sources_are_left_to_the_user() {
+        let tree = TempTree::new();
+        tree.file(
+            &format!("{LIST}/a.list"),
+            "deb [signed-by=/k1.gpg] http://x/ noble main\n",
+        )
+        .file(
+            &format!("{LIST}/b.list"),
+            "deb [signed-by=/k2.gpg] http://b/ noble main\n",
+        )
+        .file(
+            &format!("{LIST}/c.list"),
+            "deb [signed-by=/k3.gpg] http://c/ noble main\n",
+        )
+        .file(
+            &format!("{LIST}/d.list"),
+            "deb [signed-by=/k4.gpg] http://d/ noble main\n",
+        )
+        .file(
+            &format!("{LIST}/e.list"),
+            "deb [signed-by=/k1.gpg] http://e/ noble main\n",
+        )
+        // Read twice already: not this run's doing.
+        .file(
+            &format!("{LIST}/f.list"),
+            "deb [signed-by=/k1.gpg] http://x/ noble main\n",
+        )
+        // One entry that names one source twice.
+        .file(
+            &format!("{LIST}/g.sources"),
+            "Types: deb\nURIs: http://g/ http://g\nSuites: noble\nComponents: main\n",
+        )
+        // A sources file a fix removes whole.
+        .file(
+            &format!("{LIST}/h.list"),
+            "APT::Get::Trivial-Only \"true\";\n",
+        )
+        // An entry that is off reads nothing.
+        .file(
+            &format!("{LIST}/i.list"),
+            "# deb [signed-by=/k9.gpg] http://x/ noble main\n",
+        );
+        let b = format!("{LIST}/b.list");
+        let c = format!("{LIST}/c.list");
+        let d = format!("{LIST}/d.list");
+        let e = format!("{LIST}/e.list");
+        let h = format!("{LIST}/h.list");
+        let proposals = vec![
+            uri_fix(found(1, "b", Some(&b)), &b, "http://b/", "http://x/"),
+            uri_fix(
+                found(2, "c", None).with_evidence(Evidence::file(&c)),
+                &c,
+                "http://c/",
+                "http://x",
+            ),
+            uri_fix(found(3, "d", None), &d, "http://d/", "http://x/"),
+            uri_fix(found(4, "e", None), &e, "http://e/", "http://x/"),
+            proposal(
+                found(5, "h", None),
+                Repair::Edits(vec![edit(
+                    &h,
+                    Edit::RemoveAptSetting {
+                        key: "apt::get::trivial-only".into(),
+                        value: true,
+                    },
+                )]),
+            ),
+        ];
+        let checks = (1..=5)
+            .zip(proposals)
+            .map(|(n, p)| check(n, vec![p]))
+            .collect();
+        let plan = build(&tree, checks).unwrap();
+        assert_eq!(
+            reasons(&plan),
+            [
+                Some(Reason::ConflictingSignedBy),
+                Some(Reason::ConflictingSignedBy),
+                Some(Reason::ConflictingSignedBy),
+                None,
+                None
+            ]
+        );
+        let warnings = plan.warnings();
+        assert_eq!(warnings.len(), 4, "{warnings:?}");
+        assert!(warnings[0].starts_with(&format!(
+            "{}: the fix for {b}:1 is left to you: apt would then read http://x noble ({LIST}/a.list:1, {b}:1, {LIST}/f.list:1) with different Signed-By values",
+            id(1)
+        )), "{}", warnings[0]);
+        assert!(warnings[1].starts_with(&format!("{}: the fix for {c} is left to you", id(2))));
+        assert!(warnings[2].starts_with(&format!("{}: the fix is left to you", id(3))));
+        assert_eq!(
+            warnings[3],
+            format!(
+                "after these fixes apt reads http://x noble ({LIST}/a.list:1, {e}:1, {LIST}/f.list:1) from more than one entry and warns about it; keep one of them"
+            )
+        );
+    }
+
+    #[test]
+    fn source_files_that_cannot_be_read_stop_the_plan() {
+        let tree = TempTree::new();
+        tree.link(&format!("{LIST}/loop.list"), "loop.list");
+        assert!(
+            build(&tree, Vec::new())
+                .unwrap_err()
+                .to_string()
+                .contains("too many levels")
+        );
+        fs::remove_file(tree.path(&format!("{LIST}/loop.list"))).unwrap();
+        fs::set_permissions(tree.path(LIST), fs::Permissions::from_mode(0o000)).unwrap();
+        let error = build(&tree, Vec::new()).unwrap_err().to_string();
+        fs::set_permissions(tree.path(LIST), fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(error.contains("Permission denied"), "{error}");
+    }
+
+    #[test]
+    fn changes_are_one_per_file_and_skip_what_stays_the_same() {
+        let tree = TempTree::new();
+        tree.file("/etc/a", "a\n")
+            .file("/etc/b", "b\n")
+            .dir("/home/u");
+        let plan = build(
+            &tree,
+            vec![check(
+                1,
+                vec![
+                    fix(1, "1", vec![edit("/etc/a", Edit::EndWithNewline)]),
+                    fix(
+                        1,
+                        "2",
+                        vec![
+                            edit("/etc/b", splice(0..1, "b", "B")),
+                            edit(
+                                "/home/u/new/c",
+                                Edit::Create {
+                                    bytes: b"c\n".to_vec(),
+                                },
+                            ),
+                        ],
+                    ),
+                    fix(
+                        1,
+                        "3",
+                        vec![edit(
+                            "/home/u/log",
+                            Edit::Append {
+                                line: b"x\n".to_vec(),
+                            },
+                        )],
+                    ),
+                    fix(
+                        1,
+                        "4",
+                        vec![edit(
+                            "/home/u/log",
+                            Edit::Append {
+                                line: b"x\n".to_vec(),
+                            },
+                        )],
+                    ),
+                ],
+            )],
+        )
+        .unwrap();
+        let changes = plan.changes(&plan.all()).unwrap();
+        let paths: Vec<&str> = changes.iter().map(|c| c.path.as_str()).collect();
+        // /etc/a already ends with a newline.
+        assert_eq!(paths, ["/etc/b", "/home/u/log", "/home/u/new/c"]);
+        assert_eq!(changes[1].action, Action::Create);
+        assert_eq!(changes[1].after.as_deref(), Some(&b"x\n"[..]));
+        assert_eq!(changes[2].dirs, ["/home/u/new"]);
+        assert_eq!(changes[2].before_sha256(), None);
+        assert_eq!(
+            changes[2].diff(),
+            crate::diff::created(b"home/u/new/c", b"c\n")
+        );
+        assert_eq!(plan.confirmation_order(), [0, 1, 2, 3]);
+        let mut accepted = plan.all();
+        accepted[1] = false;
+        assert_eq!(plan.changes(&accepted).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_patch_with_a_move_opens_every_file_with_a_git_header() {
+        let tree = TempTree::new();
+        tree.file("/home/u/a", "a\n").file("/home/u/b", "b\n");
+        let plan = build(
+            &tree,
+            vec![check(
+                1,
+                vec![
+                    fix(
+                        1,
+                        "1",
+                        vec![edit(
+                            "/home/u/a",
+                            Edit::Move {
+                                to: "/home/u/c".into(),
+                            },
+                        )],
+                    ),
+                    fix(1, "2", vec![edit("/home/u/b", splice(0..1, "b", "B"))]),
+                ],
+            )],
+        )
+        .unwrap();
+        // Every item accepted, the hand-made one too: it changes nothing.
+        let mut plan = plan;
+        plan.items.push(Item {
+            finding: found(1, "3", None),
+            outcome: Outcome::Manual(Reason::Manual),
+            command: None,
+            resources: None,
+        });
+        plan.without_session();
+        assert_eq!(manual_reasons(&plan), [Reason::Manual]);
+        let changes = plan.changes(&[true, true, true]).unwrap();
+        assert_eq!(changes, plan.changes(&plan.all()).unwrap());
+        let parts = Plan::file_diffs(&changes);
+        assert_eq!(parts[0], crate::diff::renamed(b"home/u/a", b"home/u/c"));
+        assert!(parts[1].starts_with(&crate::diff::git_header(b"home/u/b")));
+        assert_eq!(Plan::diff(&changes), parts.concat());
+    }
+
+    /// A plan of these items over files with these bytes, made by hand.
+    fn handmade(files: &[(&str, &str)], items: Vec<Vec<(&str, Edit)>>) -> Plan {
+        Plan {
+            root: "/".into(),
+            ids: Vec::new(),
+            items: items
+                .into_iter()
+                .map(|edits| Item {
+                    finding: found(1, "x", None),
+                    outcome: Outcome::Edits(
+                        edits.into_iter().map(|(p, e)| (p.to_owned(), e)).collect(),
+                    ),
+                    command: None,
+                    resources: None,
+                })
+                .collect(),
+            files: files
+                .iter()
+                .map(|(path, bytes)| {
+                    (
+                        (*path).to_owned(),
+                        Original {
+                            bytes: bytes.as_bytes().to_vec(),
+                            owner: Owner {
+                                mode: 0o644,
+                                uid: 0,
+                                gid: 0,
+                            },
+                            hardlinked: false,
+                            absent: false,
+                            dirs: Vec::new(),
+                        },
+                    )
+                })
+                .collect(),
+            moves: BTreeMap::new(),
+            warnings: Vec::new(),
+            stale_actions: Vec::new(),
+            manual_actions: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_moved_file_takes_no_edit_and_one_destination() {
+        let to = |p: &str| Edit::Move { to: p.into() };
+        let plan = handmade(
+            &[("/a", "a\n")],
+            vec![vec![("/a", to("/b")), ("/a", Edit::EndWithNewline)]],
+        );
+        assert!(matches!(
+            plan.changes(&[true]),
+            Err(EditError::MovedAndEdited)
+        ));
+        let plan = handmade(
+            &[("/a", "a\n")],
+            vec![vec![("/a", to("/b"))], vec![("/a", to("/c"))]],
+        );
+        assert!(matches!(
+            plan.changes(&[true, true]),
+            Err(EditError::MovedAndEdited)
+        ));
+        assert!(matches!(
+            render(b"a\n", false, &[&to("/b")]),
+            Err(EditError::MovedAndEdited)
+        ));
+    }
+
+    #[test]
+    fn rendering_combines_the_edits_of_one_file() {
+        let status = "Package: grep\nArchitecture: amd64\nAuto-Installed: 1\n";
+        let manual = Edit::MarkManual {
+            package: "grep".into(),
+            native: Some("amd64".into()),
+        };
+        assert_eq!(
+            render(status.as_bytes(), false, &[&manual]).unwrap(),
+            Some(Vec::new())
+        );
+        assert!(matches!(
+            render(b"abc", false, &[&splice(0..1, "x", "y")]),
+            Err(EditError::Moved)
+        ));
+        let create = |bytes: &str| Edit::Create {
+            bytes: bytes.into(),
+        };
+        assert!(matches!(
+            render(b"", false, &[&create("x")]),
+            Err(EditError::Overlap)
+        ));
+        assert!(matches!(
+            render(b"", true, &[&create("x"), &create("y")]),
+            Err(EditError::Overlap)
+        ));
+        assert!(matches!(
+            render(b"", true, &[&create("x"), &splice(0..0, "", "y")]),
+            Err(EditError::Overlap)
+        ));
+        assert_eq!(
+            render(b"", true, &[&create("x\n"), &create("x\n")]).unwrap(),
+            Some(b"x\n".to_vec())
+        );
+        let line = Edit::Append {
+            line: b"b\n".to_vec(),
+        };
+        assert_eq!(
+            render(b"a", false, &[&line, &line]).unwrap(),
+            Some(b"a\nb\n".to_vec())
+        );
+        // A true value, and a false one, of an apt setting.
+        let on = Edit::RemoveAptSetting {
+            key: "apt::x".into(),
+            value: true,
+        };
+        let off = Edit::RemoveAptSetting {
+            key: "apt::y".into(),
+            value: false,
+        };
+        let text = b"APT::X \"true\";\nAPT::Y \"false\";\nAPT::Z \"1\";\n";
+        assert_eq!(
+            render(text, false, &[&on, &off]).unwrap(),
+            Some(b"APT::Z \"1\";\n".to_vec())
+        );
+        assert_eq!(render(b"APT::X \"yes\";\n", false, &[&on]).unwrap(), None);
+    }
+
+    #[test]
+    fn a_stored_plan_holds_only_while_its_root_and_files_do() {
+        let tree = TempTree::new();
+        tree.file("/etc/a", "a\n").file("/etc/b", "b\n");
+        let proposals = || {
+            vec![
+                fix(1, "1", vec![edit("/etc/a", splice(0..1, "a", "A"))]),
+                fix(1, "2", vec![edit("/etc/b", splice(0..1, "b", "B"))]),
+            ]
+        };
+        let plan = build(&tree, vec![check(1, proposals())]).unwrap();
+        let mut accepted = plan.all();
+        accepted[1] = false;
+        let mut stored = plan.doc(&plan.changes(&accepted).unwrap());
+        // The plan of now keeps only the fixes of the files stored.
+        let mut now = build(&tree, vec![check(1, proposals())]).unwrap();
+        now.verify(&stored).unwrap();
+        assert_eq!(now.items().len(), 1);
+        tree.file("/etc/a", "z\n");
+        let mut now = build(&tree, vec![check(1, proposals())]).unwrap();
+        let error = now.verify(&stored).unwrap_err();
+        assert_eq!(error.to_string(), "/etc/a changed since the plan was made");
+        assert_eq!(error.paths(), ["/etc/a"]);
+        stored.root = "/elsewhere".into();
+        assert_eq!(
+            now.verify(&stored).unwrap_err().to_string(),
+            format!(
+                "the plan was made for the root /elsewhere, not {}",
+                now.root()
+            )
+        );
+    }
+
+    #[test]
+    fn a_stored_plan_acts_only_as_planned() {
+        let tree = TempTree::new();
+        let mut cx = context(&tree);
+        cx.probes = Arc::new(Probes::live(LiveEnv::default(), None, false));
+        let reload = SessionAction::reload(Session::Sway, "/run/sway-1.sock");
+        let planned = |action: &SessionAction| {
+            registry(vec![check(
+                1,
+                vec![proposal(
+                    found(1, "a", None),
+                    Repair::Action(action.clone()),
+                )],
+            )])
+        };
+        let plan = Plan::build(&cx, &planned(&reload), &[]).unwrap();
+        let stored = plan.doc(&[]);
+        let mut same = Plan::build(&cx, &planned(&reload), &[]).unwrap();
+        same.verify(&stored).unwrap();
+        assert!(same.stale_actions().is_empty());
+        assert_eq!(same.action_docs(), stored.actions);
+        // The session now answers on another socket: the planned action is
+        // stale and the new one is left to the user.
+        let moved = SessionAction::reload(Session::Sway, "/run/sway-2.sock");
+        let mut other = Plan::build(&cx, &planned(&moved), &[]).unwrap();
+        other.verify(&stored).unwrap();
+        assert_eq!(other.stale_actions(), stored.actions);
+        assert_eq!(manual_reasons(&other), [Reason::NeedsSession]);
+    }
+
+    fn stores(tree: &TempTree, home: Option<&str>) -> Stores {
+        Stores::new(RootFs::new(tree.root()).unwrap(), home)
+    }
+
+    #[test]
+    fn applying_writes_the_accepted_changes_to_the_store_they_belong_to() {
+        let tree = TempTree::new();
+        tree.file("/etc/a", "a\n").file("/home/u/b", "b\n");
+        let plan = build(
+            &tree,
+            vec![check(
+                1,
+                vec![
+                    fix(1, "1", vec![edit("/etc/a", splice(0..1, "a", "A"))]),
+                    fix(1, "2", vec![edit("/home/u/b", splice(0..1, "b", "B"))]),
+                ],
+            )],
+        )
+        .unwrap();
+        let none = plan
+            .apply(&stores(&tree, Some("/home/u")), &[false, false])
+            .unwrap();
+        assert_eq!(none.transaction, None);
+        assert!(none.changes.is_empty() && none.skipped.is_empty());
+        assert!(!tree.path("/var").exists());
+        let applied = plan
+            .apply(&stores(&tree, Some("/home/u")), &plan.all())
+            .unwrap();
+        assert_eq!(applied.transactions.len(), 2);
+        assert_eq!(applied.transaction.as_ref(), applied.transactions.first());
+        assert!(applied.transactions[0] < applied.transactions[1]);
+        assert_eq!(fs::read(tree.path("/etc/a")).unwrap(), b"A\n");
+        assert_eq!(fs::read(tree.path("/home/u/b")).unwrap(), b"B\n");
+        assert!(tree.path("/home/u/.local/state/regolith-doctor").is_dir());
+        // The files are not what the plan saw any more.
+        let error = plan.apply(&stores(&tree, None), &plan.all()).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "/etc/a, /home/u/b changed while the fix was prepared"
+        );
+    }
+
+    #[test]
+    fn fixes_the_doctor_may_not_make_are_skipped_and_the_others_applied() {
+        let tree = TempTree::new();
+        tree.file("/etc/a", "a\n")
+            .file("/ro/b", "b\n")
+            .file("/ro/m", "m\n")
+            .file("/home/u/m", "m\n")
+            .dir("/data")
+            .link("/home/u/link", "/data")
+            .dir("/ro/dir");
+        let plan = build(
+            &tree,
+            vec![check(
+                1,
+                vec![
+                    fix(1, "1", vec![edit("/etc/a", splice(0..1, "a", "A"))]),
+                    fix(1, "2", vec![edit("/ro/b", splice(0..1, "b", "B"))]),
+                    fix(
+                        1,
+                        "3",
+                        vec![edit(
+                            "/home/u/link/c",
+                            Edit::Create {
+                                bytes: b"c".to_vec(),
+                            },
+                        )],
+                    ),
+                    fix(
+                        1,
+                        "4",
+                        vec![edit(
+                            "/ro/dir/c",
+                            Edit::Create {
+                                bytes: b"c".to_vec(),
+                            },
+                        )],
+                    ),
+                    fix(
+                        1,
+                        "5",
+                        vec![edit(
+                            "/ro/m",
+                            Edit::Move {
+                                to: "/home/u/moved".into(),
+                            },
+                        )],
+                    ),
+                    fix(
+                        1,
+                        "6",
+                        vec![edit(
+                            "/home/u/m",
+                            Edit::Move {
+                                to: "/home/u/there".into(),
+                            },
+                        )],
+                    ),
+                ],
+            )],
+        )
+        .unwrap();
+        // Something takes the move's destination after the plan.
+        tree.file("/home/u/there", "");
+        fs::set_permissions(tree.path("/ro"), fs::Permissions::from_mode(0o555)).unwrap();
+        fs::set_permissions(tree.path("/ro/dir"), fs::Permissions::from_mode(0o555)).unwrap();
+        let applied = plan.apply(&stores(&tree, None), &plan.all());
+        fs::set_permissions(tree.path("/ro/dir"), fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(tree.path("/ro"), fs::Permissions::from_mode(0o755)).unwrap();
+        let applied = applied.unwrap();
+        let skipped: Vec<(usize, &str, Reason, Option<&str>)> = applied
+            .skipped
+            .iter()
+            .map(|s| (s.item, s.path.as_str(), s.reason, s.detail.as_deref()))
+            .collect();
+        assert_eq!(
+            skipped,
+            [
+                (
+                    2,
+                    "/home/u/link/c",
+                    Reason::ThroughLink,
+                    Some("/home/u/link is a symbolic link to /data")
+                ),
+                (
+                    5,
+                    "/home/u/m",
+                    Reason::DestinationExists,
+                    Some("/home/u/there is already there")
+                ),
+                (1, "/ro/b", Reason::NotPermitted, None),
+                (3, "/ro/dir/c", Reason::NotPermitted, None),
+                (4, "/ro/m", Reason::NotPermitted, None),
+            ]
+        );
+        assert_eq!(applied.changes.len(), 1);
+        assert_eq!(fs::read(tree.path("/etc/a")).unwrap(), b"A\n");
+        assert_eq!(fs::read(tree.path("/ro/b")).unwrap(), b"b\n");
+    }
+
+    #[test]
+    fn a_move_and_a_removal_are_applied() {
+        let tree = TempTree::new();
+        tree.file("/home/u/a", "a\n")
+            .file("/etc/apt/apt.conf.d/50x", "APT::X \"true\";\n");
+        let plan = build(
+            &tree,
+            vec![check(
+                1,
+                vec![
+                    fix(
+                        1,
+                        "1",
+                        vec![edit(
+                            "/home/u/a",
+                            Edit::Move {
+                                to: "/home/u/old/a".into(),
+                            },
+                        )],
+                    ),
+                    fix(
+                        1,
+                        "2",
+                        vec![edit(
+                            "/etc/apt/apt.conf.d/50x",
+                            Edit::RemoveAptSetting {
+                                key: "apt::x".into(),
+                                value: true,
+                            },
+                        )],
+                    ),
+                ],
+            )],
+        )
+        .unwrap();
+        let changes = plan.changes(&plan.all()).unwrap();
+        let actions: Vec<Action> = changes.iter().map(|c| c.action).collect();
+        assert_eq!(actions, [Action::Remove, Action::Move]);
+        let applied = plan
+            .apply(&stores(&tree, Some("/home/u")), &plan.all())
+            .unwrap();
+        assert_eq!(applied.transactions.len(), 2);
+        assert!(!tree.path("/etc/apt/apt.conf.d/50x").exists());
+        assert_eq!(fs::read(tree.path("/home/u/old/a")).unwrap(), b"a\n");
+    }
 }
