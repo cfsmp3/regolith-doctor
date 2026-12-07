@@ -131,5 +131,10 @@ mod tests {
             assert!(parse(bad).is_none(), "{bad:?}");
         }
         assert!(parse("[a]\nov 2=x\nk[de]=y\n").is_some());
+        // A key name may not be empty, nor begin or end with a space, as
+        // in GLib's key files.
+        for bad in ["[a]\n[de]=y\n", "[a]\nk [de]=y\n"] {
+            assert!(parse(bad).is_none(), "{bad:?}");
+        }
     }
 }

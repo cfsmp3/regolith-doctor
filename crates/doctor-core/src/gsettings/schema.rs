@@ -122,10 +122,7 @@ impl Key {
             Value::Array(ty, items) => {
                 let fixed = items
                     .iter()
-                    .map(|item| match item {
-                        Value::String(s) => fix(s).map(Value::String),
-                        _ => None,
-                    })
+                    .map(|item| fix(item.as_str()?).map(Value::String))
                     .collect::<Option<Vec<_>>>()?;
                 Some(Value::Array(ty.clone(), fixed))
             }
@@ -674,5 +671,164 @@ mod tests {
         ] {
             assert!(one(&bad).is_err(), "{bad}");
         }
+    }
+
+    /// A schema list holding one schema with `body`.
+    fn schema(body: &str) -> String {
+        format!("<schemalist><schema id='t' path='/t/'>{body}</schema></schemalist>")
+    }
+
+    /// A schema holding one key `k` of type `s`, unless `attrs` says
+    /// otherwise, with `inner` inside it.
+    fn key(attrs: &str, inner: &str) -> String {
+        schema(&format!("<key {attrs}>{inner}</key>"))
+    }
+
+    #[test]
+    fn each_rejection_says_why() {
+        // glib-compile-schemas --strict rejects each of these files too.
+        let long = format!("name='{}' type='s'", "k".repeat(1025));
+        let s = "name='k' type='s'";
+        for (xml, why) in [
+            ("<schema id='t'/>".to_owned(), "element <schema> not allowed at the top level".to_owned()),
+            ("<schemalist><enum id='e'><value nick='aa' value='1'/></enum><enum id='e'><value nick='bb' value='1'/></enum></schemalist>".into(), "<enum id='e'> already specified".into()),
+            ("<schemalist><schema id='t'/><schema id='t'/></schemalist>".into(), "<schema id='t'> already specified".into()),
+            ("<schemalist><bogus/></schemalist>".into(), "element <bogus> not allowed inside <schemalist>".into()),
+            ("<schemalist>text</schemalist>".into(), "text may not appear inside <schemalist>".into()),
+            ("<schemalist><enum><value nick='aa' value='1'/></enum></schemalist>".into(), "element 'enum' requires attribute 'id'".into()),
+            ("<schemalist><enum id='e'><bogus/></enum></schemalist>".into(), "element <bogus> not allowed inside <enum>".into()),
+            ("<schemalist><enum id='e'><value nick='aa' value='zz'/></enum></schemalist>".into(), "invalid numeric value 'zz'".into()),
+            ("<schemalist><enum id='e'><value nick='aa' value='0x1ffffffff'/></enum></schemalist>".into(), "invalid numeric value '8589934591'".into()),
+            ("<schemalist><enum id='e'><value nick='aa' value='1'/><value nick='aa' value='2'/></enum></schemalist>".into(), "<value nick='aa'/> already specified".into()),
+            ("<schemalist><enum id='e'></enum></schemalist>".into(), "<enum> must contain at least one <value>".into()),
+            (schema("<child name='c'/>"), "element 'child' requires attribute 'schema'".into()),
+            (schema("<bogus/>"), "element <bogus> not allowed inside <schema>".into()),
+            (key("name='k-' type='s'", "<default>'v'</default>"), "invalid name 'k-': the last character may not be a hyphen".into()),
+            (key("name='k_x' type='s'", "<default>'v'</default>"), "invalid name 'k_x': invalid character".into()),
+            (key(&long, "<default>'v'</default>"), format!("invalid name '{}': maximum length is 1024", "k".repeat(1025))),
+            (key("name='k' type='s' enum='e'", "<default>'v'</default>"), "exactly one of 'type', 'enum' or 'flags' must be specified as an attribute to <key>".into()),
+            (key("name='k' type='zz'", "<default>'v'</default>"), "invalid GVariant type string 'zz'".into()),
+            (key("name='k' type='i'", "<range min='zz'/><default>2</default>"), "unknown keyword".into()),
+            (key("name='k' type='i'", "<range min='9' max='1'/><default>2</default>"), "<range> specified minimum is greater than maximum".into()),
+            (key("name='k' type='i'", "<choices><choice value='a'/></choices><default>1</default>"), "<choices> not allowed for keys of type 'i'".into()),
+            (key(s, "<choices><bogus/></choices><default>'a'</default>"), "element <bogus> not allowed inside <choices>".into()),
+            (key(s, "<choices><choice value='a'/><choice value='a'/></choices><default>'a'</default>"), "<choice value='a'/> already given".into()),
+            (key(s, "<choices></choices><default>'a'</default>"), "<choices> must contain at least one <choice>".into()),
+            (key(s, "<aliases><alias value='x' target='a'/></aliases><default>'a'</default>"), "<aliases> can only be specified for keys with enumerated or flags types or after <choices>".into()),
+            (key(s, "<choices><choice value='a'/></choices><aliases><bogus/></aliases><default>'a'</default>"), "element <bogus> not allowed inside <aliases>".into()),
+            (key(s, "<choices><choice value='a'/></choices><aliases><alias value='a' target='a'/></aliases><default>'a'</default>"), "<alias value='a'/> given when it is already a valid value".into()),
+            (key(s, "<choices><choice value='a'/></choices><aliases><alias value='x' target='z'/></aliases><default>'a'</default>"), "<alias target='z'/> is not a valid value".into()),
+            (key(s, "<choices><choice value='a'/></choices><aliases><alias value='x' target='a'/><alias value='x' target='a'/></aliases><default>'a'</default>"), "<alias value='x'/> already specified".into()),
+            (key(s, "<default>'v</default>"), "failed to parse <default> value of type 's': unterminated string constant".into()),
+            (key(s, "<bogus/><default>'v'</default>"), "element <bogus> not allowed inside <key>".into()),
+        ] {
+            assert_eq!(one(&xml), Err(why), "{xml}");
+        }
+        assert!(one("<schemalist><schema").is_err());
+    }
+
+    #[test]
+    fn files_the_compiler_accepts_are_read() {
+        // glib-compile-schemas --strict accepts each of these files too.
+        let enum_key = |value: &str| {
+            format!(
+                "<schemalist><enum id='e'><value nick='aa' value='{value}'/></enum><schema id='t' path='/t/'><key name='k' enum='e'><default>'aa'</default></key></schema></schemalist>"
+            )
+        };
+        for value in ["-1", "010", "+3"] {
+            assert_eq!(
+                one(&enum_key(value)).unwrap()[0].keys["k"].choices,
+                Some(vec!["aa".to_owned()])
+            );
+        }
+        let read = |xml: String| one(&xml).unwrap().remove(0);
+        let t = read(schema(
+            "<child name='c' schema='t.c'/><key name='k' type='s'><summary>S</summary><description>D</description><default>'v'</default></key>",
+        ));
+        assert_eq!(t.keys["k"].default, Value::String("v".into()));
+        for (ty, range, min, max) in [
+            (
+                "y",
+                "<range min='1'/>",
+                Value::Byte(1),
+                Value::Byte(u8::MAX),
+            ),
+            (
+                "n",
+                "<range max='5'/>",
+                Value::Int16(i16::MIN),
+                Value::Int16(5),
+            ),
+            ("q", "<range/>", Value::Uint16(0), Value::Uint16(u16::MAX)),
+            (
+                "u",
+                "<range min='1' max='9'/>",
+                Value::Uint32(1),
+                Value::Uint32(9),
+            ),
+            (
+                "x",
+                "<range min='1' max='9'/>",
+                Value::Int64(1),
+                Value::Int64(9),
+            ),
+            (
+                "t",
+                "<range min='1' max='9'/>",
+                Value::Uint64(1),
+                Value::Uint64(9),
+            ),
+        ] {
+            let t = read(key(
+                &format!("name='k' type='{ty}'"),
+                &format!("{range}<default>2</default>"),
+            ));
+            assert_eq!(t.keys["k"].range, Some((min, max)), "{ty}");
+        }
+        let t = read(key(
+            "name='k' type='as'",
+            "<choices><choice value='a'/><choice value='b'/></choices><default>['a']</default>",
+        ));
+        let k = &t.keys["k"];
+        assert_eq!(
+            k.check_strict(&gvariant::parse("['b', 'c']", &k.ty).unwrap()),
+            Err(Rejection::Choices)
+        );
+        let t = read(key(
+            "name='k' type='ms'",
+            "<choices><choice value='a'/></choices><aliases><alias value='x' target='a'/></aliases><default>just 'a'</default>",
+        ));
+        let k = &t.keys["k"];
+        assert_eq!(
+            k.check_strict(&gvariant::parse("just 'b'", &k.ty).unwrap()),
+            Err(Rejection::Choices)
+        );
+        assert_eq!(
+            k.check_strict(&gvariant::parse("nothing", &k.ty).unwrap()),
+            Ok(())
+        );
+        // An alias stands for its target in a string, not in a maybe.
+        assert_eq!(
+            k.accept(&gvariant::parse("just 'x'", &k.ty).unwrap()),
+            Err(Rejection::Choices)
+        );
+    }
+
+    #[test]
+    fn aliases_resolve_inside_arrays_and_rejections_have_words() {
+        let xml = "<schemalist><flags id='f'><value nick='aa' value='1'/><value nick='bb' value='2'/></flags><schema id='t' path='/t/'><key name='k' flags='f'><default>['aa']</default><aliases><alias value='cc' target='bb'/></aliases></key></schema></schemalist>";
+        let k = &one(xml).unwrap()[0].keys["k"];
+        let flags = |text: &str| gvariant::parse(text, &Type::of("as")).unwrap();
+        assert_eq!(k.accept(&flags("['aa', 'cc']")), Ok(flags("['aa', 'bb']")));
+        assert_eq!(k.accept(&flags("['zz']")), Err(Rejection::Choices));
+        assert_eq!(
+            k.check_strict(&Value::String("aa".into())),
+            Err(Rejection::Type)
+        );
+        let words: Vec<&str> = [Rejection::Type, Rejection::Range, Rejection::Choices]
+            .into_iter()
+            .map(Rejection::as_str)
+            .collect();
+        assert_eq!(words, ["type", "range", "choices"]);
     }
 }

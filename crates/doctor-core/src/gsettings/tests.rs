@@ -277,3 +277,80 @@ fn relocatable_schemas_resolve_at_their_path() {
     assert!(!is_valid_path("/p/q"));
     assert!(!is_valid_path("/p//q/"));
 }
+
+#[test]
+fn profile_lines_name_user_system_and_file_databases() {
+    let tree = TempTree::new();
+    tree.file(
+        "/etc/dconf/profile/user",
+        "user-db:\n  user-db:me  # mine\nservice-db:keyfile/user\nfile-db:/srv/site.db\nfile-db:relative\nsystem-db:local\nno colon\n",
+    )
+    .file("/srv/site.db", gvdb(&[("/t/s", variant(&Value::String("file".into())))], &[]));
+    let profile = Profile::load(&RootFs::new(tree.root()).unwrap(), Some("/home/u/")).unwrap();
+    assert_eq!(profile.file.as_deref(), Some("/etc/dconf/profile/user"));
+    let found: Vec<(DatabaseKind, Option<&str>)> = profile
+        .databases
+        .iter()
+        .map(|db| (db.kind, db.path.as_deref()))
+        .collect();
+    assert_eq!(
+        found,
+        [
+            (DatabaseKind::User, Some("/home/u/.config/dconf/me")),
+            (DatabaseKind::File, Some("/srv/site.db")),
+            (DatabaseKind::File, None),
+            (DatabaseKind::System, Some("/etc/dconf/db/local")),
+        ]
+    );
+    assert_eq!(
+        profile.databases[1].value("/t/s"),
+        Some(Value::String("file".into()))
+    );
+    assert_eq!(profile.databases[2].value("/t/s"), None);
+}
+
+#[test]
+fn layers_leave_out_the_databases_or_the_users_own() {
+    let tree = tree();
+    tree.file(
+        "/home/user/.config/dconf/user",
+        gvdb(&[("/t/s", variant(&Value::String("mine".into())))], &[]),
+    )
+    .file(
+        "/etc/dconf/db/site",
+        gvdb(&[("/t/s", variant(&Value::String("site".into())))], &[]),
+    )
+    .file("/etc/dconf/profile/user", "user-db:user\nsystem-db:site\n");
+    let settings = load(&tree, Some("/home/user"));
+    let (schema, key) = settings.key("t", "s").unwrap();
+    let resolve = |databases: bool, user: bool| {
+        let layers = Layers {
+            databases,
+            user,
+            ..Layers::default()
+        };
+        settings.resolve_with(schema, "/t/", key, &[], layers).value
+    };
+    assert_eq!(resolve(true, true), Value::String("mine".into()));
+    assert_eq!(resolve(true, false), Value::String("site".into()));
+    assert_eq!(resolve(false, true), Value::String("generic".into()));
+    assert_eq!(IgnoreReason::Locked.as_str(), "locked");
+}
+
+#[test]
+fn files_that_cannot_be_read_and_override_values_that_do_not_count() {
+    let tree = tree();
+    tree.link(&format!("{DIR}/gone.gschema.xml"), "nowhere")
+        .link(&format!("{DIR}/50_gone.gschema.override"), "nowhere")
+        .file(
+            &format!("{DIR}/60_d.gschema.override"),
+            "[t]\ns[de]='translated'\nu='not a number'\n",
+        );
+    let settings = load(&tree, None);
+    // Neither the translated value nor the one of another type counts.
+    assert_eq!(
+        get(&settings, "s", &[]).value,
+        Value::String("generic".into())
+    );
+    assert_eq!(get(&settings, "u", &[]).value, Value::Uint32(300));
+}

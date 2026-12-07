@@ -47,11 +47,6 @@ impl Database {
         self.bytes.as_deref().and_then(Table::open)
     }
 
-    /// Whether the file exists and is a database.
-    pub fn is_present(&self) -> bool {
-        self.table().is_some()
-    }
-
     /// The value the database holds for a key path.
     pub fn value(&self, key: &str) -> Option<Value> {
         self.table()?.value(key)
