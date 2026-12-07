@@ -317,6 +317,27 @@ fn a_key_above_255_is_pressed_in_sway_only() {
 }
 
 #[test]
+fn an_undefined_variable_is_not_the_layouts_fault() {
+    // A variable nothing defines stays in the combo: CFG-007 names it, and
+    // no layout could type it. A real unknown keysym is still reported.
+    let tree = system(&[]);
+    tree.file(
+        &format!("{HOME}/.config/regolith3/common-wm/config.d/50_mine"),
+        "bindsym $mod+$ws_high_key+1 workspace 11\nbindsym $mod+odiaeresiss exec x\n",
+    );
+    let found = run(&tree, &UnreachableBindings);
+    let messages = messages(&found);
+    assert!(
+        messages.iter().all(|m| !m.contains("ws_high_key")),
+        "{messages:#?}"
+    );
+    assert!(
+        messages.iter().any(|m| m.contains("odiaeresiss")),
+        "{messages:#?}"
+    );
+}
+
+#[test]
 fn a_binding_whose_press_sway_matches_raw_for_another_is_reported() {
     let tree = system(&[(SOURCES, sources(&[("xkb", "fr")]))]);
     tree.file(
