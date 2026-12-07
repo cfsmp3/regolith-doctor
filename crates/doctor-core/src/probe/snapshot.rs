@@ -161,8 +161,8 @@ pub fn save(dir: &Path, document: &Value) -> Result<PathBuf, SnapshotError> {
         }
         Err(e) => return Err(refused(e.to_string())),
     }
-    let mut text = serde_json::to_vec_pretty(document)
-        .map_err(|e| SnapshotError::Write(format!("cannot serialise the snapshot: {e}")))?;
+    // The pretty form of a JSON value, which cannot fail to serialise.
+    let mut text = format!("{document:#}").into_bytes();
     text.push(b'\n');
     let target = dir.join(FILE_NAME);
     let temporary = dir.join(format!(".{FILE_NAME}.{}", std::process::id()));
@@ -312,5 +312,81 @@ mod tests {
         assert!(matches!(load(tree.root()), Err(SnapshotError::Invalid(_))));
         tree.file("/snapshot.json", "{not json");
         assert!(matches!(load(tree.root()), Err(SnapshotError::Invalid(_))));
+    }
+
+    #[test]
+    fn a_socket_or_error_of_the_wrong_kind_is_refused_and_timeouts_are_read() {
+        assert_eq!(
+            parse(&json!({"schema_version": 1, "socket": 5})).unwrap_err(),
+            "socket 5 is not a string"
+        );
+        assert_eq!(
+            parse(&json!({"schema_version": 1, "probes": {"x": {"status": "ok", "error": 1}}}))
+                .unwrap_err(),
+            "probe x: error is not a string"
+        );
+        let recorded = parse(&json!({
+            "schema_version": 1,
+            "socket": "/run/user/1000/sway-ipc.sock",
+            "probes": {"bus.portal": {"status": "timeout", "error": null}}
+        }))
+        .unwrap();
+        assert_eq!(
+            recorded.socket.as_deref(),
+            Some("/run/user/1000/sway-ipc.sock")
+        );
+        assert_eq!(recorded.probes["bus.portal"], Answer::timeout());
+    }
+
+    #[test]
+    fn the_document_is_written_pretty_with_a_final_newline() {
+        let tree = crate::testutil::TempTree::new();
+        let path = save(&tree.path("snap"), &json!({"a": [1, "b"]})).unwrap();
+        assert_eq!(
+            fs::read_to_string(path).unwrap(),
+            "{\n  \"a\": [\n    1,\n    \"b\"\n  ]\n}\n"
+        );
+    }
+
+    #[test]
+    fn directories_that_cannot_be_read_made_or_written_fail() {
+        let tree = crate::testutil::TempTree::new();
+        let message = |result: Result<PathBuf, SnapshotError>| result.unwrap_err().to_string();
+        // A directory that cannot be listed.
+        let closed = tree.path("closed");
+        fs::create_dir(&closed).unwrap();
+        fs::set_permissions(&closed, fs::Permissions::from_mode(0o000)).unwrap();
+        let why = message(save(&closed, &json!({})));
+        fs::set_permissions(&closed, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(
+            why.starts_with(&format!("{}: Permission denied", closed.display())),
+            "{why}"
+        );
+        // A directory that cannot be made in a read-only parent.
+        let read_only = tree.path("ro");
+        fs::create_dir(&read_only).unwrap();
+        fs::set_permissions(&read_only, fs::Permissions::from_mode(0o555)).unwrap();
+        let why = message(save(&read_only.join("snap"), &json!({})));
+        assert!(
+            why.ends_with("snap: Permission denied (os error 13)"),
+            "{why}"
+        );
+        // An empty directory that cannot be written to.
+        let why = message(save(&read_only, &json!({})));
+        fs::set_permissions(&read_only, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            why,
+            format!(
+                "cannot write {}: Permission denied (os error 13)",
+                read_only.join("snapshot.json").display()
+            )
+        );
+        // A path below a file.
+        tree.file("/file", "x");
+        let why = message(save(&tree.path("file/snap"), &json!({})));
+        assert!(
+            why.ends_with("file/snap: Not a directory (os error 20)"),
+            "{why}"
+        );
     }
 }

@@ -622,4 +622,58 @@ mod tests {
             })
         );
     }
+
+    #[test]
+    fn a_database_skips_lines_without_a_name_and_keeps_the_last_value_of_a_name() {
+        let db = Database::parse("a:\t1\n:\tnameless\n \t:\tblank name\nno colon\nb :\t2\na:\t3\n");
+        assert_eq!(
+            db.0,
+            [
+                ("a".to_owned(), "3".to_owned()),
+                ("b".to_owned(), "2".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn unset_resources_are_an_empty_database_and_other_answers_none() {
+        let unset = replay(Session::I3, &[(X11_RESOURCES, Value::Null)]);
+        assert_eq!(resources(&unset, Session::I3), Some(Database::default()));
+        let set = replay(Session::Sway, &[(TRAWL_RESOURCES, json!("a :\tb\n"))]);
+        assert_eq!(resources(&set, Session::Sway).unwrap().get("a"), Some("b"));
+        let odd = replay(Session::Sway, &[(TRAWL_RESOURCES, json!(5))]);
+        assert_eq!(resources(&odd, Session::Sway), None);
+        assert_eq!(resources(&odd, Session::I3), None);
+    }
+
+    #[test]
+    fn a_portal_owner_that_is_no_string_is_no_portal() {
+        let probes = replay(
+            Session::Sway,
+            &[(BUS_PORTAL, json!({ "owner": 7, "activatable": true }))],
+        );
+        assert_eq!(portal(&probes), None);
+    }
+
+    #[test]
+    fn a_running_portal_with_its_colour_scheme_value_or_timeout() {
+        let of = |data: Value| portal(&replay(Session::Sway, &[(BUS_PORTAL, data)])).unwrap();
+        let running = of(json!({
+            "owner": ":1.9",
+            "activatable": true,
+            "interfaces": ["org.freedesktop.portal.Settings"],
+            "color_scheme": { "value": 1 },
+        }));
+        assert_eq!(running.owner.as_deref(), Some(":1.9"));
+        assert_eq!(
+            running.interfaces,
+            Some(vec!["org.freedesktop.portal.Settings".to_owned()])
+        );
+        assert_eq!(running.color_scheme, Some(ColorScheme::Value(json!(1))));
+        let slow = of(json!({ "activatable": false, "color_scheme": { "timeout": true } }));
+        assert_eq!(slow.owner, None);
+        assert_eq!(slow.color_scheme, Some(ColorScheme::Timeout));
+        let none = of(json!({ "activatable": false, "color_scheme": { "timeout": false } }));
+        assert_eq!(none.color_scheme, None);
+    }
 }
