@@ -352,12 +352,18 @@ pub(super) fn never_read(cx: &Context, facts: &Facts) -> Vec<Proposal> {
         }
     }
     for (path, session) in directories {
+        // Each finding is one session's: a directory in sway/config.d never
+        // reaches i3.
+        let effect = match session {
+            Session::Sway => "sway logs an error for it",
+            _ => "i3 logs an error for it and shows its error bar at login",
+        };
         findings.push(
             Finding::new(
                 NeverRead::ID,
                 Severity::Warning,
                 format!(
-                    "{path} is a directory in a partial folder: the include reaches it, both window managers log an error for it, i3 shows its error bar at login, and nothing in it loads"
+                    "{path} is a directory in a partial folder: the include reaches it, {effect}, and nothing in it loads"
                 ),
             )
             .with_sessions(&[session])

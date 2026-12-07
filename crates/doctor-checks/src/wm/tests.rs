@@ -277,8 +277,15 @@ fn leftovers_and_directories() {
         ]
     );
     assert_eq!(leftovers[0].repair, leftovers[1].repair);
+    let never = findings(&NeverRead, &t);
+    // The directory sits in sway's folder: i3 never meets it.
+    assert!(
+        never[1].message.contains("sway logs an error for it") && !never[1].message.contains("i3"),
+        "{}",
+        never[1].message
+    );
     assert_eq!(
-        summary(&findings(&NeverRead, &t)),
+        summary(&never),
         [
             (
                 Severity::Warning,
