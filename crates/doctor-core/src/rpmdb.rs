@@ -881,5 +881,135 @@ pub(crate) mod tests {
             Greater
         );
         assert_eq!(evrcmp("6.0.1-1.fc44", "6.0.1-1.fc44"), Equal);
+        // An epoch that is not a number is part of the version.
+        assert_eq!(evrcmp("x:1.0-1", "1.0-1"), Less);
+    }
+
+    #[test]
+    fn entries_of_the_wrong_type_read_as_empty() {
+        // A name stored as an integer, a version as a string array of
+        // nothing, an epoch stored as a string: rpm never writes these,
+        // a damaged header may hold them.
+        let blob = header(&[
+            tagged(TAG_NAME, string("n")),
+            tagged(TAG_VERSION, int32(&[1])),
+            tagged(TAG_EPOCH, string("3")),
+            tagged(TAG_ARCH, chars(b"x")),
+            tagged(TAG_INSTALLTIME, int16(&[7])),
+        ]);
+        let p = parse_header(&blob).unwrap();
+        assert_eq!(p.version, "");
+        assert_eq!(p.epoch, None);
+        assert_eq!(p.arch, None);
+        assert_eq!(p.install_time, Some(7));
+        // A header whose name is not a string has no name.
+        assert_eq!(
+            parse_header(&header(&[tagged(TAG_NAME, int32(&[1]))])),
+            None
+        );
+        // An entry whose offset is past the data store reads as absent.
+        let mut bad = header(&[
+            tagged(TAG_NAME, string("n")),
+            tagged(TAG_VERSION, string("1")),
+        ]);
+        bad[8 + 16 + 8..8 + 16 + 12].copy_from_slice(&1000u32.to_be_bytes());
+        assert_eq!(parse_header(&bad).unwrap().version, "");
+        // An index longer than the blob is not a header.
+        let mut long = header(&[tagged(TAG_NAME, string("n"))]);
+        long[..4].copy_from_slice(&u32::MAX.to_be_bytes());
+        assert_eq!(parse_header(&long), None);
+        assert_eq!(parse_files(&long), None);
+    }
+
+    #[test]
+    fn a_database_path_that_is_not_a_file() {
+        let tree = TempTree::new();
+        let fs = RootFs::new(tree.root()).unwrap();
+        tree.dir(PATHS[0]);
+        assert_eq!(locate(&fs).unwrap(), Some(PATHS[0]));
+        assert_eq!(read(&fs).unwrap(), None);
+        assert!(read_files(&fs, |_| true).unwrap().is_empty());
+        // The older location, a link to the first on current systems.
+        let tree = TempTree::new();
+        let fs = RootFs::new(tree.root()).unwrap();
+        tree.file(PATHS[1], database(&[package("old-place", None, &[])]));
+        assert_eq!(locate(&fs).unwrap(), Some(PATHS[1]));
+        assert_eq!(read(&fs).unwrap().unwrap()[0].name, "old-place");
+    }
+
+    #[test]
+    fn databases_written_by_rpm_on_fedora_44_and_45() {
+        let fixtures =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/rpmdb");
+        for (release, rpm) in [("44", "6.0.2"), ("45", "6.1.0")] {
+            let tree = TempTree::new();
+            let fs = RootFs::new(tree.root()).unwrap();
+            let bytes =
+                std::fs::read(fixtures.join(format!("fedora-{release}/rpmdb.sqlite"))).unwrap();
+            tree.file(PATHS[0], &bytes);
+            let packages = read(&fs).unwrap().unwrap();
+            let names: Vec<&str> = packages.iter().map(|p| p.name.as_str()).collect();
+            assert_eq!(
+                names,
+                ["fixture-base", "regolith-fixture", "fixture-weak"],
+                "rpm {rpm}"
+            );
+            let dist = format!("3.fc{release}");
+            let base = &packages[0];
+            assert_eq!(base.evr(), format!("2:1.2-{dist}"));
+            assert_eq!(base.arch.as_deref(), Some("noarch"));
+            assert_eq!(base.vendor.as_deref(), Some("Fedora Project"));
+            assert_eq!(base.files, ["/usr/bin/fixture-base"]);
+            let wm = &packages[1];
+            assert_eq!(wm.evr(), format!("1.2-{dist}"));
+            assert_eq!(wm.vendor.as_deref(), Some("Fedora Copr - group @regolith"));
+            assert!(wm.install_time.is_some_and(|t| t > 1_700_000_000));
+            // rpm adds the requirement on the package's own config() provide.
+            assert_eq!(
+                wm.requires,
+                ["/usr/bin/sh", "config(regolith-fixture)", "fixture-base"]
+            );
+            assert_eq!(wm.recommends, ["fixture-weak"]);
+            assert!(
+                wm.provides
+                    .contains(&("regolith-desktop-session".to_owned(), None))
+            );
+            assert!(
+                wm.provides
+                    .contains(&("regolith-fixture".to_owned(), Some(format!("1.2-{dist}"))))
+            );
+            // The %doc file --excludedocs left out is not on disk; the
+            // directory is not a file; the %ghost file is.
+            assert_eq!(
+                wm.files,
+                [
+                    "/etc/regolith/fixture/config",
+                    "/usr/bin/fixture-alias",
+                    "/usr/bin/fixture-tool",
+                    "/var/lib/fixture/state"
+                ]
+            );
+            assert_eq!(
+                packages[2].supplements,
+                ["(regolith-fixture and fixture-base)"]
+            );
+
+            let detailed = read_files(&fs, |p| p.name == "regolith-fixture").unwrap();
+            let (_, algo, files) = &detailed[0];
+            assert_eq!(*algo, DigestAlgo::Sha256);
+            let by_path = |path: &str| files.iter().find(|f| f.path == path).unwrap();
+            let config = by_path("/etc/regolith/fixture/config");
+            assert!(config.is_config() && config.is_regular());
+            assert_eq!(config.digest, crate::sha256::hex(b"x\n"));
+            let alias = by_path("/usr/bin/fixture-alias");
+            assert!(alias.is_link() && alias.link == "fixture-tool");
+            assert_eq!(by_path("/usr/bin/fixture-tool").mode, 0o100_755);
+            assert_eq!(by_path("/usr/share/doc/regolith-fixture/README").state, 2);
+            assert_eq!(
+                by_path("/var/lib/fixture/state").flags & FILE_GHOST,
+                FILE_GHOST
+            );
+            assert_eq!(by_path("/etc/regolith/fixture").mode & 0o170_000, 0o040_000);
+        }
     }
 }
