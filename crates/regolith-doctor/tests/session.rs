@@ -460,6 +460,78 @@ fn nodisplay_spares_hidden_and_tryexec() {
     }
 }
 
+/// Ubuntu's `/etc/profile.d/flatpak.sh`, which adds every Flatpak
+/// installation's export folder to `XDG_DATA_DIRS` from what
+/// `flatpak --installations` prints.
+const FLATPAK_PROFILE: &str = r#"if command -v flatpak > /dev/null; then
+    # set XDG_DATA_DIRS to include Flatpak installations
+
+    new_dirs=$(
+        (
+            unset G_MESSAGES_DEBUG
+            echo "${XDG_DATA_HOME:-"$HOME/.local/share"}/flatpak"
+            GIO_USE_VFS=local flatpak --installations
+        ) | (
+            new_dirs=
+            while read -r install_path
+            do
+                share_path=$install_path/exports/share
+                case ":$XDG_DATA_DIRS:" in
+                    (*":$share_path:"*) :;;
+                    (*":$share_path/:"*) :;;
+                    (*) new_dirs=${new_dirs:+${new_dirs}:}$share_path;;
+                esac
+            done
+            echo "$new_dirs"
+        )
+    )
+
+    export XDG_DATA_DIRS
+    XDG_DATA_DIRS="${new_dirs:+${new_dirs}:}${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
+fi
+"#;
+
+#[test]
+fn export_folders_are_judged_only_when_the_data_dirs_are_known() {
+    let tree = Tree::new("exports");
+    let exports = "/var/lib/flatpak/exports/share";
+    tree.file(
+        &format!("{exports}/applications/org.example.App.desktop"),
+        "[Desktop Entry]\nType=Application\nName=App\nExec=/usr/bin/flatpak run org.example.App\n",
+    );
+    let lnch = |tree: &Tree| -> Vec<(String, String, String, String, Option<u64>)> {
+        tree.findings()
+            .into_iter()
+            .filter(|f| f.0 == "LNCH-002")
+            .collect()
+    };
+    // Nothing adds the folder: both sessions miss it.
+    let missing = [(
+        "LNCH-002".to_owned(),
+        "warning".to_owned(),
+        "i3,sway".to_owned(),
+        exports.to_owned(),
+        None,
+    )];
+    assert_eq!(lnch(&tree), missing);
+
+    // Flatpak's own profile script adds it, with a value the doctor
+    // cannot work out: the folder may well be listed, so no finding, and
+    // no fix that would add it a second time.
+    tree.file("/etc/profile.d/flatpak.sh", FLATPAK_PROFILE)
+        .program("/usr/bin/flatpak");
+    assert_eq!(lnch(&tree), []);
+    let (_, plan) = tree.json(&["fix", "--dry-run"]);
+    assert!(!plan.to_string().contains(exports), "{plan}");
+
+    // A known value that leaves it out is still reported.
+    tree.remove("/etc/profile.d/flatpak.sh").file(
+        "/home/user/.profile",
+        "export XDG_DATA_DIRS=\"/usr/local/share:/usr/share\"\n",
+    );
+    assert_eq!(lnch(&tree), missing);
+}
+
 #[test]
 fn a_path_only_bashrc_adds_reaches_the_session_through_profile() {
     let tree = Tree::new("path");

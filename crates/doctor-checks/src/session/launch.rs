@@ -407,10 +407,16 @@ pub(super) fn apps_fixes(world: &World) -> Result<Vec<Proposal>, CheckError> {
                 Missing { lower, dir },
             );
         }
-        let listed = model.session_dirs("XDG_DATA_DIRS", doctor_core::session::DEFAULT_DATA_DIRS);
-        for dir in export_dirs(world) {
-            if fs.kind(&dir)? == FileKind::Dir && !listed.contains(&dir) {
-                exports.add(dir, session, ());
+        // When a line the doctor cannot follow sets XDG_DATA_DIRS (Flatpak's
+        // and Snap's own profile scripts compute what they add), any export
+        // folder may be in it: none is judged missing.
+        let listed =
+            model.known_session_dirs("XDG_DATA_DIRS", doctor_core::session::DEFAULT_DATA_DIRS);
+        if let Some(listed) = listed {
+            for dir in export_dirs(world) {
+                if fs.kind(&dir)? == FileKind::Dir && !listed.contains(&dir) {
+                    exports.add(dir, session, ());
+                }
             }
         }
     }

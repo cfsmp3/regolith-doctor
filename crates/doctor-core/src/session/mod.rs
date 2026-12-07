@@ -401,6 +401,16 @@ impl SessionModel {
         dir_list(value.unwrap_or(default))
     }
 
+    /// As [`SessionModel::session_dirs`], but `None` when a line the
+    /// doctor cannot follow sets the variable: then any directory may be
+    /// in it.
+    pub fn known_session_dirs(&self, name: &str, default: &str) -> Option<Vec<String>> {
+        match self.env.scope(env::Scope::Session).get(name) {
+            Some(var) if var.value == env::Value::Unknown => None,
+            _ => Some(self.session_dirs(name, default)),
+        }
+    }
+
     /// The session scope's `PATH` entries; `None` when its value is not
     /// known.
     pub fn session_path(&self) -> Option<Vec<String>> {
