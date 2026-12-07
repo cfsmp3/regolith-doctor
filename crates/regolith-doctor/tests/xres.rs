@@ -147,6 +147,93 @@ fn keys_reports_values_and_origins_per_session() {
 }
 
 #[test]
+fn keys_text_names_each_value_where_it_was_set() {
+    let tree = Tree::new("keys-text");
+    tree.file(
+        USER_FILE,
+        "wm.bar.font: pango:DejaVu \\\n  Sans Mono 10\nwm*gaps.outer.size: 7\nwm.gaps.inner.size: 4\nwm.empty:\nwm.workspace.01.name:\n",
+    )
+    .file("/home/user/.Xresources", "wm.gaps.inner.size: 2\n")
+    .file(
+        "/etc/regolith/sway/config",
+        "set_from_resource $ws1 wm.workspace.01.name \"1\"\n",
+    );
+    let out = tree.doctor(
+        &[
+            "keys",
+            "wm.bar.font",
+            "wm.gaps.outer.size",
+            "wm.gaps.inner.size",
+            "wm.empty",
+            "wm.workspace.01.name",
+            "wm.client.focused.color.border",
+            "wm.nothing",
+        ],
+        "",
+    );
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "wm.bar.font
+  [i3] \"pango:DejaVu Sans Mono 10\" at /home/user/.config/regolith3/Xresources:1
+  [sway] \"pango:DejaVu\" at /home/user/.config/regolith3/Xresources:1
+wm.gaps.outer.size
+  [i3] \"7\" at /home/user/.config/regolith3/Xresources:3, from `wm*gaps.outer.size`
+  [sway] unset
+wm.gaps.inner.size
+  [i3] \"4\" at /home/user/.config/regolith3/Xresources:4
+  [sway] \"4\" at /home/user/.config/regolith3/Xresources:4
+wm.empty
+  [i3] \"\" at /home/user/.config/regolith3/Xresources:5
+  [sway] \"\" at /home/user/.config/regolith3/Xresources:5 (empty: the window manager uses its default)
+wm.workspace.01.name
+  [i3] \"\" at /home/user/.config/regolith3/Xresources:6
+  [sway] \"\" at /home/user/.config/regolith3/Xresources:6 (empty: the window manager uses its default; default `\"1\"` at /etc/regolith/sway/config:1)
+wm.client.focused.color.border
+  [i3] unset (the window manager uses its default; default `\"#002b36\"` at /etc/regolith/i3/config:3)
+  [sway] unset
+wm.nothing
+  [i3] unset
+  [sway] unset
+"
+    );
+    // The earlier definition of ~/.Xresources is overridden.
+    let (_, json) = tree.json(&["keys", "--session", "sway", "wm.gaps.inner.size"]);
+    assert_eq!(
+        json["keys"][0]["sessions"]["sway"]["overridden"],
+        serde_json::json!([{ "path": "/home/user/.Xresources", "line": 1, "value": "2" }])
+    );
+    // A look the setting names.
+    tree.file(
+        "/home/user/.Xresources",
+        "regolith.look.path: /usr/share/regolith-look/default\n",
+    );
+    let (_, json) = tree.json(&["keys", "--session", "i3", "wm.nothing"]);
+    assert_eq!(json["look"]["i3"]["source"], "setting");
+    // Without names, every key defined or read, in name order.
+    let (_, json) = tree.json(&["keys", "--session", "i3"]);
+    let keys: Vec<&str> = json["keys"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|k| k["key"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        keys,
+        [
+            "regolith.look",
+            "regolith.look.path",
+            "wm*gaps.outer.size",
+            "wm.bar.font",
+            "wm.client.focused.color.border",
+            "wm.empty",
+            "wm.gaps.inner.size",
+            "wm.workspace.01.name"
+        ]
+    );
+}
+
+#[test]
 fn fixes_repair_home_files_with_a_home_transaction() {
     let tree = Tree::new("fix");
     let before = b"# my settings\ni3-wm.gaps.inner.size: 8\nwm.workspace.01.name: web\nwm.bar.font: a \\\n  b\n";

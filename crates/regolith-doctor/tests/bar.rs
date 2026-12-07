@@ -682,3 +682,182 @@ fn the_sway_bar_program_is_versioned_from_its_package() {
     let doc = tree.json(&["bar", "--session", "sway"]);
     assert_eq!(doc["sway"]["program"], serde_json::Value::Null);
 }
+
+fn text(out: &Output) -> String {
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+#[test]
+fn bar_text_shows_what_i3xrocks_reads_and_loads() {
+    let tree = Tree::new("text-i3");
+    // A last line without a newline, then a file i3xrocks refuses: the
+    // shipped folder is read after the user's.
+    tree.file(
+        &format!("{CONF_D}/10_a"),
+        "label=x\n[a]\ninstance=one\nlost",
+    )
+    .file(&format!("{CONF_D}/20_b"), " # indented\n")
+    .file(&format!("{CONF_D}/30_c"), "[c]\n");
+    assert_eq!(
+        text(&tree.doctor(&["bar", "--session", "i3"])),
+        "i3: i3xrocks -u ~/.config/regolith3/i3xrocks/conf.d -d /usr/share/i3xrocks/conf.d\n  reads /home/user/.config/regolith3/i3xrocks/conf.d, then /usr/share/i3xrocks/conf.d\n  loaded /home/user/.config/regolith3/i3xrocks/conf.d/10_a\n    line 4 has no newline and is lost\n  failed /home/user/.config/regolith3/i3xrocks/conf.d/20_b at line 1: syntax\n  not read /home/user/.config/regolith3/i3xrocks/conf.d/30_c\n  loaded /usr/share/i3xrocks/conf.d/01_setup\n  loaded /usr/share/i3xrocks/conf.d/80_time\n  [a] /home/user/.config/regolith3/i3xrocks/conf.d/10_a:2\n    instance=one\n    label=x\n    name=a\n  [time] /usr/share/i3xrocks/conf.d/80_time:1\n    command=/usr/share/i3xrocks/scripts/$BLOCK_NAME\n    interval=1\n    name=time\n"
+    );
+    // A file nobody may read (the tests do not run as root) and no shipped
+    // folder: the bar is the error entry alone.
+    let tree = Tree::new("text-i3-fatal");
+    std::fs::remove_dir_all(tree.host("/usr/share/i3xrocks")).unwrap();
+    tree.file(&format!("{CONF_D}/10_a"), "[a]\n");
+    std::fs::set_permissions(
+        tree.host(&format!("{CONF_D}/10_a")),
+        std::fs::Permissions::from_mode(0o000),
+    )
+    .unwrap();
+    assert_eq!(
+        text(&tree.doctor(&["bar", "--session", "i3"])),
+        "i3: i3xrocks -u ~/.config/regolith3/i3xrocks/conf.d -d /usr/share/i3xrocks/conf.d\n  reads /home/user/.config/regolith3/i3xrocks/conf.d\n  failed /home/user/.config/regolith3/i3xrocks/conf.d/10_a: unreadable\n  the bar shows a single error entry\n"
+    );
+    // With a snapshot, the bar is read from the files alone.
+    let snap = Tree::new("text-i3-snap");
+    snap.file(
+        "/snapshot.json",
+        r#"{"schema_version": 1, "session": null, "socket": null, "probes": {}}"#,
+    );
+    let out = tree.doctor(&["--snapshot", snap.0.to_str().unwrap(), "bar"]);
+    assert_eq!(
+        text(&out),
+        "i3: i3xrocks -u ~/.config/regolith3/i3xrocks/conf.d -d /usr/share/i3xrocks/conf.d\n  reads /home/user/.config/regolith3/i3xrocks/conf.d\n  failed /home/user/.config/regolith3/i3xrocks/conf.d/10_a: unreadable\n  the bar shows a single error entry\nsway: /etc/regolith/i3status-rust/config.toml (missing)\n  program: the status command does not start i3status-rs\n"
+    );
+    // Resources the user may not read fail the command.
+    let locked = Tree::new("text-i3-locked");
+    locked.file("/home/user/.config/regolith3/Xresources", "wm.gaps: 1\n");
+    std::fs::set_permissions(
+        locked.host("/home/user/.config/regolith3/Xresources"),
+        std::fs::Permissions::from_mode(0o000),
+    )
+    .unwrap();
+    let out = locked.doctor(&["bar"]);
+    assert_eq!(out.status.code(), Some(3));
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        "regolith-doctor: cannot read `/home/user/.config/regolith3/Xresources`: Permission denied (os error 13)\n"
+    );
+    // So does a session file the sway bar's program is looked up with.
+    let locked = Tree::new("text-sway-locked");
+    std::fs::set_permissions(
+        locked.host("/usr/share/xsessions/regolith-x11.desktop"),
+        std::fs::Permissions::from_mode(0o000),
+    )
+    .unwrap();
+    let out = locked.doctor(&["bar", "--session", "sway"]);
+    assert_eq!(out.status.code(), Some(3));
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        "regolith-doctor: cannot read `/usr/share/xsessions/regolith-x11.desktop`: Permission denied (os error 13)\n"
+    );
+    // A command that is not the shipped form is not modelled.
+    let tree = Tree::new("text-i3-other");
+    tree.file(
+        "/home/user/.config/regolith3/Xresources",
+        "wm.bar.status_command: i3status\n",
+    );
+    assert_eq!(
+        text(&tree.doctor(&["bar", "--session", "i3"])),
+        "i3: the status command is not the shipped i3xrocks form; not modelled\n"
+    );
+}
+
+#[test]
+fn bar_text_shows_the_sway_configuration_its_program_and_its_blocks() {
+    let tree = Tree::new("text-sway");
+    let binary = "/usr/bin/i3status-rs";
+    let config = "/etc/regolith/i3status-rust/config.toml";
+    let partial = "/usr/share/regolith/sway/config.d/70_bar_i3status-rs";
+    tree.file(
+        "/usr/share/wayland-sessions/regolith-wayland.desktop",
+        "[Desktop Entry]\nName=Regolith on Wayland\n",
+    )
+    .file(
+        "/etc/regolith/sway/config",
+        "include /usr/share/regolith/sway/config.d/*\n",
+    )
+    .file(
+        partial,
+        format!("bar {{\n  status_command i3status-rs {config}\n}}\n"),
+    )
+    .file(
+        config,
+        "[[block]]\nblock = \"time\"\n\n[[block]]\nblock = \"battery\"\n",
+    )
+    .file(binary, "")
+    .file("/var/lib/dpkg/info/i3status-rs.list", format!("{binary}\n"))
+    .file(
+        "/var/lib/dpkg/status",
+        "Package: i3status-rs\nStatus: install ok installed\nArchitecture: amd64\nVersion: 0.40.0-4-1regolith-resolute\n\n",
+    );
+    std::fs::set_permissions(tree.host(binary), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let sway = || text(&tree.doctor(&["bar", "--session", "sway"]));
+    assert_eq!(
+        sway(),
+        "sway: /etc/regolith/i3status-rust/config.toml (loaded)\n  program: i3status-rs -> /usr/bin/i3status-rs, version 0.40.0 from the package i3status-rs, has --doctor\n  time (block 1, line 1)\n  battery (block 2, line 4)\n"
+    );
+    let doc = tree.json(&["bar", "--session", "sway"]);
+    assert_eq!(
+        (
+            &doc["sway"]["outcome"],
+            &doc["sway"]["error"],
+            &doc["sway"]["blocks"][1]
+        ),
+        (
+            &serde_json::json!("loaded"),
+            &serde_json::Value::Null,
+            &serde_json::json!({ "block": "battery", "index": 1, "line": 4, "settings": {} })
+        )
+    );
+    // An older version, without --doctor; then one no package owns.
+    tree.file(
+        "/var/lib/dpkg/status",
+        "Package: i3status-rs\nStatus: install ok installed\nArchitecture: amd64\nVersion: 0.32.1-2-1regolith-resolute\n\n",
+    );
+    assert_eq!(
+        sway(),
+        "sway: /etc/regolith/i3status-rust/config.toml (loaded)\n  program: i3status-rs -> /usr/bin/i3status-rs, version 0.32.1 from the package i3status-rs, no --doctor\n  time (block 1, line 1)\n  battery (block 2, line 4)\n"
+    );
+    tree.file("/var/lib/dpkg/info/i3status-rs.list", "");
+    std::fs::remove_file(tree.host(binary)).unwrap();
+    assert_eq!(
+        sway(),
+        "sway: /etc/regolith/i3status-rust/config.toml (loaded)\n  program: i3status-rs -> not found, version unknown, --doctor unknown\n  time (block 1, line 1)\n  battery (block 2, line 4)\n"
+    );
+    // A configuration i3status-rs refuses, at a line and as a whole.
+    tree.file(config, "[theme]\nregolith_look = \"on\"\n");
+    assert_eq!(
+        sway(),
+        "sway: /etc/regolith/i3status-rust/config.toml (refused)\n  program: i3status-rs -> not found, version unknown, --doctor unknown\n  /etc/regolith/i3status-rust/config.toml:1: `theme.regolith_look` must be true or false\n"
+    );
+    assert_eq!(
+        tree.json(&["bar", "--session", "sway"])["sway"]["error"],
+        serde_json::json!({
+            "path": config,
+            "line": 1,
+            "message": "`theme.regolith_look` must be true or false"
+        })
+    );
+    // The tests do not run as root, so the file cannot be read.
+    std::fs::set_permissions(tree.host(config), std::fs::Permissions::from_mode(0o000)).unwrap();
+    assert_eq!(
+        sway(),
+        "sway: /etc/regolith/i3status-rust/config.toml (refused)\n  program: i3status-rs -> not found, version unknown, --doctor unknown\n  /etc/regolith/i3status-rust/config.toml: Failed to read file: /etc/regolith/i3status-rust/config.toml\n"
+    );
+    std::fs::remove_file(tree.host(config)).unwrap();
+    assert_eq!(
+        sway(),
+        "sway: /etc/regolith/i3status-rust/config.toml (missing)\n  program: i3status-rs -> not found, version unknown, --doctor unknown\n"
+    );
+    // Another status program.
+    tree.file(partial, "bar {\n  status_command i3status\n}\n");
+    assert_eq!(
+        sway(),
+        "sway: /etc/regolith/i3status-rust/config.toml (missing)\n  program: the status command does not start i3status-rs\n"
+    );
+}

@@ -224,13 +224,14 @@ pub fn bar(global: &Global, session: SessionArg) -> Result<ExitStatus, Failure> 
         None => None,
     };
     if global.json {
-        crate::print_json(&Document {
+        let doc = Document {
             schema_version: SCHEMA_VERSION,
             i3: i3.as_ref().map(|model| model.as_ref().map(I3Doc::from)),
             sway: sway
                 .as_ref()
                 .map(|config| SwayDoc::new(config, program.as_ref())),
-        })?;
+        };
+        crate::print_json(&doc)?;
     } else {
         if let Some(model) = &i3 {
             print_i3(model.as_ref());

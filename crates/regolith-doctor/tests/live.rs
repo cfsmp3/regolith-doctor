@@ -147,6 +147,26 @@ fn live_prints_one_shape() {
 }
 
 #[test]
+fn without_a_session_live_text_says_none_was_found() {
+    let out = doctor(&["live"]);
+    assert_eq!(out.status.code(), Some(0));
+    let text = String::from_utf8_lossy(&out.stdout);
+    let lines: Vec<&str> = text.lines().collect();
+    // No session and no bus here; the journal is read without one, so what
+    // it says depends on whether this system has journalctl.
+    assert_eq!(
+        lines[..3],
+        [
+            "session: none found",
+            "bus: not reachable",
+            "units: unknown"
+        ]
+    );
+    assert_eq!(lines.len(), 4, "{text}");
+    assert!(lines[3].starts_with("journal: "), "{text}");
+}
+
+#[test]
 fn without_a_session_live_shows_nothing_and_checks_are_skipped() {
     let out = doctor(&["--json", "live"]);
     assert_eq!(out.status.code(), Some(0));
@@ -241,4 +261,170 @@ fn a_snapshot_is_saved_without_a_session() {
     let report: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(report["skipped"], json!([]));
     assert_eq!(report["findings"], json!([]));
+}
+
+#[test]
+fn validate_reports_each_session_of_the_running_system() {
+    // Whatever this system has installed, each session gets one entry,
+    // judged with an empty home.
+    let home = TempTree::new();
+    let home = home.root().to_str().unwrap();
+    let out = doctor(&["--home", home, "--json", "validate"]);
+    assert!(matches!(out.status.code(), Some(0..=2)), "{out:?}");
+    let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(doc["schema_version"], 1);
+    let sessions: Vec<&String> = doc["sessions"].as_object().unwrap().keys().collect();
+    assert_eq!(sessions, ["i3", "sway"]);
+    let out = doctor(&["--home", home, "validate"]);
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.starts_with("i3"), "{text}");
+    assert!(text.contains("\n\nsway"), "{text}");
+    let out = doctor(&["--home", home, "validate", "--session", "sway"]);
+    let text = String::from_utf8_lossy(&out.stdout);
+    // Only the sway head: the messages under it are this system's own.
+    assert!(text.starts_with("sway"), "{text}");
+    assert!(!text.lines().any(|l| l.starts_with("i3")), "{text}");
+}
+
+fn ok(data: Value) -> Value {
+    json!({"status": "ok", "error": null, "data": data})
+}
+
+/// A snapshot directory holding the recording `doc`.
+fn snapshot(doc: Value) -> TempTree {
+    let snap = TempTree::new();
+    snap.file("/snapshot.json", serde_json::to_vec(&doc).unwrap());
+    snap
+}
+
+fn live_text(root: &TempTree, snap: &TempTree, extra: &[&str]) -> String {
+    let mut args = vec![
+        "--root",
+        root.root().to_str().unwrap(),
+        "--snapshot",
+        snap.root().to_str().unwrap(),
+        "live",
+    ];
+    args.extend_from_slice(extra);
+    let out = doctor(&args);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    String::from_utf8(out.stdout).unwrap()
+}
+
+#[test]
+fn live_text_shows_the_window_manager_its_outputs_workspaces_and_bars() {
+    let (root, snap) = recorded();
+    assert_eq!(
+        live_text(&root, &snap, &[]),
+        "session: i3 (from a snapshot)
+version: 4.25.1
+socket: /run/user/1000/i3/ipc-socket.1
+configuration: /etc/regolith/i3/config (matches the file: yes)
+output xroot-0: inactive 1024x768+0+0, workspace -
+output DP-1: inactive 0x0+0+0, workspace -
+output HDMI-1: active, primary 1920x1080+0+0, workspace 1
+workspace 1 on HDMI-1, visible, focused
+workspace 2 on DP-1
+bar bar-0: tray on [primary], status command i3xrocks
+resources: 1 loaded
+bus: not reachable
+units: unknown
+journal: unknown
+"
+    );
+    // Another session than the recorded one shows no window manager.
+    assert_eq!(
+        live_text(&root, &snap, &["--session", "sway"]),
+        "session: i3 (from a snapshot)\nbus: not reachable\nunits: unknown\njournal: unknown\n"
+    );
+}
+
+#[test]
+fn live_text_shows_the_bus_the_units_and_the_journal() {
+    let root = TempTree::new();
+    root.file("/etc/regolith/sway/config", "bar {\n}\n");
+    let snap = snapshot(json!({
+        "schema_version": 1,
+        "session": "sway",
+        "socket": null,
+        "probes": {
+            "wm.version": ok(json!({"variant": "sway",
+                "loaded_config_file_name": "/etc/regolith/sway/config"})),
+            "wm.config": ok(json!({"config": "bar {\n}\n"})),
+            "bus.notifications": ok(json!({"owner": ":1.7", "queue": []})),
+            "bus.portal": ok(json!({"owner": null, "activatable": true})),
+            "systemd.units": ok(json!([{"unit": "regolith-compositor-picom.service",
+                "active_state": "failed", "sub_state": "failed"}, {}])),
+            "journal": ok(json!([{"MESSAGE": "picom: cannot open display",
+                "_SYSTEMD_USER_UNIT": "regolith-compositor-picom.service"}]))
+        }
+    }));
+    // An entry without a field shows a dash for it.
+    assert_eq!(
+        live_text(&root, &snap, &[]),
+        "session: sway (from a snapshot)
+version: unknown
+socket: -
+configuration: /etc/regolith/sway/config (matches the file: yes)
+resources: unknown
+notifications: owned by :1.7
+portal: owned by none
+unit regolith-compositor-picom.service: failed (failed)
+unit -: - (-)
+journal: 1 entries
+"
+    );
+}
+
+#[test]
+fn loaded_files_are_compared_with_the_files_under_the_root() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = TempTree::new();
+    root.file("/etc/regolith/i3/config", "changed since\n")
+        .dir("/etc/regolith/i3/config.d")
+        .file("/etc/regolith/i3/secret", "x\n");
+    std::fs::set_permissions(
+        root.path("/etc/regolith/i3/secret"),
+        std::fs::Permissions::from_mode(0o000),
+    )
+    .unwrap();
+    let file = |path: &str| json!({"path": path, "raw_contents": "x\n", "variable_replaced_contents": "x\n"});
+    let i3 = |config: Option<Value>| {
+        let mut probes = json!({"wm.version": ok(json!({"major": 4, "human_readable": "4.25"}))});
+        if let Some(config) = config {
+            probes["wm.config"] = ok(config);
+        }
+        snapshot(json!({"schema_version": 1, "session": "i3", "socket": null, "probes": probes}))
+    };
+    // Without the name of the root configuration, the first file loaded is
+    // the root. A file that changed, one that is gone, a directory and a
+    // file the user may not read (the tests do not run as root).
+    let snap = i3(Some(json!({"included_configs": [
+        file("/etc/regolith/i3/config"),
+        file("/etc/regolith/i3/gone"),
+        file("/etc/regolith/i3/config.d"),
+        file("/etc/regolith/i3/secret")
+    ]})));
+    let tail = "resources: unknown\nbus: not reachable\nunits: unknown\njournal: unknown\n";
+    assert_eq!(
+        live_text(&root, &snap, &[]),
+        format!(
+            "session: i3 (from a snapshot)
+version: 4.25
+socket: -
+configuration: /etc/regolith/i3/config (matches the file: no)
+  loaded /etc/regolith/i3/gone (matches the file: no, exists: no)
+  loaded /etc/regolith/i3/config.d (matches the file: unknown, exists: yes)
+  loaded /etc/regolith/i3/secret (matches the file: unknown, exists: yes)
+{tail}"
+        )
+    );
+    // No file loaded, or no configuration recorded at all.
+    let nothing = format!(
+        "session: i3 (from a snapshot)\nversion: 4.25\nsocket: -\nconfiguration: - (matches the file: unknown)\n{tail}"
+    );
+    let snap = i3(Some(json!({"included_configs": []})));
+    assert_eq!(live_text(&root, &snap, &[]), nothing);
+    let snap = i3(None);
+    assert_eq!(live_text(&root, &snap, &[]), nothing);
 }

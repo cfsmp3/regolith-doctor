@@ -162,6 +162,151 @@ fn settings_usage_errors_exit_three() {
 }
 
 #[test]
+fn settings_text_names_databases_locks_and_ignored_values() {
+    let tree = tree(None);
+    // The user's database holds a value of the wrong type and one a lower
+    // database locks; the first system database supplies the first key.
+    tree.file(
+        "/etc/dconf/profile/user",
+        "user-db:user\nsystem-db:local\nsystem-db:site\n",
+    )
+    .file(
+        USER_DB,
+        gvdb(
+            &[
+                (
+                    "/org/gnome/gnome-flashback/desktop",
+                    variant(&Value::String("x".into())),
+                ),
+                (
+                    "/org/gnome/gnome-flashback/root-background",
+                    variant(&Value::Bool(true)),
+                ),
+            ],
+            &[],
+        ),
+    )
+    .file(
+        "/etc/dconf/db/local",
+        gvdb(
+            &[(
+                "/org/gnome/gnome-flashback/desktop",
+                variant(&Value::Bool(false)),
+            )],
+            &[],
+        ),
+    )
+    .file(
+        "/etc/dconf/db/site",
+        gvdb(
+            &[(
+                "/org/gnome/gnome-flashback/root-background",
+                variant(&Value::Bool(false)),
+            )],
+            &["/org/gnome/gnome-flashback/root-background"],
+        ),
+    );
+    let text = |args: &[&str]| {
+        let out = doctor(tree.root(), args);
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let flashback = [
+        "--home",
+        "/home/user",
+        "settings",
+        "--session",
+        "i3",
+        "org.gnome.gnome-flashback",
+    ];
+    // As in GSettings, a value of the wrong type counts as no value: the
+    // default applies, not a lower database.
+    assert_eq!(
+        text(&flashback),
+        format!(
+            "org.gnome.gnome-flashback desktop [i3] = false  from {OVERRIDE}:2 (desktop Regolith)
+  ignored 'x' in {USER_DB} (type)
+org.gnome.gnome-flashback root-background [i3] = false  from the database /etc/dconf/db/site, which locks it
+  ignored true in {USER_DB} (locked)
+"
+        )
+    );
+    let mut json_args = vec!["--json"];
+    json_args.extend_from_slice(&flashback);
+    let doc = json(&doctor(tree.root(), &json_args));
+    assert_eq!(
+        doc["settings"][1]["i3"]["ignored"],
+        serde_json::json!([{ "path": USER_DB, "value": "true", "reason": "locked" }])
+    );
+    assert_eq!(
+        doc["settings"][1]["i3"]["origin"],
+        serde_json::json!({ "kind": "database", "path": "/etc/dconf/db/site", "locked": true })
+    );
+    // Without the user's value, the first system database has it.
+    tree.file(USER_DB, gvdb(&[], &[]));
+    assert_eq!(
+        text(&flashback[..5]).lines().next(),
+        Some(
+            "org.gnome.gnome-flashback desktop [i3] = false  from the database /etc/dconf/db/local"
+        )
+    );
+    // A relocatable schema is named with its path; a fixed one may not be.
+    assert_eq!(
+        text(&["settings", "--session", "sway", "org.example.reloc:/a/b/"]),
+        format!(
+            "org.example.reloc:/a/b/ name [sway] = ''  from the schema default, {DIR}/org.gnome.gnome-flashback.gschema.xml:7\n"
+        )
+    );
+    // The user's value, and an override for every desktop.
+    tree.file("/etc/dconf/profile/user", "user-db:user\n").file(
+        USER_DB,
+        gvdb(
+            &[(
+                "/org/gnome/gnome-flashback/desktop",
+                variant(&Value::Bool(true)),
+            )],
+            &[],
+        ),
+    );
+    assert_eq!(
+        text(&flashback),
+        format!(
+            "org.gnome.gnome-flashback desktop [i3] = true  from the user's database {USER_DB}
+org.gnome.gnome-flashback root-background [i3] = true  from {OVERRIDE}:5
+"
+        )
+    );
+    let lock = |path: &str, mode: u32| {
+        std::fs::set_permissions(
+            tree.path(path),
+            std::os::unix::fs::PermissionsExt::from_mode(mode),
+        )
+        .unwrap()
+    };
+    lock("/usr/share/xsessions/regolith-x11.desktop", 0o000);
+    // Files nobody but root may read (the tests do not run as root).
+    let refused = |path: &str| {
+        let out = doctor(tree.root(), &["settings"]);
+        assert_eq!(out.status.code(), Some(3));
+        assert_eq!(
+            String::from_utf8_lossy(&out.stderr),
+            format!("regolith-doctor: cannot read `{path}`: Permission denied (os error 13)\n")
+        );
+    };
+    refused("/usr/share/xsessions/regolith-x11.desktop");
+    lock("/usr/share/xsessions/regolith-x11.desktop", 0o644);
+    lock(OVERRIDE, 0o000);
+    refused(OVERRIDE);
+    lock(OVERRIDE, 0o644);
+    let out = doctor(tree.root(), &["settings", "org.gnome.gnome-flashback:/x/"]);
+    assert_eq!(out.status.code(), Some(3));
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        "regolith-doctor: schema org.gnome.gnome-flashback is not relocatable; give it without a path\n"
+    );
+}
+
+#[test]
 fn guided_settings_fixes_are_commands_in_manual_items() {
     let lost = tree(Some(true));
     let dry = doctor(lost.root(), &["--home", "/home/user", "fix", "--dry-run"]);
