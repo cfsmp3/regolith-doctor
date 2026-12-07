@@ -113,6 +113,7 @@ fn clean_system_exits_zero_with_an_empty_report() {
             "SES-008",
             "SES-009",
             "SES-010",
+            "SES-013",
             "XRES-001",
             "XRES-002",
             "XRES-003",
@@ -488,7 +489,8 @@ fn link_loops_fail_only_the_checks_that_need_the_file() {
             "SES-006",
             "SES-008",
             "SES-009",
-            "SES-010"
+            "SES-010",
+            "SES-013"
         ]
     );
     assert_eq!(json["checks"].as_array().unwrap().len(), 91);

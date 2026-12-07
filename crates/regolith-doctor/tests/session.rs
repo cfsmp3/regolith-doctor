@@ -371,6 +371,100 @@ fn the_i3_only_rofication_partial_starts_regolith_daemon_in_i3() {
 }
 
 #[test]
+fn another_desktops_programs_in_the_regolith_session_are_hidden_for_the_user() {
+    use doctor_core::gvariant::Value;
+    use doctor_core::testutil::{gvdb, variant};
+    let tree = Tree::new("cotenants");
+    tree.file(
+        "/usr/share/gnome-session/sessions/regolith-x11.session",
+        "[GNOME Session]\nRequiredComponents=org.gnome.SettingsDaemon.Color;gnome-flashback;regolith-x11;\n",
+    )
+    .file(
+        "/etc/xdg/autostart/marco.desktop",
+        "[Desktop Entry]\nType=Application\nName=Marco\nExec=marco --replace\n",
+    )
+    .file(
+        "/home/user/.config/autostart/plank.desktop",
+        "[Desktop Entry]\nType=Application\nName=Plank\nExec=plank\n",
+    )
+    .file(
+        "/etc/xdg/autostart/redshift-gtk.desktop",
+        "[Desktop Entry]\nType=Application\nName=Redshift\nExec=redshift-gtk\n",
+    )
+    .program("/usr/bin/marco")
+    .program("/usr/bin/plank")
+    .program("/usr/bin/redshift-gtk");
+    let ses013 = |tree: &Tree| -> Vec<(String, String, String, String, Option<u64>)> {
+        tree.findings()
+            .into_iter()
+            .filter(|f| f.0 == "SES-013")
+            .collect()
+    };
+    // Night light is off: redshift is the only night light, and fine.
+    assert_eq!(
+        ses013(&tree),
+        [
+            (
+                "SES-013".into(),
+                "error".into(),
+                "i3".into(),
+                "/etc/xdg/autostart/marco.desktop".into(),
+                None
+            ),
+            (
+                "SES-013".into(),
+                "warning".into(),
+                "i3,sway".into(),
+                "/home/user/.config/autostart/plank.desktop".into(),
+                None
+            ),
+        ]
+    );
+    // GNOME's night light on as well: the two fight in i3.
+    let db = tree.host("/home/user/.config/dconf/user");
+    std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+    std::fs::write(
+        db,
+        gvdb(
+            &[(
+                "/org/gnome/settings-daemon/plugins/color/night-light-enabled",
+                variant(&Value::Bool(true)),
+            )],
+            &[],
+        ),
+    )
+    .unwrap();
+    let found = ses013(&tree);
+    assert_eq!(found.len(), 3, "{found:?}");
+    assert!(
+        found.contains(&(
+            "SES-013".into(),
+            "warning".into(),
+            "i3".into(),
+            "/etc/xdg/autostart/redshift-gtk.desktop".into(),
+            None
+        )),
+        "{found:?}"
+    );
+    // The fix hides the system entries for the user; the user's own plank
+    // file is left to them.
+    let out = tree.doctor(&["fix", "--yes", "--id", "SES-013"]);
+    assert_ne!(
+        out.status.code(),
+        Some(3),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        tree.read("/home/user/.config/autostart/marco.desktop")
+            .unwrap()
+            .contains("Hidden=true")
+    );
+    let left: Vec<String> = ses013(&tree).into_iter().map(|f| f.3).collect();
+    assert_eq!(left, ["/home/user/.config/autostart/plank.desktop"]);
+}
+
+#[test]
 fn profiles_run_before_the_launcher_on_x11_and_after_it_on_wayland() {
     let tree = Tree::new("profiles");
     tree.file("/home/user/.profile", "export XDG_CONFIG_DIRS=/etc/xdg\n");
