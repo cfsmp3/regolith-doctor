@@ -68,14 +68,10 @@ fn command_fix(model: &Model, id: &str, key: &str, value: &str) -> Command {
 
 /// The names a repository key is set under: `pkg_gpgcheck` also answers to
 /// its alias `gpgcheck`.
-fn key_names(key: &str) -> &'static [&'static str] {
+fn key_names(key: &str) -> Vec<&str> {
     match key {
-        "pkg_gpgcheck" | "gpgcheck" => &["pkg_gpgcheck", "gpgcheck"],
-        "enabled" => &["enabled"],
-        "sslverify" => &["sslverify"],
-        "baseurl" => &["baseurl"],
-        "gpgkey" => &["gpgkey"],
-        _ => &[],
+        "pkg_gpgcheck" | "gpgcheck" => vec!["pkg_gpgcheck", "gpgcheck"],
+        _ => vec![key],
     }
 }
 
@@ -151,6 +147,14 @@ fn repair_or_blocked(model: &Model, id: &str, key: &str, value: &str) -> (Repair
             (Repair::Command(command), summary)
         }
     }
+}
+
+/// The line that decided a repository key, or the repository's section
+/// line when its built-in default did. The keys the checks name a line for
+/// are always set somewhere when they get that far; the section line keeps
+/// the evidence pointing at the repository all the same.
+fn decided_at(line: &Option<Line>, repo: &Repo) -> Line {
+    line.clone().unwrap_or_else(|| repo.header.clone())
 }
 
 /// Builds a finding with one fix proposal.
@@ -337,11 +341,7 @@ impl Check for NoPackages {
             } else {
                 "other-release"
             };
-            let line = repo
-                .baseurl
-                .line
-                .clone()
-                .unwrap_or_else(|| repo.header.clone());
+            let line = decided_at(&repo.baseurl.line, repo);
             let mut evidence = vec![line_evidence(&line, reason)];
             let mut vars_made_difference = false;
             if reason == "other-release" {
@@ -484,11 +484,7 @@ impl Check for SwitchedOff {
         }
         let mut out = Vec::new();
         for repo in regolith {
-            let line = repo
-                .enabled
-                .line
-                .clone()
-                .unwrap_or_else(|| repo.header.clone());
+            let line = decided_at(&repo.enabled.line, repo);
             let reason = if in_override_dir(&line.path) {
                 "override"
             } else {
@@ -665,11 +661,7 @@ impl Check for Signatures {
                 .iter()
                 .any(|key| expected.iter().any(|want| same_url(key, want)));
             if !has_key {
-                let line = repo
-                    .gpgkey
-                    .line
-                    .clone()
-                    .unwrap_or_else(|| repo.header.clone());
+                let line = decided_at(&repo.gpgkey.line, repo);
                 out.push(Proposal {
                     finding: finding(
                         Self::ID,
@@ -772,11 +764,7 @@ impl Check for Competing {
         if channels.len() > 1 {
             let list = channels.join(" and ");
             for (repo, projects) in &regolith {
-                let line = repo
-                    .baseurl
-                    .line
-                    .clone()
-                    .unwrap_or_else(|| repo.header.clone());
+                let line = decided_at(&repo.baseurl.line, repo);
                 out.push(finding(
                     Self::ID,
                     Severity::Warning,
@@ -840,11 +828,7 @@ impl Check for Competing {
             repos.sort_by(|a, b| a.id.as_bytes().cmp(b.id.as_bytes()));
             let first = repos[0];
             for repo in &repos[1..] {
-                let line = repo
-                    .baseurl
-                    .line
-                    .clone()
-                    .unwrap_or_else(|| repo.header.clone());
+                let line = decided_at(&repo.baseurl.line, repo);
                 out.push(finding(
                     Self::ID,
                     Severity::Warning,

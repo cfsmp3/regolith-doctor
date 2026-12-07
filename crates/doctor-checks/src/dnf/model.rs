@@ -447,10 +447,12 @@ pub(crate) fn normal_directory(fs: &RootFs, path: &str) -> Result<Option<String>
                 if fs.kind(&before)? != FileKind::Dir {
                     return Ok(None);
                 }
-                let Some(real) = fs.canonical(&before)? else {
-                    return Ok(None);
-                };
-                let Some(real) = real.to_str() else {
+                // A directory whose real path is not UTF-8 names no
+                // directory the configuration could have meant.
+                let Some(real) = fs
+                    .canonical(&before)?
+                    .and_then(|real| real.to_str().map(str::to_owned))
+                else {
                     return Ok(None);
                 };
                 parts = real

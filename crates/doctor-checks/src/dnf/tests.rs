@@ -949,3 +949,545 @@ fn repositories_with_overrides_and_main_values_as_written() {
     assert!(!reads_repositories(&cx.fs).unwrap());
     assert_eq!(repositories(&cx).unwrap(), None);
 }
+
+// ------------------------------------------------- real Fedora 44 and 45
+
+/// Copies a configuration fixture of `tests/fixtures/dnf` under `root/`.
+fn real_tree(release: &str) -> TempTree {
+    fn copy(from: &std::path::Path, tree: &TempTree, rel: &str) {
+        for entry in std::fs::read_dir(from).unwrap() {
+            let entry = entry.unwrap();
+            let name = entry.file_name().into_string().unwrap();
+            let rel = format!("{rel}/{name}");
+            if entry.file_type().unwrap().is_dir() {
+                copy(&entry.path(), tree, &rel);
+            } else {
+                tree.file(&rel, std::fs::read(entry.path()).unwrap());
+            }
+        }
+    }
+    let tree = TempTree::new();
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/dnf")
+        .join(format!("fedora-{release}"));
+    copy(&fixture, &tree, "root");
+    tree.file("root/proc/sys/kernel/arch", "x86_64\n");
+    tree
+}
+
+const UNSTABLE_ID: &str = "copr:copr.fedorainfracloud.org:group_regolith:regolith-unstable";
+const TESTING_ID: &str = "copr:copr.fedorainfracloud.org:group_regolith:regolith-testing";
+
+#[test]
+fn fedora_45_reads_fedoras_repositories_from_usr_share() {
+    // Fedora 45 moved fedora.repo and its siblings to
+    // /usr/share/dnf5/repos.d; /etc/yum.repos.d holds only what the user
+    // added (here `dnf copr enable` of the unstable and testing projects).
+    let tree = real_tree("45");
+    let cx = Context::new(RootFs::new(tree.path("root")).unwrap());
+    let repos = repositories(&cx).unwrap().unwrap();
+    let ids: Vec<&str> = repos.iter().map(|r| r.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        [
+            TESTING_ID,
+            UNSTABLE_ID,
+            "fedora-cisco-openh264",
+            "fedora-cisco-openh264-debuginfo",
+            "fedora-cisco-openh264-source",
+            // fedora-updates-testing.repo sorts before fedora-updates.repo
+            // and fedora.repo after both, in byte order as dnf sorts them.
+            "updates-testing",
+            "updates-testing-debuginfo",
+            "updates-testing-source",
+            "updates",
+            "updates-debuginfo",
+            "updates-source",
+            "fedora",
+            "fedora-debuginfo",
+            "fedora-source",
+        ]
+    );
+    let fedora = &repos[11];
+    assert!(fedora.enabled && fedora.gpgcheck && !fedora.regolith);
+    assert_eq!(
+        fedora.gpgkey,
+        ["file:///usr/share/pki/rpm-gpg/RPM-GPG-KEY-fedora-$releasever-$basearch"]
+    );
+    assert!(
+        repos[..2]
+            .iter()
+            .all(|r| r.regolith && r.enabled && r.gpgcheck)
+    );
+    // Both channels enabled at once, as two `dnf copr enable` leave them.
+    let findings = run(&tree, Competing);
+    let notes: Vec<(&str, &str)> = findings
+        .iter()
+        .map(|f| {
+            (
+                f.evidence[0].note.as_deref().unwrap(),
+                f.evidence[0].path.as_deref().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        notes,
+        [
+            (
+                "channels",
+                "/etc/yum.repos.d/_copr:copr.fedorainfracloud.org:group_regolith:regolith-testing.repo"
+            ),
+            (
+                "channels",
+                "/etc/yum.repos.d/_copr:copr.fedorainfracloud.org:group_regolith:regolith-unstable.repo"
+            ),
+        ]
+    );
+    for check in [
+        Box::new(NoPackages) as Box<dyn Check>,
+        Box::new(SwitchedOff),
+        Box::new(Signatures),
+        Box::new(Unreadable),
+    ] {
+        let cx = Context::new(RootFs::new(tree.path("root")).unwrap());
+        assert!(check.run(&cx).unwrap().is_empty(), "{}", check.info().id);
+    }
+    // With one channel left, Fedora 45 is clean.
+    std::fs::remove_file(tree.path(
+        "root/etc/yum.repos.d/_copr:copr.fedorainfracloud.org:group_regolith:regolith-testing.repo",
+    ))
+    .unwrap();
+    assert!(run(&tree, Competing).is_empty());
+}
+
+#[test]
+fn fedora_44_signature_checking_switched_off_by_config_manager() {
+    // `dnf config-manager setopt <copr id>.gpgcheck=0` on Fedora 44: the
+    // override file libdnf5 writes turns signature checking off.
+    let tree = real_tree("44");
+    std::fs::remove_file(tree.path(
+        "root/etc/yum.repos.d/_copr:copr.fedorainfracloud.org:group_regolith:regolith-testing.repo",
+    ))
+    .unwrap();
+    let cx = Context::new(RootFs::new(tree.path("root")).unwrap());
+    let proposals = Signatures.fixes(&cx).unwrap();
+    assert_eq!(proposals.len(), 1);
+    let finding = &proposals[0].finding;
+    assert_eq!(finding.severity, Severity::Error);
+    assert_eq!(
+        finding.evidence[0].path.as_deref(),
+        Some("/etc/dnf/repos.override.d/99-config_manager.repo")
+    );
+    assert_eq!(finding.evidence[0].line, Some(4));
+    let Repair::Command(command) = &proposals[0].repair else {
+        panic!("expected a command: {:?}", proposals[0].repair);
+    };
+    assert_eq!(
+        command.command,
+        format!("sudo dnf config-manager setopt {UNSTABLE_ID}.pkg_gpgcheck=1")
+    );
+    assert_eq!(
+        command.undo.as_deref(),
+        Some(format!("sudo dnf config-manager unsetopt {UNSTABLE_ID}.pkg_gpgcheck").as_str())
+    );
+    // Fedora's own repositories, in /etc/yum.repos.d on Fedora 44, are
+    // not Regolith's.
+    let repos = repositories(&cx).unwrap().unwrap();
+    assert_eq!(repos.iter().filter(|r| r.regolith).count(), 1);
+    assert!(repos.iter().any(|r| r.id == "fedora" && r.gpgcheck));
+}
+
+// ------------------------------------------------- what the others missed
+
+#[test]
+fn line_of_a_default_is_the_section_line() {
+    let tree = fedora_tree();
+    check_repo(&tree, "");
+    let cx = Context::new(RootFs::new(tree.path("root")).unwrap());
+    let model = Model::load(&cx, Need::Expanded).unwrap().unwrap();
+    let repo = &model.repos[0];
+    assert_eq!(repo.enabled.line, None);
+    assert_eq!(decided_at(&repo.enabled.line, repo), repo.header);
+    assert_eq!(decided_at(&repo.baseurl.line, repo).line, 2);
+}
+
+#[test]
+fn key_names_of_aliased_and_plain_keys() {
+    assert_eq!(key_names("gpgcheck"), ["pkg_gpgcheck", "gpgcheck"]);
+    assert_eq!(key_names("pkg_gpgcheck"), ["pkg_gpgcheck", "gpgcheck"]);
+    assert_eq!(key_names("baseurl"), ["baseurl"]);
+}
+
+#[test]
+fn a_release_regolith_does_not_build_is_not_built() {
+    // Fedora 46 before the projects add its chroots.
+    let tree = fedora_tree();
+    tree.file("root/etc/os-release", "ID=fedora\nVERSION_ID=46\n");
+    check_repo(&tree, "pkg_gpgcheck=1\n");
+    let cx = Context::new(RootFs::new(tree.path("root")).unwrap());
+    let proposals = NoPackages.fixes(&cx).unwrap();
+    assert_eq!(proposals.len(), 1);
+    assert_eq!(
+        proposals[0].finding.evidence[0].note.as_deref(),
+        Some("not-built")
+    );
+    assert_eq!(proposals[0].finding.evidence[0].line, Some(2));
+    assert!(matches!(proposals[0].repair, Repair::None));
+    assert!(
+        proposals[0].finding.fixes[0]
+            .summary
+            .contains("Regolith does not build fedora-46-x86_64 for regolith-unstable")
+    );
+}
+
+#[test]
+fn disabled_and_other_repositories_are_passed_over() {
+    let tree = fedora_tree();
+    tree.file(
+        "root/etc/yum.repos.d/other.repo",
+        "[rpmfusion]\nbaseurl=https://download1.rpmfusion.org/free/fedora/$releasever/$basearch/\ngpgcheck=0\n[old]\nbaseurl=https://download.copr.fedorainfracloud.org/results/@regolith/regolith-unstable/fedora-40-x86_64/\nenabled=0\ngpgcheck=0\n",
+    );
+    check_repo(&tree, "pkg_gpgcheck=1\n");
+    assert!(run(&tree, NoPackages).is_empty());
+    assert!(run(&tree, Signatures).is_empty());
+    assert!(run(&tree, SwitchedOff).is_empty());
+}
+
+#[test]
+fn chroot_segments() {
+    assert_eq!(chroot_release("fedora-44-x86_64"), Some("44"));
+    assert_eq!(chroot_release("fedora-rawhide-aarch64"), Some("rawhide"));
+    assert_eq!(chroot_release("fedora-44-x86/64"), None);
+    assert_eq!(chroot_release("fedora-44-"), None);
+    assert_eq!(chroot_release("fedora-4$4-x86_64"), None);
+    assert_eq!(chroot_release("fedora-44"), None);
+    assert_eq!(chroot_release("epel-9-x86_64"), None);
+}
+
+#[test]
+fn overrides_in_usr_share_switch_a_repository_off() {
+    // A distribution override (Fedora ships none yet; a remix may).
+    let tree = fedora_tree();
+    check_repo(&tree, "pkg_gpgcheck=1\n");
+    tree.file(
+        "root/usr/share/dnf5/repos.override.d/50-remix.repo",
+        "[other]\nenabled=1\n[check]\nsslverify=1\n[check]\nenabled=0\n",
+    );
+    let findings = run(&tree, SwitchedOff);
+    assert_eq!(findings.len(), 1);
+    assert_eq!(findings[0].evidence[0].note.as_deref(), Some("override"));
+    assert_eq!(
+        findings[0].evidence[0].path.as_deref(),
+        Some("/usr/share/dnf5/repos.override.d/50-remix.repo")
+    );
+    // The same name in /etc hides it; a link there (to /dev/null, say)
+    // neither applies nor hides it; a file that is not .repo is no override.
+    tree.file(
+        "root/usr/share/dnf5/repos.override.d/README",
+        "[check]\nenabled=0\n",
+    );
+    tree.link("root/etc/dnf/repos.override.d/50-remix.repo", "/dev/null");
+    assert_eq!(run(&tree, SwitchedOff).len(), 1);
+    std::fs::remove_file(tree.path("root/etc/dnf/repos.override.d/50-remix.repo")).unwrap();
+    tree.file(
+        "root/etc/dnf/repos.override.d/50-remix.repo",
+        "[check]\nenabled=1\n",
+    );
+    assert!(run(&tree, SwitchedOff).is_empty());
+    tree.file(
+        "root/etc/dnf/repos.override.d/notes.txt",
+        "[check]\nenabled=0\n",
+    );
+    tree.dir("root/etc/dnf/repos.override.d/dir.repo");
+    assert!(run(&tree, SwitchedOff).is_empty());
+    // A broken distribution override is a file dnf refuses to read.
+    tree.file(
+        "root/usr/share/dnf5/repos.override.d/60-broken.repo",
+        "enabled=0\n",
+    );
+    let findings = run(&tree, Unreadable);
+    assert_eq!(findings.len(), 1);
+    assert_eq!(
+        findings[0].evidence[0].path.as_deref(),
+        Some("/usr/share/dnf5/repos.override.d/60-broken.repo")
+    );
+}
+
+#[test]
+fn a_later_override_for_another_id_or_key_blocks_nothing() {
+    let tree = fedora_tree();
+    tree.file(
+        "root/etc/dnf/repos.override.d/zz.repo",
+        "[fedora]\nenabled=0\n[copr:*]\nsslverify=0\n",
+    );
+    assert!(matches!(disabled_repo_fix(&tree), Repair::Command(_)));
+    // The aliases of the signature key block each other.
+    let tree = fedora_tree();
+    check_repo(&tree, "gpgcheck=0\n");
+    tree.file(
+        "root/etc/dnf/repos.override.d/zz.repo",
+        "[check]\ngpgcheck=0\n",
+    );
+    let cx = Context::new(RootFs::new(tree.path("root")).unwrap());
+    let proposals = Signatures.fixes(&cx).unwrap();
+    assert_eq!(proposals.len(), 1);
+    assert!(matches!(proposals[0].repair, Repair::None));
+    assert!(
+        proposals[0].finding.fixes[0]
+            .summary
+            .starts_with("/etc/dnf/repos.override.d/zz.repo sorts after 99-config_manager.repo")
+    );
+}
+
+#[test]
+fn no_regolith_repository_but_a_regolith_session() {
+    for session in [
+        "root/usr/share/xsessions/regolith-x11.desktop",
+        "root/usr/share/wayland-sessions/regolith-wayland.desktop",
+    ] {
+        let tree = fedora_tree();
+        assert!(run(&tree, SwitchedOff).is_empty());
+        tree.file(session, "[Desktop Entry]\n");
+        let findings = run(&tree, SwitchedOff);
+        assert_eq!(findings.len(), 1, "{session}");
+        assert_eq!(findings[0].evidence[0].note.as_deref(), Some("none"));
+        assert!(
+            findings[0].fixes[0]
+                .summary
+                .contains("dnf copr enable @regolith/")
+        );
+    }
+}
+
+#[test]
+fn keys_that_are_not_urls_are_another_key() {
+    let tree = fedora_tree();
+    check_repo(&tree, "pkg_gpgcheck=1\n");
+    tree.file(
+        "root/etc/yum.repos.d/check.repo",
+        format!("[check]\nbaseurl={UNSTABLE}/fedora-$releasever-$basearch/\npkg_gpgcheck=1\ngpgkey=file:///etc/pki/rpm-gpg/regolith.gpg {UNSTABLE}/pubkey.gpg?x=1\n"),
+    );
+    let findings = signature_findings(&tree);
+    assert_eq!(findings.len(), 1);
+    assert_eq!(findings[0].1, "other-key");
+    assert!(!same_url(
+        "/etc/pki/rpm-gpg/key",
+        &format!("{UNSTABLE}/pubkey.gpg")
+    ));
+}
+
+#[test]
+fn competing_reads_nothing_off_fedora_and_counts_a_project_once_per_repository() {
+    let tree = TempTree::new();
+    tree.file("root/etc/os-release", "ID=debian\n");
+    check_repo(&tree, "");
+    assert!(run(&tree, Competing).is_empty());
+    // One repository with both hosts of one project: one project.
+    let tree = fedora_tree();
+    tree.file(
+        "root/etc/yum.repos.d/check.repo",
+        format!("[check]\nbaseurl={UNSTABLE}/fedora-$releasever-$basearch/ https://packages.redhat.com/api/pulp-content/public-copr/@regolith/regolith-unstable/fedora-$releasever-$basearch/\npkg_gpgcheck=1\ngpgkey={UNSTABLE}/pubkey.gpg\n"),
+    );
+    assert!(run(&tree, Competing).is_empty());
+}
+
+#[test]
+fn a_shadowed_definition_of_a_regolith_repository() {
+    // A copy of the COPR file under another name in a later directory:
+    // dnf keeps the first definition of an id and drops the other.
+    let tree = fedora_tree();
+    check_repo(&tree, "pkg_gpgcheck=1\nenabled=0\n");
+    tree.file(
+        "root/usr/share/dnf5/repos.d/check.repo",
+        format!("[check]\nbaseurl={UNSTABLE}/fedora-$releasever-$basearch/\nbaseurl={UNSTABLE}/fedora-44-x86_64/\n"),
+    );
+    // A shadowed definition that is not Regolith's is no finding.
+    tree.file(
+        "root/usr/share/dnf5/repos.d/fedora.repo",
+        "[check]\nname=other\n",
+    );
+    tree.file(
+        "root/etc/yum.repos.d/fedora.repo",
+        "[fedora]\nbaseurl=https://example.org/\n",
+    );
+    tree.file(
+        "root/usr/share/dnf5/repos.d/zz.repo",
+        "[fedora]\nbaseurl=https://example.org/2\n",
+    );
+    let findings = run(&tree, Competing);
+    assert_eq!(findings.len(), 1, "{findings:#?}");
+    let f = &findings[0];
+    assert_eq!(
+        f.message,
+        "a definition of `check` in /usr/share/dnf5/repos.d/check.repo is shadowed by the one in /etc/yum.repos.d/check.repo; the shadowed one is a Regolith COPR repository"
+    );
+    assert_eq!(f.evidence[0].note.as_deref(), Some("shadowed"));
+    assert_eq!(f.evidence[0].line, Some(1));
+    assert_eq!(
+        f.evidence[1].path.as_deref(),
+        Some("/etc/yum.repos.d/check.repo")
+    );
+    assert_eq!(f.evidence[1].line, Some(1));
+}
+
+#[test]
+fn ini_errors_after_the_first_and_continuations_without_a_key() {
+    // Only the first error counts, whatever comes after it.
+    let ini = parse_ini("[a]\nnoequals\n[b] trailing\n  continued\n=value\n");
+    assert_eq!(ini.error, Some((2, "no-equals")));
+    // A continuation line before any key.
+    assert_eq!(
+        parse_ini("  indented\n[a]\n").error,
+        Some((1, "no-section"))
+    );
+    assert_eq!(parse_ini("[a]\n  indented\n").error, Some((2, "no-equals")));
+    // A header that never closes.
+    assert_eq!(parse_ini("[a\n").error, Some((1, "no-section")));
+    // An empty key.
+    assert_eq!(parse_ini("[a]\n = v\n").error, Some((2, "no-equals")));
+}
+
+#[test]
+fn main_configuration_drop_ins_and_invalid_values() {
+    let tree = fedora_tree();
+    check_repo(&tree, "");
+    tree.file(
+        "root/usr/share/dnf5/libdnf.conf.d/README",
+        "[main]\npkg_gpgcheck=0\n",
+    )
+    .file(
+        "root/usr/share/dnf5/libdnf.conf.d/20-fedora-defaults.conf",
+        "[main]\npkg_gpgcheck=True\nbest=False\n",
+    )
+    .file(
+        "root/etc/dnf/libdnf5.conf.d/notes.txt",
+        "[main]\npkg_gpgcheck=0\n",
+    )
+    .link(
+        "root/etc/dnf/libdnf5.conf.d/20-fedora-defaults.conf",
+        "/dev/null",
+    )
+    .file(
+        "root/etc/dnf/dnf.conf",
+        "[main]\npkg_gpgcheck=maybe\nsslverify=perhaps\n",
+    );
+    // Fedora's drop-in turns signature checking on; the invalid values of
+    // dnf.conf and the files of other names change nothing; a link in
+    // /etc hides nothing.
+    assert!(run(&tree, Signatures).is_empty());
+    let cx = Context::new(RootFs::new(tree.path("root")).unwrap());
+    let model = Model::load(&cx, Need::Expanded).unwrap().unwrap();
+    assert_eq!(
+        model
+            .main
+            .pkg_gpgcheck
+            .as_ref()
+            .map(|(v, l)| (*v, l.path.as_str())),
+        Some((
+            true,
+            "/usr/share/dnf5/libdnf.conf.d/20-fedora-defaults.conf"
+        ))
+    );
+    assert_eq!(model.main.sslverify.as_ref().map(|(v, _)| *v), None);
+}
+
+#[test]
+fn directories_that_lead_nowhere_and_files_that_are_not_repositories() {
+    let tree = fedora_tree();
+    check_repo(&tree, "pkg_gpgcheck=1\n");
+    tree.file("root/etc/yum.repos.d/notes.txt", "[x]\nbaseurl=y\n")
+        .dir("root/etc/yum.repos.d/dir.repo")
+        .file("root/etc/plain", "")
+        .file("root/etc/dnf/vars/releasever", "44\n")
+        .dir("root/etc/dnf/vars/sub")
+        .file(
+            "root/etc/dnf/dnf.conf",
+            "[main]\nreposdir=/missing/../x,/etc/plain/../y,/etc/yum.repos.d\nvarsdir=/nowhere/..,/etc/dnf/vars\n",
+        );
+    let cx = Context::new(RootFs::new(tree.path("root")).unwrap());
+    let model = Model::load(&cx, Need::Expanded).unwrap().unwrap();
+    let ids: Vec<&str> = model.repos.iter().map(|r| r.id.as_str()).collect();
+    assert_eq!(ids, ["check"]);
+    assert_eq!(
+        model.release_vars_file.as_deref(),
+        Some("/etc/dnf/vars/releasever")
+    );
+    assert_eq!(normal_directory(&cx.fs, "/missing/../x").unwrap(), None);
+    assert_eq!(
+        normal_directory(&cx.fs, "/../etc").unwrap().as_deref(),
+        Some("/etc")
+    );
+}
+
+#[test]
+fn an_arch_variables_file_sets_the_architecture() {
+    let tree = fedora_tree();
+    check_repo(&tree, "pkg_gpgcheck=1\n");
+    tree.file("root/etc/dnf/vars/arch", "aarch64\n");
+    let cx = Context::new(RootFs::new(tree.path("root")).unwrap());
+    let model = Model::load(&cx, Need::Expanded).unwrap().unwrap();
+    assert_eq!(model.basearch.as_deref(), Some("aarch64"));
+    assert_eq!(
+        model.basearch_vars_file.as_deref(),
+        Some("/etc/dnf/vars/arch")
+    );
+    assert_eq!(
+        model.expected_chroot().as_deref(),
+        Some("fedora-44-aarch64")
+    );
+    assert!(run(&tree, NoPackages).is_empty());
+}
+
+#[test]
+fn expansion_corner_cases() {
+    let vars: std::collections::BTreeMap<String, String> =
+        [("a".to_owned(), "1".to_owned())].into_iter().collect();
+    assert_eq!(expand("${a", &vars), "${a");
+    assert_eq!(expand("$ and $", &vars), "$ and $");
+    assert_eq!(expand("\\x$a", &vars), "\\x1");
+    assert!(glob_match("a**", "a"));
+    assert!(glob_match("*", ""));
+}
+
+#[test]
+fn a_repeated_section_in_one_file_is_one_definition() {
+    let tree = fedora_tree();
+    tree.file(
+        "root/etc/yum.repos.d/check.repo",
+        format!("[check]\nbaseurl={UNSTABLE}/fedora-$releasever-$basearch/\n[other]\nbaseurl=https://example.org/\n[check]\npkg_gpgcheck=1\ngpgkey={UNSTABLE}/pubkey.gpg\n"),
+    );
+    let cx = Context::new(RootFs::new(tree.path("root")).unwrap());
+    let model = Model::load(&cx, Need::Expanded).unwrap().unwrap();
+    let ids: Vec<&str> = model.repos.iter().map(|r| r.id.as_str()).collect();
+    assert_eq!(ids, ["check", "other"]);
+    assert!(model.dropped.is_empty());
+    assert!(run(&tree, Signatures).is_empty());
+}
+
+#[test]
+fn a_directory_in_the_distribution_override_directory_is_no_override() {
+    let tree = fedora_tree();
+    check_repo(&tree, "pkg_gpgcheck=1\n");
+    tree.dir("root/usr/share/dnf5/repos.override.d/dir.repo");
+    assert!(run(&tree, SwitchedOff).is_empty());
+    assert!(run(&tree, Unreadable).is_empty());
+}
+
+#[test]
+fn a_directory_whose_real_path_is_not_utf8_names_nothing() {
+    use std::os::unix::ffi::OsStrExt;
+    let tree = fedora_tree();
+    let odd = std::ffi::OsStr::from_bytes(b"repos-\xff");
+    std::fs::create_dir_all(tree.path("root/srv").join(odd).join("sub")).unwrap();
+    std::os::unix::fs::symlink(
+        std::path::Path::new("/srv").join(odd).join("sub"),
+        tree.path("root/alias"),
+    )
+    .unwrap();
+    let cx = Context::new(RootFs::new(tree.path("root")).unwrap());
+    assert_eq!(normal_directory(&cx.fs, "/alias/../x").unwrap(), None);
+    assert_eq!(
+        normal_directory(&cx.fs, "/alias/x").unwrap().as_deref(),
+        Some("/alias/x")
+    );
+}

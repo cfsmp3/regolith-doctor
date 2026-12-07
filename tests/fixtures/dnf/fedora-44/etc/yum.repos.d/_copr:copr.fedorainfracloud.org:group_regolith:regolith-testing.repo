@@ -1,0 +1,10 @@
+[copr:copr.fedorainfracloud.org:group_regolith:regolith-testing]
+name=Copr repo for regolith-testing owned by @regolith
+baseurl=https://download.copr.fedorainfracloud.org/results/@regolith/regolith-testing/fedora-$releasever-$basearch/
+type=rpm-md
+skip_if_unavailable=True
+gpgcheck=1
+gpgkey=https://download.copr.fedorainfracloud.org/results/@regolith/regolith-testing/pubkey.gpg
+repo_gpgcheck=0
+enabled=1
+enabled_metadata=1
