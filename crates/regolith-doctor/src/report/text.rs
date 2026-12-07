@@ -238,3 +238,286 @@ fn settings(out: &mut String, schema: &str, keys: &SchemaDump) {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use doctor_core::installed::PackageSystem;
+
+    use super::super::sections::{
+        Distribution, InstalledWm, ListEntry, Ordered, PackageLine, Packages, PerSession,
+        SessionLines, SourceFile, Uname, Xresources,
+    };
+    use super::*;
+
+    fn file(path: &str, state: DumpState, text: Option<&str>) -> FileDump {
+        FileDump {
+            path: path.to_owned(),
+            state,
+            text: text.map(str::to_owned),
+        }
+    }
+
+    fn line(name: &str, arch: Option<&str>, state: &str) -> PackageLine {
+        PackageLine {
+            name: name.to_owned(),
+            arch: arch.map(str::to_owned),
+            version: "1.0".to_owned(),
+            state: state.to_owned(),
+        }
+    }
+
+    fn entry(name: &str, target: Option<&str>) -> ListEntry {
+        ListEntry {
+            name: name.to_owned(),
+            mode: "-rw-r--r--".to_owned(),
+            owner: "root".to_owned(),
+            group: "root".to_owned(),
+            size: 9,
+            mtime: "2023-11-14 22:13".to_owned(),
+            target: target.map(str::to_owned),
+        }
+    }
+
+    fn wm(installed: bool, running: Option<&str>, user: Option<FileDump>, partials: Listing) -> Wm {
+        Wm {
+            installed: installed.then(|| InstalledWm {
+                package: "sway-regolith".to_owned(),
+                version: "1.11".to_owned(),
+            }),
+            running: running.map(str::to_owned),
+            config: file("/etc/regolith/sway/config", DumpState::Ok, Some("")),
+            user_config: user,
+            partials,
+        }
+    }
+
+    /// Sections with one of every case the text report prints.
+    fn sections() -> Sections {
+        Sections {
+            version: file("/etc/regolith/version", DumpState::Ok, Some("3.5")),
+            session: SessionLines {
+                xdg_session_type: Some("wayland".to_owned()),
+                desktop_session: None,
+                installed: Vec::new(),
+            },
+            system: Some(Uname {
+                sysname: "Linux".to_owned(),
+                nodename: "box".to_owned(),
+                release: "6.17.0".to_owned(),
+                version: "#1 SMP".to_owned(),
+                machine: "x86_64".to_owned(),
+            }),
+            system_status: "ok",
+            lsb_release: file("/etc/lsb-release", DumpState::Unreadable, None),
+            distribution: Distribution {
+                name: "Ubuntu 26.04".to_owned(),
+                version: "26.04".to_owned(),
+                codename: "resolute".to_owned(),
+                id: "ubuntu".to_owned(),
+                id_like: "debian".to_owned(),
+                file: Some("/etc/os-release".to_owned()),
+                dump: Some(file("/etc/os-release", DumpState::TooLarge, None)),
+            },
+            packages: Packages {
+                dpkg: None,
+                rpm: Some(vec![
+                    line("regolith-desktop", Some("x86_64"), "installed"),
+                    line("trawld", None, "half-configured"),
+                ]),
+                system: PackageSystem::Rpm,
+            },
+            sources: vec![SourceFile {
+                path: "/etc/yum.repos.d/regolith.repo".to_owned(),
+                lines: vec!["[regolith]".to_owned(), "baseurl=https://x".to_owned()],
+            }],
+            xresources: Xresources {
+                files: Vec::new(),
+                loaded: PerSession {
+                    sway: Some(Loaded {
+                        probe: "trawl.resources",
+                        status: "ok",
+                        text: Some("*.a: 1".to_owned()),
+                    }),
+                    i3: Some(Loaded {
+                        probe: "x11.resources",
+                        status: "ok",
+                        text: None,
+                    }),
+                },
+            },
+            wm: PerSession {
+                sway: Some(wm(
+                    true,
+                    Some("1.11"),
+                    None,
+                    Listing::Entries(vec![
+                        entry("10_base", None),
+                        entry("20_link", Some("10_base")),
+                    ]),
+                )),
+                i3: Some(wm(
+                    false,
+                    None,
+                    Some(file(
+                        "/home/u/.config/regolith3/i3/config",
+                        DumpState::NotText,
+                        None,
+                    )),
+                    Listing::Unreadable,
+                )),
+            },
+            i3xrocks: None,
+            dconf: PerSession {
+                sway: Some(Ordered(vec![(
+                    "org.gnome.desktop.interface".to_owned(),
+                    Some(Ordered(vec![(
+                        "gtk-theme".to_owned(),
+                        "'Adwaita'".to_owned(),
+                    )])),
+                )])),
+                i3: Some(Ordered(vec![("org.regolith-linux.ilia".to_owned(), None)])),
+            },
+        }
+    }
+
+    #[test]
+    fn every_case_prints_as_regolith_diagnostic_does() {
+        let text = render(Some("2026-12-07T10:00:00Z"), &sections(), "1 check run\n");
+        assert_eq!(
+            text,
+            "--- Regolith Diagnostic - 2026-12-07T10:00:00Z\n\
+             --- /etc/regolith/version:\n\
+             3.5\n\
+             XDG_SESSION_TYPE=wayland\n\
+             DESKTOP_SESSION=\n\
+             Installed sessions: none\n\
+             --- System Info\n\
+             Linux box 6.17.0 #1 SMP x86_64\n\
+             --- [/etc/lsb-release cannot be read]\n\
+             --- Distribution\n\
+             Name: Ubuntu 26.04\n\
+             Version: 26.04\n\
+             Codename: resolute\n\
+             ID: ubuntu\n\
+             ID-like: debian\n\
+             --- [/etc/os-release is larger than 1 MiB]\n\
+             --- Regolith packages\n\
+             rpm:\n\
+             regolith-desktop:x86_64 1.0\n\
+             trawld 1.0 (half-configured)\n\
+             --- Regolith package sources\n\
+             --- /etc/yum.repos.d/regolith.repo:\n\
+             [regolith]\n\
+             baseurl=https://x\n\
+             --- Xresources\n\
+             --- [no home]\n\
+             *.a: 1\n\
+             --- [no loaded resources]\n\
+             --- sway\n\
+             installed: sway-regolith 1.11\n\
+             running: 1.11\n\
+             --- /etc/regolith/sway/config:\n\
+             --- [no home]\n\
+             -rw-r--r-- root root 9 2023-11-14 22:13 10_base\n\
+             -rw-r--r-- root root 9 2023-11-14 22:13 20_link -> 10_base\n\
+             --- i3\n\
+             installed: not installed\n\
+             running: not running\n\
+             --- /etc/regolith/sway/config:\n\
+             --- [/home/u/.config/regolith3/i3/config is not UTF-8 text]\n\
+             --- [/usr/share/regolith/i3/config.d cannot be read]\n\
+             --- [/usr/share/i3xrocks does not exist]\n\
+             --- dconf\n\
+             [sway]\n\
+             org.gnome.desktop.interface gtk-theme 'Adwaita'\n\
+             [i3]\n\
+             --- [schema org.regolith-linux.ilia is not installed]\n\
+             --- Findings\n\
+             1 check run\n"
+        );
+    }
+
+    #[test]
+    fn the_other_cases() {
+        let mut s = sections();
+        s.version = file("/etc/regolith/version", DumpState::Missing, None);
+        s.session.installed = vec!["regolith-x11", "regolith-wayland"];
+        s.system = None;
+        s.system_status = "timeout";
+        s.distribution.dump = None;
+        s.packages = Packages {
+            dpkg: Some(Vec::new()),
+            rpm: None,
+            system: PackageSystem::Dpkg,
+        };
+        s.sources = Vec::new();
+        s.xresources.files = vec![file("/home/u/.Xresources", DumpState::Ok, Some(""))];
+        s.xresources.loaded = PerSession {
+            sway: Some(Loaded {
+                probe: "trawl.resources",
+                status: "timeout",
+                text: None,
+            }),
+            i3: Some(Loaded {
+                probe: "x11.resources",
+                status: "ok",
+                text: Some(String::new()),
+            }),
+        };
+        s.wm = PerSession {
+            sway: Some(wm(false, None, None, Listing::Missing)),
+            i3: None,
+        };
+        s.i3xrocks = Some(vec![I3XROCKS.to_owned(), format!("{I3XROCKS}/time")]);
+        s.dconf = PerSession {
+            sway: None,
+            i3: None,
+        };
+        let text = render(None, &s, "");
+        assert!(
+            text.starts_with(
+                "--- Regolith Diagnostic - unknown\n\
+             --- [/etc/regolith/version does not exist]\n\
+             XDG_SESSION_TYPE=wayland\n\
+             DESKTOP_SESSION=\n\
+             Installed sessions: regolith-x11 regolith-wayland\n\
+             --- System Info\n\
+             --- [kernel identity timeout]\n"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "ID-like: debian\n\
+             --- Regolith packages\n\
+             dpkg:\n\
+             [no Regolith packages installed]\n\
+             --- Regolith package sources\n\
+             --- [no Regolith package sources found]\n\
+             --- Xresources\n\
+             --- /home/u/.Xresources:\n\
+             --- [loaded resources timeout]\n\
+             --- sway\n\
+             installed: not installed\n"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.ends_with(
+                "--- [/usr/share/regolith/sway/config.d does not exist]\n\
+             --- i3xrocks config\n\
+             /usr/share/i3xrocks\n\
+             /usr/share/i3xrocks/time\n\
+             --- dconf\n\
+             --- Findings\n"
+            ),
+            "{text}"
+        );
+        s.packages.dpkg = None;
+        assert!(render(None, &s, "").contains("--- Regolith packages\n[no dpkg database]\n"));
+        // A dump said to be fine but without text reads as missing.
+        let mut out = String::new();
+        dump(&mut out, &file("/x", DumpState::Ok, None));
+        assert_eq!(out, "--- [/x does not exist]\n");
+    }
+}
