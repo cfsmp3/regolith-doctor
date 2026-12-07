@@ -75,9 +75,12 @@ type RpmSets = (Arc<Vec<RpmPackage>>, Arc<Vec<Package>>);
 /// The rpm database, parsed once per run: every check that asks which
 /// packages are installed reads it, and parsing a desktop's database (tens
 /// of MiB) takes a tenth of a second. It is read again when the database
-/// or its write-ahead log has changed since.
+/// or its write-ahead log has changed since. A few databases are kept, one
+/// per place on the host, so that reading another root (the tests do, in
+/// parallel) does not throw away this one's.
 fn rpm_database(fs: &RootFs) -> Result<Option<RpmSets>, FsError> {
-    static CACHE: Mutex<Option<(RpmKey, RpmSets)>> = Mutex::new(None);
+    const KEPT: usize = 8;
+    static CACHE: Mutex<Vec<(RpmKey, RpmSets)>> = Mutex::new(Vec::new());
     let Some(path) = rpmdb::locate(fs)? else {
         return Ok(None);
     };
@@ -90,17 +93,22 @@ fn rpm_database(fs: &RootFs) -> Result<Option<RpmSets>, FsError> {
         modified(&format!("{path}-wal"))?,
     );
     let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((cached, sets)) = cache.as_ref() {
-        if *cached == key && key.1.is_some() {
-            return Ok(Some(sets.clone()));
-        }
+    if let Some((_, sets)) = cache
+        .iter()
+        .find(|(cached, _)| *cached == key && key.1.is_some())
+    {
+        return Ok(Some(sets.clone()));
     }
     let Some(packages) = rpmdb::read(fs)? else {
         return Ok(None);
     };
     let stanzas = Arc::new(packages.iter().map(Package::from_rpm).collect::<Vec<_>>());
     let sets = (Arc::new(packages), stanzas);
-    *cache = Some((key, sets.clone()));
+    cache.retain(|(cached, _)| cached.0 != key.0);
+    if cache.len() == KEPT {
+        cache.remove(0);
+    }
+    cache.push((key, sets.clone()));
     Ok(Some(sets))
 }
 
