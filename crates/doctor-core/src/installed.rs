@@ -488,4 +488,25 @@ Version: 2.0
         tree.file("/etc/os-release", "ID=debian\n");
         assert_eq!(read_database(&fs).unwrap().unwrap().len(), 6);
     }
+
+    #[test]
+    fn rpm_database_reads_are_cached_until_the_database_changes() {
+        use crate::rpmdb::tests::{database, package};
+        let tree = TempTree::new();
+        let fs = RootFs::new(tree.root()).unwrap();
+        assert_eq!(PackageSystem::Rpm.as_str(), "rpm");
+        assert_eq!(PackageSystem::Dpkg.as_str(), "dpkg");
+        tree.file("/etc/os-release", "ID=fedora\n")
+            .file(rpmdb::PATHS[0], database(&[package("first", None, &[])]));
+        let first = rpm_packages(&fs).unwrap().unwrap();
+        let again = rpm_packages(&fs).unwrap().unwrap();
+        assert!(
+            Arc::ptr_eq(&first, &again),
+            "the second read comes from the cache"
+        );
+        // A database path that is not a file: no database.
+        std::fs::remove_file(tree.path(rpmdb::PATHS[0])).unwrap();
+        tree.dir(rpmdb::PATHS[0]);
+        assert!(rpm_packages(&fs).unwrap().is_none());
+    }
 }

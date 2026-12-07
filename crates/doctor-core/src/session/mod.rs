@@ -473,4 +473,49 @@ mod tests {
         assert_eq!(users.len(), 2);
         assert_eq!(users[1].shell, "/usr/bin/zsh");
     }
+
+    #[test]
+    fn fedoras_x11_start_up_reads_the_login_shells_profiles() {
+        use crate::testutil::TempTree;
+        let tree = TempTree::new();
+        tree.file("/etc/os-release", "ID=fedora\nVERSION_ID=44\n")
+            .file("/etc/passwd", "user:x:1000:1000:U:/home/user:/bin/bash\n")
+            .file(env::XINITRC_COMMON, "#!/bin/sh\n")
+            .file("/etc/profile.d/lang.sh", "")
+            .file("/etc/profile.d/vte.sh", "")
+            .file("/etc/profile.d/.hidden.sh", "")
+            .file("/etc/profile.d/csh.local", "")
+            .file("/home/user/.bash_profile", "");
+        let fs = RootFs::new(tree.root()).unwrap();
+        assert_eq!(X11Startup::of(&fs).unwrap(), X11Startup::Xinit);
+        let mut cx = Context::new(fs.clone());
+        cx.home = Some("/home/user/".into());
+        let inputs = Inputs::read(&cx).unwrap();
+        assert_eq!(inputs.x11_startup, X11Startup::Xinit);
+        assert_eq!(inputs.system, installed::PackageSystem::Rpm);
+        // xinitrc-common sources the locale and ~/.profile; Xsession then
+        // runs the session through bash as a login shell.
+        let x11 = SPECS.iter().find(|s| s.kind == SessionType::X11).unwrap();
+        assert_eq!(
+            env::profile_files(&inputs, x11).unwrap(),
+            [
+                "/etc/profile.d/lang.sh",
+                "/home/user/.profile",
+                "/etc/profile",
+                "/etc/profile.d/lang.sh",
+                "/etc/profile.d/vte.sh",
+                "/home/user/.bash_profile",
+            ]
+        );
+        // A Debian layout next to it (an Xsession.d directory) wins.
+        tree.dir("/etc/X11/Xsession.d");
+        assert_eq!(X11Startup::of(&fs).unwrap(), X11Startup::Xsession);
+        std::fs::remove_dir(tree.path("/etc/X11/Xsession.d")).unwrap();
+        std::fs::remove_file(tree.path(env::XINITRC_COMMON)).unwrap();
+        assert_eq!(X11Startup::of(&fs).unwrap(), X11Startup::Xsession);
+        assert_eq!(
+            env::display_manager_path(installed::PackageSystem::Rpm),
+            "/usr/local/bin:/usr/bin"
+        );
+    }
 }

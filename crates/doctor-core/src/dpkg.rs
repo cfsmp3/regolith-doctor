@@ -760,4 +760,34 @@ Version: 1..2-
         assert_eq!(alternatives.choices[1].slaves, ["", ""]);
         assert!(Alternatives::parse("manual\n").is_none());
     }
+
+    #[test]
+    fn rpm_packages_without_an_architecture_or_plain_provides() {
+        // The pseudo-package of an imported signing key.
+        let key = crate::rpmdb::RpmPackage {
+            name: "gpg-pubkey".into(),
+            epoch: None,
+            version: "e99d6ad1".into(),
+            release: "64d2612c".into(),
+            arch: None,
+            vendor: None,
+            install_time: None,
+            provides: vec![
+                (
+                    "gpg(Fedora (44) <fedora-44-primary@fedoraproject.org>)".into(),
+                    None,
+                ),
+                (String::new(), None),
+            ],
+            requires: Vec::new(),
+            recommends: Vec::new(),
+            supplements: Vec::new(),
+            files: Vec::new(),
+        };
+        let stanza = Package::from_rpm(&key);
+        assert_eq!(stanza.architecture, None);
+        assert!(!stanza.fields.contains_key("architecture"));
+        assert!(!stanza.fields.contains_key("provides"));
+        assert_eq!(stanza.version.as_deref(), Some("e99d6ad1-64d2612c"));
+    }
 }
