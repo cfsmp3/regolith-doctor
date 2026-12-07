@@ -1,16 +1,19 @@
-//! End-to-end tests of the Fedora-aware checks and advice: CFG-016 and
-//! CFG-012's resource default advice, each on an rpm system and on a dpkg
-//! system, on trees built at run time.
+//! End-to-end tests of the Fedora-aware checks and advice: CFG-016,
+//! CFG-012's resource default advice, and the package names BAR-002,
+//! XRES-001 and XRES-006 give, each on an rpm system and on a dpkg system,
+//! on trees built at run time.
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::Command;
 
+use doctor_core::archive::gzip;
 use doctor_core::testutil::{Rpm, RpmFile, rpm_database};
 
 const HOME: &str = "/home/user";
 const UI: &str = "/home/user/.config/regolith3/i3/config.d";
 const UC: &str = "/home/user/.config/regolith3/common-wm/config.d";
+const XRES: &str = "/home/user/.config/regolith3/Xresources";
 const LAUNCHERS: &str = "/usr/share/regolith/common/config.d/15_base_launchers";
 const COPR_ID: &str = "copr:copr.fedorainfracloud.org:group_regolith:regolith-unstable";
 
@@ -106,6 +109,23 @@ impl Tree {
             }
         }
         tree
+    }
+
+    /// Caches the Regolith COPR's metadata as dnf5 does, offering `names`.
+    fn cache(&self, names: &[&str]) -> &Self {
+        let mut xml = String::from("<metadata>\n");
+        for name in names {
+            xml.push_str(&format!(
+                "<package type=\"rpm\"><name>{name}</name><arch>noarch</arch></package>\n"
+            ));
+        }
+        xml.push_str("</metadata>\n");
+        let dir = format!("/var/cache/libdnf5/{COPR_ID}-b2655adbcb051bbf/repodata");
+        self.file(
+            &format!("{dir}/repomd.xml"),
+            "<repomd><data type=\"primary\"><location href=\"repodata/1-primary.xml.gz\"/></data></repomd>\n",
+        )
+        .file(&format!("{dir}/1-primary.xml.gz"), gzip(xml.as_bytes()))
     }
 
     fn host(&self, path: &str) -> PathBuf {
@@ -249,5 +269,100 @@ fn a_copied_debian_terminal_default_is_dropped_not_moved_on_fedora() {
     assert_eq!(
         found[0].2,
         "Put `wm.program.terminal: /usr/bin/foot` into ~/.config/regolith3/Xresources instead."
+    );
+}
+
+#[test]
+fn looks_are_offered_only_when_the_repositories_have_them() {
+    let look = |name: &str| format!("regolith.look.path: /usr/share/regolith-look/{name}\n");
+    let fedora = Tree::new("xres006", System::Fedora);
+    fedora.cache(&["regolith-look-default", "regolith-look-nord"]);
+    fedora.file(XRES, look("nord"));
+    let found = fedora.findings("XRES-006");
+    assert_eq!(found.len(), 1);
+    assert_eq!(
+        found[0].2,
+        "Install the look with `sudo dnf install regolith-look-nord`, or choose an installed one with `regolith-look set <name>`."
+    );
+    fedora.file(XRES, look("catppuccin"));
+    let found = fedora.findings("XRES-006");
+    assert!(
+        found[0]
+            .2
+            .starts_with("The enabled Regolith repositories have no regolith-look-catppuccin"),
+        "{}",
+        found[0].2
+    );
+    // Without dnf's cache the doctor cannot know.
+    std::fs::remove_dir_all(fedora.host("/var/cache/libdnf5")).unwrap();
+    let found = fedora.findings("XRES-006");
+    assert!(
+        found[0].2.starts_with("`dnf list 'regolith-look-*'`"),
+        "{}",
+        found[0].2
+    );
+
+    let ubuntu = Tree::new("xres006-ubuntu", System::Ubuntu);
+    ubuntu.file(XRES, look("catppuccin"));
+    let found = ubuntu.findings("XRES-006");
+    assert_eq!(
+        found[0].2,
+        "Install the look with `sudo apt install regolith-look-catppuccin`, or choose an installed one with `regolith-look set <name>`."
+    );
+}
+
+#[test]
+fn user_program_keys_suggest_their_package_on_fedora() {
+    let lines = "wm.program.1: /usr/bin/nm-applet\n";
+    let fedora = Tree::new("xres001", System::Fedora);
+    fedora.file(XRES, lines);
+    let found = fedora.findings("XRES-001");
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].0, format!("{XRES}:1"));
+    assert!(
+        found[0].2.starts_with(
+            "Install regolith-wm-user-programs with `sudo dnf install regolith-wm-user-programs`"
+        ),
+        "{}",
+        found[0].2
+    );
+    // Known not to be offered: the advice as before.
+    fedora.cache(&["regolith-look-default"]);
+    assert!(
+        fedora.findings("XRES-001")[0]
+            .2
+            .starts_with("Remove the line")
+    );
+
+    let ubuntu = Tree::new("xres001-ubuntu", System::Ubuntu);
+    ubuntu.file(XRES, lines);
+    assert!(
+        ubuntu.findings("XRES-001")[0]
+            .2
+            .starts_with("Remove the line")
+    );
+}
+
+#[test]
+fn missing_bar_scripts_name_their_package_on_fedora() {
+    // A user conf.d folder hides the shipped one, so the block names its
+    // command.
+    let block = "[bluetooth]\ncommand=/usr/share/i3xrocks/scripts/bluetooth\ninterval=10\n";
+    let conf = "/home/user/.config/regolith3/i3xrocks/conf.d/30_bluetooth";
+    let fedora = Tree::new("bar002", System::Fedora);
+    fedora.cache(&["i3xrocks-bluetooth"]).file(conf, block);
+    let found = fedora.findings("BAR-002");
+    assert_eq!(found.len(), 1);
+    assert_eq!(
+        found[0].2,
+        "Install it with `sudo dnf install i3xrocks-bluetooth`, or change the block's command."
+    );
+
+    let ubuntu = Tree::new("bar002-ubuntu", System::Ubuntu);
+    ubuntu.file(conf, block);
+    let found = ubuntu.findings("BAR-002");
+    assert_eq!(
+        found[0].2,
+        "Install the package that provides /usr/share/i3xrocks/scripts/bluetooth, or change the block's command."
     );
 }

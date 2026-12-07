@@ -27,7 +27,7 @@ A fallback to the default look is a warning because the session still starts wit
 
 ## Fix
 
-The advice is `regolith-look set <name>`; for a folder of `/usr/share/regolith-look`, the finding also names the package that installs it, `regolith-look-<name>`. Report-only: the doctor changes nothing (`manual` in a fix plan).
+The advice is `regolith-look set <name>`; for a folder of `/usr/share/regolith-look`, the finding also names the package that installs it, `regolith-look-<name>`. On an rpm system the package is named only when the enabled Regolith repositories offer it (see BAR-002 for how the doctor reads what they offer); when they are known not to, the advice is to choose an installed look or to put the look's files into `~/.config/regolith3/looks/<name>`, and when the doctor cannot tell, it says how to check (`dnf list 'regolith-look-*'`). Report-only: the doctor changes nothing (`manual` in a fix plan).
 
 ## Sources
 
