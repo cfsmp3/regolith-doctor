@@ -270,9 +270,13 @@ impl State {
         if let Some(dir) = self.existing_dir()? {
             return Ok(dir);
         }
+        // `current` is the directory reached, links resolved; `lexical` is
+        // the same directory as the state directory's path names it.
         let mut current = PathBuf::from("/");
+        let mut lexical = PathBuf::from("/");
         for part in self.dir.trim_start_matches('/').split('/') {
             let next = current.join(part);
+            lexical.push(part);
             match self.fs.canonical(&next).map_err(|e| self.not_writable(e))? {
                 Some(resolved) => {
                     let host = self
@@ -302,7 +306,7 @@ impl State {
                         .host_path(&current)
                         .map_err(|e| self.not_writable(e))?
                         .join(part);
-                    let mode = if next == Path::new(&self.dir) {
+                    let mode = if lexical == Path::new(&self.dir) {
                         0o700
                     } else {
                         0o755
@@ -1585,6 +1589,21 @@ mod tests {
             )
         );
         assert!(state.check_create("/home/user/new/x").is_ok());
+    }
+
+    #[test]
+    fn the_state_directory_is_the_owners_alone_behind_a_link() {
+        // /var leads to /data, as on a system whose /var is moved to
+        // another disk.
+        let tree = TempTree::new();
+        tree.dir("/data").link("/var", "data").dir("/home/user");
+        let state = state_of(&tree);
+        state
+            .commit("T1", &[], &[creation("/home/user/f", "x\n")])
+            .unwrap();
+        let mode = |path: &str| fs::metadata(tree.path(path)).unwrap().mode() & 0o7777;
+        assert_eq!(mode("/data/lib"), 0o755);
+        assert_eq!(mode("/data/lib/regolith-doctor"), 0o700);
     }
 
     #[test]
