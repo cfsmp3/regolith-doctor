@@ -439,8 +439,9 @@ impl Config {
 /// Programs that only start or configure other programs: for these the
 /// base name says nothing about what runs, so two exec lines starting one
 /// of them start the same program only when the rest of the command is the
-/// same too.
-pub const GENERIC_LAUNCHERS: [&str; 9] = [
+/// same too. `[` and `test` start a shell condition (`[ -z "$X" ] && a ||
+/// b`): the program is what follows it.
+pub const GENERIC_LAUNCHERS: [&str; 11] = [
     "systemctl",
     "dbus-update-activation-environment",
     "sh",
@@ -450,6 +451,8 @@ pub const GENERIC_LAUNCHERS: [&str; 9] = [
     "nohup",
     "setsid",
     "systemd-run",
+    "[",
+    "test",
 ];
 
 /// The words of an exec command from its program on: a leading
