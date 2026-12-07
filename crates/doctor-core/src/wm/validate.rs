@@ -14,7 +14,9 @@
 //!   continued line by its last physical line.
 //! - i3 duplicates and sway overwrites name no file: they are matched
 //!   against the bindings that have `same_as` in the model the checker
-//!   judged, the one with every resource at its default.
+//!   judged, the one with every resource at its default. A sway overwrite
+//!   whose new command is the old one is left out when the same run printed
+//!   a sway error: it comes from sway reading the file with the error again.
 //! - i3 variable messages name no file: the file is the last one i3 said it
 //!   was including, and the n-th such message of a file is the n-th line of
 //!   that file i3's variable pass rejects.
@@ -998,7 +1000,23 @@ fn parse_sway(output: &Output) -> (Vec<String>, Vec<Raw>) {
             messages.push(raw);
         }
     }
+    drop_reread_overwrites(&mut messages);
     (files, messages)
+}
+
+/// sway leaves a file it could not load cleanly out of its include-once
+/// list, so a later include of the same file reads it again: after an error
+/// in the partials, the root configuration's own `include
+/// $XDG_RUNTIME_DIR/regolith3/wm-partials/sway` line binds every key of
+/// them a second time, each overwriting itself. When the run printed any
+/// message other than an overwrite (each of them a sway error), the
+/// overwrites whose new command is the old one are that re-read and are
+/// dropped; every other overwrite stays, and without an error all stay.
+fn drop_reread_overwrites(messages: &mut Vec<Raw>) {
+    if messages.iter().all(|m| m.kind == Kind::Overwrite) {
+        return;
+    }
+    messages.retain(|m| !matches!(&m.detail, Detail::Overwrite { to, from, .. } if to == from));
 }
 
 /// `Error on line N 'text': message (P)`; a bar id collision when the
@@ -1460,6 +1478,124 @@ mod tests {
                 from: "nop a".into()
             }
         );
+    }
+
+    /// What sway 1.11 prints for the stock root configuration when a user
+    /// partial has `frobnicate yes`, after `bindsym $mod+Return nop mine`
+    /// when `override_line` (shortened): the error makes sway read the
+    /// partials again from the root's second include line.
+    fn sway_reread(override_line: bool) -> Output {
+        let mut text = String::from(
+            "00:00:00.005 [INFO] [sway/config.c:422] Loading config from /etc/regolith/sway/config\n\
+             00:00:00.038 [INFO] [sway/config.c:422] Loading config from /p/regolith3/wm-partials/sway\n",
+        );
+        let user = "00:00:00.147 [INFO] [sway/commands/bind.c:286] Overwriting binding 'Mod4+Return' for device '*' to `nop mine` from `exec x-terminal-emulator`\n";
+        let error = "00:00:00.147 [ERROR] [sway/config.c:820] Error on line 846 'frobnicate yes': Unknown/invalid command 'frobnicate' (/p/regolith3/wm-partials/sway)\n\
+             00:00:00.147 [ERROR] [sway/config.c:440] Error(s) loading config!\n";
+        if override_line {
+            text.push_str(user);
+        }
+        text.push_str(error);
+        text.push_str(
+            "00:00:00.147 [INFO] [sway/config.c:422] Loading config from /p/regolith3/wm-partials/sway\n",
+        );
+        if override_line {
+            text.push_str("00:00:00.148 [INFO] [sway/commands/bind.c:286] Overwriting binding 'Mod4+Return' for device '*' to `exec x-terminal-emulator` from `nop mine`\n");
+        } else {
+            text.push_str("00:00:00.148 [INFO] [sway/commands/bind.c:286] Overwriting binding 'Mod4+Return' for device '*' to `exec x-terminal-emulator` from `exec x-terminal-emulator`\n");
+        }
+        text.push_str(
+            "00:00:00.148 [INFO] [sway/commands/bind.c:286] Overwriting binding 'Mod4+Shift+q' for device '*' to `kill` from `kill`\n\
+             00:00:00.253 [INFO] [sway/commands/bind.c:218] Overwriting binding 'lid:on' to `exec regolith-sway-clamshell LID_CLOSE` from `exec regolith-sway-clamshell LID_CLOSE`\n",
+        );
+        if override_line {
+            text.push_str(user);
+        }
+        text.push_str(error);
+        output("", &text)
+    }
+
+    fn overwrites(raw: &[Raw]) -> Vec<(&str, &str)> {
+        raw.iter()
+            .filter_map(|r| match &r.detail {
+                Detail::Overwrite { to, from, .. } => Some((to.as_str(), from.as_str())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_sway_error_drops_the_overwrites_of_the_re_read() {
+        let (_, raw) = parse_sway(&sway_reread(false));
+        let kinds: Vec<Kind> = raw.iter().map(|r| r.kind).collect();
+        assert_eq!(kinds, [Kind::ParseError, Kind::ParseError]);
+        assert_eq!(raw[0].wm_line, Some(846));
+    }
+
+    #[test]
+    fn a_sway_error_keeps_overwrites_with_another_command() {
+        let (_, raw) = parse_sway(&sway_reread(true));
+        assert_eq!(
+            overwrites(&raw),
+            [
+                ("nop mine", "exec x-terminal-emulator"),
+                ("exec x-terminal-emulator", "nop mine"),
+                ("nop mine", "exec x-terminal-emulator"),
+            ]
+        );
+        assert_eq!(raw.iter().filter(|r| r.kind == Kind::ParseError).count(), 2);
+    }
+
+    #[test]
+    fn without_a_sway_error_every_overwrite_stays() {
+        let out = output(
+            "",
+            "00:00:00.005 [INFO] [sway/config.c:422] Loading config from /etc/regolith/sway/config\n\
+             00:00:00.028 [INFO] [sway/commands/bind.c:286] Overwriting binding 'Mod4+Return' for device '*' to `exec x` from `exec x`\n\
+             00:00:00.028 [INFO] [sway/commands/bind.c:286] Overwriting binding 'Mod4+Shift+F8' for device '*' to `nop second` from `nop first`\n\
+             00:00:00.029 [ERROR] [sway/config.c:440] Error(s) loading config!\n\
+             00:00:00.030 [ERROR] [wlr] [backend/drm/drm.c:1] drmGetDevices2 failed\n",
+        );
+        let (_, raw) = parse_sway(&out);
+        assert_eq!(
+            overwrites(&raw),
+            [("exec x", "exec x"), ("nop second", "nop first")]
+        );
+        // A clean run has no message at all.
+        let (_, raw) = parse_sway(&output(
+            "",
+            "00:00:00.005 [INFO] [sway/config.c:422] Loading config from /etc/regolith/sway/config\n",
+        ));
+        assert!(raw.is_empty());
+    }
+
+    #[test]
+    fn every_sway_error_kind_counts_and_i3_is_unchanged() {
+        let same = "00:00:00.028 [INFO] [sway/commands/bind.c:286] Overwriting binding 'Mod4+Return' for device '*' to `exec x` from `exec x`\n";
+        for error in [
+            "00:00:00.028 [ERROR] [sway/config.c:820] Error on line 7 'id top': Id 'top' already defined for another bar. Id unchanged (bar-1). (/u/50_x)\n",
+            "00:00:00.029 [ERROR] [sway/config.c:426] /u/sub is a directory not a config file\n",
+            "00:00:00.029 [ERROR] [sway/config.c:432] Unable to open /u/locked for reading\n",
+        ] {
+            let (_, raw) = parse_sway(&output("", &format!("{same}{error}")));
+            assert_eq!(raw.len(), 1, "{error}");
+            assert_ne!(raw[0].kind, Kind::Overwrite);
+        }
+        // i3 keeps a duplicate next to a parse error.
+        let (_, raw) = parse_i3(
+            &output(
+                "ERROR: CONFIG: Expected one of these tokens: <end>, '#'\n\
+                 ERROR: CONFIG: (in file /u/50_x)\n\
+                 ERROR: CONFIG: Line   1: frobnicate yes\n\
+                 ERROR: CONFIG:           ^^^^^^^^^^^^^^\n\
+                 ERROR: Duplicate keybinding in config file:\n  \
+                 state mask 0x40 with keysym Return, command \"exec x\"\n",
+                "",
+            ),
+            "/etc/regolith/i3/config",
+        );
+        let kinds: Vec<Kind> = raw.iter().map(|r| r.kind).collect();
+        assert_eq!(kinds, [Kind::ParseError, Kind::Duplicate]);
     }
 
     #[test]
