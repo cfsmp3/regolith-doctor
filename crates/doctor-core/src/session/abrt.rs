@@ -151,4 +151,40 @@ mod tests {
         assert_eq!(found[1].version.as_deref(), Some("2:1.0-3"));
         assert_eq!(found[1].executable, None);
     }
+
+    #[test]
+    fn spools_and_items_the_user_may_not_read() {
+        use crate::session::coredump::tests::unreadable;
+        let tree = TempTree::new();
+        let fs = RootFs::new(tree.root()).unwrap();
+        tree.file("/var/spool/abrt/ccpp-1/type", "CCpp")
+            .file("/var/spool/abrt/ccpp-1/executable", "/usr/bin/i3")
+            .file("/var/spool/abrt/ccpp-1/reason", "i3 killed by SIGSEGV");
+        if unreadable(&tree.path("/var/spool/abrt/ccpp-1/reason")) {
+            let found = problems(&fs).unwrap();
+            assert_eq!(found[0].executable.as_deref(), Some("/usr/bin/i3"));
+            assert_eq!(found[0].reason, None);
+        }
+        // ABRT keeps its spool for root and the abrt group (mode 0751 on
+        // Fedora): a user who may not list it has no reports to read.
+        let spool = tree.path("/var/spool/abrt");
+        let listed = !unreadable(&spool) || problems(&fs).unwrap().is_empty();
+        // Let the tree be removed again.
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&spool, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(listed);
+    }
+
+    #[test]
+    fn link_loops_in_the_spool_fail_the_read() {
+        let tree = TempTree::new();
+        let fs = RootFs::new(tree.root()).unwrap();
+        tree.link("/var/spool/abrt/ccpp-1/type", "type");
+        tree.file("/var/spool/abrt/ccpp-1/executable", "/usr/bin/i3");
+        assert!(matches!(problems(&fs), Err(FsError::TooManyLinks(_))));
+        let tree = TempTree::new();
+        let fs = RootFs::new(tree.root()).unwrap();
+        tree.link("/var/spool/abrt", "abrt");
+        assert!(matches!(problems(&fs), Err(FsError::TooManyLinks(_))));
+    }
 }

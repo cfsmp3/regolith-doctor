@@ -117,7 +117,7 @@ pub fn coredumps(fs: &RootFs) -> Result<Vec<Coredump>, FsError> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::testutil::{TempTree, journal_file};
 
@@ -183,5 +183,45 @@ mod tests {
                 format!("/run/log/journal/{MACHINE}/user-1000.journal"),
             ]
         );
+    }
+
+    /// Takes every permission off a path; false when the run can read it
+    /// anyway (as root), and a test of unreadable files proves nothing.
+    pub(crate) fn unreadable(path: &std::path::Path) -> bool {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        std::fs::read_dir(path).is_err() && std::fs::read(path).is_err()
+    }
+
+    #[test]
+    fn journals_the_user_may_not_read_or_that_are_not_files() {
+        let tree = TempTree::new();
+        let fs = RootFs::new(tree.root()).unwrap();
+        let dir = format!("/var/log/journal/{MACHINE}");
+        tree.file("/etc/machine-id", MACHINE)
+            .file(
+                &format!("{dir}/system.journal"),
+                journal_file(&[crash(1_000, "/usr/bin/i3", "1")], true, &[]),
+            )
+            .file(
+                &format!("{dir}/user-1000.journal"),
+                journal_file(&[crash(2_000, "/usr/bin/sway", "2")], true, &[]),
+            )
+            .dir(&format!("{dir}/odd.journal"));
+        // The system journal belongs to root and systemd-journal (mode
+        // 0640): a user outside that group reads only their own.
+        if unreadable(&tree.path(&format!("{dir}/system.journal"))) {
+            let found = coredumps(&fs).unwrap();
+            let exes: Vec<Option<&str>> = found.iter().map(|c| c.executable.as_deref()).collect();
+            assert_eq!(exes, [Some("/usr/bin/sway")]);
+        }
+        // A machine id that is not one (`uninitialized` before the first
+        // boot) names no journal.
+        tree.file("/etc/machine-id", "uninitialized\n");
+        assert!(journal_files(&fs).unwrap().is_empty());
+        // A link loop where a journal should be fails the read.
+        tree.file("/etc/machine-id", MACHINE)
+            .link(&format!("{dir}/loop.journal"), "loop.journal");
+        assert!(matches!(coredumps(&fs), Err(FsError::TooManyLinks(_))));
     }
 }
