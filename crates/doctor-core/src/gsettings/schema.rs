@@ -4,7 +4,8 @@
 //! compiler does: markup it cannot read, an element or attribute it does
 //! not know, a bad key name or type, a missing or invalid default, a
 //! `<range>` or `<choices>` that does not fit the key, an enum used before
-//! it is defined, or a schema id or key name given twice. Enums are shared
+//! it is defined, a schema id or key name given twice, or an `<override>`
+//! in a schema that extends no other. Enums are shared
 //! by the files of one directory: the enum files (`*.enums.xml`, the same
 //! markup) are read first, then the schema files, each in the byte order of
 //! their names.
@@ -347,9 +348,6 @@ fn parse_schema(
         if !path.starts_with('/') || !path.ends_with('/') {
             return Err("a path, if given, must begin and end with a slash".into());
         }
-        if path.contains("//") {
-            return Err("the path cannot contain two adjacent slashes".into());
-        }
     }
     let domain = list_domain || element.attribute("gettext-domain").is_some();
     let mut keys = BTreeMap::new();
@@ -369,6 +367,11 @@ fn parse_schema(
             }
             "override" => {
                 allow_attributes(child, &["name", "l10n", "context"])?;
+                if element.attribute("extends").is_none() {
+                    return Err(
+                        "<override> given but schema isn\u{2019}t extending anything".into(),
+                    );
+                }
             }
             other => return Err(format!("element <{other}> not allowed inside <schema>")),
         }
@@ -473,14 +476,14 @@ fn parse_key(element: &Element, enums: &Enums, domain: bool) -> Result<Key, Stri
             "summary" | "description" => allow_attributes(child, &[])?,
             "default" => {
                 allow_attributes(child, &["l10n", "context"])?;
-                if default.is_some() {
-                    return Err("<default> already specified".into());
-                }
                 if child.attribute("l10n").is_some() && !domain {
                     return Err("l10n requested, but no gettext domain given".into());
                 }
+                // As in the compiler, a later default replaces an earlier
+                // one, and a default marked for translation keeps the key
+                // marked.
                 default = Some((child.text(), child.line));
-                localized = child.attribute("l10n").is_some();
+                localized |= child.attribute("l10n").is_some();
             }
             "range" => {
                 allow_attributes(child, &["min", "max"])?;
@@ -622,6 +625,29 @@ mod tests {
         assert_eq!(r.accept(&Value::Double(5.0)), Err(Rejection::Range));
         assert_eq!(r.accept(&Value::Int32(1)), Err(Rejection::Type));
         assert_eq!(schemas[1].path, None);
+    }
+
+    #[test]
+    fn files_are_judged_as_glib_compile_schemas_judges_them() {
+        // Each case as glib-compile-schemas 2.88 has it.
+        // Two defaults: the file is compiled, the last default counts.
+        let schemas = one("<schemalist><schema id='t' path='/t/'><key name='k' type='i'>\n<default>1</default>\n<default>2</default>\n</key></schema></schemalist>").unwrap();
+        assert_eq!(schemas[0].keys["k"].default, Value::Int32(2));
+        assert_eq!(schemas[0].keys["k"].default_line, 3);
+        // A path with two slashes in a row is compiled, and works.
+        let schemas = one("<schemalist><schema id='t' path='/org//t/'><key name='k' type='i'><default>1</default></key></schema></schemalist>").unwrap();
+        assert_eq!(schemas[0].path.as_deref(), Some("/org//t/"));
+        // An override in a schema that extends nothing makes the compiler
+        // ignore the whole file.
+        assert_eq!(
+            one(
+                "<schemalist><schema id='t' path='/t/'><key name='k' type='i'><default>1</default></key><override name='k'>2</override></schema></schemalist>"
+            ),
+            Err("<override> given but schema isn\u{2019}t extending anything".to_owned())
+        );
+        // In a schema that extends another, it is read as before.
+        let schemas = one("<schemalist><schema id='b'><key name='k' type='i'><default>1</default></key></schema><schema id='t' path='/t/' extends='b'><override name='k'>2</override></schema></schemalist>").unwrap();
+        assert_eq!(schemas.len(), 2);
     }
 
     #[test]
