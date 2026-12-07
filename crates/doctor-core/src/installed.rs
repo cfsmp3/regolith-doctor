@@ -72,12 +72,19 @@ type RpmKey = (std::path::PathBuf, Option<SystemTime>, Option<SystemTime>);
 /// An rpm database's packages, as rpm records them and as status stanzas.
 type RpmSets = (Arc<Vec<RpmPackage>>, Arc<Vec<Package>>);
 
+/// How many rpm databases the cache keeps: `compare` reads two roots in one
+/// run, and tests read many temporary roots at once.
+const RPM_CACHE_ENTRIES: usize = 4;
+
 /// The rpm database, parsed once per run: every check that asks which
 /// packages are installed reads it, and parsing a desktop's database (tens
 /// of MiB) takes a tenth of a second. It is read again when the database
-/// or its write-ahead log has changed since.
+/// or its write-ahead log has changed since. Each database keeps its own
+/// entry, so reading another root (`compare`'s second root, or another
+/// test) does not throw this one's away; the least recently used of
+/// [`RPM_CACHE_ENTRIES`] entries makes room for a new one.
 fn rpm_database(fs: &RootFs) -> Result<Option<RpmSets>, FsError> {
-    static CACHE: Mutex<Option<(RpmKey, RpmSets)>> = Mutex::new(None);
+    static CACHE: Mutex<Vec<(RpmKey, RpmSets)>> = Mutex::new(Vec::new());
     let Some(path) = rpmdb::locate(fs)? else {
         return Ok(None);
     };
@@ -90,9 +97,12 @@ fn rpm_database(fs: &RootFs) -> Result<Option<RpmSets>, FsError> {
         modified(&format!("{path}-wal"))?,
     );
     let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((cached, sets)) = cache.as_ref() {
-        if *cached == key && key.1.is_some() {
-            return Ok(Some(sets.clone()));
+    if key.1.is_some() {
+        if let Some(at) = cache.iter().position(|(cached, _)| *cached == key) {
+            let entry = cache.remove(at);
+            let sets = entry.1.clone();
+            cache.push(entry);
+            return Ok(Some(sets));
         }
     }
     let Some(packages) = rpmdb::read(fs)? else {
@@ -100,7 +110,12 @@ fn rpm_database(fs: &RootFs) -> Result<Option<RpmSets>, FsError> {
     };
     let stanzas = Arc::new(packages.iter().map(Package::from_rpm).collect::<Vec<_>>());
     let sets = (Arc::new(packages), stanzas);
-    *cache = Some((key, sets.clone()));
+    // A changed database replaces its own older entry.
+    cache.retain(|(cached, _)| cached.0 != key.0);
+    if cache.len() >= RPM_CACHE_ENTRIES {
+        cache.remove(0);
+    }
+    cache.push((key, sets.clone()));
     Ok(Some(sets))
 }
 
@@ -498,12 +513,14 @@ Version: 2.0
         assert_eq!(PackageSystem::Dpkg.as_str(), "dpkg");
         tree.file("/etc/os-release", "ID=fedora\n")
             .file(rpmdb::PATHS[0], database(&[package("first", None, &[])]));
-        let first = rpm_packages(&fs).unwrap().unwrap();
-        let again = rpm_packages(&fs).unwrap().unwrap();
-        assert!(
-            Arc::ptr_eq(&first, &again),
-            "the second read comes from the cache"
-        );
+        // Tests running at the same time read other databases through the
+        // same cache, so one of several back-to-back pairs must hit it.
+        let cached = (0..20).any(|_| {
+            let first = rpm_packages(&fs).unwrap().unwrap();
+            let again = rpm_packages(&fs).unwrap().unwrap();
+            Arc::ptr_eq(&first, &again)
+        });
+        assert!(cached, "a second read comes from the cache");
         // A database path that is not a file: no database.
         std::fs::remove_file(tree.path(rpmdb::PATHS[0])).unwrap();
         tree.dir(rpmdb::PATHS[0]);
