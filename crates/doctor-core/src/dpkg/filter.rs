@@ -226,7 +226,13 @@ fn bracket(p: &[char], start: usize, c: char) -> Option<(bool, usize)> {
             let rest = &p[i + 2..];
             if let Some(end) = rest.windows(2).position(|w| w == [':', ']']) {
                 let class: String = rest[..end].iter().collect();
-                matched |= in_class(&class, c);
+                match in_class(&class, c) {
+                    Some(member) => matched |= member,
+                    // glibc fails the match at an unknown class name, unless
+                    // a member before it matched already.
+                    None if !matched => return Some((false, i)),
+                    None => {}
+                }
                 i += 2 + end + 2;
                 continue;
             }
@@ -252,10 +258,10 @@ fn literal(p: &[char], i: usize) -> Option<(char, usize)> {
     }
 }
 
-/// Whether `c` is in a `[:name:]` character class; an unknown name matches
-/// nothing.
-fn in_class(name: &str, c: char) -> bool {
-    match name {
+/// Whether `c` is in a `[:name:]` character class; `None` for a name that
+/// is no class.
+fn in_class(name: &str, c: char) -> Option<bool> {
+    Some(match name {
         "alnum" => c.is_alphanumeric(),
         "alpha" => c.is_alphabetic(),
         "blank" => c == ' ' || c == '\t',
@@ -268,8 +274,8 @@ fn in_class(name: &str, c: char) -> bool {
         "space" => c.is_whitespace(),
         "upper" => c.is_uppercase(),
         "xdigit" => c.is_ascii_hexdigit(),
-        _ => false,
-    }
+        _ => return None,
+    })
 }
 
 #[cfg(test)]
@@ -318,6 +324,19 @@ mod tests {
         assert!(!fnmatch("/a\\*", "/ab"));
         assert!(fnmatch("/a[\\]]", "/a]"));
         assert!(fnmatch("/é?", "/éü"));
+    }
+
+    #[test]
+    fn an_unknown_class_fails_the_bracket_as_glibc_does() {
+        // glibc stops at an unknown class name and fails the match, unless a
+        // member before it already matched; negation does not turn that
+        // failure into a match.
+        assert!(!fnmatch("/[[:nope:]x]", "/x"));
+        assert!(fnmatch("/[x[:nope:]]", "/x"));
+        assert!(!fnmatch("/[x[:nope:]]", "/y"));
+        assert!(!fnmatch("/[![:nope:]x]", "/y"));
+        assert!(!fnmatch("/[![:nope:]x]", "/x"));
+        assert!(!fnmatch("/*[[:nope:]]", "/a/b"));
     }
 
     #[test]
