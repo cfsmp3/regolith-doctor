@@ -3,9 +3,11 @@
 //! (XRES-005), including the values of program keys the doctor knows the
 //! form of, and Regolith keys in `~/.Xresources` (XRES-008).
 
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
 
 use doctor_core::fix::{FileEdit, Proposal};
+use doctor_core::installed::{self, PackageSystem};
 use doctor_core::xres::cpp::{self, Layout, Options};
 use doctor_core::xres::db::{self, Definition, Grammar};
 use doctor_core::xres::lex::Source;
@@ -18,6 +20,7 @@ use super::{
     first_component, key_range, proposal, splice, text,
 };
 use crate::data::{self, ProgramType, Rename};
+use crate::offer::{Offer, Offered};
 
 /// First components of the keys XRES-001 judges.
 const JUDGED: &[&[u8]] = &[
@@ -167,6 +170,34 @@ fn judged(key: &str) -> bool {
     judged_name(key) || rename_of(key).is_some_and(|(_, new)| new.iter().all(|n| judged_name(n)))
 }
 
+/// The package whose partial reads `wm.program.1` to `wm.program.3`.
+const USER_PROGRAMS: &str = "regolith-wm-user-programs";
+
+/// On an rpm system, the advice for `wm.program.1` to `wm.program.3`
+/// while regolith-wm-user-programs, whose partial reads them, is not
+/// installed: install it, unless the enabled Regolith repositories are
+/// known not to offer it.
+fn user_programs_advice(cx: &Context, key: &str, offer: &OnceCell<Offer>) -> Option<String> {
+    let number = key.strip_prefix("wm.program.")?;
+    if !matches!(number, "1" | "2" | "3")
+        || !matches!(PackageSystem::of(&cx.fs), Ok(PackageSystem::Rpm))
+    {
+        return None;
+    }
+    let installed = installed::read_database(&cx.fs)
+        .ok()
+        .flatten()
+        .unwrap_or_default()
+        .iter()
+        .any(|p| p.name == USER_PROGRAMS && p.is_installed());
+    if installed || offer.get_or_init(|| Offer::read(cx)).offers(USER_PROGRAMS) == Offered::No {
+        return None;
+    }
+    Some(format!(
+        "Install {USER_PROGRAMS} with `sudo dnf install {USER_PROGRAMS}`: its partial starts the programs `wm.program.1` to `wm.program.3` name when the session starts."
+    ))
+}
+
 pub(super) fn run_unknown(cx: &Context) -> Result<Vec<Finding>, CheckError> {
     Ok(unknown(cx)?.into_iter().map(|p| p.finding).collect())
 }
@@ -179,6 +210,7 @@ pub(super) fn unknown(cx: &Context) -> Result<Vec<Proposal>, CheckError> {
     let known = Known::gather(cx, &facts);
     let sources = facts.home_sources();
     let defs = facts.home_definitions(Session::I3);
+    let offer: OnceCell<Offer> = OnceCell::new();
     let mut proposals = Vec::new();
     for def in &defs {
         let Some(key) = plain_key(def) else {
@@ -205,13 +237,24 @@ pub(super) fn unknown(cx: &Context) -> Result<Vec<Proposal>, CheckError> {
                     s.as_bytes().to_vec(),
                 )])
             });
-        let message = match suggested {
-            Some(s) => format!(
+        let programs = suggested
+            .is_none()
+            .then(|| user_programs_advice(cx, key, &offer))
+            .flatten();
+        let message = match (suggested, &programs) {
+            (Some(s), _) => format!(
                 "nothing installed reads `{key}`, so the setting is ignored; `{s}` is the closest key something reads"
             ),
-            None => format!("nothing installed reads `{key}`, so the setting is ignored"),
+            (None, Some(_)) => format!(
+                "nothing installed reads `{key}`, so the setting is ignored; {USER_PROGRAMS}, which is not installed, reads it"
+            ),
+            (None, None) => format!("nothing installed reads `{key}`, so the setting is ignored"),
         };
         let (class, fix) = match (suggested, &edits) {
+            (None, _) if programs.is_some() => (
+                FixClass::ReportOnly,
+                programs.clone().unwrap_or_default(),
+            ),
             (Some(s), Some(_)) => (FixClass::Guided, format!("Rename the key to `{s}`.")),
             (Some(s), None) => (
                 FixClass::ReportOnly,
@@ -596,7 +639,51 @@ pub(super) fn run_in_xresources(cx: &Context) -> Result<Vec<Finding>, CheckError
 
 #[cfg(test)]
 mod tests {
+    use doctor_core::RootFs;
+    use doctor_core::testutil::{Rpm, TempTree, rpm_database};
+
     use super::*;
+    use crate::offer::tests::fedora_with_copr;
+
+    #[test]
+    fn user_program_keys_point_at_their_package_on_rpm() {
+        let advice = |tree: &TempTree, key: &str| {
+            let cx = Context::new(RootFs::new(tree.root()).unwrap());
+            user_programs_advice(&cx, key, &OnceCell::new())
+        };
+        let uncached = TempTree::new();
+        fedora_with_copr(&uncached, None);
+        let text = advice(&uncached, "wm.program.1").unwrap();
+        assert!(text.starts_with(
+            "Install regolith-wm-user-programs with `sudo dnf install regolith-wm-user-programs`"
+        ));
+        assert!(advice(&uncached, "wm.program.3").is_some());
+        assert_eq!(advice(&uncached, "wm.program.4"), None);
+        assert_eq!(advice(&uncached, "wm.program.terminal"), None);
+        // Offered: the same; known not to be offered: no advice of its own.
+        let offered = TempTree::new();
+        fedora_with_copr(&offered, Some(&[USER_PROGRAMS]));
+        assert!(advice(&offered, "wm.program.2").is_some());
+        let absent = TempTree::new();
+        fedora_with_copr(&absent, Some(&["regolith-look-nord"]));
+        assert_eq!(advice(&absent, "wm.program.2"), None);
+        // Installed already: something else keeps the key from being read.
+        let installed = TempTree::new();
+        fedora_with_copr(&installed, None);
+        installed.file(
+            "/usr/lib/sysimage/rpm/rpmdb.sqlite",
+            rpm_database(&[Rpm::regolith(USER_PROGRAMS)]),
+        );
+        assert_eq!(advice(&installed, "wm.program.1"), None);
+        // dpkg: no advice of its own.
+        let debian = TempTree::new();
+        debian.file(
+            "/etc/os-release",
+            "ID=ubuntu
+",
+        );
+        assert_eq!(advice(&debian, "wm.program.1"), None);
+    }
 
     #[test]
     fn edit_distance_and_types() {

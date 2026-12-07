@@ -12,13 +12,14 @@ use std::path::Path;
 
 use doctor_core::fix::{Command, Proposal, Repair};
 use doctor_core::fonts;
+use doctor_core::installed::PackageSystem;
 use doctor_core::spawn::{self, RunError};
 use doctor_core::wm::World;
 use doctor_core::xres::session::{self, HomeFiles};
 use doctor_core::{Context, Evidence, Finding, FixClass, Session, Severity};
 
 use super::MissingFont;
-use crate::data;
+use crate::data::{self, FedoraFont};
 use crate::packager::Packager;
 
 /// A family a session names and every place naming it.
@@ -175,7 +176,39 @@ fn proposal(session: Session, named: Named, fallback: &str, packager: Packager) 
     for place in named.places {
         finding = finding.with_evidence(place);
     }
-    match data::fonts().package_for(&named.family) {
+    let fonts = data::fonts();
+    let package = match packager.0 {
+        PackageSystem::Dpkg => fonts.package_for(&named.family),
+        PackageSystem::Rpm => match fonts.on_fedora(&named.family) {
+            Some(FedoraFont::Install(package)) => Some(package),
+            Some(FedoraFont::Renamed { family, package }) => {
+                let command = packager.install(&[package]);
+                return Proposal::manual(finding.with_fix(
+                    FixClass::ReportOnly,
+                    format!(
+                        "{} is the name Nerd Fonts 2 gave {family}, which Regolith's repository has: run `{command}` and name {family} instead.",
+                        named.family
+                    ),
+                ));
+            }
+            Some(FedoraFont::Nearest {
+                origin,
+                family,
+                packages,
+            }) => {
+                let command = packager.install(&packages);
+                return Proposal::manual(finding.with_fix(
+                    FixClass::ReportOnly,
+                    format!(
+                        "{} is {origin}; the nearest font is {family}: run `{command}` and name {family} instead.",
+                        named.family
+                    ),
+                ));
+            }
+            None => None,
+        },
+    };
+    match package {
         Some(package) => {
             let command = packager.install(&[package]);
             Proposal {
@@ -235,6 +268,55 @@ mod tests {
             families_of("-misc-fixed-medium-r-normal--13-*"),
             Vec::<String>::new()
         );
+    }
+
+    #[test]
+    fn fedora_gets_fedora_packages_and_the_nearest_font() {
+        use doctor_core::installed::PackageSystem;
+        let fix = |system, family: &str| {
+            let named = Named {
+                family: family.to_owned(),
+                places: vec![],
+            };
+            let found = proposal(Session::I3, named, "DejaVu Sans", Packager(system));
+            let command = match found.repair {
+                Repair::Command(command) => Some(command.command),
+                _ => None,
+            };
+            (command, found.finding.fixes[0].summary.clone())
+        };
+        let (command, _) = fix(PackageSystem::Rpm, "JetBrains Mono");
+        assert_eq!(
+            command.as_deref(),
+            Some("sudo dnf install jetbrains-mono-fonts")
+        );
+        let (command, _) = fix(PackageSystem::Rpm, "Hack");
+        assert_eq!(
+            command.as_deref(),
+            Some("sudo dnf install source-foundry-hack-fonts")
+        );
+        let (command, text) = fix(PackageSystem::Rpm, "Ubuntu Mono");
+        assert_eq!(command, None);
+        assert_eq!(
+            text,
+            "Ubuntu Mono is Ubuntu's own font, which no Fedora repository has; the nearest font is Noto Sans Mono: run `sudo dnf install google-noto-sans-mono-fonts` and name Noto Sans Mono instead."
+        );
+        let (command, text) = fix(PackageSystem::Rpm, "FiraCode Nerd Font");
+        assert_eq!(command, None);
+        assert!(
+            text.contains("a Nerd Font")
+                && text.contains("`sudo dnf install fira-code-fonts fonts-nerd-font-symbols`"),
+            "{text}"
+        );
+        // dpkg: as before.
+        let (command, text) = fix(PackageSystem::Dpkg, "Ubuntu Mono");
+        assert_eq!(command, None);
+        assert_eq!(
+            text,
+            "Install a package that provides the family, or name a font that is installed."
+        );
+        let (command, _) = fix(PackageSystem::Dpkg, "Hack");
+        assert_eq!(command.as_deref(), Some("sudo apt install fonts-hack"));
     }
 
     #[test]

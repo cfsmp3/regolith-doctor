@@ -1,5 +1,6 @@
-//! The checks that read the window manager configuration: CFG, and the
-//! lid switch (PWR-001) and modifier (KBD-004) checks.
+//! The checks that read the window manager configuration: CFG (CFG-016 on
+//! rpm systems only), and the lid switch (PWR-001) and modifier (KBD-004)
+//! checks.
 //!
 //! Each session's configuration is worked out from the files by
 //! [`doctor_core::wm`]. Only the sessions dpkg's status marks installed
@@ -13,6 +14,7 @@
 //! nothing loads, and lines are changed by edits.
 
 mod bars;
+mod debian;
 mod files;
 mod keys;
 mod lid;
@@ -102,6 +104,9 @@ wm_checks! {
     /// CFG-014: editor and package-manager leftovers that load. See
     /// `docs/checks/CFG-014.md`.
     Leftovers = Cfg 14, Auto, BOTH, true, "Editor and package-manager leftovers load as partials", files::leftovers;
+    /// CFG-016: Debian-only commands on an rpm system. See
+    /// `docs/checks/CFG-016.md`.
+    DebianCommands = Cfg 16, ReportOnly, BOTH, false, "Debian-only commands in the user's configuration on an rpm system", debian::debian_commands;
     /// KBD-004: literal modifiers against swapped modifier resources. See
     /// `docs/checks/KBD-004.md`.
     LiteralModifiers = Kbd 4, ReportOnly, BOTH, false, "Swapped modifiers break user bindings", keys::literal_modifiers;

@@ -3,6 +3,12 @@
 # Used by LOOK-004: when a family a configuration names is not installed
 # and appears here, the fix has the user install the package. Families
 # compare the way fontconfig compares them: case and blanks do not matter.
+#
+# `fonts` names Debian's packages; Regolith's COPR ships the Nerd Font
+# packages under the same names. The tables after them are for rpm systems
+# only, and `fedora` is looked up there first. Source for the Fedora
+# names: the Fedora 44 repositories and @regolith/regolith-unstable, asked
+# with `dnf repoquery --whatprovides 'font(<family>)'` on 2026-12-07.
 
 [[fonts]]
 package = "fonts-nerd-font-bitstreamverasansmono"
@@ -64,3 +70,154 @@ families = ["RobotoMono Nerd Font", "RobotoMono Nerd Font Mono"]
 [[fonts]]
 package = "fonts-nerd-font-sourcecodepro"
 families = ["SauceCodePro Nerd Font", "SauceCodePro Nerd Font Mono"]
+
+# Families Fedora packages, by Fedora package.
+[[fedora]]
+package = "bitstream-vera-sans-fonts"
+families = ["Bitstream Vera Sans"]
+
+[[fedora]]
+package = "bitstream-vera-sans-mono-fonts"
+families = ["Bitstream Vera Sans Mono"]
+
+[[fedora]]
+package = "bitstream-vera-serif-fonts"
+families = ["Bitstream Vera Serif"]
+
+[[fedora]]
+package = "source-foundry-hack-fonts"
+families = ["Hack"]
+
+[[fedora]]
+package = "fontawesome4-fonts"
+families = ["FontAwesome"]
+
+[[fedora]]
+package = "jetbrains-mono-fonts"
+families = ["JetBrains Mono"]
+
+[[fedora]]
+package = "fira-code-fonts"
+families = ["Fira Code"]
+
+[[fedora]]
+package = "adobe-source-code-pro-fonts"
+families = ["Source Code Pro"]
+
+[[fedora]]
+package = "adobe-source-sans-pro-fonts"
+families = ["Source Sans 3"]
+
+[[fedora]]
+package = "google-roboto-fonts"
+families = ["Roboto"]
+
+[[fedora]]
+package = "google-roboto-mono-fonts"
+families = ["Roboto Mono"]
+
+[[fedora]]
+package = "google-noto-sans-fonts"
+families = ["Noto Sans"]
+
+[[fedora]]
+package = "google-noto-sans-mono-fonts"
+families = ["Noto Sans Mono"]
+
+[[fedora]]
+package = "google-noto-serif-fonts"
+families = ["Noto Serif"]
+
+[[fedora]]
+package = "levien-inconsolata-fonts"
+families = ["Inconsolata"]
+
+[[fedora]]
+package = "cascadia-code-fonts"
+families = ["Cascadia Code"]
+
+[[fedora]]
+package = "cascadia-mono-fonts"
+families = ["Cascadia Mono"]
+
+[[fedora]]
+package = "terminus-fonts"
+families = ["Terminus"]
+
+[[fedora]]
+package = "ax86-terminus-ttf-fonts"
+families = ["Terminus (TTF)"]
+
+[[fedora]]
+package = "ibm-plex-mono-fonts"
+families = ["IBM Plex Mono"]
+
+[[fedora]]
+package = "dejavu-sans-mono-fonts"
+families = ["DejaVu Sans Mono"]
+
+[[fedora]]
+package = "dejavu-sans-fonts"
+families = ["DejaVu Sans"]
+
+[[fedora]]
+package = "google-droid-sans-fonts"
+families = ["Droid Sans"]
+
+[[fedora]]
+package = "google-droid-sans-mono-fonts"
+families = ["Droid Sans Mono"]
+
+[[fedora]]
+package = "google-cousine-fonts"
+families = ["Cousine"]
+
+[[fedora]]
+package = "liberation-mono-fonts"
+families = ["Liberation Mono"]
+
+[[fedora]]
+package = "fontawesome-6-free-fonts"
+families = ["Font Awesome 6 Free"]
+
+# Families no Fedora repository packages, with the Fedora family nearest
+# to each. Ubuntu's own fonts are not in Fedora; Noto is Fedora's default
+# family for many languages.
+[[not_in_fedora]]
+families = ["Ubuntu", "Ubuntu Sans", "Ubuntu Condensed", "Ubuntu Light", "Ubuntu Medium"]
+origin = "Ubuntu's own font, which no Fedora repository has"
+nearest = "Noto Sans"
+package = "google-noto-sans-fonts"
+
+[[not_in_fedora]]
+families = ["Ubuntu Mono", "Ubuntu Sans Mono"]
+origin = "Ubuntu's own font, which no Fedora repository has"
+nearest = "Noto Sans Mono"
+package = "google-noto-sans-mono-fonts"
+
+# Nerd Fonts, patched fonts named `<base> Nerd Font` (or `<base> NF`):
+# Fedora packages none of them. One the table of packages above does not
+# name gets the same font from that table under its Nerd Fonts 3 name
+# (`renamed`: Nerd Fonts 3.0 renamed some bases) or as its plain
+# `<base> Nerd Font` variant (the packages have no Propo variant); else
+# the base family's Fedora package, which lacks the icons, and
+# `symbols`, which adds them; a base Fedora does not have gets
+# `fallback`. `aliases` are the names Nerd Fonts gives some bases.
+[nerd]
+symbols = "fonts-nerd-font-symbols"
+fallback = "DejaVu Sans Mono"
+
+[nerd.aliases]
+SauceCodePro = "Source Code Pro"
+BlexMono = "IBM Plex Mono"
+CaskaydiaCove = "Cascadia Code"
+CaskaydiaMono = "Cascadia Mono"
+LiterationMono = "Liberation Mono"
+DejaVuSansM = "DejaVu Sans Mono"
+BitstromWera = "Bitstream Vera Sans Mono"
+Terminess = "Terminus (TTF)"
+TerminusTTF = "Terminus (TTF)"
+
+[nerd.renamed]
+BitstreamVeraSansMono = "BitstromWera"
+DejaVuSansMono = "DejaVuSansM"

@@ -4,11 +4,13 @@
 //!   the session's rule (`same_as` in `config`).
 //! - CFG-012: a change that reaches one session only: a resource default
 //!   that disagrees with the shipped one, a key bound in one session's
-//!   folder only, and `common-wm` lines i3 misreads.
+//!   folder only, and `common-wm` lines i3 misreads. A program default the
+//!   system lacks is never proposed as an Xresources line.
 //! - KBD-004: user bindings that spell `Mod1` or `Mod4` out while the
 //!   modifier resources are swapped.
 
 use doctor_core::fix::{Edit, FileEdit, Proposal};
+use doctor_core::program::{self, Program};
 use doctor_core::wm::bind::{BindKind, sway_only};
 use doctor_core::wm::lines::split_args;
 use doctor_core::wm::partials::Folder;
@@ -17,8 +19,8 @@ use doctor_core::xres::session::resolve;
 use doctor_core::{Context, Evidence, Finding, FixClass, Session, Severity};
 
 use super::{
-    DuplicateBinding, Facts, LiteralModifiers, OneSession, combo, is_home, line_evidence, proposal,
-    session_name, shipped_line,
+    DuplicateBinding, Facts, LiteralModifiers, OneSession, combo, debian, is_home, line_evidence,
+    proposal, session_name, shipped_line,
 };
 
 /// The binding of a loaded shipped file that `binding` (at `at`) hits:
@@ -156,7 +158,52 @@ fn binds_same(a: &Binding, b: &Binding) -> bool {
         && a.key.eq_ignore_ascii_case(&b.key)
 }
 
-pub(super) fn one_session(_cx: &Context, facts: &Facts) -> Vec<Proposal> {
+/// The end of CFG-012's message for a user default that differs from the
+/// shipped one, and the advice. The Xresources line is proposed only for a
+/// value that is not a program, or whose program resolves: for a
+/// `wm.program.*` default naming a program the system lacks (typically a
+/// Debian-only default copied from another system), the advice is to drop
+/// the line so the shipped default applies.
+fn parity_advice(cx: &Context, key: &str, default: &str, theirs: &str) -> (String, String) {
+    let serve = (
+        format!("whereas the Xresources line `{key}: {default}` would serve both sessions"),
+        format!("Put `{key}: {default}` into ~/.config/regolith3/Xresources instead."),
+    );
+    if !key.starts_with("wm.program.") {
+        return serve;
+    }
+    let home = cx.home.as_deref().and_then(std::path::Path::to_str);
+    let Ok(Program::Missing(program)) = program::resolve(&cx.fs, default, home) else {
+        return serve;
+    };
+    let debian = debian::classify(&program, true).is_some();
+    let ours = if debian {
+        format!("and {program} is Debian-only and does not exist on this system")
+    } else {
+        format!("and {program} is not installed")
+    };
+    let fix = if debian::resolves(&cx.fs, home, theirs) {
+        let keep = if debian {
+            String::new()
+        } else {
+            format!("; to keep {program}, install it first")
+        };
+        format!(
+            "Remove the line, so that the shipped default `{theirs}` applies in both sessions{keep}."
+        )
+    } else if debian {
+        format!(
+            "Remove the line, and install a program for `{key}`: neither {program} nor the shipped default `{theirs}` is installed."
+        )
+    } else {
+        format!(
+            "Install {program}, or remove the line; the shipped default `{theirs}` is not installed either."
+        )
+    };
+    (ours, fix)
+}
+
+pub(super) fn one_session(cx: &Context, facts: &Facts) -> Vec<Proposal> {
     let mut findings = Vec::new();
     let pair = (facts.config(Session::I3), facts.config(Session::Sway));
     if let (Some(i3), Some(sway)) = pair {
@@ -184,22 +231,20 @@ pub(super) fn one_session(_cx: &Context, facts: &Facts) -> Vec<Proposal> {
                 };
                 let key = &resource.key;
                 let theirs = twin.default.as_deref().unwrap_or_default();
+                let (tail, fix) = parity_advice(cx, key, default, theirs);
                 findings.push(
                     Finding::new(
                         OneSession::ID,
                         Severity::Warning,
                         format!(
-                            "{}:{} gives {key} the default `{default}` while the shipped {}:{} declares `{theirs}`; a set_from_resource default reaches only the configuration holding the line, whereas the Xresources line `{key}: {default}` would serve both sessions",
+                            "{}:{} gives {key} the default `{default}` while the shipped {}:{} declares `{theirs}`; a set_from_resource default reaches only the configuration holding the line, {tail}",
                             var.origin.path, var.origin.line, twin.origin.path, twin.origin.line
                         ),
                     )
                     .with_sessions(&[config.session])
                     .with_evidence(Evidence::file(var.origin.path.clone()).at_line(var.origin.line))
                     .with_evidence(Evidence::file(twin.origin.path.clone()).at_line(twin.origin.line))
-                    .with_fix(
-                        FixClass::ReportOnly,
-                        format!("Put `{key}: {default}` into ~/.config/regolith3/Xresources instead."),
-                    ),
+                    .with_fix(FixClass::ReportOnly, fix),
                 );
             }
         }

@@ -18,6 +18,8 @@
 //!   diversions and alternatives.
 //! - [`sqlite`]: a read-only reader of SQLite database files.
 //! - [`rpmdb`]: rpm's database of installed packages, read with [`sqlite`].
+//! - [`inflate`]: a gzip reader, for the repository metadata in dnf's
+//!   cache.
 //! - [`journal`]: entries of systemd's journal files, read without journalctl.
 //! - [`version`]: Debian version numbers and their ordering.
 //! - [`relation`]: dependency expressions such as `Depends`.
@@ -93,6 +95,7 @@ pub mod gvdb;
 pub mod i3status_rs;
 pub mod i3xrocks;
 pub mod id;
+pub mod inflate;
 pub mod installed;
 pub mod invocation;
 pub mod journal;

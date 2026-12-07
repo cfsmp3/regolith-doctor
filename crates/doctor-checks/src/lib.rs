@@ -20,6 +20,7 @@ pub mod docs;
 pub mod env;
 pub mod keyboard;
 pub mod live;
+mod offer;
 mod packager;
 pub mod pkg;
 pub mod programs;

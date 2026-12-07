@@ -409,8 +409,15 @@ pub fn xresources() -> &'static Xresources {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Fonts {
-    /// One entry per package.
+    /// One entry per Debian package (Regolith's COPR has the Nerd Font
+    /// packages under the same names).
     pub fonts: Vec<FontPackage>,
+    /// One entry per Fedora package.
+    pub fedora: Vec<FontPackage>,
+    /// Families no Fedora repository packages.
+    pub not_in_fedora: Vec<AbsentFamilies>,
+    /// What stands in for a Nerd Font on Fedora.
+    pub nerd: NerdFonts,
 }
 
 /// A package and the families it installs.
@@ -423,18 +430,184 @@ pub struct FontPackage {
     pub families: Vec<String>,
 }
 
+/// Families Fedora does not package, and the nearest Fedora family.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AbsentFamilies {
+    /// The families.
+    pub families: Vec<String>,
+    /// Where they come from, for people ("Ubuntu's own font").
+    pub origin: String,
+    /// The nearest family Fedora packages.
+    pub nearest: String,
+    /// Its Fedora package.
+    pub package: String,
+}
+
+/// The Fedora stand-ins for Nerd Fonts.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NerdFonts {
+    /// The package with the icons alone (Regolith's COPR).
+    pub symbols: String,
+    /// The family for a base Fedora does not package.
+    pub fallback: String,
+    /// The names Nerd Fonts gives some base families.
+    pub aliases: BTreeMap<String, String>,
+    /// Nerd Fonts 2's names of bases that Nerd Fonts 3 renamed.
+    pub renamed: BTreeMap<String, String>,
+}
+
+/// What an rpm system can install for a family it lacks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FedoraFont<'a> {
+    /// This package has the family.
+    Install(&'a str),
+    /// The family is Nerd Fonts 2's name of `family`, which `package`
+    /// (Regolith's COPR) has.
+    Renamed {
+        /// The family's name today.
+        family: String,
+        /// The package.
+        package: &'a str,
+    },
+    /// No repository has the family; `family` is the nearest one, and
+    /// `packages` install it (with the icons, for a Nerd Font).
+    Nearest {
+        /// What the missing family is, for people.
+        origin: &'a str,
+        /// The family to name instead.
+        family: String,
+        /// The packages to install.
+        packages: Vec<&'a str>,
+    },
+}
+
+/// What a Nerd Font no repository has is, for people.
+const NERD: &str = "a Nerd Font, which neither Fedora's nor Regolith's repositories have";
+
+/// The same for a variant of one that Regolith's COPR has.
+const NERD_VARIANT: &str =
+    "a variant of a Nerd Font that neither Fedora's nor Regolith's repositories have";
+
+/// Whether a family list names `folded` (see
+/// [`doctor_core::fonts::fold_family`]).
+fn names(families: &[String], folded: &str) -> bool {
+    families
+        .iter()
+        .any(|f| doctor_core::fonts::fold_family(f) == folded)
+}
+
+/// A Nerd Font name split into its base family and the rest: what
+/// precedes `Nerd Font` and the rest from there on, or a trailing ` NF`,
+/// ` NFM` or ` NFP`.
+fn nerd_split(family: &str) -> Option<(&str, &str)> {
+    let lower = family.to_ascii_lowercase();
+    let at = match lower.find("nerd font") {
+        Some(at) => at,
+        None => [" NF", " NFM", " NFP"]
+            .iter()
+            .find_map(|suffix| family.strip_suffix(suffix))?
+            .len(),
+    };
+    let base = family[..at].trim();
+    (!base.is_empty()).then(|| (base, family[at..].trim()))
+}
+
 impl Fonts {
     /// The package that installs `family`, compared fontconfig's way.
     pub fn package_for(&self, family: &str) -> Option<&str> {
         let family = doctor_core::fonts::fold_family(family);
         self.fonts
             .iter()
-            .find(|p| {
-                p.families
-                    .iter()
-                    .any(|f| doctor_core::fonts::fold_family(f) == family)
-            })
+            .find(|p| names(&p.families, &family))
             .map(|p| p.package.as_str())
+    }
+
+    /// The Fedora package of a family Fedora packages.
+    fn fedora_package(&self, folded: &str) -> Option<&str> {
+        self.fedora
+            .iter()
+            .find(|p| names(&p.families, folded))
+            .map(|p| p.package.as_str())
+    }
+
+    /// What an rpm system can install for `family`: Fedora's package of
+    /// it, else the Regolith COPR package of the table of Debian names,
+    /// else, for an Ubuntu font or a Nerd Font no repository has, the
+    /// nearest family a repository has: for a Nerd Font, the same font in
+    /// Regolith's COPR under its Nerd Fonts 3 name or as its plain variant,
+    /// else the base family's Fedora package with the icons.
+    pub fn on_fedora<'a>(&'a self, family: &str) -> Option<FedoraFont<'a>> {
+        let folded = doctor_core::fonts::fold_family(family);
+        if let Some(package) = self.fedora_package(&folded) {
+            return Some(FedoraFont::Install(package));
+        }
+        if let Some(package) = self.package_for(family) {
+            return Some(FedoraFont::Install(package));
+        }
+        let absent = |folded: &str| {
+            self.not_in_fedora
+                .iter()
+                .find(|a| names(&a.families, folded))
+        };
+        if let Some(a) = absent(&folded) {
+            return Some(FedoraFont::Nearest {
+                origin: &a.origin,
+                family: a.nearest.clone(),
+                packages: vec![&a.package],
+            });
+        }
+        let (base, rest) = nerd_split(family)?;
+        let lookup = |table: &'a BTreeMap<String, String>, name: &str| {
+            let folded = doctor_core::fonts::fold_family(name);
+            table
+                .iter()
+                .find(|(key, _)| doctor_core::fonts::fold_family(key) == folded)
+                .map(|(_, value)| value.as_str())
+        };
+        // A Nerd Fonts 2 name, or a variant, of a family Regolith's COPR has.
+        let renamed = lookup(&self.nerd.renamed, base);
+        let today = renamed.unwrap_or(base);
+        if let Some(package) = self.package_for(&format!("{today} {rest}")) {
+            if renamed.is_some() {
+                return Some(FedoraFont::Renamed {
+                    family: format!("{today} {rest}"),
+                    package,
+                });
+            }
+        }
+        let plain = format!("{today} Nerd Font");
+        if let Some(package) = self.package_for(&plain) {
+            return Some(FedoraFont::Nearest {
+                origin: NERD_VARIANT,
+                family: plain,
+                packages: vec![package],
+            });
+        }
+        // Else the base family as Fedora packages it, with the icons.
+        let base = lookup(&self.nerd.aliases, today).unwrap_or(today);
+        let base = doctor_core::fonts::fold_family(base);
+        let (nearest, package) = match (self.fedora_package(&base), absent(&base)) {
+            (Some(package), _) => {
+                let family = self
+                    .fedora
+                    .iter()
+                    .flat_map(|p| &p.families)
+                    .find(|f| doctor_core::fonts::fold_family(f) == base)?;
+                (family.as_str(), package)
+            }
+            (None, Some(a)) => (a.nearest.as_str(), a.package.as_str()),
+            (None, None) => {
+                let fallback = doctor_core::fonts::fold_family(&self.nerd.fallback);
+                (self.nerd.fallback.as_str(), self.fedora_package(&fallback)?)
+            }
+        };
+        Some(FedoraFont::Nearest {
+            origin: NERD,
+            family: nearest.to_owned(),
+            packages: vec![package, &self.nerd.symbols],
+        })
     }
 }
 
@@ -448,9 +621,233 @@ pub fn fonts() -> &'static Fonts {
     &TABLE
 }
 
+/// `data/fedora.toml`: what Fedora has in place of Debian-only commands,
+/// helper paths and Snap applications.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Fedora {
+    /// Debian-only commands.
+    pub commands: Vec<DebianCommand>,
+    /// Helpers by file name.
+    pub helpers: Vec<Helper>,
+    /// Snap applications by name.
+    pub snaps: Vec<Snap>,
+}
+
+/// Where a Debian-only command is recognised.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Position {
+    /// Anywhere on a line.
+    #[default]
+    Any,
+    /// Only where a command starts.
+    Command,
+}
+
+/// A command Debian has and Fedora does not.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DebianCommand {
+    /// The Debian command.
+    pub debian: String,
+    /// The Fedora command to use instead.
+    pub fedora: String,
+    /// The Fedora package with that command; empty when every system has
+    /// it.
+    pub package: String,
+    /// What the Debian command is, for people.
+    pub what: String,
+    /// Where the word counts.
+    #[serde(default)]
+    pub position: Position,
+}
+
+/// A helper program Debian keeps outside the PATH.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Helper {
+    /// Its file name.
+    pub name: String,
+    /// Where Fedora has it, or the program that stands in for it.
+    pub path: String,
+    /// The Fedora package with that file.
+    pub package: String,
+    /// Why another program stands in, when Fedora lacks this one.
+    pub instead: Option<String>,
+}
+
+/// A Snap application and what Fedora offers instead.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Snap {
+    /// The name under `/snap/bin`.
+    pub name: String,
+    /// The Fedora package, when Fedora packages it.
+    pub package: Option<String>,
+    /// The package's command, when it is not `/usr/bin/<name>`.
+    pub command: Option<String>,
+    /// The Flathub application id, when Fedora does not package it.
+    pub flatpak: Option<String>,
+}
+
+impl Fedora {
+    /// The Debian-only command named `word`.
+    pub fn command(&self, word: &str) -> Option<&DebianCommand> {
+        self.commands.iter().find(|c| c.debian == word)
+    }
+
+    /// The helper whose file name is `name`.
+    pub fn helper(&self, name: &str) -> Option<&Helper> {
+        self.helpers.iter().find(|h| h.name == name)
+    }
+
+    /// The Snap application named `name`.
+    pub fn snap(&self, name: &str) -> Option<&Snap> {
+        self.snaps.iter().find(|s| s.name == name)
+    }
+}
+
+const FEDORA_TOML: &str = include_str!("../../../data/fedora.toml");
+
+/// The parsed Fedora table.
+pub fn fedora() -> &'static Fedora {
+    static TABLE: LazyLock<Fedora> = LazyLock::new(|| {
+        toml::from_str(FEDORA_TOML).expect("data/fedora.toml is valid (checked by tests)")
+    });
+    &TABLE
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fedora_table_parses_and_answers_lookups() {
+        let f = fedora();
+        assert_eq!(f.commands.len(), 8);
+        let apt = f.command("apt").unwrap();
+        assert_eq!(
+            (apt.fedora.as_str(), apt.position),
+            ("dnf", Position::Command)
+        );
+        assert_eq!(
+            f.command("x-terminal-emulator").unwrap().position,
+            Position::Any
+        );
+        assert!(f.command("gnome-terminal").is_none());
+        assert_eq!(
+            f.helper("polkit-mate-authentication-agent-1").unwrap().path,
+            "/usr/libexec/polkit-mate-authentication-agent-1"
+        );
+        assert!(
+            f.helper("polkit-gnome-authentication-agent-1")
+                .unwrap()
+                .instead
+                .is_some()
+        );
+        // Every Snap entry names exactly one way to get the program.
+        for snap in &f.snaps {
+            assert!(
+                snap.package.is_some() != snap.flatpak.is_some(),
+                "{}",
+                snap.name
+            );
+            assert!(
+                snap.command.is_none() || snap.package.is_some(),
+                "{}",
+                snap.name
+            );
+        }
+        assert_eq!(
+            f.snap("slack").unwrap().flatpak.as_deref(),
+            Some("com.slack.Slack")
+        );
+    }
+
+    #[test]
+    fn fedora_font_advice() {
+        let f = fonts();
+        let on = |family: &str| f.on_fedora(family);
+        assert_eq!(
+            on("JetBrains Mono"),
+            Some(FedoraFont::Install("jetbrains-mono-fonts"))
+        );
+        assert_eq!(
+            on("Hack"),
+            Some(FedoraFont::Install("source-foundry-hack-fonts"))
+        );
+        assert_eq!(
+            on("Hack Nerd Font Mono"),
+            Some(FedoraFont::Install("fonts-nerd-font-hack"))
+        );
+        assert_eq!(
+            on("Ubuntu Mono"),
+            Some(FedoraFont::Nearest {
+                origin: "Ubuntu's own font, which no Fedora repository has",
+                family: "Noto Sans Mono".into(),
+                packages: vec!["google-noto-sans-mono-fonts"],
+            })
+        );
+        assert_eq!(
+            on("JetBrainsMono Nerd Font Mono"),
+            Some(FedoraFont::Nearest {
+                origin: NERD,
+                family: "JetBrains Mono".into(),
+                packages: vec!["jetbrains-mono-fonts", "fonts-nerd-font-symbols"],
+            })
+        );
+        assert_eq!(
+            on("BitstreamVeraSansMono Nerd Font Mono"),
+            Some(FedoraFont::Renamed {
+                family: "BitstromWera Nerd Font Mono".into(),
+                package: "fonts-nerd-font-bitstreamverasansmono",
+            })
+        );
+        assert_eq!(
+            on("Hack Nerd Font Propo"),
+            Some(FedoraFont::Nearest {
+                origin: NERD_VARIANT,
+                family: "Hack Nerd Font".into(),
+                packages: vec!["fonts-nerd-font-hack"],
+            })
+        );
+        let nearest = |family: &str| match on(family) {
+            Some(FedoraFont::Nearest { family, .. }) => Some(family),
+            _ => None,
+        };
+        assert_eq!(
+            nearest("BlexMono Nerd Font Text").as_deref(),
+            Some("IBM Plex Mono")
+        );
+        assert_eq!(
+            nearest("TerminusTTF Nerd Font Mono").as_deref(),
+            Some("Terminus (TTF)")
+        );
+        assert_eq!(nearest("Ubuntu Nerd Font").as_deref(), Some("Noto Sans"));
+        assert_eq!(
+            nearest("Maple Mono NF").as_deref(),
+            Some("DejaVu Sans Mono")
+        );
+        assert_eq!(
+            nearest("CommitMono Nerd Font").as_deref(),
+            Some("DejaVu Sans Mono")
+        );
+        assert_eq!(on("Berkeley Mono"), None);
+        assert_eq!(on("Nerd Font"), None);
+        // Every family the Nerd Font tables lead to has a package.
+        let fold = doctor_core::fonts::fold_family;
+        assert!(f.fedora_package(&fold(&f.nerd.fallback)).is_some());
+        for real in f.nerd.aliases.values() {
+            assert!(f.fedora_package(&fold(real)).is_some(), "{real}");
+        }
+        for today in f.nerd.renamed.values() {
+            assert!(
+                f.package_for(&format!("{today} Nerd Font")).is_some(),
+                "{today}"
+            );
+        }
+    }
 
     #[test]
     fn fonts_table_parses_and_answers_lookups() {
