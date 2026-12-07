@@ -1818,4 +1818,730 @@ mod tests {
                 .exists()
         );
     }
+
+    /// Sets a host path's permission bits.
+    fn chmod(path: &Path, mode: u32) {
+        fs::set_permissions(path, Permissions::from_mode(mode)).unwrap();
+    }
+
+    fn not_writable(error: FixError) -> String {
+        assert_eq!(error.reason(), Some(Reason::StateNotWritable), "{error}");
+        error.to_string()
+    }
+
+    #[test]
+    fn state_words_and_new_ids() {
+        let words: Vec<&str> = [
+            TxState::Applying,
+            TxState::Applied,
+            TxState::Undoing,
+            TxState::Undone,
+            TxState::RolledBack,
+        ]
+        .into_iter()
+        .map(TxState::as_str)
+        .collect();
+        assert_eq!(
+            words,
+            ["applying", "applied", "undoing", "undone", "rolled-back"]
+        );
+        let id = next_txid(None);
+        assert!(is_txid(&id) && id.ends_with('Z'), "{id}");
+        assert!(next_txid(Some("19700101T000000.000000000Z".into())) > id);
+        // A clock behind the newest id still gives a later one.
+        assert_eq!(
+            next_txid(Some("99991231T235959.999999999Z".into())),
+            "99991231T235959.999999999Z-1"
+        );
+    }
+
+    #[test]
+    fn files_are_read_and_looked_at_only_where_the_doctor_writes() {
+        let tree = TempTree::new();
+        tree.file("/etc/a", "a\n")
+            .dir("/etc/d")
+            .link("/etc/l", "a")
+            .link("/loop", "/loop")
+            .dir("/locked/inside");
+        let state = state_of(&tree);
+        assert_eq!(state.dir(), STATE_DIR);
+        assert_eq!(state.read("/etc/a").unwrap(), Some(b"a\n".to_vec()));
+        assert_eq!(state.read("/etc/missing").unwrap(), None);
+        assert_eq!(
+            state.read("/etc/d").unwrap_err().kind(),
+            ErrorKind::IsADirectory
+        );
+        let meta = fs::metadata(tree.path("/etc/a")).unwrap();
+        assert_eq!(
+            state.owner("/etc/a").unwrap(),
+            Some(Owner {
+                mode: meta.mode() & 0o7777,
+                uid: meta.uid(),
+                gid: meta.gid()
+            })
+        );
+        assert_eq!(state.owner("/etc/missing").unwrap(), None);
+        let refused = |path: &str| state.host(path).unwrap_err().to_string();
+        for path in ["etc/a", "/etc/..", "/", "/etc/.", "/etc/../a"] {
+            assert_eq!(
+                refused(path),
+                format!("{path} is not a path the doctor writes")
+            );
+        }
+        assert_eq!(refused("/etc/l"), "/etc/l has become a link");
+        assert!(refused("/loop/x").contains("too many levels of symbolic links"));
+        // A directory the doctor may not look into.
+        chmod(&tree.path("/locked"), 0o000);
+        assert_eq!(
+            state.owner("/locked/inside").unwrap_err().kind(),
+            ErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            digest(&tree.path("/locked/inside")).unwrap_err().kind(),
+            ErrorKind::PermissionDenied
+        );
+        chmod(&tree.path("/locked"), 0o755);
+    }
+
+    #[test]
+    fn a_store_that_is_not_a_directory_or_cannot_be_reached() {
+        let tree = TempTree::new();
+        tree.file("/var/lib/regolith-doctor", "")
+            .link("/loop", "/loop")
+            .dir("/locked")
+            .dir("/top");
+        let fs_of = || RootFs::new(tree.root()).unwrap();
+        let state = state_of(&tree);
+        assert_eq!(
+            not_writable(state.history().unwrap_err()),
+            "cannot use the state directory /var/lib/regolith-doctor: /var/lib/regolith-doctor exists and is not a directory"
+        );
+        let looping = State::at(fs_of(), "/loop/store");
+        assert!(not_writable(looping.history().unwrap_err()).contains("too many levels"));
+        chmod(&tree.path("/locked"), 0o000);
+        let locked = State::at(fs_of(), "/locked/store");
+        assert!(not_writable(locked.history().unwrap_err()).contains("Permission denied"));
+        chmod(&tree.path("/locked"), 0o755);
+        // A store right under the root, and one named without a slash,
+        // are both found under the root.
+        let top = State::at(fs_of(), "/top");
+        assert_eq!(top.existing_dir().unwrap(), Some(tree.path("/top")));
+        let bare = State::at(fs_of(), "top");
+        assert_eq!(bare.existing_dir().unwrap(), Some(tree.path("/top")));
+        assert_eq!(State::at(fs_of(), "/absent").existing_dir().unwrap(), None);
+        // Without a store there is nothing to list, recover or undo.
+        let empty = TempTree::new();
+        let state = state_of(&empty);
+        assert_eq!(state.history().unwrap(), (Vec::new(), Vec::new()));
+        assert!(state.recover().unwrap().is_empty());
+        assert_eq!(state.newest_txid(), None);
+        assert_eq!(state.newest_applied(), None);
+        assert!(!state.has_transaction("T1"));
+        assert_eq!(
+            state.undo(None).unwrap_err().to_string(),
+            "there is no applied transaction"
+        );
+    }
+
+    #[test]
+    fn the_store_is_made_through_links_but_not_over_files_or_dangling_links() {
+        let tree = TempTree::new();
+        tree.dir("/data/state").link("/var", "/data");
+        let changes = vec![change(&tree, "/etc/a", "a\n", Some("A\n"))];
+        // /var leads to /data: the store is made there.
+        let state = state_of(&tree);
+        state.commit("T1", &[], &changes).unwrap();
+        assert!(tree.path("/data/lib/regolith-doctor/T1/journal").exists());
+        assert_eq!(
+            fs::metadata(tree.path("/data/lib")).unwrap().mode() & 0o777,
+            0o755
+        );
+
+        let tree = TempTree::new();
+        tree.file("/var", "");
+        let changes = vec![change(&tree, "/etc/a", "a\n", Some("A\n"))];
+        assert_eq!(
+            not_writable(state_of(&tree).commit("T1", &[], &changes).unwrap_err()),
+            "cannot use the state directory /var/lib/regolith-doctor: /var is not a directory"
+        );
+        let tree = TempTree::new();
+        tree.link("/var", "/nowhere");
+        let changes = vec![change(&tree, "/etc/a", "a\n", Some("A\n"))];
+        assert_eq!(
+            not_writable(state_of(&tree).commit("T1", &[], &changes).unwrap_err()),
+            "cannot use the state directory /var/lib/regolith-doctor: /var is a link that leads nowhere"
+        );
+        let tree = TempTree::new();
+        tree.link("/var", "/var");
+        let changes = vec![change(&tree, "/etc/a", "a\n", Some("A\n"))];
+        assert!(
+            not_writable(state_of(&tree).commit("T1", &[], &changes).unwrap_err())
+                .contains("too many levels")
+        );
+        let tree = TempTree::new();
+        tree.dir("/var");
+        let changes = vec![change(&tree, "/etc/a", "a\n", Some("A\n"))];
+        chmod(&tree.path("/var"), 0o555);
+        assert!(
+            not_writable(state_of(&tree).commit("T1", &[], &changes).unwrap_err())
+                .contains("Permission denied")
+        );
+        chmod(&tree.path("/var"), 0o755);
+        // A transaction id that is taken already is not reused.
+        let state = state_of(&tree);
+        state.commit("T1", &[], &changes).unwrap();
+        assert!(
+            not_writable(state.commit("T1", &[], &changes).unwrap_err()).contains("File exists")
+        );
+    }
+
+    #[test]
+    fn transactions_are_listed_by_id_skipping_other_entries() {
+        use std::os::unix::ffi::OsStrExt;
+        let tree = TempTree::new();
+        let state = state_of(&tree);
+        let changes = vec![change(&tree, "/etc/a", "a\n", Some("A\n"))];
+        state.commit("T1", &[], &changes).unwrap();
+        state.commit("T2", &[], &changes).unwrap();
+        let store = tree.path(STATE_DIR);
+        // Not transactions: a hidden name, a file, a name that is not text.
+        fs::create_dir(store.join(".hidden")).unwrap();
+        fs::write(store.join("T3"), "").unwrap();
+        fs::create_dir(store.join(std::ffi::OsStr::from_bytes(b"T\xff"))).unwrap();
+        // T2 is undone, so T1 is the newest applied one.
+        tree.file("/etc/a", "A\n");
+        state.undo(Some("T2")).unwrap();
+        assert_eq!(state.newest_txid().as_deref(), Some("T2"));
+        assert_eq!(state.newest_applied().as_deref(), Some("T1"));
+        assert!(state.has_transaction("T1") && !state.has_transaction("T3"));
+        let (history, damaged) = state.history().unwrap();
+        let ids: Vec<&str> = history.iter().map(|t| t.txid.as_str()).collect();
+        assert_eq!(ids, ["T1", "T2"]);
+        assert!(damaged.is_empty());
+        // A store the doctor may not read.
+        chmod(&store, 0o000);
+        assert_eq!(
+            not_writable(state.history().unwrap_err()),
+            "cannot use the state directory /var/lib/regolith-doctor: Permission denied (os error 13); its transactions were made by another user, root when `sudo regolith-doctor fix` made them, so run this command as that user"
+        );
+        assert!(state.recover().unwrap().is_empty());
+        assert_eq!(state.newest_txid(), None);
+        chmod(&store, 0o700);
+    }
+
+    #[test]
+    fn rights_are_found_out_by_trying() {
+        let tree = TempTree::new();
+        tree.file("/etc/a", "a\n").dir("/ro").link("/link", "/etc");
+        let state = state_of(&tree);
+        let meta = fs::metadata(tree.path("/etc/a")).unwrap();
+        let own = Owner {
+            mode: 0o644,
+            uid: meta.uid(),
+            gid: meta.gid(),
+        };
+        assert_eq!(state.probe("/etc/a", own, "T1"), Ok(()));
+        assert!(!tree.path("/etc/.a.T1.probe").exists());
+        // Another owner cannot be given: root's needs root.
+        assert_eq!(
+            state.probe("/etc/a", Owner { uid: 0, ..own }, "T1"),
+            Err(Reason::NeedsRoot)
+        );
+        assert_eq!(
+            state.probe("/etc/a", Owner { uid: 54321, ..own }, "T1"),
+            Err(Reason::NotPermitted)
+        );
+        assert_eq!(state.probe("/link/a", own, "T1"), Err(Reason::NotPermitted));
+        chmod(&tree.path("/ro"), 0o555);
+        assert_eq!(state.probe("/ro/a", own, "T1"), Err(Reason::NotPermitted));
+        assert_eq!(
+            state.probe_create("/ro/new", "T1"),
+            Err(Reason::NotPermitted)
+        );
+        chmod(&tree.path("/ro"), 0o755);
+        // On the real system, a directory of root's.
+        let system = State::new(RootFs::new("/").unwrap());
+        assert_eq!(
+            system.probe("/usr/regolith-doctor-test", own, "T1"),
+            Err(Reason::NeedsRoot)
+        );
+        assert_eq!(
+            system.probe_create("/usr/regolith-doctor-test/x", "T1"),
+            Err(Reason::NeedsRoot)
+        );
+    }
+
+    #[test]
+    fn creation_rights_are_tried_in_the_deepest_directory_that_exists() {
+        let tree = TempTree::new();
+        tree.file("/etc/file", "")
+            .dir("/real")
+            .link("/home", "/real");
+        let state = state_of(&tree);
+        assert_eq!(state.probe_create("/etc/new/deeper/x", "T1"), Ok(()));
+        assert!(fs::read_dir(tree.path("/etc")).unwrap().count() == 1);
+        // Through a link is not a question of rights.
+        assert_eq!(state.probe_create("/home/x", "T1"), Ok(()));
+        assert_eq!(
+            state.probe_create("/etc/file/x", "T1"),
+            Err(Reason::NotPermitted)
+        );
+        // Nothing is created right in the root, nor at a relative path.
+        assert_eq!(state.probe_create("/x", "T1"), Err(Reason::NotPermitted));
+        assert_eq!(state.probe_create("x", "T1"), Err(Reason::NotPermitted));
+        assert_eq!(state.check_create("/"), Ok(()));
+        assert_eq!(state.probe_move("/etc/file", "/etc/moved", "T1"), Ok(()));
+    }
+
+    #[test]
+    fn a_path_under_a_directory_that_cannot_be_read_cannot_be_created() {
+        let tree = TempTree::new();
+        tree.dir("/locked/a");
+        let state = state_of(&tree);
+        chmod(&tree.path("/locked"), 0o000);
+        let (reason, detail) = state.check_create("/locked/a/x").unwrap_err();
+        chmod(&tree.path("/locked"), 0o755);
+        assert_eq!(reason, Reason::NotPermitted);
+        assert!(detail.starts_with("/locked/a: "), "{detail}");
+    }
+
+    #[test]
+    fn a_move_needs_a_path_without_links_and_a_free_destination() {
+        let tree = TempTree::new();
+        tree.file("/home/u/a", "a\n")
+            .dir("/elsewhere")
+            .link("/home/u/link", "/elsewhere")
+            .link("/home/u/to", "/home/u");
+        let state = state_of(&tree);
+        let (reason, detail) = state.check_move("/home/u/link/a", "/home/u/b").unwrap_err();
+        assert_eq!(reason, Reason::ThroughLink);
+        assert!(detail.contains("a link leads elsewhere"), "{detail}");
+        assert_eq!(
+            state.check_move("/home/u/a", "/home/u/to/b"),
+            Err((
+                Reason::ThroughLink,
+                "/home/u/to is a symbolic link to /home/u".into()
+            ))
+        );
+    }
+
+    #[test]
+    fn moves_back_go_only_where_nothing_is_in_the_way() {
+        let tree = TempTree::new();
+        tree.file("/home/u/a", "a\n")
+            .file("/home/u/other", "x\n")
+            .dir("/locked")
+            .link("/home/u/link", "/locked");
+        let state = state_of(&tree);
+        let sha = sha256::hex(b"a\n");
+        // A source behind a link is left alone.
+        state
+            .move_back("/home/u/link/a", "/home/u/b", &sha)
+            .unwrap();
+        // Something else sits at the old name: nothing moves.
+        state.move_back("/home/u/a", "/home/u/other", &sha).unwrap();
+        assert!(tree.path("/home/u/a").exists());
+        // A file that is not the transaction's stays.
+        state
+            .move_back("/home/u/a", "/home/u/b", &sha256::hex(b"no"))
+            .unwrap();
+        assert!(!tree.path("/home/u/b").exists());
+        state.move_back("/home/u/a", "/home/u/b", &sha).unwrap();
+        assert_eq!(fs::read(tree.path("/home/u/b")).unwrap(), b"a\n");
+        assert!(!tree.path("/home/u/a").exists());
+        // A place that cannot be looked at fails.
+        tree.dir("/locked/d");
+        chmod(&tree.path("/locked/d"), 0o000);
+        assert!(state.move_back("/home/u/b", "/locked/d/b", &sha).is_err());
+        chmod(&tree.path("/locked/d"), 0o755);
+    }
+
+    #[test]
+    fn directories_made_and_removed() {
+        let tree = TempTree::new();
+        tree.dir("/home/u/kept").dir("/ro").link("/link", "/home");
+        let state = state_of(&tree);
+        // A directory that is there already is fine.
+        state
+            .make_dirs(&["/home/u/kept".into(), "/home/u/kept/new".into()])
+            .unwrap();
+        assert!(tree.path("/home/u/kept/new").is_dir());
+        chmod(&tree.path("/ro"), 0o555);
+        assert_eq!(
+            state.make_dirs(&["/ro/x".into()]).unwrap_err().kind(),
+            ErrorKind::PermissionDenied
+        );
+        chmod(&tree.path("/ro"), 0o755);
+        // Removal stops at a path behind a link.
+        state.remove_dirs(&["/home/u/kept/new".into(), "/link/u/kept".into()]);
+        assert!(tree.path("/home/u/kept").is_dir());
+    }
+
+    #[test]
+    fn a_write_that_fails_is_rolled_back() {
+        let tree = TempTree::new();
+        tree.dir("/ro");
+        let changes = vec![
+            change(&tree, "/etc/a", "a\n", Some("A\n")),
+            change(&tree, "/ro/b", "b\n", Some("B\n")),
+        ];
+        chmod(&tree.path("/ro"), 0o555);
+        let state = state_of(&tree);
+        let error = state.commit("T1", &[], &changes).unwrap_err();
+        chmod(&tree.path("/ro"), 0o755);
+        assert_eq!(
+            error.to_string(),
+            "cannot write /ro/b: Permission denied (os error 13); every change was rolled back"
+        );
+        assert!(
+            matches!(&error, FixError::WriteFailed { paths, transaction: Some(t), .. }
+            if paths == &["/ro/b"] && t == "T1")
+        );
+        assert_eq!(fs::read(tree.path("/etc/a")).unwrap(), b"a\n");
+        assert_eq!(state.history().unwrap().0[0].state, TxState::RolledBack);
+    }
+
+    #[test]
+    fn a_rollback_that_fails_keeps_the_transaction() {
+        let tree = TempTree::new();
+        tree.dir("/ro");
+        // The removed file cannot get its owner back: the doctor is not
+        // that user.
+        let mut removed = change(&tree, "/etc/a", "a\n", None);
+        removed.owner.uid = 54321;
+        let changes = vec![removed, change(&tree, "/ro/b", "b\n", Some("B\n"))];
+        chmod(&tree.path("/ro"), 0o555);
+        let state = state_of(&tree);
+        let error = state.commit("T1", &[], &changes).unwrap_err();
+        chmod(&tree.path("/ro"), 0o755);
+        assert_eq!(error.reason(), Some(Reason::RollbackFailed));
+        assert!(
+            error.to_string().starts_with(
+                "cannot write /ro/b (Permission denied (os error 13)), nor roll back: Operation not permitted"
+            ),
+            "{error}"
+        );
+        assert_eq!(state.history().unwrap().0[0].state, TxState::Applying);
+    }
+
+    #[test]
+    fn a_move_whose_directories_cannot_be_made_is_rolled_back() {
+        let tree = TempTree::new();
+        tree.dir("/home/u/ro");
+        let changes = vec![moving(&tree, "/home/u/a", "a\n", "/home/u/ro/sub/a")];
+        let state = state_of(&tree);
+        let tx = changes[0].clone();
+        assert_eq!(
+            state.missing_dirs(tx.destination.as_deref().unwrap()),
+            ["/home/u/ro/sub"]
+        );
+        chmod(&tree.path("/home/u/ro"), 0o555);
+        let error = state.commit("T1", &[], &changes).unwrap_err();
+        chmod(&tree.path("/home/u/ro"), 0o755);
+        assert!(matches!(error, FixError::WriteFailed { .. }), "{error}");
+        assert_eq!(fs::read(tree.path("/home/u/a")).unwrap(), b"a\n");
+    }
+
+    #[test]
+    fn a_rollback_leaves_a_file_another_hand_changed() {
+        let tree = TempTree::new();
+        tree.dir("/home/user");
+        let state = state_of(&tree);
+        let changes = vec![
+            creation("/home/user/new", "x\n"),
+            change(&tree, "/etc/a", "a\n", Some("A\n")),
+        ];
+        state.commit("T1", &[], &changes).unwrap();
+        // Interrupted, and both files changed again since.
+        tree.file("/home/user/new", "mine\n")
+            .file("/etc/a", "mine\n");
+        let tx_dir = tree.path("/var/lib/regolith-doctor/T1");
+        let mut record = read_record(&tx_dir).unwrap();
+        record.state = TxState::Applying;
+        write_record(&tx_dir, &record).unwrap();
+        assert_eq!(state.recover().unwrap(), ["T1"]);
+        assert_eq!(fs::read(tree.path("/home/user/new")).unwrap(), b"mine\n");
+        assert_eq!(fs::read(tree.path("/etc/a")).unwrap(), b"mine\n");
+    }
+
+    /// Starts undoing `txid` as `undo` does, then stops as if the process
+    /// had died: the journal says `undoing`, the files are as left.
+    fn start_undo(tree: &TempTree, state: &State, txid: &str) -> PathBuf {
+        let tx_dir = tree.path(&format!("/var/lib/regolith-doctor/{txid}"));
+        let mut record = read_record(&tx_dir).unwrap();
+        state.save_left(&tx_dir.join(UNDO), &mut record).unwrap();
+        record.state = TxState::Undoing;
+        write_record(&tx_dir, &record).unwrap();
+        tx_dir
+    }
+
+    #[test]
+    fn an_interrupted_undo_is_rolled_back_to_applied() {
+        let tree = TempTree::new();
+        tree.dir("/home/u");
+        let state = state_of(&tree);
+        let changes = vec![
+            change(&tree, "/etc/edited", "a\n", Some("A\n")),
+            change(&tree, "/etc/removed", "b\n", None),
+            creation("/home/u/created", "c\n"),
+            moving(&tree, "/home/u/moved", "d\n", "/home/u/aside/moved"),
+            change(&tree, "/etc/untouched", "e\n", Some("E\n")),
+            creation("/home/u/still", "f\n"),
+            moving(&tree, "/home/u/kept", "g\n", "/home/u/aside/kept"),
+        ];
+        state.commit("T1", &[], &changes).unwrap();
+        let tx_dir = start_undo(&tree, &state, "T1");
+        // The undo got as far as restoring four of the five files.
+        tree.file("/etc/edited", "a\n").file("/etc/removed", "b\n");
+        fs::remove_file(tree.path("/home/u/created")).unwrap();
+        fs::rename(tree.path("/home/u/aside/moved"), tree.path("/home/u/moved")).unwrap();
+        assert_eq!(state.recover().unwrap(), ["T1"]);
+        assert_eq!(fs::read(tree.path("/etc/edited")).unwrap(), b"A\n");
+        assert!(!tree.path("/etc/removed").exists());
+        assert_eq!(fs::read(tree.path("/home/u/created")).unwrap(), b"c\n");
+        assert_eq!(fs::read(tree.path("/home/u/aside/moved")).unwrap(), b"d\n");
+        assert!(!tree.path("/home/u/moved").exists());
+        assert_eq!(fs::read(tree.path("/etc/untouched")).unwrap(), b"E\n");
+        // The undo had not reached the last creation and move yet.
+        assert_eq!(fs::read(tree.path("/home/u/still")).unwrap(), b"f\n");
+        assert_eq!(fs::read(tree.path("/home/u/aside/kept")).unwrap(), b"g\n");
+        assert!(!tx_dir.join(UNDO).exists());
+        assert_eq!(state.history().unwrap().0[0].state, TxState::Applied);
+        // And it can be undone for real.
+        state.undo(None).unwrap();
+        assert_eq!(fs::read(tree.path("/etc/edited")).unwrap(), b"a\n");
+    }
+
+    #[test]
+    fn an_undo_interrupted_before_it_kept_copies_leaves_the_files() {
+        let tree = TempTree::new();
+        let state = state_of(&tree);
+        let changes = vec![change(&tree, "/etc/a", "a\n", Some("A\n"))];
+        state.commit("T1", &[], &changes).unwrap();
+        // Undoing, but without the copies of what the transaction left.
+        let tx_dir = tree.path("/var/lib/regolith-doctor/T1");
+        let mut record = read_record(&tx_dir).unwrap();
+        record.state = TxState::Undoing;
+        write_record(&tx_dir, &record).unwrap();
+        tree.file("/etc/a", "a\n");
+        assert_eq!(state.recover().unwrap(), ["T1"]);
+        assert_eq!(fs::read(tree.path("/etc/a")).unwrap(), b"a\n");
+    }
+
+    #[test]
+    fn an_interrupted_undo_whose_copies_do_not_verify_stops_recovery() {
+        let tree = TempTree::new();
+        let state = state_of(&tree);
+        let changes = vec![change(&tree, "/etc/a", "a\n", Some("A\n"))];
+        state.commit("T1", &[], &changes).unwrap();
+        let tx_dir = start_undo(&tree, &state, "T1");
+        tree.file("/etc/a", "a\n");
+        fs::write(tx_dir.join(UNDO).join("0"), "damaged").unwrap();
+        let error = state.recover().unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .starts_with("cannot roll back the interrupted transaction T1: "),
+            "{error}"
+        );
+        assert!(matches!(error, FixError::RollbackFailed { paths, .. } if paths == ["/etc/a"]));
+    }
+
+    #[test]
+    fn journals_that_do_not_verify_are_not_acted_on() {
+        let tree = TempTree::new();
+        let state = state_of(&tree);
+        let changes = vec![change(&tree, "/etc/a", "a\n", Some("A\n"))];
+        state.commit("T1", &[], &changes).unwrap();
+        let journal = tree.path("/var/lib/regolith-doctor/T1/journal");
+        fs::write(&journal, "no newline").unwrap();
+        assert_eq!(
+            read_record(journal.parent().unwrap())
+                .unwrap_err()
+                .to_string(),
+            "no digest line"
+        );
+        assert!(state.recover().unwrap().is_empty());
+        assert_eq!(
+            state.undo(Some("T1")).unwrap_err().to_string(),
+            "the journal of T1 does not verify"
+        );
+        let body = b"{\"not\": \"a record\"}";
+        let mut text = sha256::hex(body).into_bytes();
+        text.push(b'\n');
+        text.extend_from_slice(body);
+        fs::write(&journal, text).unwrap();
+        assert!(read_record(journal.parent().unwrap()).is_err());
+        assert_eq!(state.history().unwrap().1, ["T1"]);
+    }
+
+    #[test]
+    fn undo_refuses_a_backup_that_does_not_verify() {
+        let tree = TempTree::new();
+        let state = state_of(&tree);
+        let changes = vec![change(&tree, "/etc/a", "a\n", Some("A\n"))];
+        state.commit("T1", &[], &changes).unwrap();
+        fs::write(tree.path("/var/lib/regolith-doctor/T1/backup/0"), "b\n").unwrap();
+        let error = state.undo(None).unwrap_err();
+        assert_eq!(error.to_string(), "the backup of /etc/a does not verify");
+        assert_eq!(error.paths(), ["/etc/a"]);
+        assert_eq!(fs::read(tree.path("/etc/a")).unwrap(), b"A\n");
+    }
+
+    #[test]
+    fn undo_refuses_files_it_may_not_restore() {
+        let tree = TempTree::new();
+        tree.dir("/ro");
+        let state = state_of(&tree);
+        let changes = vec![
+            change(&tree, "/etc/a", "a\n", Some("A\n")),
+            change(&tree, "/ro/b", "b\n", Some("B\n")),
+        ];
+        state.commit("T1", &[], &changes).unwrap();
+        chmod(&tree.path("/ro"), 0o555);
+        let error = state.undo(None).unwrap_err();
+        chmod(&tree.path("/ro"), 0o755);
+        assert_eq!(
+            error.to_string(),
+            "cannot restore /ro/b with the current rights"
+        );
+        assert_eq!(error.reason(), Some(Reason::NotPermitted));
+        // A file that was root's needs root.
+        let tx_dir = tree.path("/var/lib/regolith-doctor/T1");
+        let mut record = read_record(&tx_dir).unwrap();
+        record.steps[0].before.uid = 0;
+        write_record(&tx_dir, &record).unwrap();
+        let error = state.undo(None).unwrap_err();
+        assert_eq!(error.reason(), Some(Reason::NeedsRoot));
+        assert_eq!(error.paths(), ["/etc/a"]);
+        assert_eq!(fs::read(tree.path("/etc/a")).unwrap(), b"A\n");
+    }
+
+    #[test]
+    fn undo_that_cannot_keep_copies_writes_nothing() {
+        let tree = TempTree::new();
+        let state = state_of(&tree);
+        let changes = vec![change(&tree, "/etc/a", "a\n", Some("A\n"))];
+        state.commit("T1", &[], &changes).unwrap();
+        let tx_dir = tree.path("/var/lib/regolith-doctor/T1");
+        chmod(&tx_dir, 0o500);
+        let error = state.undo(None).unwrap_err();
+        chmod(&tx_dir, 0o700);
+        assert!(
+            error
+                .to_string()
+                .starts_with("cannot keep a copy of /var/lib/regolith-doctor: Permission denied"),
+            "{error}"
+        );
+        assert_eq!(fs::read(tree.path("/etc/a")).unwrap(), b"A\n");
+        assert_eq!(state.history().unwrap().0[0].state, TxState::Applied);
+    }
+
+    #[test]
+    fn an_undo_that_fails_is_rolled_back() {
+        let tree = TempTree::new();
+        let state = state_of(&tree);
+        let changes = vec![
+            change(&tree, "/etc/a", "a\n", Some("A\n")),
+            change(&tree, "/etc/b", "b\n", Some("B\n")),
+        ];
+        state.commit("T1", &[], &changes).unwrap();
+        // A journal that wants /etc/a back as an executable set-id file:
+        // the doctor may set the mode, but never writes such a file. /etc/b
+        // is restored first, then put back.
+        let tx_dir = tree.path("/var/lib/regolith-doctor/T1");
+        let mut record = read_record(&tx_dir).unwrap();
+        record.steps[0].before.mode = 0o4755;
+        write_record(&tx_dir, &record).unwrap();
+        let error = state.undo(None).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "cannot undo: /etc/a: {} would be an executable set-id file (mode 4755); every change was rolled back",
+                tree.path("/etc/a").display()
+            )
+        );
+        assert_eq!(fs::read(tree.path("/etc/a")).unwrap(), b"A\n");
+        assert_eq!(fs::read(tree.path("/etc/b")).unwrap(), b"B\n");
+        assert!(!tx_dir.join(UNDO).exists());
+        assert_eq!(state.history().unwrap().0[0].state, TxState::Applied);
+    }
+
+    #[test]
+    fn files_are_moved_by_renaming_where_they_cannot_be_linked() {
+        let tree = TempTree::new();
+        tree.dir("/a/d").dir("/b");
+        // A directory has no hard link: it is renamed, after checking its
+        // new name is free.
+        move_file(&tree.path("/a/d"), &tree.path("/b/d")).unwrap();
+        assert!(tree.path("/b/d").is_dir() && !tree.path("/a/d").exists());
+        tree.file("/a/f", "").file("/b/f", "");
+        assert_eq!(
+            move_file(&tree.path("/a/f"), &tree.path("/b/f"))
+                .unwrap_err()
+                .kind(),
+            ErrorKind::AlreadyExists
+        );
+    }
+
+    #[test]
+    fn failed_writes_leave_no_temporary_file() {
+        let tree = TempTree::new();
+        tree.file("/etc/a", "a\n").file("/etc/.a.T1.new", "stale");
+        let target = tree.path("/etc/a");
+        let temp = tree.path("/etc/.a.T1.new");
+        let meta = fs::metadata(&target).unwrap();
+        let owner = Owner {
+            mode: 0o644,
+            uid: meta.uid(),
+            gid: meta.gid(),
+        };
+        assert_eq!(
+            replace_file(&target, &temp, b"x", owner)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::AlreadyExists
+        );
+        assert!(!temp.exists());
+        assert_eq!(fs::read(&target).unwrap(), b"a\n");
+        // Something already sits where a file is to be created.
+        assert_eq!(
+            create_file(&target, &temp, b"x").unwrap_err().kind(),
+            ErrorKind::AlreadyExists
+        );
+        assert!(!temp.exists());
+        assert_eq!(
+            read_verified(&target, &Snapshot::of(b"other", owner))
+                .unwrap_err()
+                .to_string(),
+            format!("{} does not match its record", target.display())
+        );
+        // Flushing what cannot be opened does nothing.
+        sync_dir(&tree.path("/missing"));
+        sync_parent(Path::new("/"));
+    }
+
+    #[test]
+    fn a_journal_that_cannot_be_rewritten_stops_undo_and_recovery() {
+        let tree = TempTree::new();
+        let state = state_of(&tree);
+        let changes = vec![change(&tree, "/etc/a", "a\n", Some("A\n"))];
+        state.commit("T1", &[], &changes).unwrap();
+        // A directory where the journal's temporary file goes.
+        let tx_dir = tree.path("/var/lib/regolith-doctor/T1");
+        fs::create_dir(tx_dir.join("journal.new")).unwrap();
+        let error = state.undo(None).unwrap_err();
+        assert_eq!(error.reason(), Some(Reason::StateNotWritable));
+        assert_eq!(fs::read(tree.path("/etc/a")).unwrap(), b"A\n");
+        fs::remove_dir(tx_dir.join("journal.new")).unwrap();
+        let mut record = read_record(&tx_dir).unwrap();
+        record.state = TxState::Applying;
+        write_record(&tx_dir, &record).unwrap();
+        fs::create_dir(tx_dir.join("journal.new")).unwrap();
+        let error = state.recover().unwrap_err();
+        assert_eq!(error.reason(), Some(Reason::StateNotWritable));
+        // The files were put back; the journal could not say so.
+        assert_eq!(fs::read(tree.path("/etc/a")).unwrap(), b"a\n");
+        assert_eq!(read_record(&tx_dir).unwrap().state, TxState::Applying);
+    }
 }

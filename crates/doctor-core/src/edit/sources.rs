@@ -1052,6 +1052,12 @@ mod tests {
             one_line(&text, 1, &[SourceOp::Enable]),
             format!("deb {URI} noble main # mine")
         );
+        // No note to take away.
+        let text = format!("# deb {URI} noble main\n");
+        assert_eq!(
+            one_line(&text, 1, &[SourceOp::Enable]),
+            format!("deb {URI} noble main\n")
+        );
         let text = format!("# deb {URI} noble main #disabled on upgrade to resolute  # mine\n");
         assert_eq!(
             one_line(&text, 1, &[SourceOp::Enable]),
@@ -1182,6 +1188,169 @@ mod tests {
                 ]
             ),
             format!("Types: deb\nURIs: {URI}\nSuites: resolute\nComponents: v3.5\n")
+        );
+    }
+
+    fn refusal(format: Format, text: &str, line: u32, ops: &[SourceOp]) -> String {
+        edit_entry(format, text.as_bytes(), line, ops)
+            .unwrap_err()
+            .to_string()
+    }
+
+    #[test]
+    fn values_that_are_not_there_are_not_replaced() {
+        let text = format!("Types: deb\nURIs: {URI}\nSuites: noble\nComponents: main\n");
+        assert_eq!(
+            refusal(
+                Format::Deb822,
+                &text,
+                1,
+                &[replace(Field::Suites, "jammy", "resolute")]
+            ),
+            EditError::Mismatch {
+                line: 1,
+                what: "no value `jammy` to replace".into()
+            }
+            .to_string()
+        );
+        assert_eq!(
+            refusal(
+                Format::Deb822,
+                &text,
+                1,
+                &[SourceOp::Append {
+                    field: Field::Architectures,
+                    value: "amd64".into()
+                }]
+            ),
+            EditError::Mismatch {
+                line: 1,
+                what: "the stanza has no architectures field".into()
+            }
+            .to_string()
+        );
+        // A value that is there already is not appended again.
+        let append = SourceOp::Append {
+            field: Field::Components,
+            value: "main".into(),
+        };
+        assert_eq!(deb822(&text, 1, &[append]), text);
+    }
+
+    #[test]
+    fn an_empty_field_gets_its_only_value() {
+        let text = format!("Types: deb\nURIs: {URI}\nSuites:\nComponents: main\n");
+        let set = SourceOp::SetOnly {
+            field: Field::Suites,
+            value: "resolute".into(),
+        };
+        assert_eq!(
+            deb822(&text, 1, &[set]),
+            format!("Types: deb\nURIs: {URI}\nSuites: resolute\nComponents: main\n")
+        );
+    }
+
+    #[test]
+    fn ops_that_name_no_field_leave_a_list_alone() {
+        let mut list = List::new(["main"], false);
+        for op in [SourceOp::Enable, SourceOp::DropOverride(Override::Trusted)] {
+            assert_eq!(field_of(&op), None);
+            list.apply(&op, 1).unwrap();
+        }
+        assert_eq!(list.appended().count(), 0);
+        assert!(list.keeps(0));
+    }
+
+    #[test]
+    fn deb822_stanzas_are_split_as_apt_reads_them() {
+        // A continuation line before any field and a blank line before the
+        // first stanza are ignored, as are a line without a colon and the
+        // `.` that stands for an empty continuation line; the file ends
+        // with blank lines.
+        let text = format!(
+            " stray\n\nTypes: deb\nURIs: {URI}\n .\nnot a field\nSuites: noble\nComponents: main\n\n\n"
+        );
+        let set = SourceOp::SetOnly {
+            field: Field::Suites,
+            value: "resolute".into(),
+        };
+        assert_eq!(
+            deb822(&text, 3, &[set]),
+            text.replace("Suites: noble", "Suites: resolute")
+        );
+        let stanzas = parse_deb822(text.as_bytes());
+        assert_eq!(stanzas.len(), 1);
+        assert_eq!(stanzas[0][1].lines, [4, 5]);
+        assert_eq!(stanzas[0][1].text(), URI);
+    }
+
+    #[test]
+    fn one_line_entries_that_are_not_there() {
+        let text = format!("# a comment\ndeb {URI} noble main\n");
+        for line in [0, 1, 3] {
+            assert_eq!(
+                refusal(Format::OneLine, &text, line, &[SourceOp::Enable]),
+                EditError::NoEntry(line).to_string()
+            );
+        }
+        let remove = SourceOp::Remove {
+            field: Field::Architectures,
+            values: vec!["i386".into()],
+        };
+        assert_eq!(
+            refusal(Format::OneLine, &text, 2, &[remove]),
+            EditError::Mismatch {
+                line: 2,
+                what: "the entry has no arch= option".into()
+            }
+            .to_string()
+        );
+    }
+
+    #[test]
+    fn one_line_ops_with_nothing_to_do_change_nothing() {
+        let text = format!("deb {URI} noble main\n");
+        // No options to drop, nothing commented out to enable.
+        assert_eq!(
+            one_line(
+                &text,
+                1,
+                &[SourceOp::DropOverride(Override::Trusted), SourceOp::Enable]
+            ),
+            text
+        );
+        let append = SourceOp::Append {
+            field: Field::Components,
+            value: "universe".into(),
+        };
+        assert_eq!(
+            one_line(&text, 1, &[append]),
+            format!("deb {URI} noble main universe\n")
+        );
+    }
+
+    #[test]
+    fn one_line_architecture_lists_change_item_by_item() {
+        // An empty item between two commas is no item.
+        let text = format!("deb [arch=amd64,,i386,armhf trusted=yes] {URI} noble main\n");
+        let ops = [
+            replace(Field::Architectures, "i386", "arm64"),
+            SourceOp::Remove {
+                field: Field::Architectures,
+                values: vec!["armhf".into()],
+            },
+        ];
+        assert_eq!(
+            one_line(&text, 1, &ops),
+            format!("deb [arch=amd64,,arm64 trusted=yes] {URI} noble main\n")
+        );
+        let first = SourceOp::Remove {
+            field: Field::Architectures,
+            values: vec!["amd64".into()],
+        };
+        assert_eq!(
+            one_line(&text, 1, &[first]),
+            format!("deb [arch=i386,armhf trusted=yes] {URI} noble main\n")
         );
     }
 }

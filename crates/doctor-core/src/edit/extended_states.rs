@@ -184,4 +184,16 @@ mod tests {
             b"Package: bash\nArchitecture: all\nAuto-Installed: 0\n\n"
         );
     }
+
+    #[test]
+    fn continuation_lines_lines_without_a_colon_and_trailing_blanks() {
+        // A folded description line, a line that is no field and a value
+        // with blanks after it: the stanza still holds more than the marks,
+        // so it keeps its fields.
+        let text = "Package: sed\nDescription: x\n more\nnot a field\nAuto-Installed: 1  \n\n";
+        assert_eq!(
+            manual(text, "sed"),
+            "Package: sed\nDescription: x\n more\nnot a field\nAuto-Installed: 0  \n\n"
+        );
+    }
 }

@@ -106,3 +106,114 @@ impl Stores {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::MetadataExt;
+
+    use super::*;
+    use crate::fix::plan::{Action, Change, Owner};
+    use crate::testutil::TempTree;
+
+    /// Writes `path` with `before` and commits its edit to `after` as
+    /// transaction `txid` of `state`.
+    fn commit(tree: &TempTree, state: &State, txid: &str, path: &str, before: &str, after: &str) {
+        tree.file(path, before);
+        let meta = std::fs::metadata(tree.path(path)).unwrap();
+        let change = Change {
+            path: path.to_owned(),
+            action: Action::Edit,
+            ids: Vec::new(),
+            before: before.into(),
+            after: Some(after.into()),
+            dirs: Vec::new(),
+            destination: None,
+            owner: Owner {
+                mode: meta.mode() & 0o7777,
+                uid: meta.uid(),
+                gid: meta.gid(),
+            },
+        };
+        state.commit(txid, &[], &[change]).unwrap();
+    }
+
+    fn fs(tree: &TempTree) -> RootFs {
+        RootFs::new(tree.root()).unwrap()
+    }
+
+    #[test]
+    fn without_a_home_there_is_only_the_system_store() {
+        let tree = TempTree::new();
+        let stores = Stores::new(fs(&tree), None);
+        assert_eq!(stores.system().dir(), "/var/lib/regolith-doctor");
+        assert!(stores.home().is_none());
+        assert!(!stores.in_home("/home/user/.config/x"));
+        assert_eq!(stores.history().unwrap(), (Vec::new(), Vec::new()));
+        assert!(stores.recover().unwrap().is_empty());
+        assert_eq!(
+            stores.undo(None).unwrap_err().to_string(),
+            "there is no applied transaction"
+        );
+        assert_eq!(
+            stores.undo(Some("T9")).unwrap_err().to_string(),
+            "there is no transaction T9"
+        );
+    }
+
+    #[test]
+    fn the_home_is_known_by_its_real_path() {
+        let tree = TempTree::new();
+        tree.dir("/data/user").link("/home/user", "/data/user");
+        // A trailing slash does not count; the store stays under the home
+        // as named.
+        let stores = Stores::new(fs(&tree), Some("/home/user/"));
+        assert_eq!(
+            stores.home().unwrap().dir(),
+            "/home/user/.local/state/regolith-doctor"
+        );
+        assert!(stores.in_home("/data/user/.config/i3/config"));
+        assert!(!stores.in_home("/home/user/.config/i3/config"));
+        assert!(!stores.in_home("/data/username/x"));
+        // A home that does not exist is taken as written.
+        let stores = Stores::new(fs(&tree), Some("/home/gone"));
+        assert!(stores.in_home("/home/gone/x"));
+        // The root as the home holds everything.
+        let stores = Stores::new(fs(&tree), Some("/"));
+        assert!(stores.in_home("/etc/apt/sources.list"));
+    }
+
+    #[test]
+    fn both_stores_are_listed_recovered_and_undone_together() {
+        let tree = TempTree::new();
+        tree.dir("/home/user");
+        let stores = Stores::new(fs(&tree), Some("/home/user"));
+        let home = stores.home().unwrap();
+        commit(&tree, stores.system(), "T1", "/etc/a", "a\n", "A\n");
+        commit(&tree, home, "T2", "/home/user/b", "b\n", "B\n");
+        commit(&tree, stores.system(), "T3", "/etc/c", "c\n", "C\n");
+        // A new id sorts after every transaction of both stores.
+        assert!(stores.new_txid().as_str() > "T3");
+        let (history, damaged) = stores.history().unwrap();
+        let ids: Vec<&str> = history.iter().map(|t| t.txid.as_str()).collect();
+        assert_eq!(ids, ["T1", "T2", "T3"]);
+        assert!(damaged.is_empty());
+        assert!(stores.recover().unwrap().is_empty());
+        // The newest applied transaction of either store, then a chosen one.
+        assert_eq!(stores.undo(None).unwrap().txid, "T3");
+        assert_eq!(stores.undo(Some("T2")).unwrap().txid, "T2");
+        assert_eq!(std::fs::read(tree.path("/home/user/b")).unwrap(), b"b\n");
+        assert_eq!(stores.undo(None).unwrap().txid, "T1");
+        assert_eq!(
+            stores.undo(None).unwrap_err().to_string(),
+            "there is no applied transaction"
+        );
+    }
+
+    #[test]
+    fn a_store_that_cannot_be_read_stops_the_listing() {
+        let tree = TempTree::new();
+        tree.file("/var/lib/regolith-doctor", "");
+        let stores = Stores::new(fs(&tree), None);
+        assert!(stores.history().is_err());
+    }
+}
