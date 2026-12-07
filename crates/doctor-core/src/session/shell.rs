@@ -562,4 +562,116 @@ mod tests {
         );
         assert!(refers_to(&word, "PATH"));
     }
+
+    /// A word's parts (`None` when not followed) and what follows it.
+    fn read(text: &str) -> Option<(Word, &str)> {
+        word(text)
+    }
+
+    #[test]
+    fn words_with_escapes_quotes_and_what_is_not_followed() {
+        assert_eq!(read("a\\ b c"), Some((Some(vec![text("a b")]), " c")));
+        // A backslash at the very end escapes nothing.
+        assert_eq!(read("a\\"), Some((Some(vec![text("a")]), "")));
+        // Command substitutions and subshells are not followed; the word
+        // ends where the shell's would.
+        assert_eq!(read("`id -u`x; y"), Some((None, "; y")));
+        assert_eq!(read("`id"), Some((None, "")));
+        assert_eq!(read("a(b)"), Some((None, "")));
+        assert_eq!(read("$(id -u) z"), Some((None, " z")));
+        assert_eq!(read("$(id"), Some((None, "")));
+        assert_eq!(read("\"`id`\""), Some((None, "")));
+        assert_eq!(read("\"`id\""), None);
+        // In double quotes a backslash escapes only $ ` " and itself.
+        assert_eq!(
+            read(r#""a\$b\x\"c\\d""#),
+            Some((Some(vec![text("a$b\\x\"c\\d")]), ""))
+        );
+        // Unclosed quotes are no word at all.
+        assert_eq!(read("\"a\\"), None);
+        assert_eq!(read("\"abc"), None);
+        assert_eq!(read("'abc"), None);
+        // References.
+        assert_eq!(
+            read("a${HOME}b$USER"),
+            Some((
+                Some(vec![text("a"), var("HOME"), text("b"), var("USER")]),
+                ""
+            ))
+        );
+        assert_eq!(
+            read("\"x${HOME}\""),
+            Some((Some(vec![text("x"), var("HOME")]), ""))
+        );
+        assert_eq!(read("${X:-y} z"), Some((None, " z")));
+        assert_eq!(read("${X"), Some((None, "")));
+        assert_eq!(read("$1"), Some((None, "")));
+        // A lone `$` is literal.
+        assert_eq!(read("a$"), Some((Some(vec![text("a$")]), "")));
+        assert_eq!(read("${HOME}"), Some((Some(vec![var("HOME")]), "")));
+        // Nested parentheses in a command substitution.
+        assert_eq!(read("$(a (b) c) z"), Some((None, " z")));
+        assert_eq!(read("\"a$\""), Some((Some(vec![text("a$")]), "")));
+    }
+
+    #[test]
+    fn here_documents_quotes_and_continued_lines() {
+        let profile = "cat <<-'EOF'\nIN_DOC=1\n\tEOF\necho << x\necho if then\nX=\"a;b\" # c\nY=a\\;b\nZ=1 \\\n# c\nNOT=1 echo\nTAIL=1\\";
+        assert_eq!(
+            parse(profile),
+            [
+                Line::Assign {
+                    name: "X".into(),
+                    value: Some(vec![text("a;b")]),
+                    line: 6
+                },
+                Line::Assign {
+                    name: "Y".into(),
+                    value: Some(vec![text("a;b")]),
+                    line: 7
+                },
+                Line::Assign {
+                    name: "Z".into(),
+                    value: Some(vec![text("1")]),
+                    line: 8
+                },
+                Line::Assign {
+                    name: "TAIL".into(),
+                    value: Some(vec![text("1")]),
+                    line: 11
+                },
+            ]
+        );
+        assert_eq!(parse(profile)[1].line(), 7);
+        let block = Line::PathIfExists {
+            dir: "bin".into(),
+            line: 2,
+        };
+        assert_eq!(block.line(), 2);
+        // A name that is not one is no assignment.
+        assert_eq!(parse("9X=1\n"), []);
+        // A keyword that is no command opens nothing.
+        for word in ["if", "case", "for", "while", "until", "select", "{", "("] {
+            assert_eq!(structure(&format!("echo {word}")), (0, None), "{word}");
+        }
+        // A backslash at the end of a line, quoted or not.
+        assert_eq!(tokens("x \"a\\"), ["x", "\"a\\"]);
+        assert_eq!(tokens("x \\"), ["x", "\\"]);
+        // Words with quotes and escapes keep the structure right.
+        assert_eq!(
+            tokens(r#"echo "a\"b" c\ d && x"#),
+            ["echo", r#""a\"b""#, "c\\ d", "&&", "x"]
+        );
+    }
+
+    #[test]
+    fn a_stock_block_that_differs_is_no_block() {
+        // Another body, or no `fi` after it: ordinary lines.
+        for profile in [
+            "if [ -d \"$HOME/bin\" ]; then\n  PATH=\"$HOME/other:$PATH\"\nfi\n",
+            "if [ -d \"$HOME/bin\" ]; then\n  PATH=\"$HOME/bin:$PATH\"\nelse\n  X=1\nfi\n",
+        ] {
+            assert!(parse(profile).is_empty(), "{profile}");
+        }
+    }
 }

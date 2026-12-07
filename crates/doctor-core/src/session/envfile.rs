@@ -579,4 +579,26 @@ mod tests {
         assert_eq!(out.value, b"/bin:/bin");
         assert_eq!(out.refs, [b"HOME".to_vec(), b"PATH".to_vec()]);
     }
+
+    #[test]
+    fn names_blanks_escapes_and_comment_escapes() {
+        assert!(!is_valid_name(b""));
+        let names = |text: &[u8]| -> Vec<(String, Option<Vec<u8>>)> {
+            parse(text)
+                .into_iter()
+                .map(|a| (a.name_str(), a.value))
+                .collect()
+        };
+        // Blanks inside a key are kept; a backslash and newline inside
+        // double quotes join the lines; a comment escape that is no
+        // newline stays in the comment.
+        assert_eq!(
+            names(b"A  B =1\nQ=\"x\\\ny\"\n#c\\d\nC=2\n"),
+            [
+                ("A  B".to_owned(), Some(b"1".to_vec())),
+                ("Q".to_owned(), Some(b"xy".to_vec())),
+                ("C".to_owned(), Some(b"2".to_vec())),
+            ]
+        );
+    }
 }

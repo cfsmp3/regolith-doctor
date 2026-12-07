@@ -446,7 +446,7 @@ fn desktop_list(fs: &RootFs, spec: &Spec) -> Result<DesktopList, FsError> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -517,5 +517,121 @@ mod tests {
             env::display_manager_path(installed::PackageSystem::Rpm),
             "/usr/local/bin:/usr/bin"
         );
+    }
+
+    /// A Debian tree with the sway session installed, its package listing
+    /// `/usr/bin/sway`, and a user `u`.
+    pub(crate) fn sway_tree() -> crate::testutil::TempTree {
+        let tree = crate::testutil::TempTree::new();
+        tree.file(
+            "/etc/passwd",
+            "root:x:0:0:root:/:/bin/bash\nu:x:1000:1000:U:/home/u:/bin/bash\n",
+        )
+        .file(
+            "/var/lib/dpkg/status",
+            "Package: regolith-session-sway\nStatus: install ok installed\nArchitecture: all\nVersion: 1.0\n\nPackage: regolith-session-flashback\nStatus: deinstall ok config-files\nArchitecture: all\nVersion: 1.0\n\n",
+        )
+        .file(
+            "/var/lib/dpkg/info/regolith-session-sway.list",
+            "/usr\n/usr/bin\n/usr/bin/sway\n",
+        )
+        .dir("/home/u");
+        tree
+    }
+
+    pub(crate) fn read_inputs(
+        tree: &crate::testutil::TempTree,
+        home: Option<&str>,
+        user: Option<&str>,
+    ) -> Inputs {
+        let mut cx = Context::new(RootFs::new(tree.root()).unwrap());
+        cx.home = home.map(std::path::PathBuf::from);
+        cx.user = user.map(str::to_owned);
+        Inputs::read(&cx).unwrap()
+    }
+
+    #[test]
+    fn inputs_know_the_installed_sessions_and_who_ships_a_program() {
+        let tree = sway_tree();
+        let inputs = read_inputs(&tree, Some("/home/u/"), None);
+        assert_eq!(inputs.home.as_deref(), Some("/home/u"));
+        assert_eq!(inputs.user.as_ref().map(|u| u.name.as_str()), Some("u"));
+        assert!(inputs.is_installed("regolith-session-sway"));
+        assert!(!inputs.is_installed("regolith-session-flashback"));
+        assert_eq!(inputs.installed["regolith-session-sway"], "1.0");
+        let sessions: Vec<Session> = inputs.sessions().iter().map(|s| s.session).collect();
+        assert_eq!(sessions, [Session::Sway]);
+        assert_eq!(
+            inputs.program_owner("sway").unwrap().as_deref(),
+            Some("regolith-session-sway")
+        );
+        assert_eq!(inputs.program_owner("i3").unwrap(), None);
+        assert_eq!(
+            inputs.owner("/usr/bin/sway").unwrap().as_deref(),
+            Some("regolith-session-sway")
+        );
+        assert_eq!(Spec::of(Session::I3).map(|s| s.name), Some("regolith-x11"));
+        // The home `/` is root's; `--user` names the user whatever the home.
+        let root = read_inputs(&tree, Some("/"), None);
+        assert_eq!(root.home.as_deref(), Some("/"));
+        assert_eq!(root.user.as_ref().map(|u| u.name.as_str()), Some("root"));
+        let named = read_inputs(&tree, None, Some("u"));
+        assert_eq!(named.home, None);
+        assert_eq!(named.user.map(|u| u.home), Some("/home/u".to_owned()));
+        assert!(read_inputs(&tree, None, Some("nobody")).user.is_none());
+    }
+
+    #[test]
+    fn a_session_model_takes_its_desktops_from_the_session_file() {
+        let tree = sway_tree();
+        tree.file(
+            "/usr/share/wayland-sessions/regolith-wayland.desktop",
+            "[Desktop Entry]\nName=Regolith\nDesktopNames=Regolith-Wayland;sway;\n",
+        )
+        .file("/home/u/.profile", "XDG_DATA_DIRS=$(dirs)\n")
+        .file("/home/u/.config/regolith3/sway/env", "XDG_CONFIG_HOME=\n");
+        let inputs = read_inputs(&tree, Some("/home/u"), None);
+        let models = SessionModel::all(&inputs).unwrap();
+        assert_eq!(models.len(), 1);
+        let model = &models[0];
+        assert_eq!(model.desktops, ["Regolith-Wayland", "sway"]);
+        assert_eq!(
+            model.desktops_from,
+            Some((
+                "/usr/share/wayland-sessions/regolith-wayland.desktop".to_owned(),
+                3
+            ))
+        );
+        // A list that is not known, an empty one and an unset one.
+        assert_eq!(
+            model.known_session_dirs("XDG_DATA_DIRS", DEFAULT_DATA_DIRS),
+            None
+        );
+        assert_eq!(
+            model.known_session_dirs("XDG_STATE_DIRS", DEFAULT_DATA_DIRS),
+            Some(vec!["/usr/local/share".to_owned(), "/usr/share".to_owned()])
+        );
+        assert_eq!(
+            model.session_dirs("XDG_CONFIG_DIRS", DEFAULT_CONFIG_DIRS),
+            ["/etc/xdg/xdg-regolith-wayland", "/etc/xdg"]
+        );
+        assert!(
+            model
+                .session_path()
+                .unwrap()
+                .contains(&"/usr/bin".to_owned())
+        );
+        assert_eq!(model.wm_path(), model.session_path());
+        // Without a session file, or without the key in it, the
+        // launcher's list is used.
+        let x11 = SessionModel::build(&inputs, &SPECS[0]).unwrap();
+        assert_eq!(x11.desktops, ["Regolith", "GNOME-Flashback", "GNOME"]);
+        assert_eq!(x11.desktops_from, None);
+        tree.file(
+            "/usr/share/xsessions/regolith-x11.desktop",
+            "[Desktop Entry]\nName=R\n",
+        );
+        let x11 = SessionModel::build(&inputs, &SPECS[0]).unwrap();
+        assert_eq!(x11.desktops_from, None);
     }
 }

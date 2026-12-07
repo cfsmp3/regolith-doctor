@@ -322,4 +322,21 @@ mod tests {
         );
         assert_eq!(out.vars["PATH"].1.len(), 2);
     }
+
+    #[test]
+    fn a_file_too_large_to_read_is_an_error() {
+        let tree = TempTree::new();
+        tree.file("/etc/environment.d/50-big.conf", "");
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(tree.path("/etc/environment.d/50-big.conf"))
+            .unwrap();
+        // Sparse: no space is used.
+        file.set_len(crate::rootfs::MAX_FILE_SIZE + 1).unwrap();
+        let fs = RootFs::new(tree.root()).unwrap();
+        assert!(matches!(
+            generate(&fs, None, &start()),
+            Err(FsError::TooLarge(_))
+        ));
+    }
 }

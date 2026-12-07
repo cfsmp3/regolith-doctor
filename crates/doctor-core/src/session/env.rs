@@ -619,6 +619,8 @@ impl<'a> Builder<'a> {
             Some(Some(v)) if !v.is_empty() => (v, false),
             Some(_) => (super::DEFAULT_DATA_DIRS.to_owned(), true),
         };
+        // The defaults hold no `/usr/share/<session>`, so a fresh list
+        // always gets it.
         if !current.contains(&data) {
             self.set(
                 "XDG_DATA_DIRS",
@@ -626,8 +628,6 @@ impl<'a> Builder<'a> {
                 origin,
                 !fresh,
             );
-        } else if fresh {
-            self.set("XDG_DATA_DIRS", Value::Set(current), origin, false);
         }
     }
 
@@ -705,5 +705,556 @@ impl<'a> Builder<'a> {
                 false,
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::super::SPECS;
+    use super::*;
+    use crate::registry::Context;
+    use crate::rootfs::RootFs;
+    use crate::testutil::TempTree;
+
+    /// The inputs of the tree, with `home` as the run's home.
+    fn read_inputs(tree: &TempTree, home: Option<&str>) -> Inputs {
+        let mut cx = Context::new(RootFs::new(tree.root()).unwrap());
+        cx.home = home.map(PathBuf::from);
+        Inputs::read(&cx).unwrap()
+    }
+
+    /// A variable's value in a scope, `Some(None)` when it is not known.
+    fn value<'a>(vars: &'a Vars, name: &str) -> Option<Option<&'a str>> {
+        vars.get(name).map(|v| v.value.text())
+    }
+
+    /// A variable's origins as (layer, path, line).
+    fn origins(vars: &Vars, name: &str) -> Vec<(Layer, Option<String>, Option<u32>)> {
+        vars[name]
+            .origin
+            .iter()
+            .map(|o| (o.layer, o.path.clone(), o.line))
+            .collect()
+    }
+
+    fn file(layer: Layer, path: &str, line: Option<u32>) -> (Layer, Option<String>, Option<u32>) {
+        (layer, Some(path.to_owned()), line)
+    }
+
+    fn builtin(layer: Layer) -> (Layer, Option<String>, Option<u32>) {
+        (layer, None, None)
+    }
+
+    #[test]
+    fn layers_and_values_read_as_words() {
+        let words: Vec<&str> = [
+            Layer::Systemd,
+            Layer::EnvironmentD,
+            Layer::DisplayManager,
+            Layer::Pam,
+            Layer::Profile,
+            Layer::Xsession,
+            Layer::Launcher,
+            Layer::EnvFile,
+            Layer::SessionScript,
+        ]
+        .into_iter()
+        .map(Layer::as_str)
+        .collect();
+        assert_eq!(
+            words,
+            [
+                "systemd",
+                "environment.d",
+                "display-manager",
+                "pam",
+                "profile",
+                "xsession",
+                "launcher",
+                "env-file",
+                "session-script"
+            ]
+        );
+        assert!(Layer::Pam.is_builtin() && !Layer::Profile.is_builtin());
+        assert_eq!(
+            Origin::file(Layer::Pam, "/etc/environment", Some(3)).at(),
+            Some(("/etc/environment", 3))
+        );
+        assert_eq!(Origin::builtin(Layer::Launcher).at(), None);
+        assert_eq!(Value::Unknown.text(), None);
+        let var = Var {
+            value: Value::Set("x".into()),
+            origin: Vec::new(),
+        };
+        assert_eq!(var.last(), None);
+        assert_eq!(
+            display_manager_path(PackageSystem::Rpm),
+            "/usr/local/bin:/usr/bin"
+        );
+        assert_eq!(login_shell("/usr/bin/zsh"), Shell::Zsh);
+        assert_eq!(login_shell("/usr/sbin/nologin"), Shell::None);
+        assert_eq!(login_shell("/bin/false"), Shell::None);
+        assert_eq!(login_shell("/bin/dash"), Shell::Sh);
+        assert_eq!(login_shell("/bin/bash"), Shell::Bash);
+    }
+
+    /// A Debian-like tree with a user `u` whose login shell is `shell`.
+    fn debian(shell: &str) -> TempTree {
+        let tree = TempTree::new();
+        tree.file(
+            "/etc/passwd",
+            format!("root:x:0:0:root:/root:/bin/bash\nu:x:1000:1000:U:/home/u:{shell}\n"),
+        )
+        .dir("/etc/X11/Xsession.d")
+        .dir("/home/u");
+        tree
+    }
+
+    #[test]
+    fn the_x11_session_reads_pam_the_profiles_xsession_and_the_launcher() {
+        let tree = debian("/bin/bash");
+        tree.file("/etc/security/pam_env.conf", "EDITOR DEFAULT=vim\n")
+            .file("/etc/environment", "LANG=C.UTF-8\n")
+            .file("/home/u/.pam_environment", "VISUAL DEFAULT=@{HOME}/bin/ed\n")
+            .file("/etc/environment.d/50-d.conf", "FROM_D=1\n")
+            .file("/etc/profile", "export SYSTEM_PROFILE=1\n")
+            .file("/etc/profile.d/a.sh", "A_SH=$HOME/a\n")
+            .file("/etc/profile.d/.hidden.sh", "HIDDEN=1\n")
+            .file("/etc/profile.d/notes.txt", "TXT=1\n")
+            .file(
+                "/home/u/.profile",
+                "if [ -d \"$HOME/bin\" ] ; then\n    PATH=\"$HOME/bin:$PATH\"\nfi\nif [ -d \"$HOME/.local/bin\" ] ; then\n    PATH=\"$HOME/.local/bin:$PATH\"\nfi\nPATH=\"$HOME/tools:$PATH\"\nNOTIFY_SOCKET=/run/x\n",
+            )
+            .dir("/home/u/bin")
+            .file("/home/u/.xsessionrc", "XDG_CONFIG_DIRS=/etc/custom\n")
+            .file("/home/u/.config/regolith3/i3/env", "GTK_THEME=Adwaita\n");
+        let inputs = read_inputs(&tree, Some("/home/u"));
+        let desktops = ["Regolith".to_owned(), "GNOME".to_owned()];
+        let env = Environment::build(&inputs, &SPECS[0], &desktops, true).unwrap();
+        assert_eq!(
+            env.profiles,
+            [
+                "/etc/profile",
+                "/etc/profile.d/a.sh",
+                "/home/u/.profile",
+                "/etc/xprofile",
+                "/home/u/.xprofile",
+                "/home/u/.xsessionrc"
+            ]
+        );
+        let session = env.scope(Scope::Session);
+        assert_eq!(
+            value(session, "PATH"),
+            Some(Some(
+                "/home/u/tools:/home/u/bin:/usr/local/bin:/usr/bin:/bin:/usr/games"
+            ))
+        );
+        assert_eq!(
+            origins(session, "PATH"),
+            [
+                builtin(Layer::DisplayManager),
+                file(Layer::Profile, "/home/u/.profile", Some(2)),
+                file(Layer::Profile, "/home/u/.profile", Some(7)),
+            ]
+        );
+        assert_eq!(
+            env.path(Scope::Session).unwrap(),
+            [
+                "/home/u/tools",
+                "/home/u/bin",
+                "/usr/local/bin",
+                "/usr/bin",
+                "/bin",
+                "/usr/games"
+            ]
+        );
+        assert_eq!(value(session, "EDITOR"), Some(Some("vim")));
+        assert_eq!(
+            origins(session, "EDITOR"),
+            [file(Layer::Pam, "/etc/security/pam_env.conf", Some(1))]
+        );
+        assert_eq!(value(session, "LANG"), Some(Some("C.UTF-8")));
+        // pam's own expansions are not followed.
+        assert_eq!(value(session, "VISUAL"), Some(None));
+        assert_eq!(value(session, "FROM_D"), Some(Some("1")));
+        assert_eq!(
+            origins(session, "FROM_D"),
+            [file(
+                Layer::EnvironmentD,
+                "/etc/environment.d/50-d.conf",
+                Some(1)
+            )]
+        );
+        assert_eq!(value(session, "SYSTEM_PROFILE"), Some(Some("1")));
+        assert_eq!(value(session, "A_SH"), Some(Some("/home/u/a")));
+        assert_eq!(value(session, "HIDDEN"), None);
+        assert_eq!(value(session, "USER"), Some(Some("u")));
+        assert_eq!(origins(session, "USER"), [builtin(Layer::Systemd)]);
+        assert_eq!(value(session, "XDG_SESSION_TYPE"), Some(Some("x11")));
+        assert_eq!(
+            value(session, "DESKTOP_SESSION"),
+            Some(Some("regolith-x11"))
+        );
+        assert_eq!(
+            value(session, "XDG_CURRENT_DESKTOP"),
+            Some(Some("Regolith:GNOME"))
+        );
+        // The session leader keeps NOTIFY_SOCKET for itself.
+        assert_eq!(value(&env.login, "NOTIFY_SOCKET"), Some(Some("/run/x")));
+        assert_eq!(value(session, "NOTIFY_SOCKET"), None);
+        // Xsession puts the session's own directories first.
+        assert_eq!(
+            value(session, "XDG_CONFIG_DIRS"),
+            Some(Some("/etc/xdg/xdg-regolith-x11:/etc/custom"))
+        );
+        assert_eq!(
+            origins(session, "XDG_CONFIG_DIRS"),
+            [
+                file(Layer::Profile, "/home/u/.xsessionrc", Some(1)),
+                file(Layer::Xsession, XSESSION_XDG, None),
+            ]
+        );
+        assert_eq!(
+            value(session, "XDG_DATA_DIRS"),
+            Some(Some(
+                "/usr/share/regolith-x11:/usr/local/share/:/usr/share/"
+            ))
+        );
+        // The environment file is the window manager's alone.
+        assert_eq!(value(session, "GTK_THEME"), None);
+        let wm = env.scope(Scope::WindowManager);
+        assert_eq!(value(wm, "GTK_THEME"), Some(Some("Adwaita")));
+        assert_eq!(
+            origins(wm, "GTK_THEME"),
+            [file(
+                Layer::EnvFile,
+                "/home/u/.config/regolith3/i3/env",
+                Some(1)
+            )]
+        );
+        assert_eq!(env.session_value("LANG"), Some("C.UTF-8"));
+        assert_eq!(
+            env.env_file.as_deref(),
+            Some("/home/u/.config/regolith3/i3/env")
+        );
+        assert_eq!(env.base["SHELL"], "/bin/bash");
+    }
+
+    #[test]
+    fn the_wayland_session_runs_the_launcher_then_the_login_shells_profiles() {
+        let tree = debian("/usr/bin/zsh");
+        tree.file("/home/u/.zshenv", "XDG_CURRENT_DESKTOP=\n")
+            .file("/home/u/.zprofile", "PATH=$(echo /x):$PATH\n")
+            .file("/home/u/.profile", "IGNORED=1\n")
+            .file(
+                "/home/u/.config/regolith3/sway/env",
+                "_JAVA_AWT_WM_NONREPARENTING=\n",
+            );
+        let inputs = read_inputs(&tree, Some("/home/u"));
+        let env = Environment::build(&inputs, &SPECS[1], &[], false).unwrap();
+        assert_eq!(env.profiles, ["/home/u/.zshenv", "/home/u/.zprofile"]);
+        let session = env.scope(Scope::Session);
+        assert_eq!(value(session, "XDG_SESSION_TYPE"), Some(Some("wayland")));
+        // The launcher set the default list first; ~/.zshenv emptied it.
+        assert_eq!(value(session, "XDG_CURRENT_DESKTOP"), Some(Some("")));
+        assert_eq!(
+            value(session, "XDG_CONFIG_DIRS"),
+            Some(Some("/etc/xdg/xdg-regolith-wayland:/etc/xdg"))
+        );
+        assert_eq!(
+            origins(session, "XDG_CONFIG_DIRS"),
+            [builtin(Layer::Launcher)]
+        );
+        // A command substitution: the value is not known.
+        assert_eq!(value(session, "PATH"), Some(None));
+        assert_eq!(env.path(Scope::Session), None);
+        assert_eq!(value(session, "IGNORED"), None);
+        // The session script sets the desktop list and the Java variable
+        // the environment file left empty.
+        let wm = env.scope(Scope::WindowManager);
+        assert_eq!(
+            value(wm, "XDG_CURRENT_DESKTOP"),
+            Some(Some("Regolith-Wayland:GNOME:sway"))
+        );
+        assert_eq!(value(wm, "_JAVA_AWT_WM_NONREPARENTING"), Some(Some("1")));
+        assert_eq!(
+            origins(wm, "_JAVA_AWT_WM_NONREPARENTING"),
+            [file(
+                Layer::SessionScript,
+                "/usr/bin/regolith-session-wayland",
+                None
+            )]
+        );
+    }
+
+    #[test]
+    fn a_java_setting_of_the_users_stays_and_no_path_means_no_entries() {
+        let tree = debian("/usr/sbin/nologin");
+        tree.file(
+            "/home/u/.config/regolith3/sway/env",
+            "_JAVA_AWT_WM_NONREPARENTING=0\n",
+        );
+        let inputs = read_inputs(&tree, Some("/home/u"));
+        let env = Environment::build(&inputs, &SPECS[1], &[], false).unwrap();
+        // nologin reads no profile.
+        assert!(env.profiles.is_empty());
+        assert_eq!(
+            value(&env.window_manager, "_JAVA_AWT_WM_NONREPARENTING"),
+            Some(Some("0"))
+        );
+        let mut env = env;
+        env.session.remove("PATH");
+        assert_eq!(env.path(Scope::Session), Some(Vec::new()));
+    }
+
+    #[test]
+    fn profile_files_follow_the_login_shell_and_the_x11_startup() {
+        // bash reads the first of its three profiles that is a file.
+        let tree = debian("/bin/bash");
+        tree.dir("/home/u/.bash_profile")
+            .file("/home/u/.bash_login", "");
+        let inputs = read_inputs(&tree, Some("/home/u"));
+        assert_eq!(
+            profile_files(&inputs, &SPECS[1]).unwrap(),
+            ["/etc/profile", "/home/u/.bash_login"]
+        );
+        // sh: the system profiles and ~/.profile.
+        let tree = debian("/bin/dash");
+        tree.file("/etc/profile.d/z.sh", "");
+        let inputs = read_inputs(&tree, Some("/home/u"));
+        assert_eq!(
+            profile_files(&inputs, &SPECS[1]).unwrap(),
+            ["/etc/profile", "/etc/profile.d/z.sh", "/home/u/.profile"]
+        );
+        // Fedora's Xsession: the locale and ~/.profile, then the login
+        // shell's profiles.
+        let tree = TempTree::new();
+        tree.file("/etc/passwd", "u:x:1000:1000:U:/home/u:/bin/bash\n")
+            .file(XINITRC_COMMON, "")
+            .file("/home/u/.bash_profile", "");
+        let inputs = read_inputs(&tree, Some("/home/u"));
+        assert_eq!(inputs.x11_startup, X11Startup::Xinit);
+        assert_eq!(
+            profile_files(&inputs, &SPECS[0]).unwrap(),
+            [
+                "/etc/profile.d/lang.sh",
+                "/home/u/.profile",
+                "/etc/profile",
+                "/home/u/.bash_profile"
+            ]
+        );
+    }
+
+    /// A builder holding `vars`, each set by a profile.
+    fn builder<'a>(
+        base: &'a BTreeMap<String, String>,
+        vars: &[(&str, Option<&str>)],
+    ) -> Builder<'a> {
+        let mut builder = Builder::new(base);
+        for (name, value) in vars {
+            let value = value.map_or(Value::Unknown, |v| Value::Set(v.to_owned()));
+            builder.set(
+                name,
+                value,
+                Origin::file(Layer::Profile, "/p", Some(1)),
+                false,
+            );
+        }
+        builder
+    }
+
+    #[test]
+    fn xsession_puts_the_sessions_directories_first_when_it_can() {
+        let base = BTreeMap::new();
+        let xsession = |vars: &[(&str, Option<&str>)]| {
+            let mut b = builder(&base, vars);
+            b.xsession_dirs();
+            (
+                value(&b.vars, "XDG_CONFIG_DIRS").map(|v| v.map(str::to_owned)),
+                value(&b.vars, "XDG_DATA_DIRS").map(|v| v.map(str::to_owned)),
+            )
+        };
+        let set = |v: &str| Some(Some(v.to_owned()));
+        // A session name that is not known: neither list is.
+        assert_eq!(
+            xsession(&[("DESKTOP_SESSION", None)]),
+            (Some(None), Some(None))
+        );
+        // No session name: nothing changes.
+        assert_eq!(xsession(&[("DESKTOP_SESSION", Some(""))]), (None, None));
+        assert_eq!(xsession(&[]), (None, None));
+        // GNOME's data directory is not added.
+        assert_eq!(
+            xsession(&[("DESKTOP_SESSION", Some("gnome"))]),
+            (set("/etc/xdg/xdg-gnome:/etc/xdg"), None)
+        );
+        let s = ("DESKTOP_SESSION", Some("s"));
+        assert_eq!(
+            xsession(&[s, ("XDG_CONFIG_DIRS", None), ("XDG_DATA_DIRS", None)]),
+            (Some(None), Some(None))
+        );
+        assert_eq!(
+            xsession(&[
+                s,
+                ("XDG_CONFIG_DIRS", Some("")),
+                ("XDG_DATA_DIRS", Some(""))
+            ]),
+            (
+                set("/etc/xdg/xdg-s:/etc/xdg"),
+                set("/usr/share/s:/usr/local/share/:/usr/share/")
+            )
+        );
+        // Already listed: left as they are.
+        assert_eq!(
+            xsession(&[
+                s,
+                ("XDG_CONFIG_DIRS", Some("/etc/xdg/xdg-s:/etc/xdg")),
+                ("XDG_DATA_DIRS", Some("/usr/share/s:/usr/share"))
+            ]),
+            (
+                set("/etc/xdg/xdg-s:/etc/xdg"),
+                set("/usr/share/s:/usr/share")
+            )
+        );
+        let mut b = builder(&base, &[s, ("XDG_DATA_DIRS", Some("/opt/share"))]);
+        b.xsession_dirs();
+        assert_eq!(
+            value(&b.vars, "XDG_DATA_DIRS"),
+            Some(Some("/usr/share/s:/opt/share"))
+        );
+        assert_eq!(
+            origins(&b.vars, "XDG_DATA_DIRS"),
+            [
+                file(Layer::Profile, "/p", Some(1)),
+                file(Layer::Xsession, XSESSION_XDG, None)
+            ]
+        );
+    }
+
+    #[test]
+    fn the_launcher_fills_in_the_desktop_list_and_its_config_directory() {
+        let base = BTreeMap::new();
+        let spec = &SPECS[0];
+        let launch = |vars: &[(&str, Option<&str>)]| {
+            let mut b = builder(&base, vars);
+            b.launcher(spec);
+            (
+                value(&b.vars, "XDG_CURRENT_DESKTOP").map(|v| v.map(str::to_owned)),
+                value(&b.vars, "XDG_CONFIG_DIRS").map(|v| v.map(str::to_owned)),
+            )
+        };
+        let set = |v: &str| Some(Some(v.to_owned()));
+        assert_eq!(
+            launch(&[("XDG_CURRENT_DESKTOP", Some("")), ("XDG_CONFIG_DIRS", None)]),
+            (set("Regolith:GNOME-Flashback:GNOME"), Some(None))
+        );
+        assert_eq!(
+            launch(&[
+                ("XDG_CURRENT_DESKTOP", None),
+                ("XDG_CONFIG_DIRS", Some("/a:/etc/xdg/xdg-regolith-x11"))
+            ]),
+            (Some(None), set("/a:/etc/xdg/xdg-regolith-x11"))
+        );
+        assert_eq!(
+            launch(&[
+                ("XDG_CURRENT_DESKTOP", Some("X")),
+                ("XDG_CONFIG_DIRS", Some("/etc/a"))
+            ]),
+            (set("X"), set("/etc/xdg/xdg-regolith-x11:/etc/a"))
+        );
+    }
+
+    #[test]
+    fn the_environment_file_is_read_as_systemd_reads_it() {
+        let base = BTreeMap::new();
+        let read = |bytes: &[u8]| {
+            let mut b = Builder::new(&base);
+            b.env_file("/e", bytes);
+            b.vars
+                .iter()
+                .map(|(n, v)| (n.clone(), v.value.text().unwrap().to_owned()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            read(b"A=1\nEMPTY=\n9BAD=x\nB=$A\n"),
+            [
+                ("A".to_owned(), "1".to_owned()),
+                ("B".to_owned(), "$A".to_owned()),
+                ("EMPTY".to_owned(), String::new()),
+            ]
+        );
+        // A NUL byte, or a name or value that is not UTF-8: ignored whole.
+        assert!(read(b"A=1\0\n").is_empty());
+        assert!(read(b"A=\xff\n").is_empty());
+        assert!(read(b"\xff=1\nB=2\n").is_empty());
+    }
+
+    #[test]
+    fn profiles_extend_the_users_variables_and_skip_what_they_cannot_follow() {
+        let tree = TempTree::new();
+        tree.file(
+            "/p",
+            "if [ -d \"$HOME/bin\" ]; then\n  PATH=\"$HOME/bin:$PATH\"\nfi\nHOME=$HOME/x\n",
+        );
+        let without_home = read_inputs(&tree, None);
+        let mut base = BTreeMap::new();
+        base.insert("HOME".to_owned(), "/home/u".to_owned());
+        let mut b = Builder::new(&base);
+        b.read_profiles(&without_home, &["/p".to_owned(), "/missing".to_owned()])
+            .unwrap();
+        // No home: the stock block is passed over.
+        assert_eq!(value(&b.vars, "PATH"), None);
+        assert_eq!(value(&b.vars, "HOME"), Some(Some("/home/u/x")));
+        assert_eq!(
+            origins(&b.vars, "HOME"),
+            [builtin(Layer::Systemd), file(Layer::Profile, "/p", Some(4))]
+        );
+        // A home without the directory: passed over too; with it and a
+        // PATH that is not known, PATH is not known either.
+        tree.dir("/home/u");
+        let with_home = read_inputs(&tree, Some("/home/u"));
+        let mut b = Builder::new(&base);
+        b.read_profiles(&with_home, &["/p".to_owned()]).unwrap();
+        assert_eq!(value(&b.vars, "PATH"), None);
+        tree.dir("/home/u/bin");
+        let mut b = builder(&base, &[("PATH", None)]);
+        b.read_profiles(&with_home, &["/p".to_owned()]).unwrap();
+        assert_eq!(value(&b.vars, "PATH"), Some(None));
+    }
+
+    #[test]
+    fn without_a_user_or_a_home_only_the_system_counts() {
+        // Fedora's X11 start, no passwd entry, no home: bash, whose
+        // per-user profiles are not there to look for.
+        let tree = TempTree::new();
+        tree.file(XINITRC_COMMON, "")
+            .file("/etc/profile", "SYS=1\n")
+            .dir("/home/u");
+        let env = Environment::build(&read_inputs(&tree, None), &SPECS[0], &[], false).unwrap();
+        assert_eq!(env.profiles, ["/etc/profile.d/lang.sh", "/etc/profile"]);
+        assert!(env.base.is_empty());
+        assert_eq!(env.env_file, None);
+        let session = env.scope(Scope::Session);
+        assert_eq!(value(session, "SYS"), Some(Some("1")));
+        // No Xsession snippet on this start: the launcher's directory only.
+        assert_eq!(value(session, "XDG_DATA_DIRS"), None);
+        assert_eq!(
+            value(session, "XDG_CONFIG_DIRS"),
+            Some(Some("/etc/xdg/xdg-regolith-x11:/etc/xdg"))
+        );
+        // A home and no user: HOME is the home's; no environment file.
+        let env = Environment::build(&read_inputs(&tree, Some("/home/u")), &SPECS[0], &[], false)
+            .unwrap();
+        assert_eq!(
+            env.base,
+            BTreeMap::from([("HOME".to_owned(), "/home/u".to_owned())])
+        );
+        assert_eq!(
+            env.env_file.as_deref(),
+            Some("/home/u/.config/regolith3/i3/env")
+        );
+        assert_eq!(value(&env.window_manager, "GTK_THEME"), None);
     }
 }

@@ -232,16 +232,16 @@ mod tests {
         let direct = resolve(&fs, "/home/other/bin/theirs", None);
         let probe = executable(&fs, "/home/other/bin/theirs");
         std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o755)).unwrap();
-        if !denied {
-            return;
-        }
-        // Found after the closed entry; not found anywhere else: unknown.
-        assert_eq!(found.unwrap(), Resolution::Found("/usr/bin/tool".into()));
-        assert_eq!(theirs.unwrap(), Resolution::Unknown);
-        assert_eq!(direct.unwrap(), Resolution::Unknown);
-        assert_eq!(probe.unwrap(), None);
-        assert_eq!(executable(&fs, "/usr/bin/tool").unwrap(), Some(true));
-        assert_eq!(executable(&fs, "/usr/bin/none").unwrap(), Some(false));
+        // Root may look anyway; then there is nothing to check.
+        denied.then(|| {
+            // Found after the closed entry; not found anywhere else: unknown.
+            assert_eq!(found.unwrap(), Resolution::Found("/usr/bin/tool".into()));
+            assert_eq!(theirs.unwrap(), Resolution::Unknown);
+            assert_eq!(direct.unwrap(), Resolution::Unknown);
+            assert_eq!(probe.unwrap(), None);
+            assert_eq!(executable(&fs, "/usr/bin/tool").unwrap(), Some(true));
+            assert_eq!(executable(&fs, "/usr/bin/none").unwrap(), Some(false));
+        });
     }
 
     #[test]
@@ -276,5 +276,40 @@ mod tests {
             .map(|e| e.program)
             .collect();
         assert_eq!(sway, ["/usr/bin/rofication-daemon", "mate-polkit"]);
+    }
+
+    #[test]
+    fn names_that_resolve_to_nothing_and_paths_that_cannot_be_read() {
+        let tree = crate::testutil::TempTree::new();
+        tree.link("/a", "b").link("/b", "a");
+        let fs = RootFs::new(tree.root()).unwrap();
+        assert_eq!(resolve(&fs, "", None).unwrap(), Resolution::Missing);
+        assert_eq!(
+            resolve(&fs, "../usr/bin/x", None).unwrap(),
+            Resolution::Missing
+        );
+        assert!(!Resolution::Missing.may_exist());
+        assert!(Resolution::Unknown.may_exist());
+        assert!(Resolution::Found("/usr/bin/x".into()).may_exist());
+        // A link loop is no permission problem: it is an error.
+        assert!(matches!(
+            executable(&fs, "/a/x"),
+            Err(FsError::TooManyLinks(_))
+        ));
+    }
+
+    #[test]
+    fn partials_set_variables_and_split_commands() {
+        let tree = crate::testutil::TempTree::new();
+        tree.file(
+            "/usr/share/regolith/common/config.d/10_a",
+            "set $term alacritty -e\nset $empty\nexec $term top; ;picom\n",
+        )
+        .dir("/usr/share/regolith/common/config.d/20_dir");
+        let fs = RootFs::new(tree.root()).unwrap();
+        let execs = partial_execs(&fs, "i3").unwrap();
+        let programs: Vec<&str> = execs.iter().map(|e| e.program.as_str()).collect();
+        assert_eq!(programs, ["alacritty", "picom"]);
+        assert_eq!(execs[0].line, 3);
     }
 }

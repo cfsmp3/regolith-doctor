@@ -176,3 +176,108 @@ fn disabled(entry: &DesktopEntry, desktops: &[String]) -> Option<Reason> {
         None
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use super::super::SPECS;
+    use super::super::tests::{read_inputs, sway_tree};
+
+    /// A desktop entry's text with `extra` lines.
+    fn entry(extra: &str) -> String {
+        format!("[Desktop Entry]\nType=Application\nName=x\nExec=x\n{extra}")
+    }
+
+    #[test]
+    fn autostart_entries_by_id_with_why_each_does_not_start() {
+        let tree = sway_tree();
+        tree.file(
+            "/home/u/.profile",
+            "export XDG_CONFIG_DIRS=/etc/xdg:/etc/xdg\n",
+        )
+        .file("/home/u/.config/autostart/a.desktop", entry(""))
+        .file("/etc/xdg/autostart/a.desktop", entry(""))
+        .file(
+            "/home/u/.config/autostart/i.desktop",
+            "[Desktop Entry]\nType=Link\n",
+        )
+        .file("/etc/xdg/autostart/i.desktop", entry(""))
+        .file(
+            "/etc/xdg/autostart/b.desktop",
+            entry("X-GNOME-Autostart-enabled=false\n"),
+        )
+        .file("/etc/xdg/autostart/c.desktop", entry("Hidden=true\n"))
+        .file("/etc/xdg/autostart/d.desktop", entry("OnlyShowIn=KDE;\n"))
+        .file(
+            "/etc/xdg/autostart/e.desktop",
+            entry("X-GNOME-HiddenUnderSystemd=true\n"),
+        )
+        .file(
+            "/etc/xdg/autostart/f.desktop",
+            entry("X-systemd-skip=true\n"),
+        )
+        .file(
+            "/usr/share/gnome/autostart/g.desktop",
+            "[Desktop Entry]\nType=Link\n",
+        )
+        .file(
+            "/etc/xdg/autostart/h.desktop",
+            entry("X-GNOME-Autostart-Phase=Initialization\n"),
+        )
+        .dir("/etc/xdg/autostart/dir.desktop")
+        .file("/etc/xdg/autostart/readme", "");
+        let inputs = read_inputs(&tree, Some("/home/u"), None);
+        let model = SessionModel::build(&inputs, &SPECS[1]).unwrap();
+        assert_eq!(
+            dirs(&inputs, &model),
+            [
+                "/home/u/.config/autostart",
+                "/usr/local/share/gnome/autostart",
+                "/usr/share/gnome/autostart",
+                "/etc/xdg/autostart"
+            ]
+        );
+        let items = evaluate(&inputs, &model).unwrap();
+        let reasons: Vec<(&str, Option<&str>)> = items
+            .iter()
+            .map(|i| (i.id.as_str(), i.reason.map(Reason::as_str)))
+            .collect();
+        assert_eq!(
+            reasons,
+            [
+                ("a.desktop", None),
+                ("b.desktop", Some("disabled")),
+                ("c.desktop", Some("hidden")),
+                ("d.desktop", Some("not-shown")),
+                ("e.desktop", Some("hidden-under-systemd")),
+                ("f.desktop", Some("systemd-skip")),
+                ("g.desktop", Some("ignored")),
+                ("h.desktop", Some("ignored")),
+                ("i.desktop", None),
+            ]
+        );
+        assert!(items[0].started() && !items[1].started());
+        assert_eq!(items[0].shadowed, ["/etc/xdg/autostart/a.desktop"]);
+        // An entry that does not load gives way to the next one of its id.
+        assert_eq!(items[8].shadowed, ["/home/u/.config/autostart/i.desktop"]);
+        assert_eq!(
+            items[8].winner.as_ref().map(|w| w.path.as_str()),
+            Some("/etc/xdg/autostart/i.desktop")
+        );
+        assert!(items[6].winner.is_none());
+    }
+
+    #[test]
+    fn a_try_exec_that_cannot_be_looked_up_is_an_error() {
+        let tree = sway_tree();
+        tree.link("/loop", "loop")
+            .file("/etc/xdg/autostart/x.desktop", entry("TryExec=/loop/x\n"));
+        let inputs = read_inputs(&tree, Some("/home/u"), None);
+        let model = SessionModel::build(&inputs, &SPECS[1]).unwrap();
+        assert!(matches!(
+            evaluate(&inputs, &model),
+            Err(FsError::TooManyLinks(_))
+        ));
+    }
+}
