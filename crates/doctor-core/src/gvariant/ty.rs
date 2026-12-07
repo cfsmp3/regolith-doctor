@@ -48,6 +48,18 @@ impl Type {
         self.0.len() == 1 && b"bynqiuxthdsog".contains(&self.class())
     }
 
+    /// How many levels of nesting the type holds, as GLib counts them for
+    /// its limit: one for a basic type, a variant or the empty tuple, one
+    /// more for each array or maybe, and one more than its deepest member
+    /// for a tuple or dictionary entry.
+    pub fn depth(&self) -> usize {
+        match self.class() {
+            b'a' | b'm' => 1 + self.element().depth(),
+            b'(' | b'{' => 1 + self.items().iter().map(Type::depth).max().unwrap_or(0),
+            _ => 1,
+        }
+    }
+
     /// Whether this is an array type.
     pub fn is_array(&self) -> bool {
         self.class() == b'a'
