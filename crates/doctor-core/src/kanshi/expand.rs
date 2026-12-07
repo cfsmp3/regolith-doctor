@@ -5,7 +5,8 @@
 //!   the home; any other variable, `~user`, command substitution and
 //!   arithmetic are not modelled and make the include an error.
 //! - Backslashes, single and double quotes are removed the way the shell
-//!   removes them; what they quote is literal.
+//!   removes them; what they quote is literal. A backslash that ends the
+//!   path is an error, as in `wordexp`.
 //! - Unquoted blanks split the path into several paths; an unquoted
 //!   newline or one of `|&;<>(){}` is an error, as in `wordexp`.
 //! - Unquoted `*`, `?` and `[...]` glob, inside the root, in byte order. A
@@ -103,13 +104,12 @@ fn fields(word: &[u8], home: Option<&str>) -> Result<Vec<Vec<Char>>, String> {
                 return Err(format!("unquoted '{}'", (b as char).escape_default()));
             }
             b'`' => return Err("command substitution is not modelled".into()),
-            b'\\' => match word.get(i) {
-                Some(&next) => {
-                    current.push((next, true));
-                    i += 1;
-                }
-                None => current.push((b'\\', true)),
-            },
+            b'\\' => {
+                // wordexp fails on a backslash with nothing after it.
+                let &next = word.get(i).ok_or("a backslash ends the path")?;
+                current.push((next, true));
+                i += 1;
+            }
             b'\'' => {
                 let len = word[i..]
                     .iter()
