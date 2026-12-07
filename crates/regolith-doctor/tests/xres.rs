@@ -392,6 +392,17 @@ fn resource_files_nothing_loads_are_named_with_where_they_belong() {
         "/home/user/.Xresources~",
         "/home/user/.config/regolith3/xresources",
         "/home/user/.config/regolith2/Xresources",
+        // A letter short, in Regolith's folder and in the 2.x one.
+        "/home/user/.config/regolith3/Xresource",
+        "/home/user/.config/regolith3/.Xresurces",
+        "/home/user/.config/regolith/Xresource",
+        // Backups and editor autosaves, the include folder and files of
+        // other names are not resource files someone forgot.
+        "/home/user/.config/regolith3/Xresources~",
+        "/home/user/.config/regolith3/#Xresources#",
+        "/home/user/.config/regolith3/Xresources.d/10-gaps",
+        "/home/user/.config/regolith3/Xresources.bak",
+        "/home/user/.config/regolith2/Xresources.orig",
     ] {
         tree.file(path, "wm.gaps.inner.size: 2\n");
     }
@@ -415,8 +426,20 @@ fn resource_files_nothing_loads_are_named_with_where_they_belong() {
             "Rename ~/.Xdefaults to ~/.Xresources.",
         ),
         (
+            "/home/user/.config/regolith/Xresource",
+            "Move the settings you want from ~/.config/regolith/Xresource into ~/.config/regolith3/Xresources, which exists already, and delete ~/.config/regolith/Xresource.",
+        ),
+        (
             "/home/user/.config/regolith2/Xresources",
             "Move the settings you want from ~/.config/regolith2/Xresources into ~/.config/regolith3/Xresources, which exists already, and delete ~/.config/regolith2/Xresources.",
+        ),
+        (
+            "/home/user/.config/regolith3/.Xresurces",
+            "Move the settings you want from ~/.config/regolith3/.Xresurces into ~/.config/regolith3/Xresources, which exists already, and delete ~/.config/regolith3/.Xresurces.",
+        ),
+        (
+            "/home/user/.config/regolith3/Xresource",
+            "Move the settings you want from ~/.config/regolith3/Xresource into ~/.config/regolith3/Xresources, which exists already, and delete ~/.config/regolith3/Xresource.",
         ),
         (
             "/home/user/.config/regolith3/xresources",

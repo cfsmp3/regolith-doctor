@@ -1,13 +1,17 @@
 //! XRES-003: resource files that nothing loads because of their name or
 //! place.
 //!
-//! - in `~/.config/regolith3/`, a name that differs from `Xresources` only
-//!   in letter case or in leading dots (`.Xresources`, `xresources`);
+//! - in `~/.config/regolith3/`, a name that differs from `Xresources` in
+//!   letter case, in leading dots or by at most two edits after them
+//!   (`.Xresources`, `xresources`, `Xresource`);
 //! - in the home, a name that differs from `.Xresources` in letter case or
-//!   by at most two edits (`.xresources`, `.Xresource`, `Xresources`),
-//!   backups ending in `~` aside;
+//!   by at most two edits (`.xresources`, `.Xresource`, `Xresources`);
 //! - `~/.Xdefaults` and `~/.Xresources-regolith` (a Regolith 1.x file);
-//! - `Xresources` in `~/.config/regolith/` and `~/.config/regolith2/`.
+//! - in `~/.config/regolith/` and `~/.config/regolith2/`, `Xresources` and
+//!   the names `~/.config/regolith3/` would report.
+//!
+//! Backups ending in `~` and, in the configuration folders, editor
+//! autosaves `#name#` are left out.
 //!
 //! Only regular files count.
 
@@ -33,6 +37,18 @@ fn distance(a: &str, b: &str) -> usize {
     row[b.len()]
 }
 
+/// Whether a file of a Regolith configuration folder is a resource file
+/// someone meant to call `Xresources`: the name differs from it in letter
+/// case, in leading dots or by at most two edits after them. Backups and
+/// editor autosaves are not.
+fn near_user_file(name: &str) -> bool {
+    let autosave = name.len() > 1 && name.starts_with('#') && name.ends_with('#');
+    name != "Xresources"
+        && !name.ends_with('~')
+        && !autosave
+        && distance(name.trim_start_matches('.'), "Xresources") <= 2
+}
+
 pub(super) fn run(cx: &Context) -> Result<Vec<Finding>, CheckError> {
     let Some(facts) = Facts::gather(cx)? else {
         return Ok(Vec::new());
@@ -50,12 +66,7 @@ pub(super) fn run(cx: &Context) -> Result<Vec<Finding>, CheckError> {
     let regolith3 = format!("{base}/.config/regolith3");
     for name in cx.fs.read_dir(&regolith3)? {
         let path = format!("{regolith3}/{name}");
-        if name != "Xresources"
-            && name
-                .trim_start_matches('.')
-                .eq_ignore_ascii_case("Xresources")
-            && is_file(&path)
-        {
+        if near_user_file(&name) && is_file(&path) {
             misplaced.push((path, user.clone()));
         }
     }
@@ -71,9 +82,12 @@ pub(super) fn run(cx: &Context) -> Result<Vec<Finding>, CheckError> {
         }
     }
     for dir in ["regolith", "regolith2"] {
-        let path = format!("{base}/.config/{dir}/Xresources");
-        if is_file(&path) {
-            misplaced.push((path, user.clone()));
+        let folder = format!("{base}/.config/{dir}");
+        for name in cx.fs.read_dir(&folder)? {
+            let path = format!("{folder}/{name}");
+            if (name == "Xresources" || near_user_file(&name)) && is_file(&path) {
+                misplaced.push((path, user.clone()));
+            }
         }
     }
 
@@ -112,5 +126,28 @@ mod tests {
         assert_eq!(distance(".XRESOURCES", ".Xresources"), 0);
         assert!(distance(".Xauthority", ".Xresources") > 2);
         assert!(distance(".Xresources.d", ".Xresources") == 2);
+    }
+
+    #[test]
+    fn near_user_file_names() {
+        for name in [
+            "xresources",
+            ".Xresources",
+            "Xresource",
+            ".Xresurces",
+            "XResources2",
+        ] {
+            assert!(near_user_file(name), "{name}");
+        }
+        for name in [
+            "Xresources",
+            "Xresources~",
+            "#Xresources#",
+            "Xresources.bak",
+            "i3xrocks",
+            "#",
+        ] {
+            assert!(!near_user_file(name), "{name}");
+        }
     }
 }

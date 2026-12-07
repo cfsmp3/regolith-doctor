@@ -17,11 +17,13 @@ Resource files that neither session loads because of their name or place, so the
 
 The check runs when `regolith-session-common` is installed and there is a home directory. Each of these regular files is a warning, with the file as evidence:
 
-- in `~/.config/regolith3/`, a file whose name differs from `Xresources` only in letter case or leading dots (`.Xresources`, `xresources`);
-- in the home, a file whose name differs from `.Xresources` in letter case or by at most two edits (`.xresources`, `.Xresource`, `Xresources`), editor backups ending in `~` aside;
+- in `~/.config/regolith3/`, a file whose name differs from `Xresources` in letter case, in leading dots, or by at most two edits after the leading dots (`.Xresources`, `xresources`, `Xresource`);
+- in the home, a file whose name differs from `.Xresources` in letter case or by at most two edits (`.xresources`, `.Xresource`, `Xresources`);
 - `~/.Xdefaults`;
 - `~/.Xresources-regolith`, a Regolith 1.x file (Regolith's look selector even deletes it);
-- `Xresources` in `~/.config/regolith/` or `~/.config/regolith2/`.
+- in `~/.config/regolith/` or `~/.config/regolith2/`, `Xresources` and the names the first rule reports.
+
+Editor backups ending in `~` are left out everywhere, and editor autosaves `#name#` in the configuration folders. The include folder `~/.config/regolith3/Xresources.d` is a folder, not a file, so it does not count.
 
 ## Fix
 
@@ -29,4 +31,5 @@ The finding names the rename to make: to `~/.Xresources` for the home's near mis
 
 ## Sources
 
+- https://github.com/regolith-linux/regolith-i3-gaps-config/issues/10
 - https://github.com/orgs/regolith-linux/discussions/889
