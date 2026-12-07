@@ -17,6 +17,14 @@ const XRES: &str = "/home/user/.config/regolith3/Xresources";
 const LAUNCHERS: &str = "/usr/share/regolith/common/config.d/15_base_launchers";
 const COPR_ID: &str = "copr:copr.fedorainfracloud.org:group_regolith:regolith-unstable";
 
+/// The packages every tree has installed.
+const SESSION_PACKAGES: [&str; 4] = [
+    "regolith-session-flashback",
+    "regolith-session-sway",
+    "regolith-session-common",
+    "regolith-wm-config",
+];
+
 /// The package system of a tree.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum System {
@@ -62,28 +70,11 @@ impl Tree {
             )
             .program(terminal);
         std::fs::create_dir_all(tree.host(HOME)).unwrap();
-        let packages = [
-            "regolith-session-flashback",
-            "regolith-session-sway",
-            "regolith-session-common",
-            "regolith-wm-config",
-        ];
         match system {
             System::Fedora => {
-                let rpms: Vec<Rpm> = packages
-                    .iter()
-                    .map(|name| {
-                        let files = if *name == "regolith-wm-config" {
-                            vec![RpmFile::regular(LAUNCHERS, "")]
-                        } else {
-                            Vec::new()
-                        };
-                        Rpm::regolith(name).with_files(files)
-                    })
-                    .collect();
                 tree.file("/etc/os-release", "ID=fedora\nVERSION_ID=44\n")
                     .file("/proc/sys/kernel/arch", "x86_64\n")
-                    .file("/usr/lib/sysimage/rpm/rpmdb.sqlite", rpm_database(&rpms))
+                    .rpms(Vec::new())
                     .file(
                         &format!("/etc/yum.repos.d/_{COPR_ID}.repo"),
                         format!(
@@ -92,7 +83,7 @@ impl Tree {
                     );
             }
             System::Ubuntu => {
-                let status: String = packages
+                let status: String = SESSION_PACKAGES
                     .iter()
                     .map(|name| {
                         format!(
@@ -145,23 +136,27 @@ impl Tree {
         self
     }
 
+    /// Writes rpm's database: the tree's own packages, then `extra`.
+    fn rpms(&self, extra: Vec<Rpm>) -> &Self {
+        let mut rpms: Vec<Rpm> = SESSION_PACKAGES
+            .iter()
+            .map(|name| {
+                let files = if *name == "regolith-wm-config" {
+                    vec![RpmFile::regular(LAUNCHERS, "")]
+                } else {
+                    Vec::new()
+                };
+                Rpm::regolith(name).with_files(files)
+            })
+            .collect();
+        rpms.extend(extra);
+        self.file("/usr/lib/sysimage/rpm/rpmdb.sqlite", rpm_database(&rpms))
+    }
+
     /// (path:line, note, fix) of each finding of `id`.
     fn findings(&self, id: &str) -> Vec<(String, String, String)> {
-        let out = Command::new(env!("CARGO_BIN_EXE_regolith-doctor"))
-            .arg("--root")
-            .arg(&self.0)
-            .args(["--home", HOME, "--json", "check", "--id", id])
-            .env_clear()
-            // Under a coverage run, the profile file of the instrumented binary.
-            .envs(std::env::var_os("LLVM_PROFILE_FILE").map(|v| ("LLVM_PROFILE_FILE", v)))
-            .output()
-            .unwrap();
-        let doc: serde_json::Value = serde_json::from_slice(&out.stdout).expect("valid JSON");
-        doc["findings"]
-            .as_array()
-            .unwrap()
+        self.report(id)
             .iter()
-            .filter(|f| f["id"] == id)
             .map(|f| {
                 let evidence = &f["evidence"][0];
                 (
@@ -177,6 +172,35 @@ impl Tree {
                         .to_owned(),
                 )
             })
+            .collect()
+    }
+
+    /// The message of each finding of `id`.
+    fn messages(&self, id: &str) -> Vec<String> {
+        self.report(id)
+            .iter()
+            .map(|f| f["message"].as_str().unwrap_or_default().to_owned())
+            .collect()
+    }
+
+    /// The findings of `id`, as `check --json` prints them.
+    fn report(&self, id: &str) -> Vec<serde_json::Value> {
+        let out = Command::new(env!("CARGO_BIN_EXE_regolith-doctor"))
+            .arg("--root")
+            .arg(&self.0)
+            .args(["--home", HOME, "--json", "check", "--id", id])
+            .env_clear()
+            // Under a coverage run, the profile file of the instrumented binary.
+            .envs(std::env::var_os("LLVM_PROFILE_FILE").map(|v| ("LLVM_PROFILE_FILE", v)))
+            .output()
+            .unwrap();
+        let doc: serde_json::Value = serde_json::from_slice(&out.stdout).expect("valid JSON");
+        doc["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|f| f["id"] == id)
+            .cloned()
             .collect()
     }
 }
@@ -365,4 +389,45 @@ fn missing_bar_scripts_name_their_package_on_fedora() {
         found[0].2,
         "Install the package that provides /usr/share/i3xrocks/scripts/bluetooth, or change the block's command."
     );
+}
+
+#[test]
+fn program_resources_are_reported_in_one_sentence() {
+    let fedora = Tree::new("cfg016-xres", System::Fedora);
+    fedora.file(
+        XRES,
+        "wm.program.terminal: /snap/bin/ghostty\nwm.program.files: /usr/bin/x-terminal-emulator -e ranger\n",
+    );
+    let mut messages = fedora.messages("CFG-016");
+    messages.sort();
+    messages.dedup();
+    assert_eq!(
+        messages,
+        [format!(
+            "`wm.program.terminal` at {XRES}:1 runs `/snap/bin/ghostty`, a Snap application that is not installed, so the command fails"
+        ),]
+    );
+    // A key a loaded line reads: `wm.program.files` has none in this tree.
+    fedora.file(
+        &format!("{UC}/20_files"),
+        "set_from_resource $files wm.program.files nautilus\nbindsym $mod+e exec $files\n",
+    );
+    let mut messages = fedora.messages("CFG-016");
+    messages.sort();
+    messages.dedup();
+    assert_eq!(
+        messages,
+        [
+            format!(
+                "`wm.program.files` at {XRES}:2 runs `/usr/bin/x-terminal-emulator`, Debian's alternative for the default terminal, which Fedora does not have, so the command fails"
+            ),
+            format!(
+                "`wm.program.terminal` at {XRES}:1 runs `/snap/bin/ghostty`, a Snap application that is not installed, so the command fails"
+            ),
+        ]
+    );
+
+    let ubuntu = Tree::new("cfg016-xres-ubuntu", System::Ubuntu);
+    ubuntu.file(XRES, "wm.program.terminal: /snap/bin/ghostty\n");
+    assert!(ubuntu.messages("CFG-016").is_empty());
 }

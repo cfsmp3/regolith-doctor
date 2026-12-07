@@ -223,6 +223,15 @@ fn what(word: &str, kind: &Debian) -> String {
     }
 }
 
+/// What a word is, as an apposition after it in a sentence.
+fn apposition(word: &str, kind: &Debian) -> String {
+    match kind {
+        Debian::Command(c) => format!("`{word}`, {}, which Fedora does not have", c.what),
+        Debian::Helper(_) => format!("`{word}`, a Debian path, which Fedora does not have"),
+        Debian::Snap(_) => format!("`{word}`, a Snap application that is not installed"),
+    }
+}
+
 /// The Fedora advice for a word.
 pub(super) fn advice(fs: &RootFs, home: Option<&str>, word: &str, kind: &Debian) -> String {
     match kind {
@@ -323,7 +332,7 @@ pub(super) fn debian_commands(cx: &Context, facts: &Facts) -> Vec<Proposal> {
     let mut findings = Vec::new();
     let mut report = |session: Session,
                       evidence: Evidence,
-                      what: String,
+                      message: &dyn Fn(&str, u32) -> String,
                       word: &str,
                       kind: &Debian,
                       key: Option<&str>| {
@@ -341,14 +350,10 @@ pub(super) fn debian_commands(cx: &Context, facts: &Facts) -> Vec<Proposal> {
             }
         }
         findings.push(
-            Finding::new(
-                DebianCommands::ID,
-                Severity::Warning,
-                format!("{what} at {path}:{line}, so the command fails"),
-            )
-            .with_sessions(&[session])
-            .with_evidence(evidence.with_note(word.to_owned()))
-            .with_fix(FixClass::ReportOnly, fix),
+            Finding::new(DebianCommands::ID, Severity::Warning, message(&path, line))
+                .with_sessions(&[session])
+                .with_evidence(evidence.with_note(word.to_owned()))
+                .with_fix(FixClass::ReportOnly, fix),
         );
     };
     for config in &facts.configs {
@@ -366,10 +371,11 @@ pub(super) fn debian_commands(cx: &Context, facts: &Facts) -> Vec<Proposal> {
             };
             let raw = config.raw(statement.file, statement.line);
             for (word, kind) in missing_words(&cx.fs, home, raw) {
+                let what = what(&word, &kind);
                 report(
                     config.session,
                     line_evidence(config, statement.file, statement.line),
-                    what(&word, &kind),
+                    &|path, line| format!("{what} at {path}:{line}, so the command fails"),
                     &word,
                     &kind,
                     key,
@@ -394,11 +400,14 @@ pub(super) fn debian_commands(cx: &Context, facts: &Facts) -> Vec<Proposal> {
             }
             for (word, kind) in missing_words(&cx.fs, home, &var.value) {
                 let evidence = Evidence::file(definition.path.clone()).at_line(definition.line);
-                let what = format!("`{}` runs {}", resource.key, what(&word, &kind));
+                let what = apposition(&word, &kind);
+                let key = &resource.key;
                 report(
                     config.session,
                     evidence,
-                    what,
+                    &|path, line| {
+                        format!("`{key}` at {path}:{line} runs {what}, so the command fails")
+                    },
                     &word,
                     &kind,
                     Some(&resource.key),
