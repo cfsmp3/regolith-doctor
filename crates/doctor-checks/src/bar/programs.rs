@@ -3,9 +3,12 @@
 //! The commands are each i3xrocks block's `command`, each i3status-rs
 //! `custom` block's `command` and `cycle`, and every i3status-rs block's
 //! `if_command`, with `$BLOCK_NAME`, `${BLOCK_NAME}`, `$BLOCK_INSTANCE` and
-//! `${BLOCK_INSTANCE}` replaced. A program that cannot be found is an
-//! error; one found in an installed package whose `Depends` are not all
-//! installed is a warning naming what to install.
+//! `${BLOCK_INSTANCE}` replaced. A built-in i3status-rs block that only
+//! works with a Regolith program running counts as running it when it has
+//! no `if_command` (the `rofication` block needs `rofication-daemon`). A
+//! program that cannot be found is an error; one found in an installed
+//! package whose `Depends` are not all installed is a warning naming what
+//! to install.
 
 use doctor_core::fix::Proposal;
 use doctor_core::i3status_rs::Outcome;
@@ -15,6 +18,16 @@ use toml::Value;
 
 use super::BarPrograms;
 use crate::desktop::{Desktop, at, finding};
+
+/// Built-in i3status-rs blocks that read the socket of a Regolith program,
+/// with that program and the package that ships it. Without the program the
+/// block shows "Failed to connect to socket"; Regolith's own configuration
+/// guards it with `if_command = "command -v <program>"`, which hides it.
+const DAEMON_BLOCKS: [(&str, &str, &str); 1] =
+    [("rofication", "rofication-daemon", "regolith-rofication")];
+
+/// The `key` of a block's built-in need for a program.
+const DAEMON: &str = "daemon";
 
 /// One command a block runs.
 struct Command {
@@ -69,6 +82,11 @@ pub(super) fn evaluate(desktop: &mut Desktop<'_>) -> Result<Vec<Proposal>, Check
                 }
                 if let Some(command) = block.string("if_command") {
                     found.push(("if_command", command.to_owned()));
+                } else if let Some((_, program, _)) = DAEMON_BLOCKS
+                    .iter()
+                    .find(|(name, _, _)| *name == block.block)
+                {
+                    found.push((DAEMON, (*program).to_owned()));
                 }
                 let instance = block.string("instance").unwrap_or("");
                 for (key, command) in found {
@@ -80,11 +98,15 @@ pub(super) fn evaluate(desktop: &mut Desktop<'_>) -> Result<Vec<Proposal>, Check
                         evidence: at(
                             path,
                             Some(block.line),
-                            format!(
-                                "the {key} of the block {} (number {})",
-                                block.block,
-                                block.index + 1
-                            ),
+                            if key == DAEMON {
+                                format!("the block {} (number {})", block.block, block.index + 1)
+                            } else {
+                                format!(
+                                    "the {key} of the block {} (number {})",
+                                    block.block,
+                                    block.index + 1
+                                )
+                            },
                         ),
                     });
                 }
@@ -94,6 +116,26 @@ pub(super) fn evaluate(desktop: &mut Desktop<'_>) -> Result<Vec<Proposal>, Check
     let mut out = Vec::new();
     for c in commands {
         match program::resolve(&desktop.cx.fs, &c.command, desktop.home())? {
+            Program::Missing(name) if c.key == DAEMON => {
+                let package = DAEMON_BLOCKS
+                    .iter()
+                    .find(|(_, program, _)| *program == name)
+                    .map_or("", |(_, _, package)| *package);
+                out.push(Proposal::manual(finding(
+                    BarPrograms::ID,
+                    Severity::Error,
+                    FixClass::ReportOnly,
+                    &[c.session],
+                    format!(
+                        "The bar block {} needs {name}, which is not installed: the bar shows \"Failed to connect to socket\" in its place",
+                        c.block
+                    ),
+                    vec![c.evidence],
+                    format!(
+                        "Install {package}, remove the block, or give it `if_command = \"command -v {name}\"` as Regolith's own configuration does, which hides it while {name} is missing."
+                    ),
+                )))
+            }
             Program::Missing(name) => out.push(Proposal::manual(finding(
                 BarPrograms::ID,
                 Severity::Error,

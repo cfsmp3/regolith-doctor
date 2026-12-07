@@ -467,6 +467,79 @@ fn the_sway_bar_configuration_may_follow_the_regolith_look() {
 }
 
 #[test]
+fn a_rofication_block_without_its_daemon_is_reported() {
+    // i3status-rs's built-in rofication block reads rofication-daemon's
+    // socket; without the daemon the bar shows "Failed to connect to
+    // socket". Regolith's own configuration guards the block with an
+    // if_command, which hides it instead.
+    let tree = Tree::new("rofication-block");
+    let partial = "/usr/share/regolith/sway/config.d/70_bar_i3status-rs";
+    // An older or copied configuration without the guard.
+    let config = "/etc/regolith/i3status-rust/config.toml";
+    tree.file(
+        "/usr/share/wayland-sessions/regolith-wayland.desktop",
+        "[Desktop Entry]\nName=Regolith on Wayland\n",
+    )
+    .file(
+        "/var/lib/dpkg/status",
+        "Package: regolith-sway-i3status-rs\nStatus: install ok installed\nArchitecture: all\nVersion: 1\n\n",
+    )
+    .file(
+        "/var/lib/dpkg/info/regolith-sway-i3status-rs.list",
+        format!("{partial}\n"),
+    )
+    .file(
+        partial,
+        format!("bar {{\n  status_command i3status-rs {config}\n}}\n"),
+    )
+    .file(
+        "/usr/share/i3status-rust/themes/semi-native.toml",
+        "idle_bg = \"#000000\"\n",
+    )
+    .file(
+        "/usr/share/i3status-rust/icons/awesome4.toml",
+        "time = \"T\"\n",
+    )
+    .file(
+        config,
+        "[theme]\ntheme = \"semi-native\"\n\n[icons]\nicons = \"awesome4\"\n\n[[block]]\nblock = \"rofication\"\ninterval = 1\nsocket_path = \"/tmp/rofi_notification_daemon\"\n\n[[block]]\nblock = \"rofication\"\nif_command = \"command -v rofication-daemon\"\n\n[[block]]\nblock = \"time\"\n",
+    );
+    let found = |tree: &Tree| -> Vec<(String, String, u64)> {
+        let doc = tree.json(&["check", "--id", "BAR-002", "--session", "sway"]);
+        doc["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| {
+                (
+                    f["message"].as_str().unwrap().to_owned(),
+                    f["fixes"][0]["summary"].as_str().unwrap().to_owned(),
+                    f["evidence"][0]["line"].as_u64().unwrap(),
+                )
+            })
+            .collect()
+    };
+    let list = found(&tree);
+    assert_eq!(list.len(), 1, "{list:?}");
+    assert_eq!(list[0].2, 7, "{list:?}");
+    assert!(
+        list[0]
+            .0
+            .contains("rofication-daemon, which is not installed"),
+        "{list:?}"
+    );
+    assert!(list[0].1.contains("if_command"), "{list:?}");
+    // With the daemon installed, nothing.
+    tree.file("/usr/bin/rofication-daemon", "#!/bin/sh\n");
+    std::fs::set_permissions(
+        tree.host("/usr/bin/rofication-daemon"),
+        std::fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    assert_eq!(found(&tree), []);
+}
+
+#[test]
 fn the_sway_bar_program_is_versioned_from_its_package() {
     let tree = Tree::new("program");
     let binary = "/usr/bin/i3status-rs";
