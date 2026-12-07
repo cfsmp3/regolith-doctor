@@ -302,6 +302,11 @@ pub(crate) struct MainConfig {
     /// `(path, line, kind)` of the first parse error of each main drop-in
     /// or `dnf.conf` that has one.
     pub parse_errors: Vec<(String, u32, &'static str)>,
+    /// The `protected_packages` items: package names and `glob:<path>`
+    /// items naming files of names. Each assignment adds its items, as
+    /// for every list option dnf5 appends to; an empty value, or one
+    /// whose first item is empty, drops the items before it.
+    pub protected_packages: Vec<String>,
 }
 
 impl MainConfig {
@@ -322,6 +327,10 @@ impl MainConfig {
             pkg_gpgcheck: None,
             sslverify: None,
             parse_errors: Vec::new(),
+            protected_packages: vec![
+                "dnf5".to_owned(),
+                "glob:/etc/dnf/protected.d/*.conf".to_owned(),
+            ],
         };
         // The drop-ins of both directories form one list ordered by file
         // name (byte order); a regular file in the second directory hides
@@ -371,6 +380,12 @@ impl MainConfig {
                             config.sslverify = Some((value, at));
                         }
                     }
+                    "protected_packages" => {
+                        if value.is_empty() || value.starts_with(',') {
+                            config.protected_packages.clear();
+                        }
+                        config.protected_packages.extend(split_list(&value));
+                    }
                     _ => {}
                 }
             }
@@ -390,6 +405,13 @@ impl MainConfig {
     pub(crate) fn varsdirs(&self, fs: &RootFs) -> Result<Vec<String>, FsError> {
         directory_list(fs, &self.varsdir)
     }
+}
+
+/// The `protected_packages` items of the main configuration (see
+/// [`MainConfig::protected_packages`]), on any system: `dnf autoremove`
+/// keeps those packages and what they need.
+pub(crate) fn protected_packages(fs: &RootFs) -> Result<Vec<String>, FsError> {
+    Ok(MainConfig::load(fs)?.protected_packages)
 }
 
 /// Splits a list value at dnf5's separators: commas, spaces, tabs and the

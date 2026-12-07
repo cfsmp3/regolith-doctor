@@ -23,12 +23,10 @@ use doctor_core::rpmdb::RpmPackage;
 use doctor_core::{CheckError, Context, Evidence, FixClass, RootFs, Severity};
 
 use super::super::{AutoremoveRisk, finding, of_package};
+use crate::dnf::model;
 
 /// dnf5's record of why each installed package is installed.
 pub(in crate::pkg) const PACKAGES_TOML: &str = "/usr/lib/sysimage/libdnf5/packages.toml";
-
-/// Where dnf5's default `protected_packages` reads more names.
-const PROTECTED_DIR: &str = "/etc/dnf/protected.d";
 
 /// The package that pulls the desktop in.
 const META: &str = "regolith-desktop";
@@ -89,23 +87,36 @@ pub(in crate::pkg) fn dependencies(fs: &RootFs) -> Result<Option<BTreeSet<String
     }))
 }
 
-/// The names of dnf5's default `protected_packages`: dnf5 itself and the
-/// names listed in the files of [`PROTECTED_DIR`].
+/// The names of dnf5's `protected_packages`: the default (`dnf5` and the
+/// names in `/etc/dnf/protected.d/*.conf`) with what the main
+/// configuration adds, as dnf5 resolves them: a `glob:<path>` item stands
+/// for the words of the files its pattern matches (lines starting with
+/// `#` left out), the pattern's wildcards in its last part.
 fn read_protected(fs: &RootFs) -> Result<BTreeSet<String>, CheckError> {
-    let mut names = BTreeSet::from(["dnf5".to_owned()]);
-    for file in fs.read_dir(PROTECTED_DIR)? {
-        if !file.ends_with(".conf") {
+    let mut names = BTreeSet::new();
+    for item in model::protected_packages(fs)? {
+        let Some(pattern) = item.strip_prefix("glob:") else {
+            names.insert(item);
             continue;
+        };
+        let (dir, file) = pattern.rsplit_once('/').unwrap_or(("", pattern));
+        let dir = if dir.is_empty() { "/" } else { dir };
+        for name in fs.read_dir(dir)? {
+            // `*` does not match a leading dot, as for glob(3).
+            if !model::glob_match(file, &name) || (name.starts_with('.') && !file.starts_with('.'))
+            {
+                continue;
+            }
+            let Some(text) = fs.read_to_string(model::in_directory(dir, &name))? else {
+                continue;
+            };
+            for line in text.lines().map(|l| l.trim_matches([' ', '\t', '\r'])) {
+                if line.starts_with('#') {
+                    continue;
+                }
+                names.extend(model::split_list(line));
+            }
         }
-        let text = fs
-            .read_to_string(format!("{PROTECTED_DIR}/{file}"))?
-            .unwrap_or_default();
-        names.extend(
-            text.lines()
-                .map(str::trim)
-                .filter(|l| !l.is_empty() && !l.starts_with('#'))
-                .map(str::to_owned),
-        );
     }
     Ok(names)
 }
@@ -446,5 +457,68 @@ mod tests {
         );
         std::fs::remove_file(tree.path(PACKAGES_TOML)).unwrap();
         assert_eq!(dependencies(&fs).unwrap(), None);
+    }
+
+    #[test]
+    fn protected_packages_of_the_main_configuration() {
+        let reasons = [("regolith-desktop.noarch", DEPENDENCY)];
+        let protected = |tree: &TempTree| {
+            let fs = RootFs::new(tree.root()).unwrap();
+            read_protected(&fs).unwrap().into_iter().collect::<Vec<_>>()
+        };
+        // Fedora 44 and 45 as installed: the default, and the drop-ins of
+        // the setup and sudo packages, which /etc/dnf/protected.d repeats.
+        let tree = tree(&system(vec![]), &reasons);
+        tree.file(
+            "/usr/share/dnf5/libdnf.conf.d/protect-setup.conf",
+            "[main]\nprotected_packages = setup\n",
+        )
+        .file(
+            "/usr/share/dnf5/libdnf.conf.d/protect-sudo.conf",
+            "[main]\nprotected_packages = sudo\n",
+        )
+        .file("/etc/dnf/protected.d/setup.conf", "setup\n")
+        .file("/etc/dnf/protected.d/sudo.conf", "sudo\n")
+        .file("/etc/dnf/protected.d/.hidden.conf", "hidden\n")
+        .file("/etc/dnf/protected.d/notes.txt", "notes\n")
+        .dir("/etc/dnf/protected.d/dir.conf");
+        assert_eq!(protected(&tree), ["dnf5", "setup", "sudo"]);
+        assert_eq!(reported(&tree).len(), 1);
+        // protected_packages in dnf.conf: dnf autoremove keeps the
+        // desktop and what it needs.
+        tree.file(
+            "/etc/dnf/dnf.conf",
+            "[main]\nprotected_packages=regolith-desktop\n",
+        );
+        assert_eq!(
+            protected(&tree),
+            ["dnf5", "regolith-desktop", "setup", "sudo"]
+        );
+        assert!(reported(&tree).is_empty());
+        // An empty value drops what came before it (a key repeated in one
+        // file keeps its last value only, so the drop-in sets it); files
+        // of names may hold several on a line.
+        tree.file(
+            "/etc/dnf/libdnf5.conf.d/zz-reset.conf",
+            "[main]\nprotected_packages=\n",
+        )
+        .file(
+            "/etc/dnf/dnf.conf",
+            "[main]\nprotected_packages=glob:/etc/regolith-keep/*.list, mine\n",
+        )
+        .file(
+            "/etc/regolith-keep/a.list",
+            "  # kept\n\nregolith-desktop regolith-session-sway\r\n",
+        );
+        assert_eq!(
+            protected(&tree),
+            ["mine", "regolith-desktop", "regolith-session-sway"]
+        );
+        tree.file(
+            "/etc/dnf/dnf.conf",
+            "[main]\nprotected_packages=,glob:top.list\n",
+        )
+        .file("/top.list", "top\n");
+        assert_eq!(protected(&tree), ["top"]);
     }
 }
