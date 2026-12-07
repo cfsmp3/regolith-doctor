@@ -1594,8 +1594,12 @@ impl ExprParser<'_> {
                 b"+" => lhs.wrapping_add(rhs),
                 b"-" => lhs.wrapping_sub(rhs),
                 b"*" => lhs.wrapping_mul(rhs),
-                b"/" => lhs.checked_div(rhs)?,
-                _ => lhs.checked_rem(rhs)?,
+                // GCC reports a division by zero and goes on with the left
+                // operand.
+                b"/" if rhs == 0 => lhs,
+                b"/" => lhs.wrapping_div(rhs),
+                _ if rhs == 0 => lhs,
+                _ => lhs.wrapping_rem(rhs),
             };
         }
         Some(lhs)
@@ -1813,6 +1817,16 @@ mod tests {
             text(&run(&tree, "/f", Layout::Logical)),
             text(&run(&tree, "/f", Layout::Physical)),
         )
+    }
+
+    #[test]
+    fn division_by_zero_in_if_gives_the_left_side_as_gcc_does() {
+        // GCC reports `division by zero in #if` and goes on with the left
+        // operand, for `/` and `%` alike; a skipped operand is not judged.
+        let (i3, _) = both(
+            "#if 1 / 0\nwm.a: 1\n#endif\n#if 1 % 0\nwm.b: 1\n#endif\n#if 0 / 0\nwm.c: 1\n#endif\n#if (1 / 0) || 0\nwm.d: 1\n#endif\n#if 0 && (1 / 0)\nwm.e: 1\n#endif\n#if 7 / 2 == 3 && 7 % 2 == 1\nwm.f: 1\n#endif\n",
+        );
+        assert_eq!(i3, ["wm.a: 1", "wm.b: 1", "wm.d: 1", "wm.f: 1"]);
     }
 
     #[test]
