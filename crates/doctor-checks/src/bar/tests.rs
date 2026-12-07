@@ -1,0 +1,1250 @@
+//! The bar checks on trees built at run time: each finding they make, and
+//! the cases where they stay silent.
+
+use doctor_core::fix::{Edit, FileEdit, Proposal, Reason, Repair};
+use doctor_core::i3status_rs::doctor;
+use doctor_core::spawn::Output;
+use doctor_core::testutil::TempTree;
+use doctor_core::{Check, CheckId, Context, Evidence, Finding, RootFs, Session, Severity};
+
+use super::program::{DEFAULT_FONT, PROGRAM, StatusProgram, VersionSource, sway_programs, version};
+use super::{BarConfig, BarDevices, BarDoctor, BarFiles, BarPrograms, BarVersion, STATUS_CONFIG};
+use crate::desktop::Desktop;
+
+const HOME: &str = "/home/user";
+const CONF_D: &str = "/home/user/.config/regolith3/i3xrocks/conf.d";
+const SHIPPED_CONF_D: &str = "/usr/share/i3xrocks/conf.d";
+const XRESOURCES: &str = "/home/user/.config/regolith3/Xresources";
+const SWAY_PARTIAL: &str = "/usr/share/regolith/sway/config.d/70_bar_i3status-rs";
+const I3_PARTIAL: &str = "/usr/share/regolith/i3/config.d/70_bar";
+const USER_SWAY: &str = "/home/user/.config/regolith3/sway/config.d";
+const USER_I3: &str = "/home/user/.config/regolith3/i3/config.d";
+/// A binary path no test system has, so that a run the tests let through
+/// fails to start instead of starting a real i3status-rs.
+const BINARY: &str = "/opt/regolith-doctor-tests/bin/i3status-rs";
+
+/// A system with a home and neither session.
+fn tree() -> TempTree {
+    let tree = TempTree::new();
+    tree.file(
+        "/etc/os-release",
+        "ID=ubuntu\nVERSION_ID=\"26.04\"\nVERSION_CODENAME=resolute\n",
+    )
+    .dir(HOME);
+    tree
+}
+
+/// The i3 session, its root configuration and the shipped bar folder.
+fn i3(tree: &TempTree) {
+    tree.file(
+        "/usr/share/xsessions/regolith-x11.desktop",
+        "[Desktop Entry]\nName=Regolith on X11\n",
+    )
+    .file(
+        "/etc/regolith/i3/config",
+        format!("include /usr/share/regolith/i3/config.d/*\ninclude {USER_I3}/*\n"),
+    )
+    .file(
+        &format!("{SHIPPED_CONF_D}/01_setup"),
+        "command=/usr/share/i3xrocks/scripts/$BLOCK_NAME\n",
+    )
+    .file(&format!("{SHIPPED_CONF_D}/80_time"), "[time]\ninterval=1\n");
+}
+
+/// The sway session and its root configuration.
+fn sway(tree: &TempTree) {
+    tree.file(
+        "/usr/share/wayland-sessions/regolith-wayland.desktop",
+        "[Desktop Entry]\nName=Regolith on Wayland\n",
+    )
+    .file(
+        "/etc/regolith/sway/config",
+        format!("include /usr/share/regolith/sway/config.d/*\ninclude {USER_SWAY}/*\n"),
+    );
+}
+
+/// dpkg's database: each package with its version, `Depends` and files.
+fn packages(tree: &TempTree, list: &[(&str, &str, &str, &[&str])]) {
+    let mut status = String::new();
+    for (name, version, depends, files) in list {
+        status.push_str(&format!(
+            "Package: {name}\nStatus: install ok installed\nArchitecture: amd64\nVersion: {version}\n"
+        ));
+        if !depends.is_empty() {
+            status.push_str(&format!("Depends: {depends}\n"));
+        }
+        status.push('\n');
+        let listed: String = files.iter().map(|f| format!("{f}\n")).collect();
+        tree.file(&format!("/var/lib/dpkg/info/{name}.list"), listed);
+    }
+    tree.file("/var/lib/dpkg/status", status);
+}
+
+/// An executable file.
+fn executable(tree: &TempTree, path: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    tree.file(path, "");
+    std::fs::set_permissions(tree.path(path), std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+fn cx(tree: &TempTree) -> Context {
+    let mut cx = Context::new(RootFs::new(tree.root()).unwrap());
+    cx.home = Some(HOME.into());
+    cx
+}
+
+fn proposals(check: &dyn Check, tree: &TempTree) -> Vec<Proposal> {
+    check.fixes(&cx(tree)).unwrap()
+}
+
+/// A finding's evidence as (path, line, note).
+fn evidence(finding: &Finding) -> Vec<(String, Option<u32>, String)> {
+    finding
+        .evidence
+        .iter()
+        .map(|e: &Evidence| {
+            (
+                e.path.clone().unwrap_or_default(),
+                e.line,
+                e.note.clone().unwrap_or_default(),
+            )
+        })
+        .collect()
+}
+
+fn ev(path: &str, line: Option<u32>, note: &str) -> (String, Option<u32>, String) {
+    (path.to_owned(), line, note.to_owned())
+}
+
+/// A finding's id, severity, sessions, message and fix text.
+fn summary(finding: &Finding) -> (CheckId, Severity, Vec<Session>, &str, &str) {
+    (
+        finding.id,
+        finding.severity,
+        finding.sessions.clone(),
+        &finding.message,
+        &finding.fixes[0].summary,
+    )
+}
+
+fn messages(found: &[Proposal]) -> Vec<&str> {
+    found.iter().map(|p| p.finding.message.as_str()).collect()
+}
+
+// BAR-001
+
+#[test]
+fn a_broken_user_file_names_what_it_skipped_and_the_shipped_blocks() {
+    let tree = tree();
+    i3(&tree);
+    tree.file(&format!("{CONF_D}/10_a"), "[a]\n")
+        .file(&format!("{CONF_D}/20_b"), " # indented\n")
+        .file(&format!("{CONF_D}/30_c"), "[c]\n");
+    let found = proposals(&BarFiles, &tree);
+    assert_eq!(found.len(), 1);
+    let broken = &found[0].finding;
+    assert_eq!(
+        summary(broken),
+        (
+            BarFiles::ID,
+            Severity::Error,
+            vec![Session::I3],
+            "i3xrocks cannot read /home/user/.config/regolith3/i3xrocks/conf.d/20_b at line 1 (syntax): the user files after it are skipped and the shipped blocks of /usr/share/i3xrocks/conf.d follow the user blocks that loaded",
+            "Correct the line: comments start in the first column, sections are [name] alone on their line, and keys need key=value.",
+        )
+    );
+    assert_eq!(
+        evidence(broken),
+        [
+            ev(
+                &format!("{CONF_D}/20_b"),
+                Some(1),
+                "i3xrocks stops here: syntax"
+            ),
+            ev(
+                &format!("{CONF_D}/30_c"),
+                None,
+                "not read: a file before it broke"
+            ),
+            ev(
+                SHIPPED_CONF_D,
+                None,
+                "the shipped folder, read after the user blocks that loaded"
+            ),
+        ]
+    );
+    assert_eq!(found[0].repair, Repair::None);
+}
+
+#[test]
+fn a_user_entry_that_cannot_be_read_without_a_shipped_folder() {
+    let tree = tree();
+    i3(&tree);
+    std::fs::remove_dir_all(tree.path(SHIPPED_CONF_D)).unwrap();
+    tree.dir(&format!("{CONF_D}/10_folder"));
+    let found = proposals(&BarFiles, &tree);
+    assert_eq!(found.len(), 1);
+    let broken = &found[0].finding;
+    assert_eq!(
+        broken.message,
+        "i3xrocks cannot read /home/user/.config/regolith3/i3xrocks/conf.d/10_folder (not-a-file): the user files after it are skipped and with no shipped folder the bar shows an error entry"
+    );
+    assert_eq!(
+        evidence(broken),
+        [ev(
+            &format!("{CONF_D}/10_folder"),
+            None,
+            "i3xrocks stops here: not-a-file"
+        )]
+    );
+}
+
+#[test]
+fn a_user_folder_without_blocks_leaves_the_bar_empty() {
+    let tree = tree();
+    i3(&tree);
+    tree.dir(CONF_D);
+    let hidden = "The i3xrocks folder /home/user/.config/regolith3/i3xrocks/conf.d loads completely, so the 1 shipped blocks of /usr/share/i3xrocks/conf.d are not shown";
+    let found = proposals(&BarFiles, &tree);
+    assert_eq!(
+        messages(&found),
+        [
+            "The i3xrocks folder /home/user/.config/regolith3/i3xrocks/conf.d is empty, so the X11 bar shows nothing",
+            hidden,
+        ]
+    );
+    assert_eq!(
+        summary(&found[0].finding),
+        (
+            BarFiles::ID,
+            Severity::Warning,
+            vec![Session::I3],
+            found[0].finding.message.as_str(),
+            "Add blocks to the folder, or remove it to get the shipped bar back."
+        )
+    );
+    assert_eq!(
+        summary(&found[1].finding),
+        (
+            BarFiles::ID,
+            Severity::Info,
+            vec![Session::I3],
+            hidden,
+            "Copy the shipped blocks you want into the folder."
+        )
+    );
+    assert_eq!(
+        evidence(&found[1].finding),
+        [
+            ev(
+                CONF_D,
+                None,
+                "the user folder i3xrocks reads instead of the shipped one"
+            ),
+            ev(SHIPPED_CONF_D, None, "the shipped folder, not read"),
+        ]
+    );
+    // Files that define no block say so; with no shipped block nothing is
+    // hidden.
+    tree.file(&format!("{CONF_D}/10_globals"), "interval=5\n")
+        .file(&format!("{SHIPPED_CONF_D}/80_time"), "interval=1\n");
+    assert_eq!(
+        messages(&proposals(&BarFiles, &tree)),
+        [
+            "The files of the i3xrocks folder /home/user/.config/regolith3/i3xrocks/conf.d define no block, so the X11 bar shows nothing"
+        ]
+    );
+    // A folder with blocks and nothing shipped: silent.
+    tree.file(&format!("{CONF_D}/20_time"), "[time]\n");
+    assert!(proposals(&BarFiles, &tree).is_empty());
+}
+
+#[test]
+fn a_lost_last_line_gets_its_newline_or_the_leftover_moves() {
+    let tree = tree();
+    i3(&tree);
+    std::fs::remove_dir_all(tree.path(SHIPPED_CONF_D)).unwrap();
+    tree.file(&format!("{CONF_D}/10_time"), "[time]\ninterval=5")
+        .file(&format!("{CONF_D}/20_x~"), "[x]");
+    let found = proposals(&BarFiles, &tree);
+    let disabled = "/home/user/.config/regolith3/i3xrocks/disabled/20_x~";
+    assert_eq!(
+        messages(&found),
+        [
+            "The last line of /home/user/.config/regolith3/i3xrocks/conf.d/10_time has no newline, so i3xrocks loses it",
+            "The last line of /home/user/.config/regolith3/i3xrocks/conf.d/20_x~ has no newline, so i3xrocks loses it",
+            "/home/user/.config/regolith3/i3xrocks/conf.d/20_x~ is a leftover file, yet i3xrocks reads it as configuration",
+        ]
+    );
+    assert_eq!(
+        evidence(&found[0].finding),
+        [ev(
+            &format!("{CONF_D}/10_time"),
+            Some(2),
+            "the line i3xrocks never reads"
+        )]
+    );
+    assert_eq!(
+        found[0].finding.fixes[0].summary,
+        "Add the missing newline."
+    );
+    assert_eq!(
+        found[0].repair,
+        Repair::Edits(vec![FileEdit {
+            path: format!("{CONF_D}/10_time"),
+            edit: Edit::EndWithNewline,
+        }])
+    );
+    let moved = Repair::Edits(vec![FileEdit {
+        path: format!("{CONF_D}/20_x~"),
+        edit: Edit::Move {
+            to: disabled.to_owned(),
+        },
+    }]);
+    assert_eq!(
+        found[1].finding.fixes[0].summary,
+        format!("Move the leftover to {disabled}.")
+    );
+    assert_eq!(found[1].repair, moved);
+    assert_eq!(
+        found[2].finding.fixes[0].summary,
+        format!("Move it to {disabled}.")
+    );
+    assert_eq!(
+        evidence(&found[2].finding),
+        [ev(
+            &format!("{CONF_D}/20_x~"),
+            None,
+            "every entry of the folder is read, leftovers included"
+        )]
+    );
+    assert_eq!(found[2].repair, moved);
+}
+
+#[test]
+fn a_shipped_leftover_needs_root() {
+    let tree = tree();
+    i3(&tree);
+    tree.file(&format!("{SHIPPED_CONF_D}/90_x.dpkg-old"), "[x]\n");
+    let found = proposals(&BarFiles, &tree);
+    assert_eq!(
+        messages(&found),
+        [
+            "/usr/share/i3xrocks/conf.d/90_x.dpkg-old is a leftover file, yet i3xrocks reads it as configuration"
+        ]
+    );
+    assert_eq!(
+        found[0].finding.fixes[0].summary,
+        "Remove it as root; it is in the shipped folder."
+    );
+    assert_eq!(found[0].repair, Repair::Refused(Reason::NeedsRoot));
+}
+
+#[test]
+fn the_files_check_needs_a_home_the_session_and_the_shipped_command() {
+    let tree = tree();
+    tree.dir(CONF_D);
+    // No i3 session.
+    assert!(proposals(&BarFiles, &tree).is_empty());
+    i3(&tree);
+    // No home.
+    let mut no_home = cx(&tree);
+    no_home.home = None;
+    assert!(BarFiles.fixes(&no_home).unwrap().is_empty());
+    // A status command that is not i3xrocks.
+    tree.file(XRESOURCES, "wm.bar.status_command: i3blocks\n");
+    assert!(proposals(&BarFiles, &tree).is_empty());
+}
+
+// BAR-002
+
+#[test]
+fn bar_commands_that_are_missing_or_lack_dependencies() {
+    let tree = tree();
+    i3(&tree);
+    sway(&tree);
+    executable(&tree, "/usr/share/i3xrocks/scripts/time");
+    executable(&tree, "/usr/bin/battery-script");
+    executable(&tree, "/usr/bin/unowned");
+    packages(
+        &tree,
+        &[
+            (
+                "i3xrocks-time",
+                "1.0",
+                "acpi, gawk | mawk, i3xrocks",
+                &["/usr/share/i3xrocks/scripts/time"],
+            ),
+            ("i3xrocks", "1.0", "", &[]),
+            ("battery", "1.0", "i3xrocks", &["/usr/bin/battery-script"]),
+        ],
+    );
+    tree.file(&format!("{CONF_D}/00_first"), "[first]\nlabel=no command yet\n")
+        .file(
+        &format!("{CONF_D}/10_blocks"),
+        "[time]\n[mail]\ncommand=fetch-mail --instance $BLOCK_INSTANCE\ninstance=work\n[label]\nfull_text=x\n[battery]\ncommand=/usr/bin/battery-script\n[echo]\ncommand=echo hi\n[local]\ncommand=/usr/bin/unowned\n",
+    )
+    .file(&format!("{CONF_D}/01_setup"), "command=/usr/share/i3xrocks/scripts/$BLOCK_NAME\n")
+    .file(
+        STATUS_CONFIG,
+        "[[block]]\nblock = \"custom\"\ncommand = \"weather ${BLOCK_INSTANCE}\"\ninstance = \"oslo\"\ncycle = [\"cycle-a\", 3, \"cycle-b $BLOCK_NAME\"]\n[[block]]\nblock = \"cpu\"\nif_command = \"test -e /sys/class/thermal\"\n[[block]]\nblock = \"custom\"\n",
+    );
+    let found = proposals(&BarPrograms, &tree);
+    let summaries: Vec<_> = found.iter().map(|p| summary(&p.finding)).collect();
+    assert_eq!(
+        summaries,
+        [
+            (
+                BarPrograms::ID,
+                Severity::Warning,
+                vec![Session::I3],
+                "The bar block time runs /usr/share/i3xrocks/scripts/time from i3xrocks-time, whose dependencies are not all installed: install acpi, gawk",
+                "Install acpi, gawk.",
+            ),
+            (
+                BarPrograms::ID,
+                Severity::Error,
+                vec![Session::I3],
+                "The command of the bar block mail runs fetch-mail, which is not installed",
+                "Install the package that provides fetch-mail, or change the block's command.",
+            ),
+            // The global command of 01_setup applies to every later block.
+            (
+                BarPrograms::ID,
+                Severity::Error,
+                vec![Session::I3],
+                "The command of the bar block label runs /usr/share/i3xrocks/scripts/label, which is not installed",
+                "Install the package that provides /usr/share/i3xrocks/scripts/label, or change the block's command.",
+            ),
+            (
+                BarPrograms::ID,
+                Severity::Error,
+                vec![Session::Sway],
+                "The command of the bar block custom runs weather, which is not installed",
+                "Install the package that provides weather, or change the block's command.",
+            ),
+            (
+                BarPrograms::ID,
+                Severity::Error,
+                vec![Session::Sway],
+                "The cycle of the bar block custom runs cycle-a, which is not installed",
+                "Install the package that provides cycle-a, or change the block's cycle.",
+            ),
+            (
+                BarPrograms::ID,
+                Severity::Error,
+                vec![Session::Sway],
+                "The cycle of the bar block custom runs cycle-b, which is not installed",
+                "Install the package that provides cycle-b, or change the block's cycle.",
+            ),
+        ]
+    );
+    assert_eq!(
+        evidence(&found[0].finding),
+        [
+            ev(
+                &format!("{CONF_D}/01_setup"),
+                Some(1),
+                "the command of the block [time]"
+            ),
+            ev(
+                "/usr/share/i3xrocks/scripts/time",
+                None,
+                "shipped by i3xrocks-time"
+            ),
+        ]
+    );
+    assert_eq!(
+        evidence(&found[1].finding),
+        [ev(
+            &format!("{CONF_D}/10_blocks"),
+            Some(3),
+            "the command of the block [mail]"
+        )]
+    );
+    assert_eq!(
+        evidence(&found[3].finding),
+        [ev(
+            STATUS_CONFIG,
+            Some(1),
+            "the command of the block custom (number 1)"
+        )]
+    );
+    assert!(found.iter().all(|p| p.repair == Repair::None));
+    // The `if_command` runs `test`, a builtin; the missing program is
+    // found once the block's own variables are replaced.
+    tree.file(
+        STATUS_CONFIG,
+        "[[block]]\nblock = \"net\"\ninstance = \"wlan0\"\nif_command = \"/usr/lib/$BLOCK_NAME/${BLOCK_INSTANCE}-up\"\n",
+    );
+    let found = proposals(&BarPrograms, &tree);
+    assert_eq!(
+        found.last().unwrap().finding.message,
+        "The if_command of the bar block net runs /usr/lib/net/wlan0-up, which is not installed"
+    );
+}
+
+#[test]
+fn the_programs_check_reads_the_installed_sessions_only() {
+    let tree = tree();
+    tree.file(&format!("{CONF_D}/10_x"), "[x]\ncommand=missing-i3\n")
+        .file(
+            STATUS_CONFIG,
+            "[[block]]\nblock = \"custom\"\ncommand = \"missing-sway\"\n",
+        );
+    sway(&tree);
+    assert_eq!(
+        messages(&proposals(&BarPrograms, &tree)),
+        ["The command of the bar block custom runs missing-sway, which is not installed"]
+    );
+    std::fs::remove_file(tree.path("/usr/share/wayland-sessions/regolith-wayland.desktop"))
+        .unwrap();
+    i3(&tree);
+    assert_eq!(
+        messages(&proposals(&BarPrograms, &tree)),
+        ["The command of the bar block x runs missing-i3, which is not installed"]
+    );
+}
+
+#[test]
+fn the_programs_check_reads_only_what_the_bars_load() {
+    let tree = tree();
+    i3(&tree);
+    sway(&tree);
+    // The i3 bar is not i3xrocks, and the sway bar's configuration is
+    // missing.
+    tree.file(XRESOURCES, "wm.bar.status_command: i3blocks\n")
+        .file(&format!("{CONF_D}/10_x"), "[x]\ncommand=missing\n");
+    assert!(proposals(&BarPrograms, &tree).is_empty());
+}
+
+// BAR-003
+
+/// Power supplies and interfaces under /sys.
+fn devices(tree: &TempTree) {
+    tree.file("/sys/class/power_supply/BAT0/type", "Battery\n")
+        .file("/sys/class/power_supply/AC/type", "Mains\n")
+        .dir("/sys/class/power_supply/ucsi")
+        .dir("/sys/class/net/lo")
+        .dir("/sys/class/net/eth0")
+        .dir("/sys/class/net/wlan0");
+}
+
+#[test]
+fn devices_that_are_not_there_and_the_one_to_put_in_their_place() {
+    let tree = tree();
+    i3(&tree);
+    devices(&tree);
+    tree.file(
+        &format!("{CONF_D}/10_blocks"),
+        "[battery]\ninstance=BAT9\n[net-traffic]\ninstance=eth9\n[battery]\n[battery]\ninstance=DisplayDevice\n[battery]\ninstance=BAT0\n[battery]\ninstance=\n[time]\ninstance=x\n[battery]\ninstance=../BAT0\n",
+    );
+    let found = proposals(&BarDevices, &tree);
+    let summaries: Vec<_> = found.iter().map(|p| summary(&p.finding)).collect();
+    assert_eq!(
+        summaries,
+        [
+            (
+                BarDevices::ID,
+                Severity::Warning,
+                vec![Session::I3],
+                "The bar block [battery] watches the battery BAT9, which is not under /sys/class/power_supply; the candidates are BAT0",
+                "Set instance to BAT0.",
+            ),
+            (
+                BarDevices::ID,
+                Severity::Warning,
+                vec![Session::I3],
+                "The bar block [net-traffic] watches the network interface eth9, which is not under /sys/class/net; the candidates are eth0, wlan0",
+                "Set instance to the network interface to watch; the candidates are eth0, wlan0.",
+            ),
+            (
+                BarDevices::ID,
+                Severity::Warning,
+                vec![Session::I3],
+                "The bar block [battery] watches the battery ../BAT0, which is not under /sys/class/power_supply; the candidates are BAT0",
+                "Set instance to BAT0.",
+            ),
+        ]
+    );
+    let path = format!("{CONF_D}/10_blocks");
+    assert_eq!(
+        evidence(&found[0].finding),
+        [ev(&path, Some(2), "instance = BAT9")]
+    );
+    assert_eq!(
+        found[0].repair,
+        Repair::Edits(vec![FileEdit {
+            path: path.clone(),
+            edit: Edit::Splice {
+                range: 19..23,
+                expect: b"BAT9".to_vec(),
+                with: b"BAT0".to_vec(),
+            },
+        }])
+    );
+    assert_eq!(found[1].repair, Repair::None);
+    assert!(matches!(&found[2].repair, Repair::Edits(_)));
+}
+
+#[test]
+fn sway_bar_devices_are_quoted_and_patterns_are_left_alone() {
+    let tree = tree();
+    sway(&tree);
+    tree.file(
+        &format!("{HOME}/.config/regolith3/i3status-rust/config.toml"),
+        "[[block]]\nblock = \"battery\"\ndevice = \"BAT9\"\n[[block]]\nblock = \"net\"\ndevice = \"^wl.*\"\n[[block]]\nblock = \"net\"\ndevice = \"eth9\"\n[[block]]\nblock = \"net\"\n[[block]]\nblock = \"time\"\n",
+    )
+    .file(
+        XRESOURCES,
+        "wm.bar.status_config: ~/.config/regolith3/i3status-rust/config.toml\n",
+    );
+    // Without devices under /sys there is no candidate.
+    let found = proposals(&BarDevices, &tree);
+    assert_eq!(
+        messages(&found),
+        [
+            "The bar block battery watches the battery BAT9, which is not under /sys/class/power_supply; there is no battery under /sys/class/power_supply",
+            "The bar block net watches the network interface eth9, which is not under /sys/class/net; there is no network interface under /sys/class/net",
+        ]
+    );
+    assert_eq!(
+        found[0].finding.fixes[0].summary,
+        "Set device to the battery to watch; there is no battery under /sys/class/power_supply."
+    );
+    assert!(found.iter().all(|p| p.repair == Repair::None));
+    // With one battery, the home file's value is replaced, quoted.
+    devices(&tree);
+    let found = proposals(&BarDevices, &tree);
+    let config = format!("{HOME}/.config/regolith3/i3status-rust/config.toml");
+    assert_eq!(
+        found[0].repair,
+        Repair::Edits(vec![FileEdit {
+            path: config.clone(),
+            edit: Edit::Splice {
+                range: 37..43,
+                expect: b"\"BAT9\"".to_vec(),
+                with: b"\"BAT0\"".to_vec(),
+            },
+        }])
+    );
+    assert_eq!(
+        evidence(&found[0].finding),
+        [ev(&config, Some(1), "device = BAT9")]
+    );
+    assert_eq!(found[1].repair, Repair::None);
+}
+
+#[test]
+fn a_device_setting_outside_the_home_is_left_to_the_user() {
+    let tree = tree();
+    sway(&tree);
+    devices(&tree);
+    tree.file(
+        STATUS_CONFIG,
+        "[[block]]\nblock = \"battery\"\ndevice = \"BAT9\"\n",
+    );
+    let found = proposals(&BarDevices, &tree);
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].repair, Repair::None);
+    assert_eq!(
+        found[0].finding.fixes[0].summary,
+        "Set device to the battery to watch; the candidates are BAT0."
+    );
+    // A missing configuration, an i3 bar that is not i3xrocks: nothing.
+    std::fs::remove_file(tree.path(STATUS_CONFIG)).unwrap();
+    i3(&tree);
+    tree.file(XRESOURCES, "wm.bar.status_command: i3blocks\n");
+    assert!(proposals(&BarDevices, &tree).is_empty());
+}
+
+// BAR-005
+
+#[test]
+fn a_missing_or_refused_sway_bar_configuration() {
+    let tree = tree();
+    sway(&tree);
+    tree.file(SWAY_PARTIAL, "bar {\n  status_command i3status-rs\n}\n");
+    // Not shipped by a package, and no user bar: nothing.
+    assert!(proposals(&BarConfig, &tree).is_empty());
+    packages(
+        &tree,
+        &[("regolith-sway-i3status-rs", "1.0", "", &[SWAY_PARTIAL])],
+    );
+    let found = proposals(&BarConfig, &tree);
+    assert_eq!(
+        summary(&found[0].finding),
+        (
+            BarConfig::ID,
+            Severity::Error,
+            vec![Session::Sway],
+            "The i3status-rs configuration /etc/regolith/i3status-rust/config.toml cannot be found, so the sway bar shows one error line",
+            "Correct the configuration, or remove wm.bar.status_config to use the shipped one.",
+        )
+    );
+    assert_eq!(
+        evidence(&found[0].finding),
+        [
+            ev(
+                STATUS_CONFIG,
+                None,
+                "wm.bar.status_config, searched as i3status-rs searches it"
+            ),
+            ev(
+                SWAY_PARTIAL,
+                None,
+                "the shipped bar partial starting i3status-rs"
+            ),
+        ]
+    );
+    assert_eq!(found[0].repair, Repair::None);
+    // A configuration that is not TOML.
+    tree.file(STATUS_CONFIG, "[[block]\n");
+    let found = proposals(&BarConfig, &tree);
+    let refused = &found[0].finding;
+    assert!(
+        refused.message.starts_with(
+            "i3status-rs refuses the configuration /etc/regolith/i3status-rust/config.toml: "
+        ),
+        "{}",
+        refused.message
+    );
+    assert!(
+        refused
+            .message
+            .ends_with("; the sway bar shows one error line and no blocks")
+    );
+    assert_eq!(refused.evidence[0].path.as_deref(), Some(STATUS_CONFIG));
+    assert_eq!(refused.evidence[0].line, Some(1));
+    // A loaded configuration: nothing.
+    tree.file(STATUS_CONFIG, "[[block]]\nblock = \"time\"\n");
+    assert!(proposals(&BarConfig, &tree).is_empty());
+}
+
+#[test]
+fn a_user_bar_starting_i3status_rs_counts_as_a_launch() {
+    let tree = tree();
+    sway(&tree);
+    tree.file(
+        &format!("{USER_SWAY}/80_bar"),
+        "bar {\n  status_command ~/bin/i3status-rs ~/bar.toml\n}\nbar {\n  status_command i3blocks\n}\nbar {\n  position top\n}\n",
+    );
+    let found = proposals(&BarConfig, &tree);
+    assert_eq!(found.len(), 1);
+    assert_eq!(
+        evidence(&found[0].finding)[1],
+        ev(
+            &format!("{USER_SWAY}/80_bar"),
+            Some(1),
+            "a user bar block starting i3status-rs"
+        )
+    );
+    tree.file(
+        &format!("{USER_SWAY}/80_bar"),
+        "bar {\n  status_command i3status-rs\n}\n",
+    );
+    assert_eq!(proposals(&BarConfig, &tree).len(), 1);
+}
+
+#[test]
+fn a_copied_bar_block_lists_the_resources_that_reproduce_it() {
+    let tree = tree();
+    i3(&tree);
+    sway(&tree);
+    tree.file(
+        I3_PARTIAL,
+        "bar {\n  position bottom\n  status_command i3xrocks -u ~/.config/regolith3/i3xrocks/conf.d -d /usr/share/i3xrocks/conf.d\n}\n",
+    )
+    .file(SWAY_PARTIAL, "bar {\n  status_command i3status-rs\n}\n")
+    .file(STATUS_CONFIG, "[[block]]\nblock = \"time\"\n")
+    .file(
+        &format!("{USER_I3}/70_bar"),
+        "bar {\n  position top\n  status_command i3xrocks -u ~/.config/regolith3/i3xrocks/conf.d -d /usr/share/i3xrocks/conf.d\n  font pango:Source Code Pro 12\n  colors {\n  }\n  hidden_state hide\n  tray_output none\n}\n",
+    )
+    .file(&format!("{USER_SWAY}/70_bar"), "bar {\n  status_command i3status-rs\n}\n");
+    packages(
+        &tree,
+        &[
+            ("regolith-i3-bar", "1.0", "", &[I3_PARTIAL]),
+            ("regolith-sway-i3status-rs", "1.0", "", &[SWAY_PARTIAL]),
+        ],
+    );
+    let found = proposals(&BarConfig, &tree);
+    assert_eq!(found.len(), 2);
+    let lines = vec![
+        "wm.bar.position: top".to_owned(),
+        "wm.bar.font: Source Code Pro 12".to_owned(),
+        "wm.bar.trayoutput: none".to_owned(),
+    ];
+    assert_eq!(
+        summary(&found[0].finding),
+        (
+            BarConfig::ID,
+            Severity::Warning,
+            vec![Session::I3],
+            "/home/user/.config/regolith3/i3/config.d/70_bar defines a second bar next to the shipped bar of /usr/share/regolith/i3/config.d/70_bar, so two bars are drawn",
+            "Remove the copied bar block and add these lines to ~/.config/regolith3/Xresources instead: wm.bar.position: top; wm.bar.font: Source Code Pro 12; wm.bar.trayoutput: none",
+        )
+    );
+    assert_eq!(
+        evidence(&found[0].finding),
+        [
+            ev(&format!("{USER_I3}/70_bar"), Some(1), "a user bar block"),
+            ev(I3_PARTIAL, Some(1), "the shipped bar block"),
+        ]
+    );
+    assert_eq!(found[0].repair, Repair::Resources(lines));
+    assert_eq!(
+        found[1].finding.fixes[0].summary,
+        "Remove the copied bar block; none of its settings departs from the shipped bar."
+    );
+    assert_eq!(found[1].repair, Repair::Resources(Vec::new()));
+    // A shipped partial that the configuration does not include.
+    tree.file(
+        "/etc/regolith/sway/config",
+        format!("include {USER_SWAY}/*\n"),
+    );
+    let found = proposals(&BarConfig, &tree);
+    assert_eq!(
+        evidence(&found[1].finding)[1],
+        ev(SWAY_PARTIAL, None, "the shipped bar block")
+    );
+    // Without the sway session only the i3 copy is judged.
+    std::fs::remove_file(tree.path("/usr/share/wayland-sessions/regolith-wayland.desktop"))
+        .unwrap();
+    let found = proposals(&BarConfig, &tree);
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].finding.sessions, [Session::I3]);
+    // Without a home the copies are not judged.
+    let mut no_home = cx(&tree);
+    no_home.home = None;
+    assert!(BarConfig.fixes(&no_home).unwrap().is_empty());
+}
+
+// The status program, BAR-006 and BAR-007
+
+/// The sway session with a bar starting `command`, owned by i3status-rs
+/// `version` when one is given.
+fn sway_bar_program(tree: &TempTree, command: &str, version: Option<&str>) {
+    sway(tree);
+    tree.file(
+        SWAY_PARTIAL,
+        format!("bar {{\n  status_command {command} {STATUS_CONFIG}\n}}\n"),
+    )
+    .file(STATUS_CONFIG, "[[block]]\nblock = \"time\"\n");
+    executable(tree, BINARY);
+    if let Some(version) = version {
+        packages(tree, &[("i3status-rs", version, "", &[BINARY])]);
+    }
+}
+
+fn recorded(cx: &Context, key: Vec<String>, status: i32, stdout: &str) {
+    cx.runs
+        .once(key, || {
+            Ok(Output {
+                status: Some(status),
+                timed_out: false,
+                stdout: stdout.as_bytes().to_vec(),
+                stderr: Vec::new(),
+                private: std::path::PathBuf::new(),
+            })
+        })
+        .unwrap();
+}
+
+fn doctor_key(font: &str) -> Vec<String> {
+    let mut key = vec![BINARY.to_owned()];
+    key.extend(doctor::doctor_args(font, STATUS_CONFIG));
+    key
+}
+
+#[test]
+fn the_bars_status_program_its_package_version_and_font() {
+    let tree = tree();
+    sway_bar_program(&tree, BINARY, Some("1:0.41.2-1regolith"));
+    tree.file(
+        &format!("{USER_SWAY}/80_bars"),
+        "bar {\n  status_command ~/bin/i3status-rs -d ~/conf.d\n  font pango:Source Code Pro 12\n}\nbar {\n  status_command relative/i3status-rs\n}\nbar {\n  status_command i3status\n}\nbar {\n  status_command \"\"\n}\nbar {\n  status_command\n}\nbar {\n  position top\n}\n",
+    );
+    executable(&tree, "/home/user/bin/i3status-rs");
+    let programs = sway_programs(&cx(&tree)).unwrap();
+    assert_eq!(
+        programs,
+        [
+            StatusProgram {
+                bar_path: SWAY_PARTIAL.to_owned(),
+                bar_line: 1,
+                user: false,
+                command: BINARY.to_owned(),
+                path: Some(BINARY.to_owned()),
+                package: Some("i3status-rs".to_owned()),
+                version: doctor::Version::of_package("0.41.2"),
+                source: Some(VersionSource::Package),
+                fragments: false,
+                font: DEFAULT_FONT.to_owned(),
+            },
+            StatusProgram {
+                bar_path: format!("{USER_SWAY}/80_bars"),
+                bar_line: 1,
+                user: true,
+                command: "~/bin/i3status-rs".to_owned(),
+                path: Some("/home/user/bin/i3status-rs".to_owned()),
+                package: None,
+                version: None,
+                source: None,
+                fragments: true,
+                font: "pango:Source Code Pro 12".to_owned(),
+            },
+            StatusProgram {
+                bar_path: format!("{USER_SWAY}/80_bars"),
+                bar_line: 5,
+                user: true,
+                command: "relative/i3status-rs".to_owned(),
+                path: None,
+                package: None,
+                version: None,
+                source: None,
+                fragments: false,
+                font: DEFAULT_FONT.to_owned(),
+            },
+        ]
+    );
+    assert!(programs[0].has_doctor().unwrap());
+    assert_eq!(programs[1].has_doctor(), None);
+    assert_eq!(programs[0].version_origin(), "the package i3status-rs");
+    assert_eq!(programs[1].version_origin(), "nowhere");
+    assert_eq!(VersionSource::Package.as_str(), "package");
+    assert_eq!(VersionSource::Program.as_str(), "program");
+}
+
+#[test]
+fn a_bare_program_name_is_looked_up_on_the_sessions_path() {
+    let tree = tree();
+    sway_bar_program(&tree, PROGRAM, None);
+    executable(&tree, "/usr/bin/i3status-rs");
+    tree.file(
+        &format!("{USER_SWAY}/80_bar"),
+        "bar {\n  status_command i3status-rs ~/bar.toml\n}\n",
+    );
+    let programs = sway_programs(&cx(&tree)).unwrap();
+    assert_eq!(programs[0].path.as_deref(), Some("/usr/bin/i3status-rs"));
+    assert_eq!(programs[1].path.as_deref(), Some("/usr/bin/i3status-rs"));
+    // A program nowhere on the path.
+    std::fs::remove_file(tree.path("/usr/bin/i3status-rs")).unwrap();
+    let programs = sway_programs(&cx(&tree)).unwrap();
+    assert_eq!(programs[0].path, None);
+}
+
+#[test]
+fn the_version_comes_from_the_program_where_programs_run() {
+    let tree = tree();
+    sway_bar_program(&tree, BINARY, None);
+    let cx = cx(&tree);
+    let desktop = Desktop::load(&cx).unwrap();
+    let blank = |path: Option<&str>| StatusProgram {
+        bar_path: SWAY_PARTIAL.to_owned(),
+        bar_line: 1,
+        user: false,
+        command: BINARY.to_owned(),
+        path: path.map(str::to_owned),
+        package: None,
+        version: None,
+        source: None,
+        fragments: false,
+        font: DEFAULT_FONT.to_owned(),
+    };
+    // Not where programs may not run, and not for a program not found.
+    let mut program = blank(Some(BINARY));
+    version(&desktop, &mut program, false).unwrap();
+    assert_eq!(program, blank(Some(BINARY)));
+    let mut program = blank(None);
+    version(&desktop, &mut program, true).unwrap();
+    assert_eq!(program, blank(None));
+    // The binary is in no test system: its start fails and it stays
+    // unknown.
+    let mut program = blank(Some(BINARY));
+    version(&desktop, &mut program, true).unwrap();
+    assert_eq!(program, blank(Some(BINARY)));
+    // A recorded --version answer.
+    let cx = self::cx(&tree);
+    let mut key = vec![BINARY.to_owned()];
+    key.extend(doctor::version_args());
+    recorded(&cx, key.clone(), 0, "i3status-rs 0.39.1\n");
+    let desktop = Desktop::load(&cx).unwrap();
+    let mut program = blank(Some(BINARY));
+    version(&desktop, &mut program, true).unwrap();
+    assert_eq!(program.version, doctor::Version::of_package("0.39.1"));
+    assert_eq!(program.source, Some(VersionSource::Program));
+    assert_eq!(program.version_origin(), "--version");
+    // A failing --version tells nothing.
+    let cx = self::cx(&tree);
+    recorded(&cx, key, 2, "usage\n");
+    let desktop = Desktop::load(&cx).unwrap();
+    let mut program = blank(Some(BINARY));
+    version(&desktop, &mut program, true).unwrap();
+    assert_eq!(program, blank(Some(BINARY)));
+}
+
+#[test]
+fn an_i3status_rs_too_old_for_a_doctor_once_per_binary() {
+    let tree = tree();
+    sway_bar_program(&tree, BINARY, Some("0.33.1-1"));
+    tree.file(
+        &format!("{USER_SWAY}/80_bars"),
+        format!("bar {{\n  status_command {BINARY}\n}}\nbar {{\n  status_command relative/i3status-rs\n}}\n"),
+    );
+    let found = proposals(&BarVersion, &tree);
+    assert_eq!(found.len(), 1);
+    assert_eq!(
+        summary(&found[0].finding),
+        (
+            BarVersion::ID,
+            Severity::Warning,
+            vec![Session::Sway],
+            "The sway bar's i3status-rs /opt/regolith-doctor-tests/bin/i3status-rs is version 0.33.1 (from the package i3status-rs), older than 0.40.0, so it has no --doctor to check the bar's configuration",
+            "Install i3status-rs 0.40.0 or newer, Regolith's package or an upstream build alike.",
+        )
+    );
+    assert_eq!(
+        evidence(&found[0].finding),
+        [
+            ev(
+                BINARY,
+                None,
+                "i3status-rs 0.33.1, from the package i3status-rs"
+            ),
+            ev(
+                SWAY_PARTIAL,
+                None,
+                "the shipped bar partial starting i3status-rs"
+            ),
+        ]
+    );
+    assert_eq!(
+        found[0].finding.evidence[0].package.as_deref(),
+        Some("i3status-rs")
+    );
+    // A release with a doctor, and no sway session: nothing.
+    packages(&tree, &[("i3status-rs", "0.40.0", "", &[BINARY])]);
+    assert!(proposals(&BarVersion, &tree).is_empty());
+    std::fs::remove_file(tree.path("/usr/share/wayland-sessions/regolith-wayland.desktop"))
+        .unwrap();
+    assert!(proposals(&BarVersion, &tree).is_empty());
+}
+
+#[test]
+fn the_launch_evidence_names_the_bar_block() {
+    let tree = tree();
+    sway_bar_program(&tree, BINARY, Some("0.30.0"));
+    tree.file(
+        &format!("{USER_SWAY}/80_bar"),
+        format!("bar {{\n  status_command {BINARY}\n}}\n"),
+    )
+    .file(
+        "/etc/regolith/sway/config",
+        format!("include {USER_SWAY}/*\nbar {{\n  status_command {BINARY}\n}}\n"),
+    );
+    let programs = sway_programs(&cx(&tree)).unwrap();
+    let notes: Vec<_> = programs
+        .iter()
+        .map(|p| {
+            let e = super::launch_evidence(p);
+            (e.path.unwrap(), e.line, e.note.unwrap())
+        })
+        .collect();
+    assert_eq!(
+        notes,
+        [
+            ev(
+                &format!("{USER_SWAY}/80_bar"),
+                Some(1),
+                "a user bar block starting i3status-rs"
+            ),
+            ev(
+                "/etc/regolith/sway/config",
+                Some(2),
+                "the bar block starting i3status-rs"
+            ),
+        ]
+    );
+}
+
+const REPORT: &str = "Config: /etc/regolith/i3status-rust/config.toml\nProblems (2)\n1. Configuration does not validate: unknown block 'temperature' behind a feature gate 'sensors'\n   (no fix suggestion)\n2. Block `cpu` cannot be prepared from its configuration: unknown field `intervall`\n   Fix: Use interval.\n";
+
+#[test]
+fn the_bars_own_doctor_report_becomes_findings() {
+    let tree = tree();
+    sway_bar_program(&tree, BINARY, Some("0.41.0"));
+    // The same binary and font twice, a bar with fragments and one with
+    // another font.
+    tree.file(
+        &format!("{USER_SWAY}/80_bars"),
+        format!("bar {{\n  status_command {BINARY} {STATUS_CONFIG}\n}}\nbar {{\n  status_command {BINARY} -d /etc/fragments\n}}\nbar {{\n  status_command {BINARY}\n  font pango:Mono 9\n}}\nbar {{\n  status_command relative/i3status-rs\n}}\n"),
+    );
+    let cx = cx(&tree);
+    recorded(&cx, doctor_key(DEFAULT_FONT), 1, REPORT);
+    recorded(&cx, doctor_key("pango:Mono 9"), 1, "not a report\n");
+    let found = super::doctor::findings(&cx, true).unwrap();
+    let summaries: Vec<_> = found
+        .iter()
+        .map(|f| {
+            (
+                f.id,
+                f.severity,
+                f.message.as_str(),
+                f.fixes.first().map(|x| x.summary.as_str()),
+            )
+        })
+        .collect();
+    assert_eq!(
+        summaries,
+        [
+            (
+                BarDoctor::ID,
+                Severity::Error,
+                "Configuration does not validate: unknown block 'temperature' behind a feature gate 'sensors'",
+                None,
+            ),
+            (
+                BarDoctor::ID,
+                Severity::Warning,
+                "Block `cpu` cannot be prepared from its configuration: unknown field `intervall`",
+                Some("Use interval."),
+            ),
+        ]
+    );
+    assert_eq!(
+        found[0].evidence[0].note.as_deref(),
+        Some(
+            "/opt/regolith-doctor-tests/bin/i3status-rs lacks the sensors block, which was compiled out of this build; the sway bar shows one error line"
+        )
+    );
+    // Where programs may not run, nothing is asked.
+    assert!(super::doctor::findings(&cx, false).unwrap().is_empty());
+    assert!(BarDoctor.run(&cx).unwrap().is_empty());
+}
+
+#[test]
+fn a_regolith_only_setting_names_a_build_no_package_owns() {
+    let tree = tree();
+    sway_bar_program(&tree, BINARY, None);
+    let cx = cx(&tree);
+    let mut key = vec![BINARY.to_owned()];
+    key.extend(doctor::version_args());
+    recorded(&cx, key, 0, "i3status-rs 0.40.1\n");
+    recorded(
+        &cx,
+        doctor_key(DEFAULT_FONT),
+        1,
+        "Problems (1)\n1. Configuration does not validate: Failed to deserialize TOML file /c.toml at line 3: unknown field `regolith_look`\n   (no fix suggestion)\n",
+    );
+    let found = super::doctor::findings(&cx, true).unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].evidence[0].line, Some(3));
+    assert_eq!(
+        found[0].evidence[0].note.as_deref(),
+        Some(
+            "the configuration relies on regolith_look, a setting only Regolith's build of i3status-rs reads, and /opt/regolith-doctor-tests/bin/i3status-rs, a build no installed package owns, does not read it; the sway bar shows one error line"
+        )
+    );
+}
+
+#[test]
+fn the_doctor_is_not_run_without_its_inputs() {
+    let tree = tree();
+    let cx = || cx(&tree);
+    // No sway session.
+    assert!(super::doctor::findings(&cx(), true).unwrap().is_empty());
+    // No bar starting i3status-rs.
+    sway(&tree);
+    assert!(super::doctor::findings(&cx(), true).unwrap().is_empty());
+    // A bar, but no configuration.
+    sway_bar_program(&tree, BINARY, Some("0.41.0"));
+    std::fs::remove_file(tree.path(STATUS_CONFIG)).unwrap();
+    assert!(super::doctor::findings(&cx(), true).unwrap().is_empty());
+    // With the configuration, the run of a binary no test system has fails
+    // to start, which is no finding.
+    tree.file(STATUS_CONFIG, "[[block]]\nblock = \"time\"\n");
+    assert!(super::doctor::findings(&cx(), true).unwrap().is_empty());
+    // A version without a doctor is not asked.
+    packages(&tree, &[("i3status-rs", "0.39.0", "", &[BINARY])]);
+    assert!(super::doctor::findings(&cx(), true).unwrap().is_empty());
+}
+
+#[test]
+fn reconciling_needs_a_readable_home_and_a_configuration() {
+    let tree = tree();
+    sway(&tree);
+    let refused = || vec![Finding::new(BarConfig::ID, Severity::Error, "refused")];
+    // No configuration: the refusal stays.
+    let mut findings = refused();
+    BarDoctor.reconcile(&cx(&tree), &mut findings);
+    assert_eq!(findings, refused());
+    // A home whose resources cannot be read (the tests do not run as
+    // root): nothing is withdrawn.
+    tree.file(STATUS_CONFIG, "[[block]]\nblock = \"time\"\n")
+        .file(XRESOURCES, "wm.bar.position: top\n");
+    std::fs::set_permissions(
+        tree.path(XRESOURCES),
+        std::os::unix::fs::PermissionsExt::from_mode(0o000),
+    )
+    .unwrap();
+    let cx = cx(&tree);
+    recorded(
+        &cx,
+        doctor_key(DEFAULT_FONT),
+        0,
+        "Problems: none statically provable (no live test)\n",
+    );
+    let mut findings = refused();
+    BarDoctor.reconcile(&cx, &mut findings);
+    assert_eq!(findings, refused());
+}
+
+// The models
+
+#[test]
+fn the_sway_bar_configuration_follows_a_home_relative_resource() {
+    let tree = tree();
+    tree.file(
+        XRESOURCES,
+        "wm.bar.status_config: ~/.config/regolith3/i3status-rust/config.toml\n",
+    )
+    .file(
+        &format!("{HOME}/.config/regolith3/i3status-rust/config.toml"),
+        "[[block]]\nblock = \"time\"\n",
+    );
+    let cx = cx(&tree);
+    let resources = doctor_core::resources::Resources::load(&cx.fs, Some(HOME)).unwrap();
+    let config = super::sway_bar(&cx.fs, &resources, Some(HOME)).unwrap();
+    assert_eq!(
+        config.path.as_deref(),
+        Some("/home/user/.config/regolith3/i3status-rust/config.toml")
+    );
+    // Without a home the name is taken as written.
+    let config = super::sway_bar(&cx.fs, &resources, None).unwrap();
+    assert_eq!(config.name, "~/.config/regolith3/i3status-rust/config.toml");
+}
+
+#[test]
+fn the_i3_bar_is_modelled_only_in_its_shipped_form() {
+    let tree = tree();
+    i3(&tree);
+    let cx = cx(&tree);
+    let resources = doctor_core::resources::Resources::load(&cx.fs, Some(HOME)).unwrap();
+    let bar = super::i3_bar(&cx.fs, &resources, Some(HOME))
+        .unwrap()
+        .unwrap();
+    assert_eq!(bar.command, super::I3_STATUS_COMMAND);
+    assert_eq!(bar.bar.read, [SHIPPED_CONF_D]);
+    tree.file(
+        XRESOURCES,
+        "wm.bar.status_command: i3blocks -c ~/.i3blocks\n",
+    );
+    let resources = doctor_core::resources::Resources::load(&cx.fs, Some(HOME)).unwrap();
+    assert!(
+        super::i3_bar(&cx.fs, &resources, Some(HOME))
+            .unwrap()
+            .is_none()
+    );
+}

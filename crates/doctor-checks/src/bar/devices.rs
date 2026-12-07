@@ -211,20 +211,14 @@ fn value_span(
     path: &str,
     line: u32,
 ) -> Result<Option<std::ops::Range<usize>>, CheckError> {
-    let Some(bytes) = fs.read(path)? else {
-        return Ok(None);
-    };
-    let mut start = 0;
-    for (index, text) in bytes.split(|&b| b == b'\n').enumerate() {
-        if index + 1 == line as usize {
-            return Ok(text
-                .iter()
-                .position(|&b| b == b'=')
-                .map(|eq| start + eq + 1..start + text.len()));
-        }
-        start += text.len() + 1;
-    }
-    Ok(None)
+    let bytes = fs.read(path)?.unwrap_or_default();
+    Ok((line as usize).checked_sub(1).and_then(|index| {
+        let lines = || bytes.split(|&b| b == b'\n');
+        let start: usize = lines().take(index).map(|text| text.len() + 1).sum();
+        let text = lines().nth(index)?;
+        let eq = text.iter().position(|&b| b == b'=')?;
+        Some(start + eq + 1..start + text.len())
+    }))
 }
 
 fn current_bytes(

@@ -56,10 +56,7 @@ impl Check for BarDoctor {
     }
 
     fn run(&self, cx: &Context) -> Result<Vec<Finding>, CheckError> {
-        if !cx.programs_allowed() {
-            return Ok(Vec::new());
-        }
-        evaluate(&mut Desktop::load(cx)?)
+        findings(cx, cx.programs_allowed())
     }
 
     fn reconcile(&self, cx: &Context, findings: &mut Vec<Finding>) {
@@ -92,11 +89,16 @@ impl Check for BarDoctor {
     }
 }
 
-fn evaluate(desktop: &mut Desktop<'_>) -> Result<Vec<Finding>, CheckError> {
+/// The findings, when programs may run (`allowed`).
+pub(super) fn findings(cx: &Context, allowed: bool) -> Result<Vec<Finding>, CheckError> {
+    if !allowed {
+        return Ok(Vec::new());
+    }
+    let desktop = &mut Desktop::load(cx)?;
     if !desktop.installed(Session::Sway) {
         return Ok(Vec::new());
     }
-    let programs = status_programs(desktop)?;
+    let programs = status_programs(desktop, true)?;
     if programs.is_empty() {
         return Ok(Vec::new());
     }
