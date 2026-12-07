@@ -173,8 +173,9 @@ fn parse_ast(t: &mut Tokens<'_>, depth: usize) -> Result<Ast, ParseError> {
         return err("expected value");
     };
     let first = token[0];
-    let numeric =
-        first.is_ascii_digit() || (first == b'-' && token.len() > 1 && token[1].is_ascii_digit());
+    // As in GLib, a token that starts with a minus sign is a number:
+    // `-inf` and `-nan` included.
+    let numeric = first.is_ascii_digit() || first == b'-';
     match first {
         b'[' => {
             t.next();
@@ -257,6 +258,10 @@ fn parse_ast(t: &mut Tokens<'_>, depth: usize) -> Result<Ast, ParseError> {
                 let text = std::str::from_utf8(&token[1..]).unwrap_or("");
                 let ty = Type::parse(text)
                     .ok_or_else(|| ParseError("invalid type declaration".into()))?;
+                // The declared type's own levels count toward the limit.
+                if ty.depth() > MAX_DEPTH - depth {
+                    return err("type declaration recurses too deeply");
+                }
                 if !ty.is_definite() {
                     return err("type declarations must be definite");
                 }
@@ -536,12 +541,12 @@ impl Ast {
         Ok(match self {
             Ast::Bool(_) => "Mb".into(),
             Ast::Number(token) => {
-                let hex = token.trim_start_matches('-').starts_with("0x")
-                    || token.trim_start_matches('-').starts_with("0X");
+                // GLib's rule, to the letter: an `e` makes a double unless
+                // the token starts with `0x` exactly.
                 let floating = token.contains('.')
+                    || (!token.starts_with("0x") && token.contains('e'))
                     || token.contains("inf")
-                    || token.contains("nan")
-                    || (!hex && token.contains(['e', 'E']));
+                    || token.contains("nan");
                 if floating { "Md" } else { "MN" }.into()
             }
             Ast::String(_) => "MS".into(),
@@ -680,9 +685,9 @@ fn number(token: &str, ty: &Type) -> Result<Value, ParseError> {
                 .parse()
                 .map_err(|_| ParseError("invalid character in number".into()))?
         } else {
-            let value: f64 = token
-                .parse()
-                .map_err(|_| ParseError("invalid character in number".into()))?;
+            let value = hex_double(token)
+                .or_else(|| token.parse().ok())
+                .ok_or_else(|| ParseError("invalid character in number".into()))?;
             if value.is_infinite() {
                 return err("number too big for any type");
             }
@@ -745,6 +750,41 @@ fn number(token: &str, ty: &Type) -> Result<Value, ParseError> {
         "y" | "q" | "u" | "t" => return out_of_range(),
         _ => return type_error(ty),
     })
+}
+
+/// A hexadecimal floating-point number as `g_ascii_strtod` reads it: a
+/// sign, `0x`, hexadecimal digits with an optional fraction, and an
+/// optional binary exponent (`p`). `None` for any other text.
+fn hex_double(token: &str) -> Option<f64> {
+    let (negative, rest) = match token.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, token.strip_prefix('+').unwrap_or(token)),
+    };
+    let rest = rest
+        .strip_prefix("0x")
+        .or_else(|| rest.strip_prefix("0X"))?;
+    let (mantissa, exponent) = match rest.split_once(['p', 'P']) {
+        Some((mantissa, exponent)) => (mantissa, Some(exponent)),
+        None => (rest, None),
+    };
+    let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    if whole.is_empty() && fraction.is_empty() {
+        return None;
+    }
+    let mut value = 0f64;
+    for c in whole.chars() {
+        value = value * 16.0 + f64::from(c.to_digit(16)?);
+    }
+    let mut scale = 1f64;
+    for c in fraction.chars() {
+        scale /= 16.0;
+        value += f64::from(c.to_digit(16)?) * scale;
+    }
+    if let Some(exponent) = exponent {
+        let exponent: i32 = exponent.parse().ok()?;
+        value *= 2f64.powi(exponent);
+    }
+    Some(if negative { -value } else { value })
 }
 
 /// Whether `s` is a D-Bus object path.
@@ -842,6 +882,60 @@ mod tests {
         ] {
             assert!(p(text, ty).is_err(), "{text:?} as {ty}");
         }
+    }
+
+    #[test]
+    fn numbers_are_read_as_glib_reads_them() {
+        // The expected answers are GLib 2.88's: g_variant_parse, then
+        // g_variant_print.
+        let v = |text: &str| parse_untyped(text).map(|v| v.print());
+        assert_eq!(v("-inf").unwrap(), "-inf");
+        assert_eq!(v("-infinity").unwrap(), "-inf");
+        assert_eq!(v("[-inf, 1.0]").unwrap(), "[-inf, 1.0]");
+        assert_eq!(v("[-0x1e3, 1]").unwrap(), "[-483.0, 1.0]");
+        assert_eq!(v("-0x1e3").unwrap(), "-483.0");
+        assert_eq!(v("0X1e3").unwrap(), "483.0");
+        assert_eq!(v("-0x1.8p3").unwrap(), "-12.0");
+        // A hexadecimal integer written with 0x is an integer, e or not.
+        assert_eq!(v("0x1e3").unwrap(), "483");
+        assert_eq!(v("-0x10").unwrap(), "-16");
+        assert_eq!(v("-1e3").unwrap(), "-1000.0");
+        for text in ["-Infinity", "1E2", "-x", "0x", "-0x", "-5e"] {
+            assert_eq!(
+                v(text).unwrap_err().0,
+                "invalid character in number",
+                "{text}"
+            );
+        }
+        assert_eq!(p("-inf", "d").unwrap(), "-inf");
+        assert_eq!(p("-Infinity", "d").unwrap(), "-inf");
+        assert_eq!(p("[-0x1e3]", "ad").unwrap(), "[-483.0]");
+        assert_eq!(p("0x10", "d").unwrap(), "16.0");
+        assert_eq!(p("-0x1e3", "i").unwrap(), "-483");
+    }
+
+    #[test]
+    fn a_declared_type_counts_toward_the_nesting_limit() {
+        // GLib allows 128 levels in all, the levels of a declared type
+        // included.
+        let nested = |n: usize, ty: &str| {
+            parse_untyped(&format!("{}@{ty} []{}", "[".repeat(n), "]".repeat(n)))
+        };
+        assert!(nested(125, "aai").is_ok());
+        assert!(nested(126, "ai").is_ok());
+        for (n, ty) in [
+            (125, "aaai"),
+            (127, "ai"),
+            (124, "aaaai"),
+            (124, "a(ia{sv})"),
+        ] {
+            assert_eq!(
+                nested(n, ty).unwrap_err().0,
+                "type declaration recurses too deeply",
+                "{n} {ty}"
+            );
+        }
+        assert!(nested(123, "a(ia{sv})").is_ok());
     }
 
     #[test]
