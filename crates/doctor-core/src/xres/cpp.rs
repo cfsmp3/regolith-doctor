@@ -463,10 +463,9 @@ impl<'a> Engine<'a> {
         }
     }
 
-    fn finish(mut self) -> Output {
-        while let Some(frame) = self.frames.pop() {
-            self.close_frame(frame);
-        }
+    /// The run ends with every file closed: the last file at its end, or
+    /// all of them when the run stopped.
+    fn finish(self) -> Output {
         Output {
             files: self.files,
             lines: self.printer.finish(),
@@ -517,9 +516,7 @@ impl<'a> Engine<'a> {
 
     /// Ends the run at `at`: what was produced so far stays.
     fn stop(&mut self, at: Loc) {
-        if self.fatal.is_none() {
-            self.fatal = Some(at);
-        }
+        self.fatal.get_or_insert(at);
         while let Some(frame) = self.frames.pop() {
             self.close_frame(frame);
         }
@@ -631,8 +628,7 @@ impl<'a> Engine<'a> {
                     self.directive(&tok);
                     continue;
                 }
-                if self.skipping() {
-                    self.skip_line();
+                if self.skip_line() {
                     continue;
                 }
                 if self.parsing_args == 0 {
@@ -643,13 +639,20 @@ impl<'a> Engine<'a> {
         }
     }
 
-    fn skip_line(&mut self) {
-        if let Some(frame) = self.frames.last_mut() {
-            let source = frame.source.clone();
-            frame.lexer.quiet = true;
-            frame.lexer.skip_line(&source);
-            frame.lexer.quiet = false;
-        }
+    /// Skips the rest of the line when the current branch is skipped.
+    fn skip_line(&mut self) -> bool {
+        let Some(frame) = self
+            .frames
+            .last_mut()
+            .filter(|f| f.conds.last().is_some_and(|c| c.skipping))
+        else {
+            return false;
+        };
+        let source = frame.source.clone();
+        frame.lexer.quiet = true;
+        frame.lexer.skip_line(&source);
+        frame.lexer.quiet = false;
+        true
     }
 
     /// The next token after macro expansion.
@@ -874,18 +877,13 @@ impl<'a> Engine<'a> {
         let mut out = Vec::new();
         loop {
             match self.get_token() {
-                Item::ArgEnd => break,
-                Item::Eof => break,
+                Item::ArgEnd | Item::Eof => break,
                 item => out.push(item),
             }
         }
-        // The argument's context is on top again once its end is read.
-        while self.contexts.len() > depth {
-            let ctx = self.contexts.pop().unwrap();
-            if let Some(name) = ctx.macro_name {
-                self.disabled.remove(&name);
-            }
-        }
+        // The argument's context, which belongs to no macro, is on top
+        // again once its end is read.
+        self.contexts.truncate(depth);
         out
     }
 
@@ -984,8 +982,10 @@ impl<'a> Engine<'a> {
 
     /// Handles the directive whose `#` is `hash`.
     fn directive(&mut self, hash: &Tok) {
+        // Directives are read from the files with no expansion open, and
+        // an `#if` reads to the end of its line, so the expansions inside
+        // it are all closed when it ends.
         self.in_directive = true;
-        let depth = self.contexts.len();
         if let Some(frame) = self.frames.last_mut() {
             frame.line_done = false;
         }
@@ -1010,23 +1010,22 @@ impl<'a> Engine<'a> {
                 let value = !skipping && self.eval_condition();
                 self.push_cond(skipping, value);
             }
-            Some(b"elif") | Some(b"elifdef") | Some(b"elifndef") => {
+            Some(kind @ (b"elif" | b"elifdef" | b"elifndef")) => {
                 let decide = self
                     .frames
                     .last()
                     .and_then(|f| f.conds.last())
                     .is_some_and(|c| !c.outer_skip && !c.taken);
                 let value = decide
-                    && match word.as_deref() {
-                        Some(b"elif") => self.eval_condition(),
-                        Some(kind) => {
+                    && match kind {
+                        b"elif" => self.eval_condition(),
+                        _ => {
                             let defined = self
                                 .directive_token()
                                 .filter(|t| t.kind == Kind::Name)
                                 .is_some_and(|t| self.macros.contains_key(&t.text));
                             defined == (kind == b"elifdef")
                         }
-                        None => false,
                     };
                 if let Some(cond) = self.frames.last_mut().and_then(|f| f.conds.last_mut()) {
                     cond.skipping = cond.outer_skip || cond.taken || !value;
@@ -1066,28 +1065,23 @@ impl<'a> Engine<'a> {
                 b"error" | b"warning" | b"pragma" | b"ident" | b"sccs" | b"assert" | b"unassert"
                 | b"embed",
             ) => {}
-            // A line marker, `# 33 "file"`, renumbers the lines after it
-            // (for `__LINE__`); it writes nothing.
-            None if name.as_ref().is_some_and(|t| {
-                t.kind == Kind::Number && t.text.iter().all(u8::is_ascii_digit)
-            }) =>
-            {
-                if let Some(number) = &name {
+            None => match &name {
+                // A line marker, `# 33 "file"`, renumbers the lines after it
+                // (for `__LINE__`); it writes nothing.
+                Some(number)
+                    if number.kind == Kind::Number
+                        && number.text.iter().all(u8::is_ascii_digit) =>
+                {
                     self.renumber(at, number);
                 }
-            }
-            // The null directive.
-            None if name.is_none() => {}
+                // The null directive.
+                None => {}
+                Some(_) => self.events.push(Event::NotADirective(at)),
+            },
             _ => self.events.push(Event::NotADirective(at)),
         }
         self.finish_directive_line();
         self.in_directive = false;
-        // Expansions inside the directive (`#if`) leave nothing behind.
-        while self.contexts.len() > depth {
-            if let Some(name) = self.contexts.pop().and_then(|c| c.macro_name) {
-                self.disabled.remove(&name);
-            }
-        }
         if let Some((at, target, angled, path, bytes, display)) = include {
             let index = self.push_file(&path, bytes, display);
             self.events.push(Event::Include {
@@ -1297,27 +1291,24 @@ impl<'a> Engine<'a> {
     /// Evaluates the rest of an `#if` or `#elif` line.
     fn eval_condition(&mut self) -> bool {
         let mut values: Vec<Tok> = Vec::new();
-        loop {
-            match self.get_token() {
-                Item::Tok(t) if t.kind == Kind::Name && &*t.text == b"defined" => {
-                    self.prevent_expansion += 1;
-                    let mut next = self.next_real();
-                    let paren = next.as_ref().is_some_and(|t| t.is(Punct::OpenParen));
-                    if paren {
-                        next = self.next_real();
-                    }
-                    let defined = next
-                        .as_ref()
-                        .is_some_and(|t| t.kind == Kind::Name && self.macros.contains_key(&t.text));
-                    if paren {
-                        self.next_real();
-                    }
-                    self.prevent_expansion -= 1;
-                    values.push(number_tok(i128::from(defined)));
+        while let Some(t) = self.next_real() {
+            if t.kind == Kind::Name && &*t.text == b"defined" {
+                self.prevent_expansion += 1;
+                let mut next = self.next_real();
+                let paren = next.as_ref().is_some_and(|t| t.is(Punct::OpenParen));
+                if paren {
+                    next = self.next_real();
                 }
-                Item::Tok(t) => values.push(t),
-                Item::Pad(_) => {}
-                Item::Eof | Item::ArgEnd => break,
+                let defined = next
+                    .as_ref()
+                    .is_some_and(|t| t.kind == Kind::Name && self.macros.contains_key(&t.text));
+                if paren {
+                    self.next_real();
+                }
+                self.prevent_expansion -= 1;
+                values.push(number_tok(i128::from(defined)));
+            } else {
+                values.push(t);
             }
         }
         let mut parser = ExprParser {
@@ -1715,10 +1706,8 @@ impl Printer {
     }
 
     fn note_macro(&mut self, name: String) {
-        if let Some(line) = self.current.as_mut() {
-            if !line.macros.contains(&name) {
-                line.macros.push(name);
-            }
+        if let Some(line) = self.current.as_mut().filter(|l| !l.macros.contains(&name)) {
+            line.macros.push(name);
         }
     }
 
@@ -1964,5 +1953,435 @@ mod tests {
         assert_eq!(normalize("/a/./b/../c//").as_deref(), Some("/a/c"));
         assert_eq!(normalize("/../x").as_deref(), Some("/x"));
         assert_eq!(normalize("x"), None);
+    }
+
+    #[test]
+    fn builtins_give_the_line_the_file_and_a_counter() {
+        let tree = TempTree::new();
+        tree.file(
+            "/builtins.x",
+            r#"wm.l: __LINE__
+#line 100
+wm.l2: __LINE__
+#line bogus
+wm.l3: __LINE__
+wm.f: __FILE__ __BASE_FILE__ __FILE_NAME__ __INCLUDE_LEVEL__
+wm.c: __COUNTER__ __COUNTER__
+#include "inc.x"
+# 7 "other"
+wm.l4: __LINE__
+wm.d: __DATE__ __TIME__ __TIMESTAMP__
+"#,
+        );
+        tree.file(
+            "/inc.x",
+            r#"wm.i: __FILE__ __BASE_FILE__ __FILE_NAME__ __INCLUDE_LEVEL__ __LINE__
+"#,
+        );
+        let out = run(&tree, "/builtins.x", Layout::Logical);
+        assert_eq!(
+            text(&out),
+            [
+                "wm.l: 1",
+                "wm.l2: 100",
+                // `#line` with no number changes nothing.
+                "wm.l3: 102",
+                r#"wm.f: "/builtins.x" "/builtins.x" "builtins.x" 0"#,
+                "wm.c: 0 1",
+                r#"wm.i: "/inc.x" "/builtins.x" "inc.x" 1 1"#,
+                // A line marker renumbers the lines after it.
+                "wm.l4: 7",
+                // No clock: the date and time are GCC's placeholders.
+                r#"wm.d: "??? ?? ????" "??:??:??" "??? ??? ?? ??:??:?? ????""#,
+            ]
+        );
+        // A name with a quote and a backslash is escaped in the string.
+        let fs = RootFs::new(tree.root()).unwrap();
+        let options = Options {
+            layout: Layout::Logical,
+            include_dirs: Vec::new(),
+            defines: Vec::new(),
+            stdin: false,
+        };
+        let out = preprocess_bytes(
+            &fs,
+            "/d/q\"a\\b",
+            b"wm.f: __FILE__ __FILE_NAME__\n".to_vec(),
+            &options,
+        );
+        assert_eq!(text(&out), [r#"wm.f: "/d/q\"a\\b" "q\"a\\b""#]);
+        // A relative name reads quoted includes from the root.
+        let out = preprocess_bytes(
+            &fs,
+            "f",
+            b"wm.f: __FILE__\n#include \"inc.x\"\n".to_vec(),
+            &options,
+        );
+        assert_eq!(text(&out)[0], r#"wm.f: "f""#);
+        assert_eq!(out.files[1].path, "/inc.x");
+    }
+
+    #[test]
+    fn elif_elifdef_elifndef_and_a_second_else() {
+        let (i3, sway) = both(
+            r#"#define ONE 1
+#if 0
+#elif ONE
+wm.a: elif
+#elif 1
+wm.no: x
+#else
+wm.no2: x
+#endif
+#ifdef NOPE
+#elifdef ONE
+wm.b: elifdef
+#elifdef ONE
+wm.no3: x
+#endif
+#ifndef ONE
+#elifndef NOPE
+wm.c: elifndef
+#endif
+#ifdef NOPE
+#elifdef
+wm.no4: x
+#endif
+#if 0
+#if 1
+wm.no5: nested
+#elif 1
+wm.no6: nested
+#else
+wm.no7: nested
+#endif
+#ifdef ONE
+#elifdef ONE
+#endif
+#endif
+#if 1
+wm.e: first
+#else
+wm.no8: x
+#else
+wm.no9: x
+#endif
+"#,
+        );
+        assert_eq!(
+            i3,
+            [
+                "wm.a: elif",
+                "wm.b: elifdef",
+                "wm.c: elifndef",
+                "wm.e: first"
+            ]
+        );
+        assert_eq!(i3, sway);
+    }
+
+    #[test]
+    fn if_expressions_follow_the_c_operators() {
+        let (i3, _) = both(
+            r#"#define ONE 1
+#if 1 ? 2 : 0
+wm.t1: yes
+#endif
+#if 0 ? 1 : 0
+wm.t2: no
+#endif
+#if 1 ? 1
+wm.t3: no
+#endif
+#if 0 || 2
+wm.or: yes
+#endif
+#if 0 | 2
+wm.bor: yes
+#endif
+#if 3 ^ 3
+wm.xor: no
+#endif
+#if 6 & 3
+wm.band: yes
+#endif
+#if 2 == 2 && 2 != 3
+wm.eq: yes
+#endif
+#if 1 < 2 && 2 <= 2 && 3 > 2 && 4 >= 4
+wm.cmp: yes
+#endif
+#if (1 << 2) == 4 && (8 >> 1) == 4
+wm.shift: yes
+#endif
+#if 1 << -1
+wm.negshift: no
+#endif
+#if (1 << 200) == 0 && (1 >> 200) == 0
+wm.bigshift: yes
+#endif
+#if 2 + 3 * 4 == 14 && 5 - 6 == -1 && 7 / 2 == 3 && 7 % 4 == 3
+wm.arith: yes
+#endif
+#if !0 && -1 < 0 && +1 && ~0 == -1
+wm.unary: yes
+#endif
+#if (1 + 2) * 3 == 9
+wm.paren: yes
+#endif
+#if (1
+wm.open: no
+#endif
+#if 'a' == 97
+wm.char: yes
+#endif
+#if true && !false && !foo
+wm.names: yes
+#endif
+#if "s"
+wm.str: no
+#endif
+#if 0x1F == 31 && 0X10 == 16 && 0b101 == 5 && 0B11 == 3 && 017 == 15 && 10UL == 10 && 1'000 == 1000
+wm.ints: yes
+#endif
+#if defined ONE && defined(ONE) && !defined NOPE
+wm.defined: yes
+#endif
+#if defined
+wm.bare: no
+#endif
+#if
+wm.empty: no
+#endif
+#if 1 2
+wm.junk: no
+#endif
+#if ONE + ONE == 2
+wm.macro: yes
+#endif
+"#,
+        );
+        assert_eq!(
+            i3,
+            [
+                "wm.t1: yes",
+                "wm.or: yes",
+                "wm.bor: yes",
+                "wm.band: yes",
+                "wm.eq: yes",
+                "wm.cmp: yes",
+                "wm.shift: yes",
+                "wm.bigshift: yes",
+                "wm.arith: yes",
+                "wm.unary: yes",
+                "wm.paren: yes",
+                "wm.char: yes",
+                "wm.names: yes",
+                "wm.ints: yes",
+                "wm.defined: yes",
+                "wm.macro: yes",
+            ]
+        );
+    }
+
+    #[test]
+    fn malformed_definitions_define_nothing_and_variadics_and_pastes_work() {
+        let (i3, _) = both(
+            r#"#define
+#define 3 x
+#define defined x
+#define F(a
+#define G(a b) x
+#define H(a,) x
+#define I(..., a) x
+#define V(...) [__VA_ARGS__]
+#define W(a, ...) <a|__VA_ARGS__>
+#define N(a...) {a}
+#define P1 ## x
+#define P2 x ##
+#define S(a) #b
+#define E() empty
+#define PASTE(a,b) a ## b
+#define CAT(a,b) a##b##c
+wm.v: V() V(1) V(1, 2) W(1) W(1, 2, 3) N(1, 2) E() E( ) P1 P2 S(1) F G H I
+wm.p: PASTE(x, y) PASTE(+, =) PASTE(a, +) CAT(1,2) PASTE(,y) PASTE(x,) PASTE(,)
+"#,
+        );
+        assert_eq!(
+            i3,
+            [
+                "wm.v: [] [1] [1, 2] <1|> <1|2, 3> {1, 2} empty empty P1 P2 S(1) F G H I",
+                "wm.p: xy += a + 12c y x",
+            ]
+        );
+    }
+
+    #[test]
+    fn arguments_nest_run_out_and_end_inside_an_argument() {
+        let (i3, _) = both(
+            r#"#define ID(x) x
+#define F(a) [a]
+#define FL F(
+#define H(x) F x
+#define T(a, b) a/b
+wm.n: T((1, 2), 3) F((x))
+wm.h: H() z H(1)
+wm.r: ID(F)(2)
+wm.u: ID(FL 1) end
+wm.q: F
+"#,
+        );
+        assert_eq!(
+            i3,
+            [
+                "wm.n: (1, 2)/3 [(x)]",
+                "wm.h: F z F 1",
+                "wm.r: [2]",
+                "wm.u: F end",
+                "wm.q: F"
+            ]
+        );
+        // An argument list the file never closes: the name stays.
+        let tree = TempTree::new();
+        tree.file(
+            "/f",
+            r#"#define F(a, b) a+b
+wm.x: before F(1,
+2
+"#,
+        );
+        let out = run(&tree, "/f", Layout::Logical);
+        assert_eq!(text(&out), ["wm.x: before F"]);
+        assert_eq!(out.fatal, None);
+    }
+
+    #[test]
+    fn include_limits_repeats_and_targets_that_are_no_file() {
+        let tree = TempTree::new();
+        // A file that includes itself stops at GCC's nesting limit.
+        tree.file("/r", "wm.r: x\n#include \"r\"\n");
+        let out = run(&tree, "/r", Layout::Logical);
+        assert_eq!(out.lines.len(), MAX_INCLUDE_DEPTH);
+        assert_eq!(out.files.len(), 1);
+        assert_eq!(out.fatal, None);
+        let missing: Vec<&Event> = out
+            .events
+            .iter()
+            .filter(|e| matches!(e, Event::Include { found: None, .. }))
+            .collect();
+        assert_eq!(missing.len(), 1);
+        // A file opened too often ends the run.
+        let mut many = String::from("wm.before: 1\n");
+        many.push_str(&"#include \"e\"\n".repeat(MAX_FILES_OPENED));
+        many.push_str("wm.after: 1\n");
+        tree.file("/m", many).file("/e", "");
+        let out = run(&tree, "/m", Layout::Logical);
+        assert_eq!(text(&out), ["wm.before: 1"]);
+        assert_eq!(out.files.len(), 2);
+        assert_eq!(
+            out.fatal,
+            Some(Loc {
+                file: 0,
+                line: MAX_FILES_OPENED as u32 + 1
+            })
+        );
+        // An empty target is skipped; a directory ends the run.
+        tree.dir("/dir");
+        tree.file("/d", "#include \"\"\nwm.a: 1\n#include \"dir\"\nwm.b: 2\n");
+        let out = run(&tree, "/d", Layout::Logical);
+        assert_eq!(text(&out), ["wm.a: 1"]);
+        assert_eq!(out.fatal, Some(Loc { file: 0, line: 3 }));
+    }
+
+    #[test]
+    fn empty_lines_and_macros_used_twice_on_a_line() {
+        let tree = TempTree::new();
+        tree.file("/f", "#define EMPTY\n#define K k\nEMPTY\nwm.K.K: 1\n");
+        let out = run(&tree, "/f", Layout::Logical);
+        assert_eq!(text(&out), ["wm.k.k: 1"]);
+        assert_eq!(out.lines[0].macros, ["K"]);
+    }
+
+    #[test]
+    fn runaway_expansion_ends_the_run() {
+        let tree = TempTree::new();
+        let mut input = String::from("#define A x x x x x x x x x x\n");
+        for (name, inner) in [
+            ("B", "A"),
+            ("C", "B"),
+            ("D", "C"),
+            ("E", "D"),
+            ("F", "E"),
+            ("G", "F"),
+        ] {
+            input.push_str(&format!("#define {name} {}\n", [inner; 10].join(" ")));
+        }
+        input.push_str("wm.before: 1\nwm.big: G\nwm.after: 1\n");
+        tree.file("/f", input);
+        let out = run(&tree, "/f", Layout::Logical);
+        assert_eq!(out.fatal, Some(Loc { file: 0, line: 9 }));
+        assert_eq!(text(&out)[0], "wm.before: 1");
+        assert_eq!(out.lines.len(), 2);
+        // What came before the limit stays: every token but the last.
+        let big = String::from_utf8_lossy(&out.lines[1].text).into_owned();
+        assert!(big.starts_with("wm.big: x x x"));
+        let xs = big.split(' ').filter(|t| *t == "x").count();
+        assert!((MAX_TOKENS - 20..MAX_TOKENS).contains(&xs), "{xs}");
+    }
+
+    #[test]
+    fn stray_conditionals_missing_names_twice_used_and_stringified_arguments() {
+        let (i3, sway) = both(
+            r#"#elif 1
+wm.a: after stray elif
+#else
+wm.b: after stray else
+#endif
+#undef
+#undef 3
+#line
+#
+#define TWICE(x) x x
+#define Q(x) #x
+#define CALL(y) Q(y z)
+#define BS(x) #x
+wm.t: TWICE(1 2)
+wm.s: CALL(1) CALL()
+wm.q: BS(a \) BS(\\) BS(a \ b)
+"#,
+        );
+        assert_eq!(
+            i3,
+            [
+                "wm.a: after stray elif",
+                "wm.b: after stray else",
+                "wm.t: 1 2 1 2",
+                r#"wm.s: "1 z" "z""#,
+                // An odd final backslash is dropped from the string.
+                r#"wm.q: "a " "\\" "a \ b""#,
+            ]
+        );
+        assert_eq!(i3, sway);
+    }
+
+    #[test]
+    fn from_standard_input_a_quoted_include_is_named_as_written() {
+        let tree = TempTree::new();
+        tree.file("/home/user/x", "wm.f: __FILE__\n#include \"inc.x\"\n")
+            .file("/home/user/inc.x", "wm.i: __FILE__ __FILE_NAME__\n");
+        let out = run(&tree, "/home/user/x", Layout::Physical);
+        assert_eq!(
+            text(&out),
+            [r#"wm.f: "<stdin>""#, r#"wm.i: "inc.x" "inc.x""#]
+        );
+    }
+
+    #[test]
+    fn a_punctuator_after_the_hash_is_no_directive() {
+        let tree = TempTree::new();
+        tree.file("/f", "#!x\nwm.a: 1\n");
+        let out = run(&tree, "/f", Layout::Logical);
+        assert_eq!(text(&out), ["wm.a: 1"]);
+        assert_eq!(out.events, [Event::NotADirective(Loc { file: 0, line: 1 })]);
     }
 }

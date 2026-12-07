@@ -390,32 +390,36 @@ impl Resolver<'_> {
 /// by modification time when some folder reports no birth time; the
 /// built-in default when there is no folder.
 pub fn default_look(fs: &RootFs) -> String {
-    let folders = look_folders(fs, LOOK_ROOT);
+    newest_look(look_folders(fs, LOOK_ROOT), &|path, birth| {
+        let host = fs.host_path(fs.canonical(path).ok().flatten()?).ok()?;
+        let meta = std::fs::metadata(host).ok()?;
+        let born = meta.created().ok().filter(|t| *t > SystemTime::UNIX_EPOCH);
+        let modified = meta.modified().ok();
+        if birth { born } else { modified }
+    })
+}
+
+/// The newest of `folders` by `time(folder, true)`, its birth time, or by
+/// `time(folder, false)`, its modification time, when some folder has no
+/// birth time; the first folder when some has neither, and the built-in
+/// default when there is no folder.
+fn newest_look(folders: Vec<String>, time: &dyn Fn(&str, bool) -> Option<SystemTime>) -> String {
     let times = |birth: bool| -> Option<Vec<(SystemTime, String)>> {
         folders
             .iter()
-            .map(|path| {
-                let host = fs.host_path(fs.canonical(path).ok().flatten()?).ok()?;
-                let meta = std::fs::metadata(host).ok()?;
-                let time = if birth {
-                    meta.created()
-                        .ok()
-                        .filter(|t| *t > SystemTime::UNIX_EPOCH)?
-                } else {
-                    meta.modified().ok()?
-                };
-                Some((time, path.clone()))
-            })
+            .map(|path| Some((time(path, birth)?, path.clone())))
             .collect()
     };
-    let Some(mut dated) = times(true).or_else(|| times(false)) else {
-        return folders
-            .first()
-            .cloned()
-            .unwrap_or_else(|| BUILTIN_DEFAULT_LOOK.to_owned());
-    };
+    // Without a time for every folder, the first folder.
+    let mut dated = times(true).or_else(|| times(false)).unwrap_or_else(|| {
+        folders
+            .iter()
+            .take(1)
+            .map(|path| (SystemTime::UNIX_EPOCH, path.clone()))
+            .collect()
+    });
     // Newest first; among equal times the first name, as `ls -t` does.
-    dated.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    dated.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
     dated
         .into_iter()
         .next()
@@ -635,5 +639,81 @@ mod tests {
         // The sway session does not read it.
         let sway = resolve(&fs, Some(&home), Session::Sway);
         assert!(sway.merges.iter().all(|m| m.path != SYSTEM_RESOURCES));
+    }
+
+    #[test]
+    fn home_files_of_the_root_and_of_a_home() {
+        let root = HomeFiles::new("/");
+        assert_eq!(root.home, "/");
+        assert_eq!(root.xresources(), "/.Xresources");
+        assert_eq!(root.looks(), "/.config/regolith3/looks");
+        assert!(root.contains("/etc/x"));
+        assert_eq!(root.tilde("/etc/x"), "/etc/x");
+        let home = HomeFiles::new("/home/user/");
+        assert_eq!(home.home, HOME);
+        assert_eq!(home.looks(), "/home/user/.config/regolith3/looks");
+        assert!(home.contains(HOME) && home.contains("/home/user/a"));
+        assert!(!home.contains("/home/username"));
+        assert_eq!(home.tilde("/home/user/a"), "~/a");
+        assert_eq!(home.tilde("/home/username"), "/home/username");
+        assert_eq!(home.tilde("/etc/x"), "/etc/x");
+    }
+
+    #[test]
+    fn without_a_home_only_the_system_files_and_the_look_are_read() {
+        let tree = tree();
+        let fs = RootFs::new(tree.root()).unwrap();
+        let i3 = resolve(&fs, None, Session::I3);
+        assert_eq!(value(&i3, "customization").as_deref(), Some("-color"));
+        assert_eq!(value(&i3, "regolith.look").as_deref(), Some("default"));
+        let sway = resolve(&fs, None, Session::Sway);
+        assert_eq!(value(&sway, "regolith.look").as_deref(), Some("default"));
+        // A pattern is no key: the resource manager matches only names.
+        assert_eq!(i3.lookup(b"wm*inner.size"), None);
+    }
+
+    #[test]
+    fn files_that_cannot_be_read_are_not_merged() {
+        use std::os::unix::fs::PermissionsExt;
+        let tree = tree();
+        // A directory where the user's file would be, and a system file
+        // nobody may read.
+        tree.dir(&format!("{HOME}/.Xresources"));
+        let fs = RootFs::new(tree.root()).unwrap();
+        let home = HomeFiles::new(HOME);
+        let i3 = resolve(&fs, Some(&home), Session::I3);
+        assert!(
+            i3.merges
+                .iter()
+                .all(|m| m.path != format!("{HOME}/.Xresources"))
+        );
+        let tree = TempTree::new();
+        tree.file(SYSTEM_RESOURCES, "Xft.dpi: 96\n");
+        let path = tree.path(SYSTEM_RESOURCES);
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // Root reads it anyway; anyone else cannot.
+        let readable = std::fs::read(&path).is_ok();
+        let fs = RootFs::new(tree.root()).unwrap();
+        let i3 = resolve(&fs, None, Session::I3);
+        assert_eq!(value(&i3, "Xft.dpi").is_some(), readable);
+    }
+
+    #[test]
+    fn the_newest_look_by_birth_then_by_modification() {
+        let at = |s: u64| SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(s);
+        let folders = || vec!["/l/b".to_owned(), "/l/a".to_owned(), "/l/c".to_owned()];
+        // Newest birth wins; equal times go to the first name.
+        let born = |path: &str, _: bool| Some(at(if path == "/l/c" { 10 } else { 20 }));
+        assert_eq!(newest_look(folders(), &born), "/l/a");
+        // One folder without a birth time: modification times decide.
+        let modified = |path: &str, birth: bool| match (path, birth) {
+            ("/l/c", true) => None,
+            ("/l/c", false) => Some(at(30)),
+            _ => Some(at(5)),
+        };
+        assert_eq!(newest_look(folders(), &modified), "/l/c");
+        // No time at all: the first folder; no folder: the built-in one.
+        assert_eq!(newest_look(folders(), &|_, _| None), "/l/b");
+        assert_eq!(newest_look(Vec::new(), &born), BUILTIN_DEFAULT_LOOK);
     }
 }

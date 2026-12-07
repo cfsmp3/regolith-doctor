@@ -711,4 +711,67 @@ mod tests {
         assert!(avoid_paste(Kind::Name, b"a", Kind::Number, b"0x1f"));
         assert!(!avoid_paste(Kind::Name, b"a", Kind::Number, b"1.5"));
     }
+
+    #[test]
+    fn lines_of_an_empty_text_and_beyond_the_last() {
+        assert_eq!(Source::new(Vec::new()).line_count(), 0);
+        let src = Source::new(b"a\nb".to_vec());
+        assert_eq!(src.line(2), b"b");
+        assert_eq!(src.line(3), b"");
+        assert_eq!(src.line(0), b"");
+    }
+
+    #[test]
+    fn include_operands_after_comments_and_operands_that_are_none() {
+        let operand = |text: &str| {
+            let src = Source::new(text.as_bytes().to_vec());
+            Lexer::new()
+                .peek_include_operand(&src)
+                .map(|(open, range)| (open, String::from_utf8_lossy(&src.text[range]).into_owned()))
+        };
+        assert_eq!(operand(" /* a */ \"x\""), Some((b'"', "x".into())));
+        assert_eq!(operand("<y> z"), Some((b'<', "y".into())));
+        assert_eq!(operand("MACRO"), None);
+        assert_eq!(operand("\"open\nx\""), None);
+        assert_eq!(operand("/* never closed"), None);
+    }
+
+    #[test]
+    fn skipped_comments_are_not_noted_and_open_prefixed_literals_are_other() {
+        let src = Source::new(b"/* noted */\n/* skipped */ x\n".to_vec());
+        let mut lexer = Lexer::new();
+        assert!(lexer.next(&src, true).is_none());
+        lexer.quiet = true;
+        lexer.skip_line(&src);
+        lexer.quiet = false;
+        assert_eq!(lexer.comments.len(), 1);
+        assert_eq!(lexer.comments[0].line, 1);
+        let src = Source::new(b"u8\"open".to_vec());
+        assert_eq!(
+            Lexer::new().next(&src, true).map(|t| t.kind),
+            Some(Kind::Other)
+        );
+    }
+
+    #[test]
+    fn spacing_between_every_punctuator_that_pastes() {
+        let p = |s: &str| Kind::Punct(PUNCTUATORS.iter().find(|(t, _)| *t == s).unwrap().1);
+        for (a, b) in [
+            ("<", "="),
+            (">", ">"),
+            ("%", ":"),
+            ("&", "&"),
+            ("|", "|"),
+            ("->", "*"),
+            ("#", "#"),
+            ("<=", ">"),
+        ] {
+            assert!(
+                avoid_paste(p(a), a.as_bytes(), p(b), b.as_bytes()),
+                "{a} {b}"
+            );
+        }
+        assert!(avoid_paste(Kind::Other, b"\\", Kind::Name, b"u"));
+        assert!(!avoid_paste(Kind::Str, b"\"s\"", Kind::Name, b"x"));
+    }
 }

@@ -270,7 +270,7 @@ mod tests {
             "/etc/regolith/sway/config",
             "bindsym $mod+$ws1_key workspace number $ws1\n\
              bindsym --to-code --no-warn $mod+Shift+$ws2_key move container to workspace $ws2\n\
-             bindcode $alt+49 exec $term\n  bindsym x exec $other\n",
+             bindcode $alt+49 exec $term\n  bindsym x exec $other\nbindsym --release\n",
         );
         tree.file(
             "/home/user/.config/regolith3/sway/config.d/50_mine",
@@ -281,5 +281,95 @@ mod tests {
         let found = binding_key_variables(&fs, Some(&home), Session::Sway);
         let found: Vec<&str> = found.iter().map(String::as_str).collect();
         assert_eq!(found, ["$alt", "$mine", "$mod", "$ws1_key", "$ws2_key"]);
+    }
+
+    fn found(fs: &RootFs, home: Option<&HomeFiles>) -> Vec<(String, String, String)> {
+        readers(fs, home, Session::I3)
+            .into_iter()
+            .map(|r| (r.path, r.key, r.default))
+            .collect()
+    }
+
+    #[test]
+    fn a_users_root_configuration_tildes_and_lines_that_set_nothing() {
+        let tree = TempTree::new();
+        tree.file(
+            "/home/user/.config/regolith3/i3/config",
+            "set_from_resource $a wm.a 1\ninclude ~/.config/regolith3/common-wm/config.d/*\n\
+             include ~/.config/regolith3/common-wm/config.d/*\ninclude ~\ninclude ~other/x\ninclude\n",
+        );
+        tree.file(
+            "/home/user/.config/regolith3/common-wm/config.d/10_c",
+            "set_from_resourcex $x wm.x\nset_from_resource \nset_from_resource $v\nset_from_resource\t$c wm.c 2\n",
+        );
+        tree.dir("/home/user/.config/regolith3/common-wm/config.d/20_dir");
+        tree.file(
+            "/usr/share/regolith/common/config.d/30_s",
+            "set_from_resource $s wm.s 3\n",
+        );
+        let fs = RootFs::new(tree.root()).unwrap();
+        let home = HomeFiles::new("/home/user");
+        assert_eq!(
+            found(&fs, Some(&home)),
+            [
+                (
+                    "/home/user/.config/regolith3/i3/config".into(),
+                    "wm.a".into(),
+                    "1".into()
+                ),
+                (
+                    "/home/user/.config/regolith3/common-wm/config.d/10_c".into(),
+                    "wm.c".into(),
+                    "2".into()
+                ),
+                (
+                    "/usr/share/regolith/common/config.d/30_s".into(),
+                    "wm.s".into(),
+                    "3".into()
+                ),
+            ]
+        );
+        assert_eq!(
+            include_order(
+                b"include ~\ninclude ~/a/*\ninclude ~other/x\ninclude ~/a\n",
+                Some(&home)
+            ),
+            ["/home/user", "/home/user/a", "~other/x"]
+        );
+    }
+
+    #[test]
+    fn without_a_home_the_system_root_and_directories_are_read() {
+        let tree = TempTree::new();
+        tree.file(
+            "/etc/regolith/i3/config",
+            "set_from_resource $r wm.r 0\ninclude $HOME/.config/regolith3/i3/config.d/*\ninclude /usr/share/regolith/i3/config.d/*\n",
+        );
+        tree.file(
+            "/usr/share/regolith/i3/config.d/10_i",
+            "set_from_resource $i wm.i 1\n",
+        );
+        tree.file(
+            "/usr/share/regolith/common/config.d/10_c",
+            "set_from_resource $c wm.c 2\n",
+        );
+        let fs = RootFs::new(tree.root()).unwrap();
+        assert_eq!(
+            found(&fs, None),
+            [
+                ("/etc/regolith/i3/config".into(), "wm.r".into(), "0".into()),
+                (
+                    "/usr/share/regolith/i3/config.d/10_i".into(),
+                    "wm.i".into(),
+                    "1".into()
+                ),
+                (
+                    "/usr/share/regolith/common/config.d/10_c".into(),
+                    "wm.c".into(),
+                    "2".into()
+                ),
+            ]
+        );
+        assert_eq!(include_order(b"include $HOME/x/*\n", None), ["$HOME/x"]);
     }
 }
