@@ -1,0 +1,493 @@
+//! The XRES checks on small trees: each finding whole, and the cases where
+//! a check stays silent.
+
+use doctor_core::testutil::TempTree;
+use doctor_core::{Check, Context, RootFs};
+
+use super::*;
+
+const HOME: &str = "/home/user";
+const USER: &str = "/home/user/.config/regolith3/Xresources";
+const XRESOURCES: &str = "/home/user/.Xresources";
+
+/// Both sessions installed, with root configurations that read a few
+/// keys, and the home.
+fn tree() -> TempTree {
+    let t = TempTree::new();
+    let readers = "set_from_resource $mod wm.mod Mod4\nset_from_resource $alt wm.alt Mod1\nset_from_resource $gaps wm.gaps 8\nset_from_resource $lock_i3 wm.program.lock_i3 i3lock\nset_from_resource $lock_sway wm.program.lock_sway swaylock\nset_from_resource $display wm.clamshell.display eDP-1\nset_from_resource $battery wm.lidclose.action.battery suspend\nset_from_resource $power wm.lidclose.action.power suspend\n";
+    t.file(
+        "/var/lib/dpkg/status",
+        "Package: regolith-session-common\nStatus: install ok installed\nArchitecture: all\nVersion: 1\n\n",
+    )
+    .file("/usr/share/xsessions/regolith-x11.desktop", "[Desktop Entry]\nName=Regolith\n")
+    .file("/usr/share/wayland-sessions/regolith-wayland.desktop", "[Desktop Entry]\nName=Regolith on Wayland\n")
+    .file("/usr/share/gnome-session/sessions/regolith-x11.session", "[GNOME Session]\nName=Regolith\n")
+    .file("/usr/share/gnome-session/sessions/regolith-wayland.session", "[GNOME Session]\nName=Regolith on Wayland\n")
+    .file("/etc/regolith/i3/config", readers)
+    .file("/etc/regolith/sway/config", readers)
+    .dir(HOME);
+    t
+}
+
+fn context(t: &TempTree) -> Context {
+    let mut cx = Context::new(RootFs::new(t.root()).unwrap());
+    cx.home = Some(HOME.into());
+    cx
+}
+
+/// The findings of a check, each as text.
+fn found(check: &dyn Check, t: &TempTree) -> Vec<String> {
+    check
+        .fixes(&context(t))
+        .unwrap()
+        .iter()
+        .map(|p| crate::shown::finding(&p.finding))
+        .collect()
+}
+
+/// One splice: the file, the range, the bytes expected there and the
+/// bytes put in their place.
+type Splice<'a> = (&'a str, std::ops::Range<usize>, &'a [u8], &'a [u8]);
+
+/// The repair that splices `with` over `expect` at `range` of each file.
+fn splices(edits: &[Splice<'_>]) -> doctor_core::fix::Repair {
+    doctor_core::fix::Repair::Edits(
+        edits
+            .iter()
+            .map(|(path, range, expect, with)| doctor_core::fix::FileEdit {
+                path: (*path).to_owned(),
+                edit: doctor_core::fix::Edit::Splice {
+                    range: range.clone(),
+                    expect: expect.to_vec(),
+                    with: with.to_vec(),
+                },
+            })
+            .collect(),
+    )
+}
+
+const MESSY: &str = "#not a directive\nwm.gaps: 8 // comment\nwm.alt: Mod1 /* spans\nlines */ x\n#define FOO bar\nwm.FOO: 1\nnocolonline\nwm*gaps: 3\nregolith.clamshell.action: suspend\nwm.program.lock: xlock\ni3-wm.mod: Mod4\nwm.gaps: wide\nwm.gpas: 8\nwm.mod: Mod4 \\\n  x\n#include \"missing-file\"\nafter: 1\n";
+
+fn messy() -> TempTree {
+    let t = tree();
+    t.file(USER, MESSY).file(XRESOURCES, "wm.gaps: 9\n");
+    t
+}
+
+#[test]
+fn lines_the_preprocessor_and_the_parsers_read_differently() {
+    let t = messy();
+    let fixes = Mangled.fixes(&context(&t)).unwrap();
+    let report = "fix ReportOnly: Remove the comment from the value; put comments on lines of their own, starting with `!`.";
+    assert_eq!(
+        fixes
+            .iter()
+            .map(|p| crate::shown::finding(&p.finding))
+            .collect::<Vec<_>>(),
+        [
+            format!(
+                "Warning this `#` line is not a preprocessor directive, so the line is dropped; comments in resource files start with `!`\n  at {USER}:1 #not a directive\n  fix Auto: Start the comment with `!` instead of `#`."
+            ),
+            format!(
+                "Warning `#include` names `missing-file`, which does not exist; the preprocessor stops there and nothing after this line loads\n  at {USER}:16 missing-file\n  fix ReportOnly: Create the file, correct its name, or remove the line."
+            ),
+            format!(
+                "Warning `//` inside the value starts a comment, so the value is cut there\n  at {USER}:2 wm.gaps: 8 // comment\n  {report}"
+            ),
+            format!(
+                "Warning a `/*` comment inside the value spans lines 3 to 4; the preprocessor removes it with everything it covers\n  at {USER}:3 wm.alt: Mod1 /* spans\n  {report}"
+            ),
+            format!(
+                "Warning the preprocessor turns this line into `wm.bar: 1` (macro `FOO`)\n  at {USER}:6 wm.bar: 1\n  fix ReportOnly: Rename the macro or the word it replaces, or `#undef` it before the line."
+            ),
+            format!(
+                "Warning `nocolonline` has no `:`, so it sets nothing\n  at {USER}:7 nocolonline\n  fix ReportOnly: Write the line as `key: value`, or make it a comment starting with `!`."
+            ),
+            format!(
+                "Warning sway ignores `wm*gaps`: its keys hold only letters, digits, `.`, `_` and `-`, so only i3 reads this line\n  at {USER}:8 wm*gaps\n  fix ReportOnly: Write the key out in full as a plain dotted name."
+            ),
+            format!(
+                "Warning the text after this comment spanning lines is a line of its own for sway, while i3 keeps it in the value\n  at {USER}:3 wm.alt: Mod1 /* spans\n  fix ReportOnly: Remove the comment from the value."
+            ),
+            format!(
+                "Warning the line is continued with `\\`; sway reads the continued text as a line of its own, while i3 joins it\n  at {USER}:14 wm.mod: Mod4 \\\n  fix Auto: Join the lines: remove the backslash and the line break."
+            ),
+        ]
+    );
+    // The automatic repairs: `#` to `!`, and the continuation joined.
+    assert_eq!(fixes[0].repair, splices(&[(USER, 0..1, b"#", b"!")]));
+    assert_eq!(
+        fixes[8].repair,
+        splices(&[(USER, 233..234, b"\\", b""), (USER, 234..235, b"\n", b"")])
+    );
+}
+
+#[test]
+fn renamed_unknown_and_mistyped_keys() {
+    let t = messy();
+    let renamed = RenamedKey.fixes(&context(&t)).unwrap();
+    assert_eq!(
+        renamed
+            .iter()
+            .map(|p| crate::shown::finding(&p.finding))
+            .collect::<Vec<_>>(),
+        [
+            format!(
+                "Warning `regolith.clamshell.action` was renamed to `wm.lidclose.action.battery` and `wm.lidclose.action.power` in 2024-06; the old name is ignored\n  at {USER}:9 regolith.clamshell.action\n  fix Guided: Replace the line with one line for each of `wm.lidclose.action.battery` and `wm.lidclose.action.power`, with the same value."
+            ),
+            format!(
+                "Warning `wm.program.lock` was renamed to `wm.program.lock_i3` and `wm.program.lock_sway` in 2025-08; the old name is ignored\n  at {USER}:10 wm.program.lock\n  fix Guided: Replace the line with one line for each of `wm.program.lock_i3` and `wm.program.lock_sway`, with the same value."
+            ),
+            // The file sets wm.mod already: moved by hand.
+            format!(
+                "Warning `i3-wm.mod` was renamed to `wm.mod` in Regolith 3.0; the old name is ignored\n  at {USER}:11 i3-wm.mod\n  fix ReportOnly: Move the value to `wm.mod` by hand: the file sets the new name already, or the line cannot be edited safely."
+            ),
+        ]
+    );
+    assert_eq!(
+        renamed[0].repair,
+        splices(&[(
+            USER,
+            121..155,
+            b"regolith.clamshell.action: suspend",
+            b"wm.lidclose.action.battery: suspend\nwm.lidclose.action.power: suspend"
+        )])
+    );
+    assert_eq!(
+        renamed[1].repair,
+        splices(&[(
+            USER,
+            156..178,
+            b"wm.program.lock: xlock",
+            b"wm.program.lock_i3: xlock\nwm.program.lock_sway: xlock"
+        )])
+    );
+    assert_eq!(renamed[2].repair, doctor_core::fix::Repair::None);
+    assert_eq!(
+        found(&UnknownKey, &t),
+        [
+            format!(
+                "Warning nothing installed reads `wm.bar`, so the setting is ignored\n  at {USER}:6 wm.bar\n  fix ReportOnly: Remove the line, or use a key the installed configuration reads (`regolith-doctor keys` lists them)."
+            ),
+            format!(
+                "Warning nothing installed reads `wm.gpas`, so the setting is ignored; `wm.gaps` is the closest key something reads\n  at {USER}:13 wm.gpas\n  fix ReportOnly: Rename the key to `wm.gaps` by hand, or remove the line; the file sets `wm.gaps` already or the line cannot be edited safely."
+            ),
+        ]
+    );
+    assert_eq!(
+        found(&WrongType, &t),
+        [format!(
+            "Warning `wm.gaps` expects a whole number, not `wide`\n  at {USER}:12 wm.gaps: wide\n  fix ReportOnly: Set `wm.gaps` to a whole number."
+        )]
+    );
+    assert_eq!(
+        found(&XresourcesKeys, &t),
+        [format!(
+            "Warning `wm.gaps` in ~/.Xresources does nothing: {USER}:12 loads later and sets it again\n  at {XRESOURCES}:1 wm.gaps\n  fix ReportOnly: Move the line to ~/.config/regolith3/Xresources, which is where Regolith settings belong."
+        )]
+    );
+}
+
+#[test]
+fn includes_home_paths_bytes_sway_drops_and_lines_outside_the_home() {
+    let t = tree();
+    t.file(
+        USER,
+        "#include \"/etc/xres-extra\"\n#include \"/home/user/.config/regolith3/ok\"\nwm.x: a /* c */ b\nxterm*background: black\nwm.a/b: 1\nwm.mod: a \\\n b \\\n c\n#include \"$HOME/.config/regolith3/later\"\nafter: 1\n",
+    )
+    // Lines of files outside the home are not the user's to correct.
+    .file("/etc/xres-extra", "#bad\nwm.gaps: 1\n")
+    .file("/home/user/.config/regolith3/ok", "wm.alt: Mod1\n")
+    .file(XRESOURCES, b"wm.gaps: \xff\n");
+    let fixes = Mangled.fixes(&context(&t)).unwrap();
+    assert_eq!(
+        fixes
+            .iter()
+            .map(|p| crate::shown::finding(&p.finding))
+            .collect::<Vec<_>>(),
+        [
+            format!(
+                "Warning the preprocessor does not expand `$HOME` in `#include`, so it looks for a file named `$HOME/.config/regolith3/later`; a missing include target stops it, and nothing after this line loads\n  at {USER}:9 $HOME/.config/regolith3/later\n  fix Auto: Write the home directory instead: `/home/user/.config/regolith3/later`."
+            ),
+            format!(
+                "Warning sway ignores `wm.a/b`: its keys hold only letters, digits, `.`, `_` and `-`, so only i3 reads this line\n  at {USER}:5 wm.a/b\n  fix ReportOnly: Write the key out in full as a plain dotted name."
+            ),
+            format!(
+                "Warning this line is not valid UTF-8, so sway drops every setting of ~/.Xresources\n  at {XRESOURCES}:1 wm.gaps: \u{fffd}\n  fix ReportOnly: Save the file as UTF-8."
+            ),
+            format!(
+                "Warning the line is continued with `\\`; sway reads the continued text as a line of its own, while i3 joins it\n  at {USER}:6 wm.mod: a \\\n  fix Auto: Join the lines: remove the backslash and the line break."
+            ),
+        ]
+    );
+    assert_eq!(
+        fixes[0].repair,
+        splices(&[(USER, 152..157, b"$HOME", b"/home/user")])
+    );
+    // sway drops ~/.Xresources whole; for i3, the file the user file
+    // includes sets wm.gaps again later.
+    assert_eq!(
+        found(&XresourcesKeys, &t),
+        [format!(
+            "Warning `wm.gaps` in ~/.Xresources does nothing: /etc/xres-extra:2 loads later and sets it again\n  at {XRESOURCES}:1 wm.gaps\n  fix ReportOnly: Move the line to ~/.config/regolith3/Xresources, which is where Regolith settings belong."
+        )]
+    );
+    // One fix joins all three lines.
+    assert_eq!(
+        fixes[3].repair,
+        splices(&[
+            (USER, 132..133, b"\\", b""),
+            (USER, 133..134, b"\n", b""),
+            (USER, 137..138, b"\\", b""),
+            (USER, 138..139, b"\n", b""),
+        ])
+    );
+    let t = tree();
+    t.file(USER, "#include \"~/x\"\n");
+    assert_eq!(
+        crate::shown::proposals(&Mangled.fixes(&context(&t)).unwrap()),
+        [format!(
+            "Warning the preprocessor does not expand `~` in `#include`, so it looks for a file named `~/x`; a missing include target stops it, and nothing after this line loads\n  at {USER}:1 ~/x\n  fix Auto: Write the home directory instead: `/home/user/x`.\n  repair {:?}",
+            splices(&[(USER, 10..11, b"~", b"/home/user")])
+        )]
+    );
+    // Without a home, or without a Regolith session, nothing is judged.
+    let cx = Context::new(RootFs::new(t.root()).unwrap());
+    assert!(Mangled.fixes(&cx).unwrap().is_empty());
+    std::fs::write(t.path("/var/lib/dpkg/status"), "").unwrap();
+    assert!(Mangled.fixes(&context(&t)).unwrap().is_empty());
+}
+
+/// Root configurations that also read a few keys close to each other, a
+/// boolean and a key read with two types.
+fn with_readers(t: &TempTree) {
+    let extra = "set_from_resource $z wm.gapz 1\nset_from_resource $zz wm.gapsx 1\nset_from_resource $b wm.bool.thing true\nset_from_resource $m1 wm.mixed 8\nset_from_resource $m2 wm.mixed yes\n";
+    for root in ["/etc/regolith/i3/config", "/etc/regolith/sway/config"] {
+        let old = std::fs::read_to_string(t.path(root)).unwrap();
+        t.file(root, format!("{old}{extra}"));
+    }
+}
+
+#[test]
+fn suggestions_renames_types_workspaces_and_the_look() {
+    let t = tree();
+    with_readers(&t);
+    t.file(
+        USER,
+        "wm.gap: 1\ngnome.wallpaper: x\nregolith.clamshell.display: eDP-1\nwm.bool.thing: maybe\nwm.mixed: anything\nwm.alt:\nwm.workspace.01.name: web\nwm.workspace.02.name: 2: a;b\nregolith.look.path: \"/usr/share/regolith-look/default\"\n",
+    )
+    .file(XRESOURCES, "wm*gaps: 1\nwm.gaps: 1\nwm.gaps: 2\n")
+    // A look's root defines keys, a name that is no UTF-8 among them.
+    .file(
+        "/usr/share/regolith-look/default/root",
+        b"\xff.key: 1\nwm.look.thing: x\n",
+    );
+    // Two keys one edit away from `wm.gap`: no single suggestion. (No
+    // root configuration here reads the workspace names.)
+    let unread = |line: u32, key: &str| {
+        format!(
+            "Warning nothing installed reads `{key}`, so the setting is ignored\n  at {USER}:{line} {key}\n  fix ReportOnly: Remove the line, or use a key the installed configuration reads (`regolith-doctor keys` lists them)."
+        )
+    };
+    assert_eq!(
+        found(&UnknownKey, &t),
+        [
+            unread(1, "wm.gap"),
+            unread(7, "wm.workspace.01.name"),
+            unread(8, "wm.workspace.02.name"),
+        ]
+    );
+    let renamed = RenamedKey.fixes(&context(&t)).unwrap();
+    assert_eq!(
+        renamed
+            .iter()
+            .map(|p| crate::shown::finding(&p.finding))
+            .collect::<Vec<_>>(),
+        [
+            format!(
+                "Warning `gnome.wallpaper` was renamed to `regolith.wallpaper.file` in Regolith 2.0; the old name is ignored\n  at {USER}:2 gnome.wallpaper\n  fix Auto: Rename the key to `regolith.wallpaper.file`."
+            ),
+            format!(
+                "Warning `regolith.clamshell.display` was renamed to `wm.clamshell.display` in 2023-11; the old name is ignored\n  at {USER}:3 regolith.clamshell.display\n  fix Auto: Rename the key to `wm.clamshell.display`."
+            ),
+        ]
+    );
+    assert_eq!(
+        renamed[1].repair,
+        splices(&[(
+            USER,
+            29..55,
+            b"regolith.clamshell.display",
+            b"wm.clamshell.display"
+        )])
+    );
+    // A key read with two types gets no type.
+    assert_eq!(
+        found(&WrongType, &t),
+        [
+            format!(
+                "Warning `wm.alt` is set to an empty value: i3 uses it empty, while sway falls back to the default `Mod1`\n  at {USER}:6 wm.alt\n  fix ReportOnly: Give the key a value, or remove the line to use the default."
+            ),
+            format!(
+                "Warning `wm.bool.thing` expects one of yes, no, true, false, on, off, not `maybe`\n  at {USER}:4 wm.bool.thing: maybe\n  fix ReportOnly: Set `wm.bool.thing` to one of yes, no, true, false, on, off."
+            ),
+        ]
+    );
+    let workspaces = WorkspaceName.fixes(&context(&t)).unwrap();
+    assert_eq!(
+        workspaces
+            .iter()
+            .map(|p| crate::shown::finding(&p.finding))
+            .collect::<Vec<_>>(),
+        [
+            format!(
+                "Warning workspace 1's name `web` does not start with its number 1, so the keys that switch to workspace 1 miss it\n  at {USER}:7 wm.workspace.01.name: web\n  fix Guided: Start the name with `1:`."
+            ),
+            format!(
+                "Warning workspace 2's name `2: a;b` contains `;` or `,`, which end the window manager commands the name is used in\n  at {USER}:8 wm.workspace.02.name: 2: a;b\n  fix ReportOnly: Remove the `;` and `,` from the name."
+            ),
+        ]
+    );
+    assert_eq!(
+        workspaces[0].repair,
+        splices(&[(USER, 133..133, b"", b"1:")])
+    );
+    assert_eq!(
+        found(&LookProblem, &t),
+        [format!(
+            "Warning only i3 can read `regolith.look.path` (a quoted value or a pattern), so sway loads the default look instead\n  at {USER}:9 regolith.look.path: \"/usr/share/regolith-look/default\"\n  fix ReportOnly: Write the setting as `regolith.look.path: /usr/share/regolith-look/default` without quotes, or use `regolith-look set <name>`."
+        )]
+    );
+    // In ~/.Xresources: a pattern is no Regolith key, and a key set again
+    // on a later line of the same file is reported once, at that line.
+    assert_eq!(
+        found(&XresourcesKeys, &t),
+        [format!(
+            "Info `wm.gaps` is set in ~/.Xresources, which loads first and is easy to forget\n  at {XRESOURCES}:3 wm.gaps\n  fix ReportOnly: Move the line to ~/.config/regolith3/Xresources, which is where Regolith settings belong."
+        )]
+    );
+}
+
+#[test]
+fn a_rename_into_two_keys_keeps_crlf_and_an_empty_look_folder() {
+    let t = tree();
+    t.file(USER, "wm.program.lock: x\r\n")
+        .dir("/usr/share/regolith-look");
+    let renamed = RenamedKey.fixes(&context(&t)).unwrap();
+    assert_eq!(
+        renamed[0].repair,
+        splices(&[(
+            USER,
+            0..18,
+            b"wm.program.lock: x",
+            b"wm.program.lock_i3: x\r\nwm.program.lock_sway: x"
+        )])
+    );
+    assert_eq!(
+        found(&LookProblem, &t),
+        [
+            "Error no look is installed: /usr/share/regolith-look holds no look folder\n  at /usr/share/regolith-look\n  fix ReportOnly: Install a look, for example `sudo apt install regolith-look-default`, then run `regolith-look set default`."
+        ]
+    );
+}
+
+#[test]
+fn look_settings_that_load_another_look_or_none() {
+    let cases = [
+        (
+            "relative/look",
+            "Warning `regolith.look.path` is `relative/look`, which is not an absolute path to a folder, so the default look loads instead",
+            "Choose an installed look with `regolith-look set <name>`.",
+        ),
+        (
+            "/usr/share/regolith-look/missing",
+            "Warning `regolith.look.path` names /usr/share/regolith-look/missing, which is not an existing folder, so the default look loads instead",
+            "Install the look with `sudo apt install regolith-look-missing`, or choose an installed one with `regolith-look set <name>`.",
+        ),
+        (
+            "/usr/share/regolith-look/empty",
+            "Error `regolith.look.path` names /usr/share/regolith-look/empty, a folder without a `root` file, so no look loads at all",
+            "Install the look with `sudo apt install regolith-look-empty`, or choose an installed one with `regolith-look set <name>`.",
+        ),
+    ];
+    for (path, message, fix) in cases {
+        let t = tree();
+        t.dir("/usr/share/regolith-look/empty")
+            .file(
+                "/usr/share/regolith-look/default/root",
+                "wm.workspace.03.name: three\n",
+            )
+            .file(USER, format!("regolith.look.path: {path}\n"));
+        // One finding for both sessions.
+        assert_eq!(
+            found(&LookProblem, &t),
+            [format!(
+                "{message}\n  at {USER}:1 regolith.look.path: {path}\n  fix ReportOnly: {fix}"
+            )],
+            "{path}"
+        );
+    }
+    // A workspace name a look sets is corrected in the user's file.
+    let t = tree();
+    t.file(
+        "/usr/share/regolith-look/default/root",
+        "wm.workspace.03.name: three\n",
+    );
+    assert_eq!(
+        crate::shown::proposals(&WorkspaceName.fixes(&context(&t)).unwrap()),
+        [
+            "Warning workspace 3's name `three` does not start with its number 3, so the keys that switch to workspace 3 miss it\n  at /usr/share/regolith-look/default/root:1 wm.workspace.03.name: three\n  fix ReportOnly: Set `wm.workspace.03.name` in ~/.config/regolith3/Xresources to a name that starts with `3:`.\n  repair None"
+        ]
+    );
+}
+
+#[test]
+fn renames_into_unread_keys_empty_values_and_other_keys() {
+    let t = tree();
+    with_readers(&t);
+    let old = std::fs::read_to_string(t.path("/etc/regolith/i3/config")).unwrap();
+    t.file(
+        "/etc/regolith/i3/config",
+        format!("{old}set_from_resource $z2 wm.gapz 2\n"),
+    )
+    .file(
+        USER,
+        "i3-wm.nonexistent: 1\nwm.nodefault:\nwm.workspace.04.name:\n#define F \"~/x\"\n#include F\n",
+    )
+    .file(XRESOURCES, "xterm.background: black\n");
+    // `wm.nonexistent` is read by nothing: no rename to report.
+    assert!(found(&RenamedKey, &t).is_empty());
+    assert!(found(&WrongType, &t).is_empty());
+    assert!(found(&XresourcesKeys, &t).is_empty());
+    assert!(found(&Mangled, &t).is_empty());
+    assert_eq!(
+        crate::shown::proposals(&WorkspaceName.fixes(&context(&t)).unwrap()),
+        [format!(
+            "Warning workspace 4's name `` does not start with its number 4, so the keys that switch to workspace 4 miss it\n  at {USER}:3 wm.workspace.04.name: \n  fix Guided: Start the name with `4:`.\n  repair {:?}",
+            splices(&[(USER, 56..56, b"", b"4:")])
+        )]
+    );
+    // An include line whose first quote is not the target's: reported,
+    // but not edited.
+    let t = tree();
+    t.file(USER, "#include /*\"*/ \"~/x\"\n");
+    assert_eq!(
+        crate::shown::proposals(&Mangled.fixes(&context(&t)).unwrap()),
+        [format!(
+            "Warning the preprocessor does not expand `~` in `#include`, so it looks for a file named `~/x`; a missing include target stops it, and nothing after this line loads\n  at {USER}:1 ~/x\n  fix ReportOnly: Write the home directory instead: `/home/user/x`.\n  repair None"
+        )]
+    );
+    // Without a home, ~/.Xresources is nobody's.
+    let cx = Context::new(RootFs::new(t.root()).unwrap());
+    assert!(XresourcesKeys.run(&cx).unwrap().is_empty());
+}
+
+#[test]
+fn without_a_home_only_the_systems_look_is_judged() {
+    let t = tree();
+    t.file("/usr/share/regolith-look/default/root", "wm.gaps: 4\n");
+    let cx = Context::new(RootFs::new(t.root()).unwrap());
+    for check in checks() {
+        assert!(check.run(&cx).unwrap().is_empty(), "{}", check.info().id);
+    }
+}

@@ -329,6 +329,9 @@ pub(crate) fn first_component(key: &[u8]) -> &[u8] {
 }
 
 #[cfg(test)]
+mod check_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
