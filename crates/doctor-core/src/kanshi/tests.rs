@@ -80,6 +80,8 @@ fn refused_configurations() {
         ("profile {\n include /home/u/x\n}\n", 2),
         ("\ninclude a b\n", 2),
         ("include ${HOME}/x\n", 1),
+        // kanshi's scfg refuses a backslash before the newline, on line 2.
+        ("include /home/u/x\\\n", 2),
         ("output a alias dell\n", 1),
         ("output * enable\n", 1),
         ("output a\noutput a\n", 2),
@@ -96,6 +98,23 @@ fn refused_configurations() {
         Kanshi::load(&fs, "/home/u/nothing", Some("/home/u")).unwrap(),
         None
     );
+}
+
+#[test]
+fn an_include_path_ending_in_a_backslash_is_refused() {
+    // kanshi hands the path to wordexp(3), which fails on a backslash with
+    // nothing after it, even when a file of that name exists.
+    let tree = TempTree::new();
+    tree.file("/home/u/inc\\", "profile a {\n output A enable\n}\n");
+    for text in ["include \"/home/u/inc\\\\\"\n", "include '/home/u/inc\\'\n"] {
+        let refusals = judge(&tree, text.as_bytes()).refusals;
+        assert_eq!(refusals.len(), 1, "{text}");
+        assert_eq!(refusals[0].line, Some(1), "{text}");
+        assert_eq!(
+            refusals[0].message, "cannot expand '/home/u/inc\\': a backslash ends the path",
+            "{text}"
+        );
+    }
 }
 
 #[test]
