@@ -39,6 +39,13 @@ cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 ```
 
+CI also measures line coverage with [cargo-llvm-cov](https://github.com/taiki-e/cargo-llvm-cov) and fails below the floor in `.github/coverage-floor`; raise the floor when a change raises the coverage. To measure it yourself (the window's test needs a display, hence `xvfb-run`):
+
+```sh
+rustup component add llvm-tools-preview
+xvfb-run -a cargo llvm-cov --workspace --locked --summary-only
+```
+
 Run it:
 
 ```sh

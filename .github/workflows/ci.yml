@@ -25,3 +25,39 @@ jobs:
         run: cargo clippy --all-targets --locked -- -D warnings
       - name: Test
         run: cargo test --locked
+
+  coverage:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the GTK 4 development files and Xvfb
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libgtk-4-dev xvfb
+      - name: Install the pinned toolchain with the LLVM tools
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          rustup component add llvm-tools-preview
+      - name: Install cargo-llvm-cov
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-llvm-cov@0.9.4
+      # The window's test needs a display; without one it returns at once.
+      - name: Run the tests with coverage
+        run: xvfb-run -a cargo llvm-cov --workspace --locked --no-report
+      - name: Report
+        run: |
+          cargo llvm-cov report --lcov --output-path lcov.info
+          cargo llvm-cov report --json --summary-only --output-path coverage.json
+          {
+            echo "### Line coverage"
+            echo
+            jq -r -f .github/coverage-summary.jq coverage.json
+            echo
+            echo "The floor is $(cat .github/coverage-floor)% of lines (\`.github/coverage-floor\`)."
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload the lcov file
+        uses: actions/upload-artifact@v4
+        with:
+          name: lcov
+          path: lcov.info
+      - name: Check the floor
+        run: cargo llvm-cov report --summary-only --fail-under-lines "$(cat .github/coverage-floor)"
