@@ -505,15 +505,19 @@ fn mangled_lines_are_reported_and_the_safe_ones_repaired() {
     tree.file("/home/user/.config/regolith3/extra", "! more\n");
     tree.file(
         USER_FILE,
-        "# my settings\nwm.bar.font: Sans // big\nwm.gaps.inner.size 3\n#include \"~/.config/regolith3/extra\"\n",
+        "# my settings\nwm.bar.font: Sans // big\nwm.gaps.inner.size 3\n## gaps\n#include \"~/.config/regolith3/extra\"\n",
     );
+    // The comments written with `#` lose nothing their author wanted:
+    // information, listed after the warnings. A setting without its `:` is
+    // lost: a warning.
     assert_eq!(
         of_check(&tree, "XRES-004"),
         [
-            graded_line("warning", 1, "auto"),
             graded_line("warning", 2, "report-only"),
             graded_line("warning", 3, "report-only"),
-            graded_line("warning", 4, "auto"),
+            graded_line("warning", 5, "auto"),
+            graded_line("info", 1, "auto"),
+            graded_line("info", 4, "report-only"),
         ]
     );
     let out = tree.doctor(&["fix", "--yes"], "");
@@ -525,13 +529,14 @@ fn mangled_lines_are_reported_and_the_safe_ones_repaired() {
     );
     assert_eq!(
         String::from_utf8(tree.read(USER_FILE)).unwrap(),
-        "! my settings\nwm.bar.font: Sans // big\nwm.gaps.inner.size 3\n#include \"/home/user/.config/regolith3/extra\"\n"
+        "! my settings\nwm.bar.font: Sans // big\nwm.gaps.inner.size 3\n## gaps\n#include \"/home/user/.config/regolith3/extra\"\n"
     );
     assert_eq!(
         of_check(&tree, "XRES-004"),
         [
             graded_line("warning", 2, "report-only"),
             graded_line("warning", 3, "report-only"),
+            graded_line("info", 4, "report-only"),
         ]
     );
 }

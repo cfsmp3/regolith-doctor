@@ -77,6 +77,37 @@ impl Collector<'_> {
         fix: String,
         edits: Option<Vec<FileEdit>>,
     ) {
+        let place = (sessions, path, line);
+        self.add_as(Severity::Warning, place, note, message, fix, edits);
+    }
+
+    /// A comment written the wrong way (`# my settings`, `## gaps`): the
+    /// line is lost, which is what its author wanted anyway, so it is
+    /// worth knowing but changes nothing.
+    #[allow(clippy::too_many_arguments)]
+    fn add_comment(
+        &mut self,
+        sessions: &[Session],
+        path: &str,
+        line: u32,
+        note: String,
+        message: String,
+        fix: String,
+        edits: Option<Vec<FileEdit>>,
+    ) {
+        let place = (sessions, path, line);
+        self.add_as(Severity::Info, place, note, message, fix, edits);
+    }
+
+    fn add_as(
+        &mut self,
+        severity: Severity,
+        (sessions, path, line): (&[Session], &str, u32),
+        note: String,
+        message: String,
+        fix: String,
+        edits: Option<Vec<FileEdit>>,
+    ) {
         if !self.facts.in_home(path) || !self.seen.insert((path.to_owned(), line, message.clone()))
         {
             return;
@@ -88,7 +119,7 @@ impl Collector<'_> {
         };
         let found = finding(
             Mangled::ID,
-            Severity::Warning,
+            severity,
             sessions,
             message,
             at(path, line, note),
@@ -124,7 +155,7 @@ pub(super) fn fixes(cx: &Context) -> Result<Vec<Proposal>, CheckError> {
                     };
                     let line = source.line(loc.line);
                     let edits = hash_to_bang(path, source, loc.line);
-                    out.add(
+                    out.add_comment(
                         both,
                         path,
                         loc.line,
@@ -228,7 +259,16 @@ pub(super) fn fixes(cx: &Context) -> Result<Vec<Proposal>, CheckError> {
         }
         for dropped in &merge.parsed.dropped {
             if dropped.why == DropReason::NoColon {
-                out.add(
+                // `## heading` passes the preprocessor (`##` is no
+                // directive marker) and sets nothing: a comment, as meant.
+                let comment = dropped.text.trim_ascii_start().starts_with(b"#");
+                let add = if comment {
+                    Collector::add_comment
+                } else {
+                    Collector::add
+                };
+                add(
+                    &mut out,
                     both,
                     &dropped.path,
                     dropped.line,

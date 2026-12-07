@@ -15,16 +15,16 @@ Lines of the home's resource files that the C preprocessor or a session's parser
 
 ## How it is detected
 
-The check runs when `regolith-session-common` is installed and there is a home directory, on `~/.Xresources`, `~/.config/regolith3/Xresources` and the files they include from inside the home. Each case is a warning, at the line it is about, for the sessions in which it happens:
+The check runs when `regolith-session-common` is installed and there is a home directory, on `~/.Xresources`, `~/.config/regolith3/Xresources` and the files they include from inside the home. Each case is a warning, at the line it is about, for the sessions in which it happens, except the two forms of a comment written with `#` (marked *info*), which lose only what their author meant to leave out:
 
 | Case | Sessions |
 |---|---|
-| A line whose first token is `#` and that is no directive (`# my settings`): the line is dropped | i3, sway |
+| A line whose first token is `#` and that is no directive (`# my settings`): the line is dropped; *info* | i3, sway |
 | A comment marker inside a value: `//`, or a `/* */` comment that spans lines | i3, sway |
 | An include target starting with `~/` or `$HOME/`, which the preprocessor does not expand | i3, sway |
 | Any other include target that does not exist: the preprocessor stops, and nothing after the line loads | i3, sway |
 | A macro (GCC's `unix` and `linux` too) changing a line; the finding gives the resulting text | i3, sway |
-| A line without `:`, which sets nothing | i3, sway |
+| A line without `:`, which sets nothing; *info* when it starts with `#` (`## gaps`, which the preprocessor passes on since `##` is no directive marker) | i3, sway |
 | A line continued with `\`: sway reads the continued text as a line of its own | sway |
 | Text after a comment spanning lines inside a value: a line of its own for sway | sway |
 | Preprocessed text that is not valid UTF-8: sway drops every setting of the file | sway |
