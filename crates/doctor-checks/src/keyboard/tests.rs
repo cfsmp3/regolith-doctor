@@ -395,13 +395,12 @@ fn layouts_set_against_the_gnome_list_are_reported_with_a_command() {
             shell_word(value)
         )
     };
-    match &sway[0].repair {
-        Repair::Command(c) => {
-            assert_eq!(c.command, set("[('xkb', 'de')]"));
-            assert_eq!(c.undo, Some(set("[('xkb', 'fr')]")));
-        }
-        other => panic!("{other:?}"),
-    }
+    assert!(
+        matches!(&sway[0].repair, Repair::Command(c)
+            if c.command == set("[('xkb', 'de')]") && c.undo == Some(set("[('xkb', 'fr')]"))),
+        "{:?}",
+        sway[0].repair
+    );
     let i3: Vec<_> = found
         .iter()
         .filter(|p| p.finding.sessions == [Session::I3])
@@ -478,11 +477,12 @@ fn lock_program_advice_names_its_package() {
     let resources = format!("{HOME}/.config/regolith3/Xresources");
     let lock_fix = |tree: &TempTree| -> String {
         let found = run(tree, &LockSafety);
-        let lock = found
+        let errors: Vec<&Finding> = found
             .iter()
-            .find(|f| f.severity == Severity::Error)
-            .unwrap_or_else(|| panic!("{:#?}", messages(&found)));
-        lock.fixes[0].summary.clone()
+            .filter(|f| f.severity == Severity::Error)
+            .collect();
+        assert_eq!(errors.len(), 1, "{:#?}", messages(&found));
+        errors[0].fixes[0].summary.clone()
     };
     tree.file(&resources, "wm.program.lock_i3: xsecurelock --now\n");
     assert_eq!(
@@ -515,5 +515,517 @@ fn lock_program_advice_names_its_package() {
     tree.file("/etc/os-release", "ID=ubuntu\nID_LIKE=debian\n");
     assert!(
         lock_fix(&tree).starts_with("Install libglib2.0-bin (`sudo apt install libglib2.0-bin`)")
+    );
+}
+
+/// The proposals of KBD-003, each as its message, its fix text and its
+/// repair.
+fn conflicts(tree: &TempTree) -> Vec<(String, String, Repair)> {
+    LayoutConflicts
+        .fixes(&context(tree))
+        .unwrap()
+        .into_iter()
+        .map(|p| {
+            (
+                p.finding.message.clone(),
+                p.finding.fixes[0].summary.clone(),
+                p.repair,
+            )
+        })
+        .collect()
+}
+
+fn gsettings_set(value: &str) -> String {
+    format!(
+        "gsettings set org.gnome.desktop.input-sources sources {}",
+        shell_word(value)
+    )
+}
+
+#[test]
+fn origins_name_their_kind_and_place() {
+    let words: Vec<&str> = [
+        OriginKind::Gnome,
+        OriginKind::Localed,
+        OriginKind::SwayType,
+        OriginKind::SwayAll,
+        OriginKind::Environment,
+        OriginKind::Default,
+    ]
+    .into_iter()
+    .map(OriginKind::as_str)
+    .collect();
+    assert_eq!(
+        words,
+        [
+            "gnome",
+            "localed",
+            "sway-type",
+            "sway-all",
+            "environment",
+            "default"
+        ]
+    );
+    let origin = |path: Option<&str>, line| Origin {
+        kind: OriginKind::Gnome,
+        path: path.map(str::to_owned),
+        line,
+    };
+    assert_eq!(origin(Some("/f"), Some(3)).describe(), "gnome (/f:3)");
+    // A database has no line.
+    assert_eq!(
+        origin(Some("/home/user/.config/dconf/user"), None).describe(),
+        "gnome (/home/user/.config/dconf/user)"
+    );
+    assert_eq!(origin(None, None).describe(), "gnome");
+}
+
+#[test]
+fn source_lists_skip_what_is_no_pair() {
+    assert!(source_pairs(&Value::Bool(true)).is_empty());
+    let odd = Value::Array(
+        Type::parse("av").unwrap(),
+        vec![
+            Value::Tuple(vec![Value::String("xkb".into())]),
+            Value::String("xkb".into()),
+            Value::Tuple(vec![
+                Value::String("xkb".into()),
+                Value::String("de".into()),
+            ]),
+        ],
+    );
+    assert_eq!(source_pairs(&odd), [("xkb".to_owned(), "de".to_owned())]);
+    // An xkb source with no layout is passed over, as regolith-inputd does.
+    let tree = system(&[]);
+    let fs = RootFs::new(tree.root()).unwrap();
+    let pairs = [
+        ("xkb".to_owned(), "+intl".to_owned()),
+        ("xkb".to_owned(), "fr".to_owned()),
+    ];
+    assert_eq!(
+        map_sources(&fs, &pairs).unwrap(),
+        (vec!["fr".to_owned()], vec![String::new()])
+    );
+}
+
+#[test]
+fn ibus_engines_take_the_first_readable_description() {
+    let tree = system(&[]);
+    tree.file("/usr/share/ibus/component/notes.txt", "<engines/>")
+        .dir("/usr/share/ibus/component/folder.xml")
+        .file(
+            "/usr/share/ibus/component/broken.xml",
+            "<component><engines>",
+        )
+        .file(
+            "/usr/share/ibus/component/x.xml",
+            "<component><engines>\
+             <engine><layout>de</layout></engine>\
+             <engine><name>plain</name></engine>\
+             <engine><name>default</name><layout>default</layout></engine>\
+             <engine><name>empty</name><layout> </layout></engine>\
+             <engine><name>de</name><layout>de</layout></engine>\
+             </engines></component>",
+        );
+    let engines = ibus_engines(&RootFs::new(tree.root()).unwrap()).unwrap();
+    let pairs: Vec<(&str, &str)> = engines
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    assert_eq!(
+        pairs,
+        [
+            ("de", "de"),
+            ("default", "us"),
+            ("empty", "us"),
+            ("plain", "us")
+        ]
+    );
+}
+
+#[test]
+fn the_gnome_list_is_read_only_from_its_own_schema_with_a_path() {
+    // No input-sources schema at all, then one without a path: the GNOME
+    // list says nothing and both sessions keep their defaults.
+    let tree = system(&[(SOURCES, sources(&[("xkb", "fr")]))]);
+    tree.file(
+        &format!("{DIR}/org.gnome.gschema.xml"),
+        "<schemalist>\n  <schema id=\"org.gnome.gnome-flashback\" path=\"/org/gnome/gnome-flashback/\">\n    <key name=\"input-sources\" type=\"b\"><default>true</default></key>\n  </schema>\n</schemalist>\n",
+    );
+    let kinds = |tree: &TempTree| -> Vec<OriginKind> {
+        session_layouts(&context(tree), &[Session::I3, Session::Sway])
+            .unwrap()
+            .iter()
+            .map(|l| l.origin.kind)
+            .collect()
+    };
+    assert_eq!(kinds(&tree), [OriginKind::Default, OriginKind::Default]);
+    tree.file(
+        &format!("{DIR}/org.gnome.gschema.xml"),
+        SCHEMAS.replace(" path=\"/org/gnome/desktop/input-sources/\"", ""),
+    );
+    assert_eq!(kinds(&tree), [OriginKind::Default, OriginKind::Default]);
+    let cx = context(&tree);
+    let mut desktop = Desktop::load(&cx).unwrap();
+    assert!(!gnome_in_force(&mut desktop, Session::Gnome).unwrap());
+}
+
+#[test]
+fn a_rules_file_that_cannot_be_read_is_an_error() {
+    let tree = system(&[]);
+    std::fs::remove_file(tree.path("/usr/share/X11/xkb/rules/evdev")).unwrap();
+    tree.link("/usr/share/X11/xkb/rules/evdev", "evdev");
+    let fs = RootFs::new(tree.root()).unwrap();
+    assert!(compile(&fs, &Rmlvo::default()).is_err());
+}
+
+#[test]
+fn sway_keeps_its_own_options_and_model_under_the_gnome_list() {
+    let tree = system(&[(SOURCES, sources(&[("xkb", "fr")]))]);
+    tree.file(
+        "/usr/share/regolith/sway/config.d/40_input",
+        "input type:keyboard xkb_options caps:escape\ninput * xkb_model pc104\n",
+    );
+    let layouts = session_layouts(&context(&tree), &[Session::Sway]).unwrap();
+    assert_eq!(layouts[0].origin.kind, OriginKind::Gnome);
+    assert_eq!(
+        (
+            layouts[0].rmlvo.layout.as_str(),
+            layouts[0].rmlvo.options.as_str(),
+            layouts[0].rmlvo.model.as_str()
+        ),
+        ("fr", "caps:escape", "pc104")
+    );
+    // The GNOME options win over sway's.
+    let tree = system(&[
+        (SOURCES, sources(&[("xkb", "fr")])),
+        (
+            "/org/gnome/desktop/input-sources/xkb-options",
+            Value::Array(
+                Type::parse("as").unwrap(),
+                vec![Value::String("compose:ralt".into())],
+            ),
+        ),
+    ]);
+    tree.file(
+        "/usr/share/regolith/sway/config.d/40_input",
+        "input type:keyboard xkb_options caps:escape\n",
+    );
+    let layouts = session_layouts(&context(&tree), &[Session::Sway]).unwrap();
+    assert_eq!(layouts[0].rmlvo.options, "compose:ralt");
+}
+
+#[test]
+fn the_environment_gives_sway_every_field() {
+    let tree = system(&[]);
+    tree.file(
+        &format!("{HOME}/.config/environment.d/10-kb.conf"),
+        "XKB_DEFAULT_LAYOUT=fr\nXKB_DEFAULT_VARIANT=azerty\nXKB_DEFAULT_OPTIONS=caps:escape\nXKB_DEFAULT_MODEL=pc104\n",
+    );
+    let layouts = session_layouts(&context(&tree), &[Session::Sway]).unwrap();
+    let rmlvo = &layouts[0].rmlvo;
+    assert_eq!(layouts[0].origin.kind, OriginKind::Environment);
+    assert_eq!(
+        (
+            rmlvo.layout.as_str(),
+            rmlvo.variant.as_str(),
+            rmlvo.options.as_str(),
+            rmlvo.model.as_str()
+        ),
+        ("fr", "azerty", "caps:escape", "pc104")
+    );
+}
+
+#[test]
+fn a_sway_layout_and_variant_against_the_gnome_list() {
+    let tree = system(&[(SOURCES, sources(&[("xkb", "fr")]))]);
+    tree.file(
+        &format!("{HOME}/.config/regolith3/sway/config.d/30_keyboard"),
+        "input type:keyboard xkb_layout de\ninput type:keyboard xkb_variant nodeadkeys\n",
+    );
+    let found = conflicts(&tree);
+    let command = gsettings_set("[('xkb', 'de+nodeadkeys')]");
+    let undo = gsettings_set("[('xkb', 'fr')]");
+    let fix = format!("Run `{command}` in the session; `{undo}` undoes it. Then delete the line.");
+    assert_eq!(
+        found,
+        [
+            (
+                "input type:keyboard sets xkb_layout de, which regolith-inputd replaces with the GNOME input sources at every start and reload".to_owned(),
+                fix.clone(),
+                Repair::Command(doctor_core::fix::Command { command: command.clone(), undo: Some(undo.clone()) })
+            ),
+            (
+                "input type:keyboard sets xkb_variant nodeadkeys, which regolith-inputd replaces with the GNOME input sources at every start and reload".to_owned(),
+                fix,
+                Repair::Command(doctor_core::fix::Command { command, undo: Some(undo) })
+            ),
+        ]
+    );
+}
+
+#[test]
+fn an_environment_layout_against_the_gnome_list() {
+    let tree = system(&[(SOURCES, sources(&[("xkb", "fr")]))]);
+    tree.file(
+        &format!("{HOME}/.config/environment.d/10-kb.conf"),
+        "XKB_DEFAULT_LAYOUT=de\nXKB_DEFAULT_VARIANT=nodeadkeys\n",
+    );
+    let found = LayoutConflicts.fixes(&context(&tree)).unwrap();
+    assert_eq!(found.len(), 1, "{found:#?}");
+    let finding = &found[0].finding;
+    assert_eq!(
+        finding.message,
+        "XKB_DEFAULT_LAYOUT=de asks for another layout source, while regolith-inputd applies the GNOME input sources"
+    );
+    assert_eq!(finding.sessions, [Session::Sway]);
+    assert_eq!(finding.severity, Severity::Warning);
+    assert_eq!(finding.evidence[0].line, Some(1));
+    assert_eq!(
+        finding.evidence[0].path.as_deref(),
+        Some("/home/user/.config/environment.d/10-kb.conf")
+    );
+    assert_eq!(
+        finding.evidence[1].note.as_deref(),
+        Some("org.gnome.desktop.input-sources sources = [('xkb', 'fr')]")
+    );
+    assert!(matches!(&found[0].repair, Repair::Command(c)
+        if c.command == gsettings_set("[('xkb', 'de+nodeadkeys')]")));
+}
+
+#[test]
+fn an_i3_exec_of_setxkbmap_behind_gnome_flashback() {
+    // With no GNOME list, gnome-flashback still manages the layouts; the
+    // finding has no GNOME evidence, and the command stores the one
+    // layout every conflict wants.
+    let tree = system(&[]);
+    tree.file(
+        &format!("{HOME}/.config/regolith3/i3/config.d/50_kb"),
+        "exec --no-startup-id dunst\nexec --no-startup-id setxkbmap de\n",
+    );
+    let found = LayoutConflicts.fixes(&context(&tree)).unwrap();
+    let i3: Vec<_> = found
+        .iter()
+        .filter(|p| p.finding.sessions == [Session::I3])
+        .collect();
+    assert_eq!(i3.len(), 1, "{found:#?}");
+    assert_eq!(
+        i3[0].finding.message,
+        "`setxkbmap de` sets the layout behind gnome-flashback, which manages the X11 layouts from the GNOME input sources"
+    );
+    assert_eq!(i3[0].finding.evidence.len(), 1);
+    assert_eq!(
+        i3[0].finding.evidence[0].note.as_deref(),
+        Some("exec setxkbmap de")
+    );
+    assert!(
+        matches!(&i3[0].repair, Repair::Command(c) if c.command == gsettings_set("[('xkb', 'de')]"))
+    );
+}
+
+#[test]
+fn conflicts_that_want_different_layouts_or_none_get_no_command() {
+    let generic = "Keep the layouts in one place: set them in the GNOME input sources and delete the other settings.";
+    let tree = system(&[(SOURCES, sources(&[("xkb", "fr")]))]);
+    tree.file(&format!("{HOME}/.xprofile"), "setxkbmap us\n")
+        .file(
+            &format!("{HOME}/.config/regolith3/i3/config.d/50_kb"),
+            "exec setxkbmap de\nexec setxkbmap -option caps:escape\n",
+        );
+    let found = conflicts(&tree);
+    assert_eq!(found.len(), 3, "{found:#?}");
+    assert!(
+        found
+            .iter()
+            .all(|(_, fix, repair)| fix == generic && *repair == Repair::None),
+        "{found:#?}"
+    );
+    // One conflict, but the administrator's database comes first: locked.
+    let tree = system(&[(SOURCES, sources(&[("xkb", "fr")]))]);
+    tree.file(&format!("{HOME}/.xprofile"), "setxkbmap us\n")
+        .file("/etc/dconf/profile/user", "system-db:site\nuser-db:user\n");
+    let found = conflicts(&tree);
+    let i3: Vec<_> = found
+        .iter()
+        .filter(|(message, _, _)| message.starts_with("`setxkbmap us`"))
+        .collect();
+    assert_eq!(i3.len(), 1, "{found:#?}");
+    assert_eq!(
+        i3[0].1,
+        "The setting is locked by the administrator; only the administrator's database can change it."
+    );
+    assert_eq!(i3[0].2, Repair::Refused(doctor_core::fix::Reason::Locked));
+}
+
+#[test]
+fn differing_sessions_show_variants() {
+    let tree = system(&[]);
+    tree.file(
+        "/etc/default/keyboard",
+        "XKBLAYOUT=de\nXKBVARIANT=nodeadkeys\n",
+    );
+    let found = run(&tree, &LayoutConflicts);
+    assert_eq!(
+        messages(&found),
+        [
+            "Warning The i3 session types de(nodeadkeys) from localed (/etc/default/keyboard:1) while the sway session types us from default"
+        ]
+    );
+    assert_eq!(found[0].evidence.len(), 1);
+}
+
+/// A tree with only the i3 session.
+fn i3_only(user: &[(&str, Value)]) -> TempTree {
+    let tree = system(user);
+    std::fs::remove_file(tree.path("/usr/share/wayland-sessions/regolith-wayland.desktop"))
+        .unwrap();
+    tree
+}
+
+#[test]
+fn bindings_are_judged_only_for_installed_sessions_and_known_layouts() {
+    let tree = i3_only(&[(SOURCES, sources(&[("xkb", "fr")]))]);
+    let found = run(&tree, &UnreachableBindings);
+    assert!(
+        found.iter().all(|f| f.sessions == [Session::I3]),
+        "{:#?}",
+        messages(&found)
+    );
+    assert!(!found.is_empty());
+    // A layout with no symbols file has no keys to judge.
+    let tree = system(&[(SOURCES, sources(&[("xkb", "zz")]))]);
+    assert_eq!(
+        messages(&run(&tree, &UnreachableBindings)),
+        Vec::<String>::new()
+    );
+}
+
+#[test]
+fn unreachable_bindings_say_why_and_where() {
+    let tree = i3_only(&[(SOURCES, sources(&[("xkb", "fr+basic")]))]);
+    tree.file(
+        &format!("{HOME}/.config/regolith3/i3/config.d/50_more"),
+        "bindsym Mod4+NoSuchKey exec x\nmode \"resize\" {\n  bindsym slash resize grow\n}\n",
+    );
+    let found = run(&tree, &UnreachableBindings);
+    let texts = messages(&found);
+    assert!(
+        texts.contains(&"Warning The binding Mod4+NoSuchKey cannot be pressed in the i3 session: the combo names a keysym or modifier the window manager does not know".to_owned()),
+        "{texts:#?}"
+    );
+    assert!(
+        texts.contains(&"Warning The binding slash in mode \"resize\" cannot be pressed in the i3 session: no key of fr(basic) types slash".to_owned()),
+        "{texts:#?}"
+    );
+    let unknown = found
+        .iter()
+        .find(|f| f.message.contains("NoSuchKey"))
+        .map(|f| f.fixes[0].summary.clone());
+    assert_eq!(
+        unknown.as_deref(),
+        Some("Bind a keysym the layout types, or bind the key with bindcode.")
+    );
+}
+
+#[test]
+fn an_unreachable_workspace_binding_names_its_resource() {
+    let tree = i3_only(&[(SOURCES, sources(&[("xkb", "fr")]))]);
+    tree.file(
+        "/etc/regolith/i3/config",
+        I3_CONFIG.replace(
+            "set_from_resource $ws1_key wm.workspace.01.key 1",
+            "set_from_resource $ws1_key wm.workspace.01.key slash",
+        ),
+    );
+    let found = run(&tree, &UnreachableBindings);
+    let workspace: Vec<&Finding> = found
+        .iter()
+        .filter(|f| f.message.starts_with("The binding Mod4+slash "))
+        .collect();
+    assert_eq!(workspace.len(), 1, "{:#?}", messages(&found));
+    assert_eq!(
+        workspace[0].message,
+        "The binding Mod4+slash cannot be pressed in the i3 session: no key of fr types slash; set wm.workspace.01.key in ~/.config/regolith3/Xresources to a key the layout types"
+    );
+    assert_eq!(
+        workspace[0].fixes[0].summary,
+        "To keep this workspace binding, set wm.workspace.01.key in ~/.config/regolith3/Xresources to a key the layout types."
+    );
+}
+
+#[test]
+fn sway_bindings_lose_presses_to_earlier_kinds_of_match() {
+    // In fr, AE01 types ampersand and 1: Mod4+Shift+ampersand is a raw
+    // match of keycode 10 with Mod4+Shift, Mod4+1 a translated one of the
+    // same press. Written first, the raw binding takes the press.
+    let tree = system(&[(SOURCES, sources(&[("xkb", "fr")]))]);
+    tree.file(
+        "/etc/regolith/sway/config",
+        "bindsym Mod4+Shift+ampersand layout tabbed\nbindsym Mod4+1 workspace 1\n\
+         bindsym Mod4+Shift+minus layout stacking\nbindsym Mod4+6 workspace 6\n",
+    );
+    let found = run(&tree, &UnreachableBindings);
+    let sway: Vec<String> = found
+        .iter()
+        .filter(|f| f.sessions == [Session::Sway])
+        .map(|f| format!("{} | {}", f.message, f.fixes[0].summary))
+        .collect();
+    assert_eq!(
+        sway,
+        [
+            "The binding Mod4+1 cannot be pressed in the sway session: its key press, keycode 10 with Mod4+Shift in fr, runs Mod4+Shift+ampersand, which sway matches first | Change one of the two bindings so that each key press fires one of them.",
+            "The binding Mod4+6 cannot be pressed in the sway session: its key press, keycode 15 with Mod4+Shift in fr, runs Mod4+Shift+minus, which sway matches first | Change one of the two bindings so that each key press fires one of them.",
+        ]
+    );
+}
+
+#[test]
+fn a_binding_losing_several_presses_counts_them() {
+    // Two keys type exclam on level 2 and the earlier binding takes both
+    // presses by a raw match on their level 1.
+    let tree = system(&[(SOURCES, sources(&[("xkb", "fr")]))]);
+    tree.file(
+        "/usr/share/X11/xkb/symbols/fr",
+        "default xkb_symbols \"basic\" { key <AE01> {[ ampersand, exclam ]}; key <AE06> {[ ampersand, exclam ]}; \
+         key <AD01> {[ a, A ]}; };",
+    )
+    .file(
+        "/etc/regolith/sway/config",
+        "bindsym Mod4+Shift+ampersand layout tabbed\nbindsym Mod4+exclam layout stacking\n",
+    );
+    let found = run(&tree, &UnreachableBindings);
+    let sway: Vec<&str> = found
+        .iter()
+        .filter(|f| {
+            f.sessions == [Session::Sway] && f.message.starts_with("The binding Mod4+exclam")
+        })
+        .map(|f| f.message.as_str())
+        .collect();
+    assert_eq!(
+        sway,
+        [
+            "The binding Mod4+exclam cannot be pressed in the sway session: each of its 2 key presses runs another binding, such as keycode 10 with Mod4+Shift in fr running Mod4+Shift+ampersand, which sway matches first"
+        ]
+    );
+}
+
+#[test]
+fn a_collision_with_a_workspace_binding_names_its_resource() {
+    // In i3 both levels count: Mod4+1 and Mod4+ampersand are one press of
+    // AE01 in fr.
+    let tree = i3_only(&[(SOURCES, sources(&[("xkb", "fr")]))]);
+    tree.file(
+        &format!("{HOME}/.config/regolith3/i3/config.d/50_more"),
+        "bindsym Mod4+ampersand exec x\n",
+    );
+    let found = run(&tree, &UnreachableBindings);
+    let collisions: Vec<&str> = found
+        .iter()
+        .filter(|f| f.message.contains("same key press"))
+        .map(|f| f.message.as_str())
+        .collect();
+    assert!(
+        collisions.contains(&"The bindings Mod4+1 and Mod4+ampersand fire on the same key press in the i3 session: keycode 10 with Mod4 in fr; set wm.workspace.01.key in ~/.config/regolith3/Xresources to a key the layout types"),
+        "{collisions:#?}"
     );
 }

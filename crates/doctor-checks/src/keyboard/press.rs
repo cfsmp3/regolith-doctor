@@ -210,6 +210,24 @@ mod tests {
     }
 
     #[test]
+    fn a_layout_without_keys_and_a_binding_without_a_keysym_press_nothing() {
+        let broken = Layout {
+            layout: "zz".into(),
+            variant: String::new(),
+            keys: Err("no symbols".into()),
+        };
+        let to_code = binding(0x31, MOD4, true);
+        assert_eq!(code_key(Session::Sway, &to_code, &broken), None);
+        let plain = binding(0x31, MOD4, false);
+        assert!(matches(Session::Sway, &plain, &french(), &broken).is_empty());
+        let unknown = Binding {
+            keysym: None,
+            ..binding(0, MOD4, false)
+        };
+        assert!(matches(Session::I3, &unknown, &french(), &french()).is_empty());
+    }
+
+    #[test]
     fn i3_counts_both_levels_whatever_shift_says() {
         let fr = french();
         let one = binding(0x31, MOD4, false);

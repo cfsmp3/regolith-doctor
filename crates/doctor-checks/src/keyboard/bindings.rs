@@ -76,11 +76,11 @@ pub(super) fn evaluate(desktop: &mut Desktop<'_>) -> Result<Vec<Proposal>, Check
                 }
             }
         }
+        // A binding whose every press another one takes; its presses are
+        // the set's, so a binding with a press taken has a press.
         for ((binding, set), taken) in bindings.iter().zip(&sets).zip(&taken) {
-            if set.is_empty() || set.len() != taken.len() {
-                continue;
-            }
-            if let Some((press, &winner)) = taken.iter().next() {
+            let first_taken = taken.iter().next().filter(|_| set.len() == taken.len());
+            if let Some((press, &winner)) = first_taken {
                 out.push(report.taken(binding, taken.len(), &bindings[winner], *press));
             }
         }
