@@ -140,12 +140,10 @@ impl Input<'_> {
         let mut first = None;
         for (relative, bytes) in files {
             let path = private.join(&relative);
-            if let Some(parent) = path.parent() {
-                DirBuilder::new()
-                    .recursive(true)
-                    .mode(0o700)
-                    .create(parent)?;
-            }
+            DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(path.parent().unwrap_or(private))?;
             let mut file = std::fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
@@ -166,7 +164,7 @@ pub fn i3_check(config: Input<'_>, home: Option<&str>) -> Result<Output, RunErro
         Program::I3,
         &["-C", "-V", "-c"],
         config,
-        |command, private| {
+        &|command, private| {
             if let Some(home) = home {
                 command.env("HOME", home);
             }
@@ -181,7 +179,7 @@ pub fn sway_check(config: Input<'_>, home: Option<&str>) -> Result<Output, RunEr
         Program::Sway,
         &["-C", "-d", "-c"],
         config,
-        |command, private| {
+        &|command, private| {
             if let Some(home) = home {
                 command.env("HOME", home);
             }
@@ -196,7 +194,7 @@ pub fn sway_check(config: Input<'_>, home: Option<&str>) -> Result<Output, RunEr
 /// `bash -n <file>` or `dash -n <file>`, with an empty environment.
 pub fn parse_shell(shell: Program, file: &str) -> Result<Output, RunError> {
     debug_assert!(matches!(shell, Program::Bash | Program::Dash));
-    run(shell, &["-n", file], |_, _| {})
+    run(shell, &["-n", file], &|_, _| {})
 }
 
 /// `fc-match [-f <format>] <pattern>`, with the user's home.
@@ -210,7 +208,7 @@ pub fn fc_match(
         args.extend(["-f", format]);
     }
     args.push(pattern);
-    run(Program::FcMatch, &args, |command, private| {
+    run(Program::FcMatch, &args, &|command, private| {
         if let Some(home) = home {
             command.env("HOME", home);
         }
@@ -230,8 +228,18 @@ pub fn fc_match(
 /// by its real path; otherwise the run fails as a program that cannot be
 /// started does.
 pub fn i3status_rs(binary: &str, args: &[String], home: Option<&str>) -> Result<Output, RunError> {
+    i3status_rs_as(binary, args, home, running_as_root()?)
+}
+
+/// [`i3status_rs`], with root's rights when `as_root` is set.
+fn i3status_rs_as(
+    binary: &str,
+    args: &[String],
+    home: Option<&str>,
+    as_root: bool,
+) -> Result<Output, RunError> {
     let mut binary = binary.to_owned();
-    if running_as_root()? {
+    if as_root {
         match root_may_start(Path::new(&binary)) {
             Some(real) => binary = real.to_string_lossy().into_owned(),
             None => {
@@ -245,7 +253,8 @@ pub fn i3status_rs(binary: &str, args: &[String], home: Option<&str>) -> Result<
             }
         }
     }
-    launch(&binary, args, None, |command, private| {
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    launch(&binary, &args, None, &|command, private| {
         if let Some(home) = home {
             command.env("HOME", home);
         }
@@ -318,21 +327,32 @@ impl Runs {
         key: Vec<String>,
         run: impl FnOnce() -> Result<Output, RunError>,
     ) -> Result<Output, RunError> {
-        let program = key.first().cloned().unwrap_or_default();
-        let spawn_error = |error: String| RunError::Spawn {
-            program: program.clone(),
-            error: io::Error::other(error),
+        let kept = self.lock().get(&key).cloned();
+        let done = match kept {
+            Some(done) => done,
+            None => self.keep(&key, run())?,
         };
-        if let Some(done) = self.lock().get(&key) {
-            return done.clone().map_err(spawn_error);
-        }
-        let done = match run() {
+        done.map_err(|error| RunError::Spawn {
+            program: key.first().cloned().unwrap_or_default(),
+            error: io::Error::other(error),
+        })
+    }
+
+    /// Keeps what a run gave under `key`: its output, or the error of a
+    /// program that could not be started. Any other failure is not kept and
+    /// goes back to the caller.
+    fn keep(
+        &self,
+        key: &[String],
+        result: Result<Output, RunError>,
+    ) -> Result<Result<Output, String>, RunError> {
+        let done = match result {
             Ok(output) => Ok(output),
             Err(RunError::Spawn { error, .. }) => Err(error.to_string()),
             Err(e) => return Err(e),
         };
-        self.lock().insert(key, done.clone());
-        done.map_err(spawn_error)
+        self.lock().insert(key.to_vec(), done.clone());
+        Ok(done)
     }
 
     /// Every run of the command that started, with what it answered, by
@@ -359,27 +379,24 @@ impl PrivateDir {
     /// Makes a fresh `/tmp/regolith-doctor-XXXXXX` with mode 0700.
     fn new() -> Result<PrivateDir, RunError> {
         static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let mut last = None;
-        for _ in 0..64 {
+        // A name already taken is tried again with another, up to 64 times;
+        // any other failure ends the search.
+        let mut made = Err(io::Error::new(io::ErrorKind::AlreadyExists, "no free name"));
+        let mut tries = 0;
+        while tries < 64 && matches!(&made, Err(e) if e.kind() == io::ErrorKind::AlreadyExists) {
+            tries += 1;
             let path = Path::new(PRIVATE_PARENT).join(format!(
                 "{PRIVATE_PREFIX}{}",
                 suffix(COUNTER.fetch_add(1, Ordering::Relaxed))
             ));
-            match DirBuilder::new().mode(0o700).create(&path) {
-                Ok(()) => {
-                    // The umask may have taken bits away; the directory is
-                    // the user's alone either way.
-                    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700))
-                        .map_err(RunError::NoTmp)?;
-                    return Ok(PrivateDir(path));
-                }
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => last = Some(e),
-                Err(e) => return Err(RunError::NoTmp(e)),
-            }
+            made = DirBuilder::new().mode(0o700).create(&path).map(|()| path);
         }
-        Err(RunError::NoTmp(last.unwrap_or_else(|| {
-            io::Error::new(io::ErrorKind::AlreadyExists, "no free name")
-        })))
+        let path = made.map_err(RunError::NoTmp)?;
+        // The umask may have taken bits away; the directory is the user's
+        // alone either way.
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700))
+            .map_err(RunError::NoTmp)?;
+        Ok(PrivateDir(path))
     }
 
     fn path(&self) -> &Path {
@@ -399,9 +416,8 @@ fn suffix(counter: u64) -> String {
     let mut hasher = RandomState::new().build_hasher();
     hasher.write_u64(counter);
     hasher.write_u32(std::process::id());
-    if let Ok(now) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
-        hasher.write_u128(now.as_nanos());
-    }
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    hasher.write_u128(now.unwrap_or_default().as_nanos());
     let mut bits = hasher.finish();
     (0..6)
         .map(|_| {
@@ -412,14 +428,24 @@ fn suffix(counter: u64) -> String {
         .collect()
 }
 
+/// Where `program` is started from: its fixed path, or in this module's
+/// tests a stand-in script.
+fn located(program: Program) -> String {
+    #[cfg(test)]
+    if let Some(path) = tests::stand_in_for(program) {
+        return path;
+    }
+    program.path().to_owned()
+}
+
 /// Runs `program` with `args` in a fresh private directory; `env` adds
 /// the program's environment, given the private directory.
 fn run(
     program: Program,
     args: &[&str],
-    env: impl FnOnce(&mut Command, &Path),
+    env: &dyn Fn(&mut Command, &Path),
 ) -> Result<Output, RunError> {
-    launch(program.path(), args, None, env)
+    launch(&located(program), args, None, env)
 }
 
 /// Runs a window manager's checker: `args`, then the configuration path
@@ -428,18 +454,18 @@ fn checker(
     program: Program,
     args: &[&str],
     config: Input<'_>,
-    env: impl FnOnce(&mut Command, &Path),
+    env: &dyn Fn(&mut Command, &Path),
 ) -> Result<Output, RunError> {
-    launch(program.path(), args, Some(config), env)
+    launch(&located(program), args, Some(config), env)
 }
 
 /// Runs the program at `path` as [`run`] and [`checker`] do: `args`, then
 /// the configuration path `config` gives once staged, if any.
-fn launch<S: AsRef<std::ffi::OsStr>>(
+fn launch(
     path: &str,
-    args: &[S],
+    args: &[&str],
     config: Option<Input<'_>>,
-    env: impl FnOnce(&mut Command, &Path),
+    env: &dyn Fn(&mut Command, &Path),
 ) -> Result<Output, RunError> {
     let private = PrivateDir::new()?;
     let mut command = Command::new(path);
@@ -473,9 +499,7 @@ fn collect<R: Read + Send + 'static>(
     let (tx, rx) = mpsc::channel();
     let handle = thread::spawn(move || {
         let mut out = Vec::new();
-        if let Some(mut stream) = stream {
-            let _ = stream.read_to_end(&mut out);
-        }
+        let _ = stream.map(|mut stream| stream.read_to_end(&mut out));
         let _ = tx.send(());
         out
     });
@@ -536,6 +560,57 @@ fn supervise(mut child: Child, timeout: Duration) -> Output {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::RefCell;
+
+    thread_local! {
+        static STAND_INS: RefCell<Vec<(Program, String)>> = const { RefCell::new(Vec::new()) };
+    }
+
+    /// The stand-in this thread's test set for `program`.
+    pub(super) fn stand_in_for(program: Program) -> Option<String> {
+        STAND_INS.with(|s| {
+            s.borrow()
+                .iter()
+                .find(|(p, _)| *p == program)
+                .map(|(_, path)| path.clone())
+        })
+    }
+
+    /// An executable shell script in `tree`, named `name`.
+    fn script(tree: &crate::testutil::TempTree, name: &str, body: &str) -> String {
+        let path = tree.path(name);
+        tree.file(name, format!("#!/bin/sh\n{body}\n"));
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path.to_string_lossy().into_owned()
+    }
+
+    /// Starts `program` from a script that prints its arguments, the
+    /// variables the doctor may set, its working directory and the
+    /// configuration file after `-c`, if any.
+    fn stand_in(tree: &crate::testutil::TempTree, program: Program) -> String {
+        let path = script(
+            tree,
+            &format!("{program:?}"),
+            r#"echo "args=$*"
+echo "HOME=${HOME-unset}"
+echo "XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR-unset}"
+echo "WLR_BACKENDS=${WLR_BACKENDS-unset}"
+echo "WLR_RENDERER=${WLR_RENDERER-unset}"
+echo "XDG_CACHE_HOME=${XDG_CACHE_HOME-unset}"
+echo "LANG=${LANG-unset}"
+echo "cwd=$(pwd)"
+while [ $# -gt 1 ]; do shift; done
+[ -f "$1" ] && cat "$1"
+echo "stderr of $0" >&2"#,
+        );
+        STAND_INS.with(|s| s.borrow_mut().push((program, path.clone())));
+        path
+    }
+
+    /// The private directory a run had, from what the stand-in printed.
+    fn private(output: &Output) -> String {
+        output.private.to_string_lossy().into_owned()
+    }
 
     #[test]
     fn suffixes_are_six_safe_characters_and_differ() {
@@ -594,6 +669,17 @@ mod tests {
             assert!(matches!(output, Err(RunError::Spawn { .. })));
         }
         assert_eq!(calls, 2);
+        // A private directory that could not be made is not kept: the next
+        // run tries again.
+        let fc = vec!["/usr/bin/fc-match".to_owned(), "monospace".to_owned()];
+        for _ in 0..2 {
+            let output = runs.once(fc.clone(), || {
+                calls += 1;
+                Err(RunError::NoTmp(io::Error::other("read-only")))
+            });
+            assert!(matches!(output, Err(RunError::NoTmp(_))));
+        }
+        assert_eq!(calls, 4);
         let outputs = runs.outputs();
         assert_eq!(outputs.len(), 1);
         assert_eq!(outputs[0].0, version);
@@ -639,5 +725,197 @@ mod tests {
         assert_eq!(mode(&private.join("a/b")), 0o600);
         // Nothing already there is overwritten.
         assert!(Input::Staged(&stage).prepare(private).is_err());
+        // A file where a directory has to go fails.
+        let tree = crate::testutil::TempTree::new();
+        let clash = |_: &Path| vec![("a".to_owned(), Vec::new()), ("a/b".to_owned(), Vec::new())];
+        let error = Input::Staged(&clash).prepare(tree.root()).unwrap_err();
+        assert_ne!(error.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    fn text(bytes: &[u8]) -> String {
+        String::from_utf8_lossy(bytes).into_owned()
+    }
+
+    #[test]
+    fn the_window_manager_checkers_run_on_a_staged_or_a_root_configuration() {
+        let tree = crate::testutil::TempTree::new();
+        let i3 = stand_in(&tree, Program::I3);
+        let stage = |dir: &Path| {
+            vec![(
+                "config".to_owned(),
+                format!("# staged in {}\n", dir.display()).into_bytes(),
+            )]
+        };
+        let output = i3_check(Input::Staged(&stage), Some("/home/user")).unwrap();
+        let dir = private(&output);
+        assert!(dir.starts_with("/tmp/regolith-doctor-"), "{dir}");
+        assert_eq!(
+            text(&output.stdout),
+            format!(
+                "args=-C -V -c {dir}/config\nHOME=/home/user\nXDG_RUNTIME_DIR={dir}\nWLR_BACKENDS=unset\nWLR_RENDERER=unset\nXDG_CACHE_HOME=unset\nLANG=unset\ncwd={dir}\n# staged in {dir}\n"
+            )
+        );
+        assert_eq!(text(&output.stderr), format!("stderr of {i3}\n"));
+        assert_eq!((output.status, output.timed_out), (Some(0), false));
+        // The private directory is gone once the run is over.
+        assert!(!Path::new(&dir).exists());
+
+        stand_in(&tree, Program::Sway);
+        tree.file("/etc/sway/config", "# the root configuration\n");
+        let root = tree.path("/etc/sway/config");
+        let output = sway_check(Input::Root(root.to_str().unwrap()), None).unwrap();
+        let dir = private(&output);
+        assert_eq!(
+            text(&output.stdout),
+            format!(
+                "args=-C -d -c {}\nHOME=unset\nXDG_RUNTIME_DIR={dir}\nWLR_BACKENDS=headless\nWLR_RENDERER=pixman\nXDG_CACHE_HOME=unset\nLANG=unset\ncwd={dir}\n# the root configuration\n",
+                root.display()
+            )
+        );
+        let output = i3_check(Input::Root("/nonexistent"), None).unwrap();
+        assert!(text(&output.stdout).starts_with("args=-C -V -c /nonexistent\nHOME=unset\n"));
+        let output = sway_check(Input::Root("/nonexistent"), Some("/home/user")).unwrap();
+        assert!(text(&output.stdout).contains("\nHOME=/home/user\n"));
+    }
+
+    #[test]
+    fn nothing_staged_is_a_tmp_without_room_and_a_missing_program_cannot_start() {
+        let tree = crate::testutil::TempTree::new();
+        stand_in(&tree, Program::I3);
+        let nothing = |_: &Path| Vec::new();
+        let error = i3_check(Input::Staged(&nothing), None).unwrap_err();
+        assert!(matches!(&error, RunError::NoTmp(e) if e.kind() == io::ErrorKind::InvalidInput));
+        assert_eq!(
+            error.to_string(),
+            "cannot make a private directory under /tmp (nothing staged); the programs the doctor starts need a writable /tmp"
+        );
+        let missing = tree.path("missing").to_string_lossy().into_owned();
+        STAND_INS.with(|s| s.borrow_mut().push((Program::Sway, missing.clone())));
+        let error = sway_check(Input::Root("/etc/sway/config"), None).unwrap_err();
+        assert!(matches!(&error, RunError::Spawn { program, .. } if *program == missing));
+        assert!(
+            error
+                .to_string()
+                .starts_with(&format!("cannot start {missing}: "))
+        );
+    }
+
+    #[test]
+    fn shells_parse_with_an_empty_environment_and_fc_match_gets_its_cache() {
+        let tree = crate::testutil::TempTree::new();
+        for shell in [Program::Bash, Program::Dash] {
+            stand_in(&tree, shell);
+            let output = parse_shell(shell, "/etc/profile").unwrap();
+            let stdout = text(&output.stdout);
+            assert!(
+                stdout.starts_with("args=-n /etc/profile\nHOME=unset\nXDG_RUNTIME_DIR=unset\n"),
+                "{stdout}"
+            );
+        }
+        stand_in(&tree, Program::FcMatch);
+        let output = fc_match("monospace", Some("%{family}"), Some("/home/user")).unwrap();
+        let dir = private(&output);
+        let stdout = text(&output.stdout);
+        assert!(
+            stdout.starts_with("args=-f %{family} monospace\nHOME=/home/user\n"),
+            "{stdout}"
+        );
+        assert!(
+            stdout.contains(&format!("\nXDG_CACHE_HOME={dir}\n")),
+            "{stdout}"
+        );
+        let output = fc_match("Source Code Pro", None, None).unwrap();
+        assert!(text(&output.stdout).starts_with("args=Source Code Pro\nHOME=unset\n"));
+    }
+
+    #[test]
+    fn the_installed_bash_parses_a_file() {
+        let tree = crate::testutil::TempTree::new();
+        tree.file("good", "if true; then echo yes; fi\n")
+            .file("bad", "if true; then\n");
+        let good = parse_shell(Program::Bash, tree.path("good").to_str().unwrap()).unwrap();
+        assert_eq!(good.status, Some(0));
+        let bad = parse_shell(Program::Bash, tree.path("bad").to_str().unwrap()).unwrap();
+        assert_eq!(bad.status, Some(2));
+        assert!(
+            text(&bad.stderr).contains("syntax error"),
+            "{}",
+            text(&bad.stderr)
+        );
+    }
+
+    #[test]
+    fn the_bars_i3status_rs_runs_with_its_path_and_cache() {
+        let tree = crate::testutil::TempTree::new();
+        let binary = script(
+            &tree,
+            "i3status-rs",
+            r#"echo "args=$* HOME=${HOME-unset} PATH=$PATH XDG_CACHE_HOME=$XDG_CACHE_HOME""#,
+        );
+        let args = vec!["--version".to_owned()];
+        // The tests do not run as root: the binary starts where it is.
+        let output = i3status_rs(&binary, &args, Some("/home/user")).unwrap();
+        assert_eq!(
+            text(&output.stdout),
+            format!(
+                "args=--version HOME=/home/user PATH=/usr/bin:/bin XDG_CACHE_HOME={}\n",
+                private(&output)
+            )
+        );
+        let output = i3status_rs(&binary, &args, None).unwrap();
+        assert!(text(&output.stdout).starts_with("args=--version HOME=unset "));
+    }
+
+    #[test]
+    fn with_roots_rights_i3status_rs_starts_only_from_a_path_only_root_controls() {
+        let tree = crate::testutil::TempTree::new();
+        let own = script(&tree, "i3status-rs", "echo started");
+        let args = vec!["--version".to_owned()];
+        let error = i3status_rs_as(&own, &args, None, true).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "cannot start {own}: not started with root's rights: a user other than root could have replaced it"
+            )
+        );
+        // A link in a directory the user owns to a program root controls
+        // starts that program by its real path.
+        let link = tree.path("true");
+        std::os::unix::fs::symlink("/usr/bin/true", &link).unwrap();
+        let output = i3status_rs_as(link.to_str().unwrap(), &args, None, true).unwrap();
+        assert!(output.status.is_some() && !output.timed_out, "{output:?}");
+    }
+
+    #[test]
+    fn a_run_past_its_timeout_is_killed() {
+        let child = Command::new("/bin/sh")
+            .args(["-c", "echo before; exec sleep 10"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let started = Instant::now();
+        let output = supervise(child, Duration::from_millis(300));
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert_eq!((output.status, output.timed_out), (None, true));
+        assert_eq!(text(&output.stdout), "before\n");
+    }
+
+    #[test]
+    fn output_a_leftover_holds_open_is_not_waited_for() {
+        // The program exits at once; a process it left behind keeps its
+        // output open past the deadline.
+        let child = Command::new("/bin/sh")
+            .args(["-c", "sleep 3 & echo lost"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let started = Instant::now();
+        let output = supervise(child, Duration::from_millis(500));
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert_eq!(output.status, Some(0));
+        assert!(!output.timed_out);
+        assert!(output.stdout.is_empty() && output.stderr.is_empty());
     }
 }
