@@ -27,6 +27,43 @@ fn run_error(e: RunError) -> CheckError {
     CheckError::Other(e.to_string())
 }
 
+/// What a check's own judgement gives: its proposals.
+type Fixes = fn(&Context) -> Result<Vec<Proposal>, RunError>;
+
+/// A check's proposals and the sessions it could not judge, or why its
+/// program could not run.
+type Judging = Result<(Vec<Proposal>, Vec<(Session, &'static str)>), RunError>;
+
+/// What a check's own judgement gives, with the sessions it could not judge.
+type Judge = fn(&Context) -> Judging;
+
+/// The proposals `fixes` makes for `cx`, or none when programs may not run
+/// (`allowed`, [`Context::programs_allowed`]).
+fn proposals(cx: &Context, allowed: bool, fixes: Fixes) -> Result<Vec<Proposal>, CheckError> {
+    if !allowed {
+        return Ok(Vec::new());
+    }
+    fixes(cx).map_err(run_error)
+}
+
+/// The findings `judge` makes for `cx` and the sessions it could not
+/// judge, or nothing when programs may not run.
+fn judged(cx: &Context, allowed: bool, judge: Judge) -> Result<Judged, CheckError> {
+    if !allowed {
+        return Ok(Judged::default());
+    }
+    let (proposals, unjudged) = judge(cx).map_err(run_error)?;
+    Ok(Judged {
+        findings: findings(proposals),
+        unjudged,
+    })
+}
+
+/// The findings of `proposals`.
+fn findings(proposals: Vec<Proposal>) -> Vec<Finding> {
+    proposals.into_iter().map(|p| p.finding).collect()
+}
+
 macro_rules! program_checks {
     ($($(#[$doc:meta])* $name:ident = $area:ident $number:literal, $class:ident, $title:literal, $fixes:path $(=> $judge:path)? $(, $extra:ident)*;)*) => {
         $(
@@ -56,25 +93,15 @@ macro_rules! program_checks {
                 }
 
                 fn run(&self, cx: &Context) -> Result<Vec<Finding>, CheckError> {
-                    Ok(self.fixes(cx)?.into_iter().map(|p| p.finding).collect())
+                    self.fixes(cx).map(findings)
                 }
 
                 fn fixes(&self, cx: &Context) -> Result<Vec<Proposal>, CheckError> {
-                    if !cx.programs_allowed() {
-                        return Ok(Vec::new());
-                    }
-                    $fixes(cx).map_err(run_error)
+                    proposals(cx, cx.programs_allowed(), $fixes)
                 }
 
                 $(fn judge(&self, cx: &Context) -> Result<Judged, CheckError> {
-                    if !cx.programs_allowed() {
-                        return Ok(Judged::default());
-                    }
-                    let (proposals, unjudged) = $judge(cx).map_err(run_error)?;
-                    Ok(Judged {
-                        findings: proposals.into_iter().map(|p| p.finding).collect(),
-                        unjudged,
-                    })
+                    judged(cx, cx.programs_allowed(), $judge)
                 })?
 
                 $(fn $extra(&self) -> bool {
@@ -100,4 +127,76 @@ program_checks! {
     /// LOOK-004: font families fontconfig does not have. See
     /// `docs/checks/LOOK-004.md`.
     MissingFont = Look 4, Guided, "Font named in the bar, look or Xresources is not installed", fonts::missing, has_commands;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use doctor_core::report::Skipped;
+    use doctor_core::testutil::TempTree;
+    use doctor_core::{RootFs, Severity};
+
+    fn no_room() -> RunError {
+        RunError::NoTmp(std::io::Error::other("no room"))
+    }
+
+    fn failing(_: &Context) -> Result<Vec<Proposal>, RunError> {
+        Err(no_room())
+    }
+
+    fn failing_judge(_: &Context) -> Judging {
+        Err(no_room())
+    }
+
+    fn one_finding(_: &Context) -> Judging {
+        let finding = Finding::new(WmRejects::ID, Severity::Error, "sway reports: x");
+        Ok((
+            vec![Proposal::manual(finding)],
+            vec![(Session::I3, Skipped::RUNS_COMMANDS)],
+        ))
+    }
+
+    const NO_TMP: &str = "cannot make a private directory under /tmp (no room); the programs the doctor starts need a writable /tmp";
+
+    #[test]
+    fn the_checks_need_programs_and_find_nothing_without_them() {
+        let tree = TempTree::new();
+        let cx = Context::new(RootFs::new(tree.root()).unwrap());
+        assert!(!cx.programs_allowed());
+        let checks = checks();
+        let ids: Vec<CheckId> = checks.iter().map(|c| c.info().id).collect();
+        assert_eq!(ids, [WmRejects::ID, LoginScripts::ID, MissingFont::ID]);
+        for check in &checks {
+            assert!(check.needs_programs());
+            assert_eq!(check.info().sessions, BOTH);
+            assert!(check.run(&cx).unwrap().is_empty());
+            assert_eq!(check.judge(&cx).unwrap(), Judged::default());
+        }
+        assert!(MissingFont.has_commands());
+        assert_eq!(MissingFont::FIX_CLASS, FixClass::Guided);
+        assert_eq!(WmRejects.info().fix_class, FixClass::ReportOnly);
+    }
+
+    #[test]
+    fn where_programs_may_run_the_checks_answer_and_a_failed_run_is_their_error() {
+        let tree = TempTree::new();
+        let cx = Context::new(RootFs::new(tree.root()).unwrap());
+        assert!(matches!(
+            proposals(&cx, true, failing),
+            Err(CheckError::Other(text)) if text == NO_TMP
+        ));
+        assert!(proposals(&cx, false, failing).unwrap().is_empty());
+        // A tree with no session asks nothing and finds nothing.
+        assert!(proposals(&cx, true, fonts::missing).unwrap().is_empty());
+        assert!(matches!(
+            judged(&cx, true, failing_judge),
+            Err(CheckError::Other(text)) if text == NO_TMP
+        ));
+        assert_eq!(judged(&cx, false, one_finding).unwrap(), Judged::default());
+        let (proposals, _) = one_finding(&cx).unwrap();
+        assert_eq!(findings(proposals)[0].message, "sway reports: x");
+        let judged = judged(&cx, true, one_finding).unwrap();
+        assert_eq!(judged.findings[0].message, "sway reports: x");
+        assert_eq!(judged.unjudged, [(Session::I3, Skipped::RUNS_COMMANDS)]);
+    }
 }

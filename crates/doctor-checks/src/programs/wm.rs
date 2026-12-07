@@ -22,21 +22,32 @@ use crate::wm::{DuplicateBinding, Leftovers, NeverRead, UndefinedVariable};
 pub fn validate(cx: &Context, sessions: &[Session]) -> Result<Vec<Validation>, RunError> {
     let home = cx.home.as_deref().and_then(Path::to_str);
     let world = World::read(&cx.fs, home);
-    let mut statics: Option<Vec<Finding>> = None;
     let mut results = Vec::new();
     for &session in sessions {
         let config = world.config(&cx.fs, session);
         let defaults = world.config_at_defaults(&cx.fs, session);
-        let mut result = wmv::validate(&cx.fs, &config, &defaults, home)?;
-        if result.messages.iter().any(|m| m.path.is_some()) {
-            let statics = statics.get_or_insert_with(|| static_findings(cx));
-            for message in &mut result.messages {
-                message.reported_by = reported_by(statics, session, message);
-            }
-        }
-        results.push(result);
+        results.push(wmv::validate(&cx.fs, &config, &defaults, home)?);
     }
+    mark(cx, &mut results);
     Ok(results)
+}
+
+/// Marks each message with the static check that already reports it. The
+/// static checks run only when some message has a place.
+fn mark(cx: &Context, results: &mut [Validation]) {
+    if !results
+        .iter()
+        .any(|r| r.messages.iter().any(|m| m.path.is_some()))
+    {
+        return;
+    }
+    let statics = static_findings(cx);
+    for result in results.iter_mut() {
+        let session = result.session;
+        for message in &mut result.messages {
+            message.reported_by = reported_by(&statics, session, message);
+        }
+    }
 }
 
 /// The findings of the static checks a message can coincide with.
@@ -92,9 +103,14 @@ pub(super) fn judge(cx: &Context) -> Result<Judgement, RunError> {
         .into_iter()
         .filter(|s| world.is_installed(*s))
         .collect();
+    Ok(judgement(validate(cx, &sessions)?))
+}
+
+/// CFG-011's findings and unjudged sessions from the validations.
+fn judgement(results: Vec<Validation>) -> Judgement {
     let mut proposals = Vec::new();
     let mut unjudged = Vec::new();
-    for result in validate(cx, &sessions)? {
+    for result in results {
         if result.installed && result.status == Status::NotRun && result.reason.is_some() {
             unjudged.push((result.session, Skipped::RUNS_COMMANDS));
         }
@@ -108,7 +124,7 @@ pub(super) fn judge(cx: &Context) -> Result<Judgement, RunError> {
             proposals.push(Proposal::manual(finding(&result, message)));
         }
     }
-    Ok((proposals, unjudged))
+    (proposals, unjudged)
 }
 
 fn finding(result: &Validation, message: &Message) -> Finding {
@@ -212,5 +228,242 @@ Version: 1
         let t = tree(runs, runs);
         std::fs::remove_file(t.path("/etc/regolith/i3/config")).unwrap();
         assert_eq!(judged(&t), [(Session::Sway, Skipped::RUNS_COMMANDS)]);
+        // CFG-011's findings are the judgement's, here none.
+        let cx = Context::new(RootFs::new(t.root()).unwrap());
+        assert!(rejects(&cx).unwrap().is_empty());
+    }
+
+    use doctor_core::wm::Origin;
+    use doctor_core::wm::validate::Reason;
+    use doctor_core::{Finding, Severity};
+
+    fn message(kind: Kind, path: Option<&str>, line: Option<u32>, text: &str) -> Message {
+        Message {
+            kind,
+            severity: kind.severity(),
+            text: text.to_owned(),
+            path: path.map(str::to_owned),
+            line,
+            wm_line: line,
+            related: Vec::new(),
+            reported_by: None,
+            resource_defaults: false,
+        }
+    }
+
+    fn validation(session: Session, status: Status, messages: Vec<Message>) -> Validation {
+        Validation {
+            session,
+            installed: true,
+            root: Some("/etc/regolith/i3/config".to_owned()),
+            program: if session == Session::I3 {
+                "/usr/bin/i3"
+            } else {
+                "/usr/bin/sway"
+            },
+            status,
+            reason: None,
+            exit_status: Some(1),
+            files: Vec::new(),
+            messages,
+        }
+    }
+
+    const CONFIG: &str = "/etc/regolith/i3/config";
+
+    #[test]
+    fn each_message_of_a_checked_session_is_a_finding_with_its_places() {
+        let mut duplicate = message(
+            Kind::Duplicate,
+            Some(CONFIG),
+            Some(2),
+            "Duplicate keybinding in config file: Mod4+Return",
+        );
+        duplicate.related = vec![Origin {
+            path: "/usr/share/regolith/i3/config.d/40_bindings".to_owned(),
+            line: 7,
+        }];
+        let mut reported = message(
+            Kind::ParseError,
+            Some(CONFIG),
+            Some(3),
+            "Expected one of these tokens",
+        );
+        reported.reported_by = Some(UndefinedVariable::ID);
+        let mut defaults = message(
+            Kind::ParseError,
+            Some(CONFIG),
+            Some(4),
+            "uses a changed resource",
+        );
+        defaults.resource_defaults = true;
+        let bar = message(Kind::BarId, None, None, "Bar id bar-0 already in use");
+        let i3 = validation(
+            Session::I3,
+            Status::Checked,
+            vec![duplicate, reported, defaults],
+        );
+        let sway = validation(Session::Sway, Status::Checked, vec![bar]);
+        let mut runs = validation(Session::Sway, Status::NotRun, Vec::new());
+        runs.reason = Some(Reason {
+            kind: Skipped::RUNS_COMMANDS,
+            path: CONFIG.to_owned(),
+            line: 1,
+        });
+        let mut not_installed = validation(
+            Session::I3,
+            Status::Checked,
+            vec![message(Kind::Variable, Some(CONFIG), Some(1), "x")],
+        );
+        not_installed.installed = false;
+        let unavailable = validation(
+            Session::I3,
+            Status::Unavailable,
+            vec![message(Kind::Variable, Some(CONFIG), Some(1), "y")],
+        );
+        let (proposals, unjudged) = judgement(vec![i3, sway, runs, not_installed, unavailable]);
+        // The reported, the resource-dependent, the not installed and the
+        // not checked messages give nothing.
+        let findings: Vec<Finding> = proposals.into_iter().map(|p| p.finding).collect();
+        assert_eq!(findings.len(), 2);
+        assert_eq!(findings[0].id, WmRejects::ID);
+        assert_eq!(findings[0].severity, Kind::Duplicate.severity());
+        assert_eq!(
+            findings[0].message,
+            "i3 reports: Duplicate keybinding in config file: Mod4+Return"
+        );
+        assert_eq!(findings[0].sessions, [Session::I3]);
+        assert_eq!(
+            findings[0].evidence,
+            [
+                Evidence::file(CONFIG).at_line(2),
+                Evidence::file("/usr/share/regolith/i3/config.d/40_bindings").at_line(7),
+            ]
+        );
+        let fix = &findings[0].fixes[0];
+        assert_eq!(fix.class, FixClass::ReportOnly);
+        assert!(
+            fix.summary.starts_with("Bind the key once"),
+            "{}",
+            fix.summary
+        );
+        // A message with no place keeps its text as the evidence.
+        assert_eq!(
+            findings[1].message,
+            "sway reports: Bar id bar-0 already in use"
+        );
+        assert_eq!(findings[1].sessions, [Session::Sway]);
+        assert_eq!(
+            findings[1].evidence[0].note.as_deref(),
+            Some("Bar id bar-0 already in use")
+        );
+        assert_eq!(findings[1].evidence[0].path, None);
+        assert_eq!(
+            findings[1].fixes[0].summary,
+            "Give each bar block an id of its own."
+        );
+        assert_eq!(unjudged, [(Session::Sway, Skipped::RUNS_COMMANDS)]);
+    }
+
+    #[test]
+    fn every_kind_has_its_own_advice() {
+        let advice = |kind: Kind| {
+            let result = validation(Session::Sway, Status::Checked, Vec::new());
+            finding(&result, &message(kind, Some(CONFIG), Some(1), "m")).fixes[0]
+                .summary
+                .clone()
+        };
+        assert!(advice(Kind::Overwrite).starts_with("Bind the key once"));
+        assert!(advice(Kind::ParseError).starts_with("Correct or remove the line"));
+        assert!(advice(Kind::Directory).starts_with("Point the include at files"));
+        assert!(advice(Kind::Unreadable).starts_with("Make the file readable"));
+        assert!(advice(Kind::Variable).starts_with("Give the variable a name"));
+    }
+
+    #[test]
+    fn a_message_is_reported_by_the_static_finding_at_its_place() {
+        let at = |id: CheckId, line: Option<u32>, sessions: &[Session]| {
+            let mut evidence = Evidence::file(CONFIG);
+            evidence.line = line;
+            Finding::new(id, Severity::Warning, "static")
+                .with_sessions(sessions)
+                .with_evidence(evidence)
+        };
+        let statics = [
+            at(DuplicateBinding::ID, Some(5), &[Session::Sway]),
+            at(NeverRead::ID, None, &[Session::I3]),
+            at(UndefinedVariable::ID, Some(9), &[Session::I3]),
+        ];
+        let by = |kind, line| {
+            reported_by(
+                &statics,
+                Session::I3,
+                &message(kind, Some(CONFIG), line, "m"),
+            )
+        };
+        // By file and line, for this session only.
+        assert_eq!(by(Kind::ParseError, Some(9)), Some(UndefinedVariable::ID));
+        assert_eq!(by(Kind::Duplicate, Some(5)), None);
+        // Directories and unreadable files go by the file alone.
+        assert_eq!(by(Kind::Directory, None), Some(NeverRead::ID));
+        assert_eq!(by(Kind::Unreadable, Some(1)), Some(NeverRead::ID));
+        // A message without a line or a file is reported by none.
+        assert_eq!(by(Kind::ParseError, None), None);
+        assert_eq!(
+            reported_by(
+                &statics,
+                Session::I3,
+                &message(Kind::BarId, None, None, "m")
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn validate_marks_messages_a_static_check_reports() {
+        let t = tree("include ~/.config/regolith3/i3/config.d/*\n", "");
+        t.file(
+            "/home/u/.config/regolith3/i3/config.d/80_old",
+            "bindsym Mod4+F2 exec $i3-wm.gone\n",
+        );
+        let mut cx = Context::new(RootFs::new(t.root()).unwrap());
+        cx.home = Some("/home/u".into());
+        let statics = static_findings(&cx);
+        let undefined = statics
+            .iter()
+            .find(|f| f.id == UndefinedVariable::ID)
+            .unwrap();
+        let path = undefined.evidence[0].path.as_deref();
+        let line = undefined.evidence[0].line;
+        let mut results = vec![
+            validation(
+                Session::I3,
+                Status::Checked,
+                vec![
+                    message(Kind::ParseError, path, line, "Unknown variable"),
+                    message(Kind::ParseError, Some(CONFIG), Some(40), "elsewhere"),
+                ],
+            ),
+            validation(
+                Session::Sway,
+                Status::Checked,
+                vec![message(Kind::BarId, None, None, "id")],
+            ),
+        ];
+        mark(&cx, &mut results);
+        assert_eq!(
+            results[0].messages[0].reported_by,
+            Some(UndefinedVariable::ID)
+        );
+        assert_eq!(results[0].messages[1].reported_by, None);
+        assert_eq!(results[1].messages[0].reported_by, None);
+        // Without a message that has a place, nothing is asked.
+        let mut placeless = vec![validation(
+            Session::Sway,
+            Status::Checked,
+            vec![message(Kind::BarId, None, None, "id")],
+        )];
+        mark(&cx, &mut placeless);
+        assert_eq!(placeless[0].messages[0].reported_by, None);
     }
 }
