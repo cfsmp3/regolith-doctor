@@ -803,6 +803,12 @@ impl State {
                 }
                 continue;
             }
+            if step.action == Action::Create && step.undo.is_some() {
+                // The undo may have removed the directories made for the
+                // file it removed: the file's path resolves only once they
+                // are there again. Directories that are there are kept.
+                self.make_dirs(&step.dirs)?;
+            }
             let target = self.host(&step.path)?;
             let temp = temp_path(&target, &record.txid, "old");
             remove_if_exists(&temp)?;
@@ -810,7 +816,6 @@ impl State {
                 // The undo removed the file it created: make it again.
                 if let (Some(left), Ok(false)) = (&step.undo, target.try_exists()) {
                     let bytes = read_verified(&tx_dir.join(UNDO).join(index.to_string()), left)?;
-                    self.make_dirs(&step.dirs)?;
                     create_file(&target, &temp, &bytes)?;
                 }
                 continue;
@@ -1596,6 +1601,33 @@ mod tests {
         record.state = TxState::Applying;
         write_record(&tx_dir, &record).unwrap();
         assert_eq!(state.recover().unwrap(), ["T1"]);
+        assert!(!tree.path("/home/user/d").exists());
+    }
+
+    #[test]
+    fn an_interrupted_undo_of_a_creation_is_rolled_back_with_its_directories() {
+        let tree = TempTree::new();
+        tree.dir("/home/user");
+        let state = state_of(&tree);
+        state
+            .commit("T1", &[], &[creation("/home/user/d/f", "x\n")])
+            .unwrap();
+        // As if an undo had kept what the transaction left, said
+        // `undoing`, removed the created file and its directory, and the
+        // process had died before the journal said `undone`.
+        let tx_dir = tree.path("/var/lib/regolith-doctor/T1");
+        let mut record = read_record(&tx_dir).unwrap();
+        state.save_left(&tx_dir.join(UNDO), &mut record).unwrap();
+        record.state = TxState::Undoing;
+        write_record(&tx_dir, &record).unwrap();
+        fs::remove_file(tree.path("/home/user/d/f")).unwrap();
+        fs::remove_dir(tree.path("/home/user/d")).unwrap();
+        assert_eq!(state.recover().unwrap(), ["T1"]);
+        assert_eq!(fs::read(tree.path("/home/user/d/f")).unwrap(), b"x\n");
+        let (history, _) = state.history().unwrap();
+        assert_eq!(history[0].state, TxState::Applied);
+        // The transaction can be undone again.
+        state.undo(None).unwrap();
         assert!(!tree.path("/home/user/d").exists());
     }
 
