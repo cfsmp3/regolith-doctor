@@ -14,5 +14,8 @@ doctor-checks.workspace = true
 clap.workspace = true
 gtk = { package = "gtk4", version = "0.10", features = ["v4_12"] }
 
+[dev-dependencies]
+doctor-core = { workspace = true, features = ["testing"] }
+
 [lints]
 workspace = true

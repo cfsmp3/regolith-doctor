@@ -325,7 +325,7 @@ fn ids(ids: &[CheckId]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use doctor_core::fix::Reason;
+    use doctor_core::fix::{Reason, TxState};
     use doctor_core::{Area, FixClass};
 
     fn finding(area: Area, n: u16, severity: Severity, sessions: &[Session]) -> Finding {
@@ -536,5 +536,200 @@ mod tests {
             "BAR-005 [manual] a copied bar block \
              — add resources: wm.bar.position: top; wm.bar.font: pango:Sans 12"
         );
+    }
+
+    #[test]
+    fn a_filter_shows_what_check_shows_for_its_session() {
+        let tree = crate::fixtures::tree();
+        let target =
+            crate::doctor::Target::new(tree.root(), Some(std::path::Path::new("/home/user")), None)
+                .unwrap();
+        let mut report = target.scan().report;
+        // An info finding of a check that ran, which the system has none of.
+        let info = Finding::new(report.findings[0].id, Severity::Info, "an info finding");
+        report.findings.push(info.clone());
+        let registry = doctor_checks::registry();
+        let both = Filter {
+            session: None,
+            info: true,
+        };
+        let all = shown(&report, &registry, both);
+        assert_eq!(all, report.findings);
+        // Without info, only errors and warnings.
+        let no_info = shown(
+            &report,
+            &registry,
+            Filter {
+                info: false,
+                ..both
+            },
+        );
+        assert_eq!(no_info, report.findings[..report.findings.len() - 1]);
+        assert!(all.contains(&info));
+        // One session: the findings `check --session` prints, scoped to it.
+        for session in [Session::I3, Session::Sway] {
+            let one = shown(
+                &report,
+                &registry,
+                Filter {
+                    session: Some(session),
+                    info: true,
+                },
+            );
+            let selection = Selection {
+                session: Some(session),
+                ..Selection::default()
+            };
+            let expected: Vec<Finding> = report
+                .findings
+                .iter()
+                .filter(|f| selection.matches(&registry.get(f.id).unwrap().info()))
+                .filter_map(|f| selection.scope(f.clone()))
+                .collect();
+            assert_eq!(one, expected);
+            assert!(
+                one.iter()
+                    .all(|f| f.sessions.is_empty() || f.sessions == [session])
+            );
+        }
+        // A finding of a check the registry does not know is not shown.
+        let mut unknown = report.clone();
+        unknown.findings = vec![Finding::new(
+            CheckId::new(Area::Env, 999),
+            Severity::Error,
+            "x",
+        )];
+        assert!(shown(&unknown, &registry, both).is_empty());
+    }
+
+    /// A check whose fixes are the proposals it was given.
+    struct Fixes(Vec<doctor_core::fix::Proposal>);
+
+    impl doctor_core::Check for Fixes {
+        fn info(&self) -> doctor_core::CheckInfo {
+            doctor_core::CheckInfo {
+                id: CheckId::new(Area::Cfg, 90),
+                title: "fixes",
+                sessions: &[Session::I3, Session::Sway],
+                fix_class: FixClass::Auto,
+            }
+        }
+
+        fn run(&self, _cx: &doctor_core::Context) -> Result<Vec<Finding>, doctor_core::CheckError> {
+            Ok(self.0.iter().map(|p| p.finding.clone()).collect())
+        }
+
+        fn has_file_fixes(&self) -> bool {
+            true
+        }
+
+        fn fixes(
+            &self,
+            _cx: &doctor_core::Context,
+        ) -> Result<Vec<doctor_core::fix::Proposal>, doctor_core::CheckError> {
+            Ok(self.0.clone())
+        }
+    }
+
+    /// A change of each kind, as a plan makes them: an edit, a removal, a
+    /// creation and a move.
+    fn changes_of_every_kind() -> Vec<Change> {
+        use doctor_core::fix::{Edit, FileEdit, Proposal, Repair};
+        let tree = doctor_core::testutil::TempTree::new();
+        tree.file("/etc/edited", "old\n")
+            .file(
+                "/etc/apt/apt.conf.d/99insecure",
+                "Acquire::AllowInsecureRepositories \"true\";\n",
+            )
+            .file("/etc/moved", "x\n");
+        let edit = |path: &str, edit: Edit| FileEdit {
+            path: path.to_owned(),
+            edit,
+        };
+        let proposal = Proposal {
+            finding: Finding::new(CheckId::new(Area::Cfg, 90), Severity::Warning, "m"),
+            repair: Repair::Edits(vec![
+                edit(
+                    "/etc/edited",
+                    Edit::Splice {
+                        range: 0..3,
+                        expect: b"old".to_vec(),
+                        with: b"new".to_vec(),
+                    },
+                ),
+                edit(
+                    "/etc/apt/apt.conf.d/99insecure",
+                    Edit::RemoveAptSetting {
+                        key: "acquire::allowinsecurerepositories".to_owned(),
+                        value: true,
+                    },
+                ),
+                edit(
+                    "/etc/created",
+                    Edit::Create {
+                        bytes: b"y\n".to_vec(),
+                    },
+                ),
+                edit(
+                    "/etc/moved",
+                    Edit::Move {
+                        to: "/etc/moved.disabled".to_owned(),
+                    },
+                ),
+            ]),
+        };
+        let mut registry = Registry::new();
+        registry.register(Box::new(Fixes(vec![proposal])));
+        let cx = doctor_core::Context::new(doctor_core::RootFs::new(tree.root()).unwrap());
+        let report = registry.run(&cx, &Selection::default());
+        assert_eq!(report.findings.len(), 1);
+        let plan = doctor_core::fix::Plan::build(&cx, &registry, &[]).unwrap();
+        plan.changes(&plan.all()).unwrap()
+    }
+
+    #[test]
+    fn change_and_transaction_rows_name_the_action_and_the_checks() {
+        let rows: Vec<String> = changes_of_every_kind().iter().map(change_row).collect();
+        assert_eq!(
+            rows,
+            [
+                "remove /etc/apt/apt.conf.d/99insecure (CFG-090)",
+                "create /etc/created (CFG-090)",
+                "edit /etc/edited (CFG-090)",
+                "move /etc/moved to /etc/moved.disabled (CFG-090)",
+            ]
+        );
+        let tx = Transaction {
+            txid: "20261207T000000.000000000Z".to_owned(),
+            state: TxState::Applied,
+            ids: vec![CheckId::new(Area::Xres, 1), CheckId::new(Area::Xres, 4)],
+            paths: vec!["/home/u/.Xresources".to_owned()],
+        };
+        assert_eq!(
+            transaction_row(&tx),
+            "20261207T000000.000000000Z applied (XRES-001, XRES-004)"
+        );
+    }
+
+    #[test]
+    fn keys_of_findings_without_evidence_or_with_a_probe() {
+        let bare = Finding::new(CheckId::new(Area::Env, 1), Severity::Error, "m");
+        assert_eq!(Key::of(&bare).anchor, Anchor::None);
+        let probe = bare.clone().with_evidence(Evidence {
+            probe: Some("wm.bars".to_owned()),
+            note: Some("bar-0".to_owned()),
+            ..Evidence::default()
+        });
+        assert_eq!(
+            Key::of(&probe).anchor,
+            Anchor::Probe("wm.bars".to_owned(), Some("bar-0".to_owned()))
+        );
+        let other = bare.with_evidence(Evidence {
+            package: Some("i3-wm".to_owned()),
+            ..Evidence::default()
+        });
+        assert!(matches!(Key::of(&other).anchor, Anchor::Other(_)));
+        // An evidence item with neither path nor probe has no place.
+        assert_eq!(evidence_row(&Evidence::default()), "");
     }
 }

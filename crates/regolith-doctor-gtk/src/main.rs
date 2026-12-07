@@ -6,6 +6,8 @@
 //! command line. It holds no check logic of its own.
 
 mod doctor;
+#[cfg(test)]
+mod fixtures;
 mod view;
 mod window;
 
@@ -129,6 +131,8 @@ mod tests {
         assert_eq!(cli.home, Some(PathBuf::from("/home/user")));
         assert_eq!(cli.snapshot, Some(PathBuf::from("/srv/snap")));
         assert_eq!(cli.session.session(), Some(Session::Sway));
+        let i3 = parse(&["--session", "i3"]).unwrap();
+        assert_eq!(i3.session.session(), Some(Session::I3));
     }
 
     #[test]
