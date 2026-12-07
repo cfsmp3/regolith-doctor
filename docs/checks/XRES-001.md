@@ -17,11 +17,11 @@ A key set in the home's resource files that nothing installed reads, for example
 
 The check runs when dpkg's status file says `regolith-session-common` is installed and there is a home directory. It reads the definitions of `~/.Xresources`, `~/.config/regolith3/Xresources` and the files they include from inside the home, as the i3 session's preprocessor and xrdb read them.
 
-A key is judged when it is a plain dotted name whose first component is `wm`, `regolith`, `gtk`, `gnome`, `ilia`, `sway`, `rofi` or `gtklock`. Loose patterns, `i3xrocks.*` (each bar blocklet reads its own keys) and the resources of other programs (`URxvt*`, `XTerm*`, `Xft.*`, `Xcursor.*`) are not judged.
+A key is judged when it is a plain dotted name whose first component is `wm`, `regolith`, `gtk`, `gnome`, `ilia`, `sway`, `rofi` or `gtklock`, or an old name of the rename table whose new names all have such a first component (`i3-wm.<rest>`). Loose patterns, `i3xrocks.*` (each bar blocklet reads its own keys) and the resources of other programs (`URxvt*`, `XTerm*`, `Xft.*`, `Xcursor.*`) are not judged.
 
-A key is known when the installed configuration reads it with `set_from_resource` (the key catalogue of either session, see [cli.md](../cli.md#keys)), when a look folder present on the system defines it (every folder of `/usr/share/regolith-look` and `~/.config/regolith3/looks`, includes followed), when it is in the doctor's table of keys that programs read (`data/xresources.toml`), or when it is an old name of the rename table (XRES-002 reports those). Every other judged key is a warning, at its defining line.
+A key is known when the installed configuration reads it with `set_from_resource` (the key catalogue of either session, see [cli.md](../cli.md#keys)), when a look folder present on the system defines it (every folder of `/usr/share/regolith-look` and `~/.config/regolith3/looks`, includes followed), when it is in the doctor's table of keys that programs read (`data/xresources.toml`), or when it is an old name of the rename table that XRES-002 reports: a rename into two keys always, a rename into one key only when that key is known. So `i3-wm.gaps.innner.size`, whose new name `wm.gaps.innner.size` nothing reads, is unknown here, not renamed. Every other judged key is a warning, at its defining line.
 
-When exactly one key that something reads is at the smallest edit distance (Levenshtein, in characters) from the unknown key, and that distance is at most 2, the finding suggests it. Old names of the rename table are never suggested.
+When exactly one key that something reads is at the smallest edit distance (Levenshtein, in characters) from the unknown key, and that distance is at most 2, the finding suggests it. For an old name with one new name, the distance is also taken from the new name, so the suggestion fixes the prefix and the spelling in one rename. Old names of the rename table are never suggested.
 
 ## Fix
 

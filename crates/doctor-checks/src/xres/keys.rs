@@ -73,9 +73,17 @@ impl Known {
     }
 
     /// Whether `key` is known: readable, or an old name of the rename
-    /// table (XRES-002 reports those).
+    /// table that XRES-002 reports (a rename into one key counts only when
+    /// that key is readable, so `i3-wm.<typo>` is not known).
     fn contains(&self, key: &str) -> bool {
-        self.readable.contains(key) || rename_of(key).is_some()
+        self.readable.contains(key)
+            || rename_of(key).is_some_and(|(_, new)| self.renamed_known(&new))
+    }
+
+    /// Whether XRES-002 reports a rename into `new`: always for a rename
+    /// into two keys, for one key only when something reads it.
+    fn renamed_known(&self, new: &[String]) -> bool {
+        new.len() > 1 || new.iter().all(|n| self.readable.contains(n))
     }
 
     /// Every known key that has a single spelling: the readable keys and
@@ -152,6 +160,13 @@ fn set_in_file(defs: &[&Definition], def: &Definition, key: &str) -> bool {
         .any(|d| d.path == def.path && d.name == key.as_bytes())
 }
 
+/// Whether XRES-001 judges `key`: its first component is a judged one, or
+/// it is an old name whose new names all are (`i3-wm.<rest>`).
+fn judged(key: &str) -> bool {
+    let judged_name = |k: &str| JUDGED.contains(&first_component(k.as_bytes()));
+    judged_name(key) || rename_of(key).is_some_and(|(_, new)| new.iter().all(|n| judged_name(n)))
+}
+
 pub(super) fn run_unknown(cx: &Context) -> Result<Vec<Finding>, CheckError> {
     Ok(unknown(cx)?.into_iter().map(|p| p.finding).collect())
 }
@@ -169,10 +184,15 @@ pub(super) fn unknown(cx: &Context) -> Result<Vec<Proposal>, CheckError> {
         let Some(key) = plain_key(def) else {
             continue;
         };
-        if !JUDGED.contains(&first_component(key.as_bytes())) || known.contains(key) {
+        if !judged(key) || known.contains(key) {
             continue;
         }
-        let suggested = suggestion(&known, key);
+        // An old name whose new name nothing reads: the closest key to the
+        // new name, so one rename fixes the prefix and the spelling.
+        let suggested = suggestion(&known, key).or_else(|| match rename_of(key) {
+            Some((_, new)) if new.len() == 1 => suggestion(&known, &new[0]),
+            _ => None,
+        });
         let edits: Option<Vec<FileEdit>> = suggested
             .filter(|s| !set_in_file(&defs, def, s))
             .and_then(|s| {
