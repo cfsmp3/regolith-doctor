@@ -1217,8 +1217,14 @@ fn same_key_binding(defaults: &Config, detail: &Detail) -> Option<(Origin, Origi
                 key,
                 command,
             } => {
+                // i3 reads a command to the end of its line, blanks and
+                // all; the model drops the trailing ones. A resource whose
+                // default is empty, last on the line (`-t $ilia.stylesheet`
+                // in every shipped ilia binding), leaves one in what i3
+                // prints.
                 seen.mode == "default"
-                    && seen.command == *command
+                    && seen.command.trim_end_matches([' ', '\t'])
+                        == command.trim_end_matches([' ', '\t'])
                     && matches!(&seen.identity, Identity::I3 { code: c, key: k, mask: m, .. }
                         if c == code && m == mask && k.eq_ignore_ascii_case(key))
             }
@@ -1627,6 +1633,53 @@ mod tests {
         // sway numbers a joined line by its last physical line.
         assert_eq!(sway.physical("/joined", 3), Some(2));
         assert_eq!(sway.physical("/joined", 4), Some(4));
+    }
+
+    #[test]
+    fn a_duplicate_ending_in_an_empty_resource_is_attributed() {
+        // A user copy of the shipped ilia partial, its first launcher
+        // replaced. The bindings end in a resource without a default,
+        // which i3 expands to nothing: the printed command keeps the blank
+        // in front of it.
+        let ilia = "set_from_resource $ilia.stylesheet ilia.stylesheet\n\
+                    set_from_resource $wm.program.launcher.cmd wm.program.launcher.cmd ilia -p terminal\n\
+                    bindsym $mod+Shift+space exec --no-startup-id $wm.program.launcher.cmd -t $ilia.stylesheet\n";
+        let user = "/home/u/.config/regolith3/i3/config.d/20_ilia";
+        let shipped = "/usr/share/regolith/i3/config.d/20_ilia";
+        let t = tree();
+        t.file(shipped, ilia)
+            .file(user, format!("bindsym $mod+space exec launcher\n{ilia}"))
+            .file(
+                "/etc/regolith/i3/config",
+                "set $mod Mod4\n\
+                 include /usr/share/regolith/i3/config.d/*\n\
+                 include /home/u/.config/regolith3/i3/config.d/*\n",
+            );
+        let fs = RootFs::new(t.root()).unwrap();
+        let config = config_of(&t, Session::I3);
+        let out = output(
+            "ERROR: Duplicate keybinding in config file:\n  \
+             state mask 0x41 with keysym space, command \"exec --no-startup-id ilia -p terminal -t \"\n",
+            "",
+        );
+        let (_, raw) = parse_i3(&out, "/etc/regolith/i3/config");
+        let mut sources = Sources {
+            fs: &fs,
+            wm: Wm::I3,
+            cache: HashMap::new(),
+            staged: HashMap::new(),
+        };
+        let raw = raw.into_iter().next().expect("one message");
+        let m = attribute(raw, &config, &mut sources, &mut HashMap::new());
+        assert_eq!(m.path.as_deref(), Some(user));
+        assert_eq!(m.line, Some(4));
+        assert_eq!(
+            m.related,
+            [Origin {
+                path: shipped.into(),
+                line: 3
+            }]
+        );
     }
 
     #[test]
