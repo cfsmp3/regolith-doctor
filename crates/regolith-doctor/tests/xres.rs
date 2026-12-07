@@ -570,6 +570,28 @@ fn values_of_the_wrong_type_are_reported_for_the_sessions_that_read_them() {
 }
 
 #[test]
+fn a_key_a_binding_presses_is_a_key_name_not_a_number() {
+    // The workspace keys default to digits, but the bindings press them:
+    // a user who moves the workspaces to F13 and up sets key names.
+    let tree = Tree::new("binding-keys");
+    tree.file(
+        "/etc/regolith/i3/config",
+        "set_from_resource $mod wm.mod Mod4\n\
+         set_from_resource $ws1_key wm.workspace.01.key 1\n\
+         set_from_resource $gaps wm.gaps.inner.size 5\n\
+         bindsym $mod+$ws1_key workspace number 1\n\
+         bindsym --release $mod+Shift+$ws1_key move container to workspace number 1\n",
+    )
+    .file(
+        USER_FILE,
+        "wm.workspace.01.key: F13\nwm.gaps.inner.size: 10px\n",
+    );
+    let found = of_check(&tree, "XRES-005");
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].1, 2, "{found:?}");
+}
+
+#[test]
 fn terminal_profile_keys_are_known_and_their_dconf_values_checked() {
     // The keys regolith-ftue's terminal profile script reads: the default
     // look documents the optional ones but defines none of them, and the

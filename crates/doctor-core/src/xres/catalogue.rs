@@ -14,6 +14,8 @@
 //! configuration's `include` lines name them (directories it does not
 //! name follow in the order above), files in byte order.
 
+use std::collections::BTreeSet;
+
 use super::session::HomeFiles;
 use crate::finding::Session;
 use crate::rootfs::{FileKind, RootFs};
@@ -63,10 +65,49 @@ pub fn root_config(fs: &RootFs, home: Option<&HomeFiles>, session: Session) -> S
 
 /// The catalogue of `session`: every reader, in order.
 pub fn readers(fs: &RootFs, home: Option<&HomeFiles>, session: Session) -> Vec<Reader> {
+    files(fs, home, session)
+        .iter()
+        .flat_map(|(path, text)| parse(path, text))
+        .collect()
+}
+
+/// The variables the key combination of a `bindsym` or `bindcode` line
+/// uses (`$mod+$ws1_key` uses `$mod` and `$ws1_key`), in the files the
+/// catalogue reads. Such a variable holds a key or modifier name, whatever
+/// its default looks like: `wm.workspace.01.key` defaults to `1`, the key.
+pub fn binding_key_variables(
+    fs: &RootFs,
+    home: Option<&HomeFiles>,
+    session: Session,
+) -> BTreeSet<String> {
+    let mut variables = BTreeSet::new();
+    for (_, bytes) in files(fs, home, session) {
+        let text = String::from_utf8_lossy(&bytes);
+        for line in text.split('\n') {
+            let mut words = line.split_whitespace();
+            if !matches!(words.next(), Some("bindsym" | "bindcode")) {
+                continue;
+            }
+            let Some(combo) = words.find(|w| !w.starts_with("--")) else {
+                continue;
+            };
+            variables.extend(
+                combo
+                    .split('+')
+                    .filter(|part| part.starts_with('$'))
+                    .map(str::to_owned),
+            );
+        }
+    }
+    variables
+}
+
+/// The files of the catalogue, in order, with their contents.
+fn files(fs: &RootFs, home: Option<&HomeFiles>, session: Session) -> Vec<(String, Vec<u8>)> {
     let name = session_dir(session);
     let root = root_config(fs, home, session);
     let root_text = fs.read(&root).ok().flatten().unwrap_or_default();
-    let mut readers = parse(&root, &root_text);
+    let mut files = Vec::new();
     let mut dirs = vec![
         "/usr/share/regolith/common/config.d".to_owned(),
         format!("/usr/share/regolith/{name}/config.d"),
@@ -78,6 +119,7 @@ pub fn readers(fs: &RootFs, home: Option<&HomeFiles>, session: Session) -> Vec<R
     }
     let included = include_order(&root_text, home);
     dirs.sort_by_key(|dir| included.iter().position(|i| i == dir).unwrap_or(usize::MAX));
+    files.push((root, root_text));
     for dir in dirs {
         for file in fs.read_dir(&dir).unwrap_or_default() {
             if file.starts_with('.') {
@@ -88,10 +130,10 @@ pub fn readers(fs: &RootFs, home: Option<&HomeFiles>, session: Session) -> Vec<R
                 continue;
             }
             let text = fs.read(&path).ok().flatten().unwrap_or_default();
-            readers.extend(parse(&path, &text));
+            files.push((path, text));
         }
     }
-    readers
+    files
 }
 
 /// The directories the `include` lines of a root configuration name, in
@@ -219,5 +261,25 @@ mod tests {
             root_config(&fs, Some(&home), Session::Sway),
             "/etc/regolith/sway/config"
         );
+    }
+
+    #[test]
+    fn binding_keys_name_their_variables() {
+        let tree = TempTree::new();
+        tree.file(
+            "/etc/regolith/sway/config",
+            "bindsym $mod+$ws1_key workspace number $ws1\n\
+             bindsym --to-code --no-warn $mod+Shift+$ws2_key move container to workspace $ws2\n\
+             bindcode $alt+49 exec $term\n  bindsym x exec $other\n",
+        );
+        tree.file(
+            "/home/user/.config/regolith3/sway/config.d/50_mine",
+            "bindsym $mod+$mine nop\n# bindsym $mod+$commented nop\n",
+        );
+        let fs = RootFs::new(tree.root()).unwrap();
+        let home = HomeFiles::new("/home/user");
+        let found = binding_key_variables(&fs, Some(&home), Session::Sway);
+        let found: Vec<&str> = found.iter().map(String::as_str).collect();
+        assert_eq!(found, ["$alt", "$mine", "$mod", "$ws1_key", "$ws2_key"]);
     }
 }

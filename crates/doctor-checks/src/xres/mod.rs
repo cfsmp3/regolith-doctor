@@ -224,6 +224,15 @@ impl Facts {
     pub fn readers(&self, cx: &Context, session: Session) -> Vec<Reader> {
         catalogue::readers(&cx.fs, self.home.as_ref(), session)
     }
+
+    /// The variables a binding's key combination uses in `session`.
+    pub fn binding_key_variables(
+        &self,
+        cx: &Context,
+        session: Session,
+    ) -> std::collections::BTreeSet<String> {
+        catalogue::binding_key_variables(&cx.fs, self.home.as_ref(), session)
+    }
 }
 
 /// A finding with its sessions, one piece of evidence and one fix.
