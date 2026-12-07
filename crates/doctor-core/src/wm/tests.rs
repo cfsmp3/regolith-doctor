@@ -247,6 +247,28 @@ fn bars_execs_and_same_keys() {
 }
 
 #[test]
+fn a_shell_condition_is_not_the_program_it_guards() {
+    // Two lines that start with a test: the shipped one imports DISPLAY,
+    // a user root configuration (copied from an older release) notifies
+    // systemd. Neither runs `[` as a daemon.
+    let t = tree();
+    t.file(
+        "/etc/regolith/sway/config",
+        "exec [ \"$x\" = force ] && [ -n \"${DISPLAY-}\" ] && systemctl --user import-environment DISPLAY\n\
+         exec --no-startup-id [ -z \"${NOTIFY_SOCKET-}\" ] \\\n  && systemctl --user start x.target \\\n  || systemd-notify --ready\n\
+         exec test -n \"$A\" && a\nexec test -n \"$A\" && a\n\
+         exec [ -z \"${NOTIFY_SOCKET-}\" ] && systemctl --user start x.target || systemd-notify --ready\n",
+    );
+    let c = config(&t, Session::Sway);
+    let programs: Vec<&str> = c.execs.iter().map(|e| e.program.as_str()).collect();
+    assert_eq!(programs, ["[", "[", "test", "test", "["]);
+    assert!(!c.execs[0].same_program(&c.execs[1]));
+    // The same condition guarding the same command is the same line.
+    assert!(c.execs[2].same_program(&c.execs[3]));
+    assert!(c.execs[1].same_program(&c.execs[4]));
+}
+
+#[test]
 fn a_colliding_bar_id_is_shared_in_i3_and_refused_in_sway() {
     let t = tree();
     let text = "bar {\n  id mine\n}\nbar {\n}\nbar {\n  id bar-1\n}\nbar {\n  id mine\n}\n";
