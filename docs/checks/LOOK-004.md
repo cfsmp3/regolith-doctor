@@ -37,7 +37,12 @@ Under any other root, or with `--snapshot`, the check is skipped with the reason
 
 ## Fix
 
-Where the family is in the table below (`data/fonts.toml`), the fix is a guided manual step: run `sudo apt install <package>` (`sudo dnf install <package>` on an rpm system such as Fedora). Otherwise the finding is report-only: install a font that provides the family, or name one that is installed.
+Where the family is in the table below (`data/fonts.toml`), the fix is a guided manual step: run `sudo apt install <package>` (`sudo dnf install <package>` on an rpm system such as Fedora, where Regolith's COPR ships the Nerd Font packages under the same names). Otherwise the finding is report-only: install a font that provides the family, or name one that is installed.
+
+On an rpm system the fonts table also holds Fedora's own package names, looked up first: a family Fedora packages (`JetBrains Mono`, `Hack`, `Bitstream Vera Sans Mono`, `Fira Code` and so on) gets `sudo dnf install` with Fedora's package as the guided step. For a family no Fedora repository has, the report-only advice says so and names the nearest family Fedora packages, with the command that installs it:
+
+- Ubuntu's own fonts (`Ubuntu`, `Ubuntu Mono`, `Ubuntu Sans`, ...): Noto Sans or Noto Sans Mono;
+- a Nerd Font (`<base> Nerd Font`, or `<base> NF`) that Regolith's COPR does not ship: the same font from the COPR under the name Nerd Fonts 3 gave it (`BitstreamVeraSansMono Nerd Font` is now `BitstromWera Nerd Font`), or its plain `<base> Nerd Font` variant (the COPR has no `Propo` variants); else the base family's Fedora package, which lacks the icons, together with `fonts-nerd-font-symbols`, which adds them; Nerd Fonts' own names for bases (`SauceCodePro`, `BlexMono`, `CaskaydiaCove`, ...) are mapped back; a base Fedora does not have gets DejaVu Sans Mono.
 
 | Family | Package |
 |---|---|
