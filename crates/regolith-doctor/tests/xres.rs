@@ -633,6 +633,39 @@ fn values_the_directives_take_beyond_their_defaults_type() {
 }
 
 #[test]
+fn a_missing_look_is_offered_as_a_package_only_when_apt_lists_it() {
+    let tree = Tree::new("look-packages");
+    tree.file(
+        "/var/lib/apt/lists/archive.regolith-desktop.com_ubuntu_stable_dists_resolute_v3.5_binary-amd64_Packages",
+        "Package: regolith-look-gruvbox\nVersion: 1\n\nPackage: regolith-look-nord\nVersion: 1\n",
+    );
+    let fix = |tree: &Tree| -> String {
+        let (_, json) = tree.json(&["check", "--id", "XRES-006"]);
+        json["findings"][0]["fixes"][0]["summary"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    tree.file(
+        USER_FILE,
+        "regolith.look.path: /usr/share/regolith-look/gruvbox\n",
+    );
+    assert!(fix(&tree).contains("apt install regolith-look-gruvbox"));
+    // A look installed by hand: no package of that name to install.
+    tree.file(
+        USER_FILE,
+        "regolith.look.path: /usr/share/regolith-look/catppuccin-mocha\n",
+    );
+    let advice = fix(&tree);
+    assert!(
+        advice.starts_with(
+            "The enabled Regolith repositories have no regolith-look-catppuccin-mocha"
+        ) && !advice.contains("apt install"),
+        "{advice}"
+    );
+}
+
+#[test]
 fn terminal_profile_keys_are_known_and_their_dconf_values_checked() {
     // The keys regolith-ftue's terminal profile script reads: the default
     // look documents the optional ones but defines none of them, and the

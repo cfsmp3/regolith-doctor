@@ -27,6 +27,9 @@ use doctor_core::{CheckError, Context, Evidence, FileKind, Finding, FixClass, Se
 use super::{Facts, LookProblem, finding, text};
 use crate::offer::{Offer, Offered};
 use crate::packager::Packager;
+use doctor_core::apt_state;
+use doctor_core::rootfs::RootFs;
+use std::collections::BTreeSet;
 
 /// What is wrong with one setting.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -48,10 +51,44 @@ impl Problem {
     }
 }
 
+/// The look packages apt's downloaded lists hold
+/// (`/var/lib/apt/lists/*_Packages`), or `None` when the system is not
+/// apt's or has no list, so nothing can be told.
+fn listed_looks(fs: &RootFs, packager: Packager) -> Option<BTreeSet<String>> {
+    if packager.0 != PackageSystem::Dpkg {
+        return None;
+    }
+    let lists: Vec<String> = fs
+        .read_dir(apt_state::LISTS_DIR)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|name| name.ends_with("_Packages"))
+        .collect();
+    if lists.is_empty() {
+        return None;
+    }
+    let mut looks = BTreeSet::new();
+    for name in lists {
+        let path = format!("{}/{name}", apt_state::LISTS_DIR);
+        let Ok(Some(text)) = fs.read_to_string(&path) else {
+            continue;
+        };
+        looks.extend(
+            text.lines()
+                .filter_map(|l| l.strip_prefix("Package: "))
+                .filter(|p| p.starts_with("regolith-look-"))
+                .map(|p| p.trim().to_owned()),
+        );
+    }
+    Some(looks)
+}
+
 /// The advice for a look path: `regolith-look set`, and the package for a
-/// folder of the shipped looks. On an rpm system the package is named only
-/// when the enabled Regolith repositories offer it (`offer` tells); when
-/// the doctor cannot know, the advice says how to check.
+/// folder of the shipped looks. The package is named only when the
+/// enabled Regolith repositories offer it (`offer` tells: apt's downloaded
+/// lists, or the rpm repositories); a look installed by hand, such as one
+/// of the catppuccin flavours, has none. When the doctor cannot know, the
+/// advice says how to check.
 fn advice(path: &str, packager: Packager, offer: &dyn Fn(&str) -> Offered) -> String {
     let name = path
         .trim_end_matches('/')
@@ -66,10 +103,7 @@ fn advice(path: &str, packager: Packager, offer: &dyn Fn(&str) -> Offered) -> St
     }
     let package = format!("regolith-look-{name}");
     let install = packager.install(&[&package]);
-    let offered = match packager.0 {
-        PackageSystem::Dpkg => Offered::Yes,
-        PackageSystem::Rpm => offer(&package),
-    };
+    let offered = offer(&package);
     match offered {
         Offered::Yes => format!(
             "Install the look with `{install}`, or choose an installed one with `regolith-look set <name>`."
@@ -149,8 +183,18 @@ pub(super) fn run(cx: &Context) -> Result<Vec<Finding>, CheckError> {
             }
         }
     }
+    let packager = Packager::of(&cx.fs);
     let offer: OnceCell<Offer> = OnceCell::new();
-    let offered = |package: &str| offer.get_or_init(|| Offer::read(cx)).offers(package);
+    let listed: OnceCell<Option<BTreeSet<String>>> = OnceCell::new();
+    let offered = |package: &str| match packager.0 {
+        PackageSystem::Rpm => offer.get_or_init(|| Offer::read(cx)).offers(package),
+        // apt: what its downloaded lists hold; without any list, nothing
+        // tells against the package.
+        PackageSystem::Dpkg => match listed.get_or_init(|| listed_looks(&cx.fs, packager)) {
+            Some(looks) if !looks.contains(package) => Offered::No,
+            _ => Offered::Yes,
+        },
+    };
     let mut findings = Vec::new();
     for (def, problem, path, sessions) in problems {
         let name = text(&def.name);
@@ -173,7 +217,7 @@ pub(super) fn run(cx: &Context) -> Result<Vec<Finding>, CheckError> {
                 "Write the setting as `regolith.look.path: {}` without quotes, or use `regolith-look set <name>`.",
                 xrm::xlib_value(&def.value).escape_ascii()
             ),
-            _ => advice(&path, Packager::of(&cx.fs), &offered),
+            _ => advice(&path, packager, &offered),
         };
         findings.push(finding(
             LookProblem::ID,
@@ -248,13 +292,19 @@ mod tests {
         assert!(!missing.contains("dnf install"));
         let unknown = advice(path, rpm, &with(Offered::Unknown));
         assert!(unknown.starts_with("`dnf list 'regolith-look-*'` lists the looks"));
-        // dpkg: unchanged, and the offer is never asked.
-        let never = |_: &str| -> Offered { panic!("asked on dpkg") };
+        // dpkg: what apt's lists offer, with apt's command.
         assert_eq!(
-            advice(path, dpkg, &never),
+            advice(path, dpkg, &with(Offered::Yes)),
             "Install the look with `sudo apt install regolith-look-nord`, or choose an installed one with `regolith-look set <name>`."
         );
-        // A look in the home names no package anywhere.
+        let missing = advice(
+            "/usr/share/regolith-look/catppuccin",
+            dpkg,
+            &with(Offered::No),
+        );
+        assert!(!missing.contains("apt install"), "{missing}");
+        let never = |_: &str| -> Offered { panic!("asked for a look in the home") };
+        // A look in the home names no package anywhere, and asks nothing.
         assert_eq!(
             advice("/home/u/.config/regolith3/looks/mine", rpm, &never),
             "Choose an installed look with `regolith-look set <name>`."
