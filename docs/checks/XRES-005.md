@@ -13,6 +13,8 @@
 
 Values of the wrong kind for keys the window manager configuration reads, such as `wm.gaps.inner.size: 10px` or `wm.client.focused.color.border: red`, and keys given an empty value, which the two sessions read differently.
 
+It also judges the GNOME Terminal keys that Regolith's terminal profile script hands to `dconf write` as they stand, such as `gnome.terminal.use-transparent-background: yes`. dconf takes only `true` or `false` there: the write fails, `regolith-look refresh` prints `error: 0-3:unknown keyword` with dconf's usage text, and the setting never reaches the terminal.
+
 ## How it is detected
 
 The check runs when `regolith-session-common` is installed and there is a home directory, on the definitions of the home's resource files as each session reads them. A catalogue key's type comes from the defaults of its `set_from_resource` readers in that session, and only when every default agrees:
@@ -23,6 +25,8 @@ The check runs when `regolith-session-common` is installed and there is a home d
 | integer | digits | digits |
 | boolean | `yes`, `no`, `true`, `false`, `on` or `off` | one of those, in any letter case |
 
+A key no `set_from_resource` line reads takes its type from the doctor's table of program keys (`data/xresources.toml`), in both sessions. The table holds the keys `/usr/share/regolith-ftue/regolith-init-term-profile` writes to the GNOME Terminal profile with `dconf write`: `gnome.terminal.use-transparent-background` and `gnome.terminal.audible-bell` accept exactly `true` or `false` (GVariant text, so no other spelling or letter case), and `gnome.terminal.background-transparency-percent` accepts digits. The look loader runs the script in both sessions when gnome-terminal is installed.
+
 A value of the wrong type is a warning for each session whose readers expect the type. A catalogue key given an empty value is a warning for the i3 session only: i3 uses the empty value, sway falls back to the default.
 
 ## Fix
@@ -32,3 +36,5 @@ Reports the value and the expected form. Report-only: the doctor changes nothing
 ## Sources
 
 - https://github.com/regolith-linux/regolith-desktop/issues/283
+- https://github.com/orgs/regolith-linux/discussions/711
+- https://github.com/regolith-linux/regolith-ftue/blob/main/regolith-init-term-profile

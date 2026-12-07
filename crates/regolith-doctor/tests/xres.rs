@@ -508,6 +508,72 @@ fn values_of_the_wrong_type_are_reported_for_the_sessions_that_read_them() {
 }
 
 #[test]
+fn terminal_profile_keys_are_known_and_their_dconf_values_checked() {
+    // The keys regolith-ftue's terminal profile script reads: the default
+    // look documents the optional ones but defines none of them, and the
+    // script hands three of them to `dconf write` as they stand.
+    let tree = Tree::new("terminal");
+    tree.file(
+        USER_FILE,
+        "gnome.terminal.audible-bell: true\n\
+         gnome.terminal.use-transparent-background: yes\n\
+         gnome.terminal.background-transparency-percent: 10%\n\
+         gnome.terminal.cursor-blink-mode: off\n\
+         gnome.terminal.background-color: #1d1f21\n\
+         gnome.terminal.foreground-color: #c5c8c6\n\
+         gnome.terminal.scrollbar: never\n\
+         gnome.terminal.font: Source Code Pro 12\n\
+         gnome.terminal.color0: #000000\n\
+         gnome.terminal.color15: #ffffff\n\
+         gnome.terminal.audible-bel: true\n",
+    );
+    // Only the misspelled key is unknown; the file sets the real one already,
+    // so the rename is left to the user.
+    assert_eq!(
+        of_check(&tree, "XRES-001"),
+        [graded_line("warning", 11, "report-only")]
+    );
+    let (_, json) = tree.json(&["check", "--id", "XRES-005"]);
+    let found: Vec<(u64, String, String)> = json["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| {
+            (
+                f["evidence"][0]["line"].as_u64().unwrap(),
+                f["sessions"].to_string(),
+                f["message"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    assert_eq!(found.len(), 2, "{found:?}");
+    assert_eq!((found[0].0, found[0].1.as_str()), (2, r#"["i3","sway"]"#));
+    assert!(found[0].2.contains("`true` or `false`"), "{found:?}");
+    assert!(found[0].2.contains("not `yes`"), "{found:?}");
+    assert_eq!((found[1].0, found[1].1.as_str()), (3, r#"["i3","sway"]"#));
+    assert!(found[1].2.contains("whole number"), "{found:?}");
+
+    // dconf takes only lower-case `true` and `false`, not the other
+    // spellings a window manager boolean accepts.
+    tree.file(
+        USER_FILE,
+        "gnome.terminal.use-transparent-background: TRUE\ngnome.terminal.audible-bell: on\n",
+    );
+    assert_eq!(
+        of_check(&tree, "XRES-005"),
+        [
+            graded_line("warning", 1, "report-only"),
+            graded_line("warning", 2, "report-only")
+        ]
+    );
+    tree.file(
+        USER_FILE,
+        "gnome.terminal.use-transparent-background: true\ngnome.terminal.audible-bell: false\ngnome.terminal.background-transparency-percent: 15\n",
+    );
+    assert!(of_check(&tree, "XRES-005").is_empty());
+}
+
+#[test]
 fn regolith_keys_in_xresources_are_reported_overridden_or_in_effect() {
     let tree = Tree::new("xresources");
     tree.file(

@@ -353,6 +353,20 @@ pub struct Xresources {
     pub program_keys: Vec<String>,
     /// Renamed keys.
     pub renames: Vec<Rename>,
+    /// Program keys whose value the program passes on as it stands, with
+    /// the form it must have.
+    pub program_types: BTreeMap<String, ProgramType>,
+}
+
+/// The form a program key's value must have.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ProgramType {
+    /// GVariant text of a boolean, as `dconf write` takes it: `true` or
+    /// `false`, nothing else.
+    DconfBoolean,
+    /// Digits.
+    Integer,
 }
 
 /// One rename.
@@ -463,11 +477,20 @@ mod tests {
     #[test]
     fn xresources_table_parses() {
         let x = xresources();
-        assert_eq!(x.program_keys.len(), 35);
+        assert_eq!(x.program_keys.len(), 59);
         let mut sorted = x.program_keys.clone();
         sorted.sort();
         assert_eq!(sorted, x.program_keys);
         assert_eq!(x.renames.len(), 5);
+        assert_eq!(x.program_types.len(), 3);
+        assert!(
+            x.program_types.keys().all(|k| x.program_keys.contains(k)),
+            "every typed key is a program key"
+        );
+        assert_eq!(
+            x.program_types["gnome.terminal.audible-bell"],
+            ProgramType::DconfBoolean
+        );
         assert_eq!(
             x.renames[0].new_keys("i3-wm.gaps.inner.size"),
             Some(vec!["wm.gaps.inner.size".to_owned()])

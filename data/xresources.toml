@@ -8,6 +8,9 @@
 #   gnome.terminal.update: the look loader,
 #   /usr/share/regolith-look/default_loader.sh (regolith-look-default-loader)
 #   and regolith-ftue;
+# - the other gnome.terminal.* keys: regolith-ftue's GNOME Terminal profile
+#   script, /usr/share/regolith-ftue/regolith-init-term-profile, which the
+#   look loader runs when gnome-terminal is installed;
 # - regolith.look.path, regolith.look.loader: the session loader,
 #   /usr/lib/regolith/regolith-session-common.sh, regolith-session-x11,
 #   regolith-session-wayland and regolith-look;
@@ -21,7 +24,31 @@
 #   wm.program.lock_sway, wm.program.shutdown, wm.program.sleep:
 #   regolith-sway-clamshell.
 program_keys = [
+    "gnome.terminal.audible-bell",
+    "gnome.terminal.background-color",
+    "gnome.terminal.background-transparency-percent",
+    "gnome.terminal.color0",
+    "gnome.terminal.color1",
+    "gnome.terminal.color10",
+    "gnome.terminal.color11",
+    "gnome.terminal.color12",
+    "gnome.terminal.color13",
+    "gnome.terminal.color14",
+    "gnome.terminal.color15",
+    "gnome.terminal.color2",
+    "gnome.terminal.color3",
+    "gnome.terminal.color4",
+    "gnome.terminal.color5",
+    "gnome.terminal.color6",
+    "gnome.terminal.color7",
+    "gnome.terminal.color8",
+    "gnome.terminal.color9",
+    "gnome.terminal.cursor-blink-mode",
+    "gnome.terminal.font",
+    "gnome.terminal.foreground-color",
+    "gnome.terminal.scrollbar",
     "gnome.terminal.update",
+    "gnome.terminal.use-transparent-background",
     "gtk.color_scheme",
     "gtk.document_font_name",
     "gtk.font_name",
@@ -91,3 +118,12 @@ old = "wm.program.lock"
 new = ["wm.program.lock_i3", "wm.program.lock_sway"]
 release = "2025-08"
 source = "regolith-wm-config fe8b80d (2025-08-14)"
+
+# Program keys whose value a program passes on as it stands, so it must have
+# the program's own form. regolith-init-term-profile writes these three to
+# the GNOME Terminal profile with `dconf write`, which takes GVariant text:
+# a boolean is exactly `true` or `false`, and anything else fails the write.
+[program_types]
+"gnome.terminal.audible-bell" = "dconf-boolean"
+"gnome.terminal.background-transparency-percent" = "integer"
+"gnome.terminal.use-transparent-background" = "dconf-boolean"

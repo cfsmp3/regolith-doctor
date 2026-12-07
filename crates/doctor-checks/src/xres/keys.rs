@@ -1,6 +1,7 @@
 //! The checks about the keys the home's files set: keys nothing reads
 //! (XRES-001), renamed keys (XRES-002), values of the wrong type
-//! (XRES-005) and Regolith keys in `~/.Xresources` (XRES-008).
+//! (XRES-005), including the values of program keys the doctor knows the
+//! form of, and Regolith keys in `~/.Xresources` (XRES-008).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -16,7 +17,7 @@ use super::{
     Facts, RenamedKey, SESSIONS, UnknownKey, WrongType, XresourcesKeys, at, finding,
     first_component, key_range, proposal, splice, text,
 };
-use crate::data::{self, Rename};
+use crate::data::{self, ProgramType, Rename};
 
 /// First components of the keys XRES-001 judges.
 const JUDGED: &[&[u8]] = &[
@@ -318,12 +319,15 @@ fn split_line(
     Some(vec![splice(path, source, line, with)])
 }
 
-/// The type a reader's default implies.
+/// The type a reader's default implies, or the doctor's table of program
+/// keys gives.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Type {
     Colour,
     Integer,
     Boolean,
+    /// A boolean a program hands to `dconf write` as it stands.
+    DconfBoolean,
 }
 
 impl Type {
@@ -332,6 +336,9 @@ impl Type {
             Type::Colour => "a colour (`#` and 6 or 8 hexadecimal digits)",
             Type::Integer => "a whole number",
             Type::Boolean => "one of yes, no, true, false, on, off",
+            Type::DconfBoolean => {
+                "`true` or `false` (the value goes to dconf as it stands, and dconf takes no other spelling)"
+            }
         }
     }
 
@@ -340,7 +347,19 @@ impl Type {
             Type::Colour => is_colour(unquote(value), &[6, 8]),
             Type::Integer => !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()),
             Type::Boolean => BOOLEANS.contains(&value.to_ascii_lowercase().as_str()),
+            Type::DconfBoolean => value == "true" || value == "false",
         }
+    }
+
+    /// The type of a program key in the doctor's table.
+    fn of_program(key: &str) -> Option<Type> {
+        data::xresources()
+            .program_types
+            .get(key)
+            .map(|kind| match kind {
+                ProgramType::DconfBoolean => Type::DconfBoolean,
+                ProgramType::Integer => Type::Integer,
+            })
     }
 }
 
@@ -431,7 +450,13 @@ pub(super) fn run_wrong_type(cx: &Context) -> Result<Vec<Finding>, CheckError> {
                 }
                 continue;
             }
-            let Some(Some(kind)) = types[session].get(key).copied() else {
+            // A key the configuration reads takes its readers' type; a key
+            // only a program reads, the type of the doctor's table.
+            let kind = match types[session].get(key) {
+                Some(kind) => *kind,
+                None => Type::of_program(key),
+            };
+            let Some(kind) = kind else {
                 continue;
             };
             if !kind.accepts(&value) {
@@ -558,5 +583,17 @@ mod tests {
         assert!(!Type::Colour.accepts("#1234"));
         assert!(Type::Boolean.accepts("TRUE"));
         assert!(!Type::Integer.accepts("10px"));
+        assert!(Type::DconfBoolean.accepts("false"));
+        assert!(!Type::DconfBoolean.accepts("yes"));
+        assert!(!Type::DconfBoolean.accepts("True"));
+        assert_eq!(
+            Type::of_program("gnome.terminal.use-transparent-background"),
+            Some(Type::DconfBoolean)
+        );
+        assert_eq!(
+            Type::of_program("gnome.terminal.background-transparency-percent"),
+            Some(Type::Integer)
+        );
+        assert_eq!(Type::of_program("gnome.terminal.font"), None);
     }
 }
