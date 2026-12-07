@@ -1397,3 +1397,624 @@ fn fedora_journals_and_abrt_reports_the_user_may_not_read_fail_no_check() {
     assert_eq!(json["findings"], serde_json::json!([]), "{json}");
     assert_eq!(code, 0, "{json}");
 }
+
+/// Every finding of one check, whole.
+fn found(tree: &Tree, id: &str) -> Vec<serde_json::Value> {
+    let (_, json) = tree.json(&["check"]);
+    json["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|f| f["id"] == id)
+        .cloned()
+        .collect()
+}
+
+/// `(severity, sessions, message, first evidence path, its line, fix)`
+/// of one check's findings.
+fn summary(tree: &Tree, id: &str) -> Vec<(String, String, String, String, Option<u64>, String)> {
+    found(tree, id)
+        .iter()
+        .map(|f| {
+            let sessions: Vec<&str> = f["sessions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|s| s.as_str().unwrap())
+                .collect();
+            (
+                f["severity"].as_str().unwrap().to_owned(),
+                sessions.join(","),
+                f["message"].as_str().unwrap().to_owned(),
+                f["evidence"][0]["path"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned(),
+                f["evidence"][0]["line"].as_u64(),
+                f["fixes"][0]["summary"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn synaptics_sorting_after_libinput_takes_the_touchpad() {
+    let tree = Tree::new("synaptics");
+    let installed = "Package: xserver-xorg-input-synaptics\nStatus: install ok installed\nArchitecture: amd64\nVersion: 1.9.2-1\n\n";
+    let status = tree.read("/var/lib/dpkg/status").unwrap() + installed;
+    tree.file("/var/lib/dpkg/status", &status)
+        .file(
+            "/usr/share/X11/xorg.conf.d/40-libinput.conf",
+            "Section \"InputClass\"\n  Identifier \"libinput touchpad catchall\"\n  MatchIsTouchpad \"on\"\n  Driver \"libinput\"\nEndSection\n",
+        )
+        .file(
+            "/usr/share/X11/xorg.conf.d/70-synaptics.conf",
+            "# comment\nSection \"InputClass\"\n  Identifier \"touchpad catchall\"\n  MatchIsTouchpad \"on\" # yes\n  Driver \"synaptics\"\nEndSection\nSection \"InputClass\"\n  MatchIsTouchpad \"off\"\n  Driver \"evdev\"\nEndSection\nSection \"InputClass\"\n  MatchIsTouchpad \"true\"\nEndSection\n",
+        )
+        .file("/usr/share/X11/xorg.conf.d/README", "Driver \"evdev\"\n");
+    assert_eq!(
+        summary(&tree, "INPUT-001"),
+        [(
+            "warning".to_owned(),
+            "i3".to_owned(),
+            "xserver-xorg-input-synaptics is installed and /usr/share/X11/xorg.conf.d/70-synaptics.conf sorts after /usr/share/X11/xorg.conf.d/40-libinput.conf, so the synaptics driver takes the touchpad in the i3 session and the touchpad settings do nothing".to_owned(),
+            "/usr/share/X11/xorg.conf.d/70-synaptics.conf".to_owned(),
+            Some(5),
+            "Remove xserver-xorg-input-synaptics (`sudo apt remove xserver-xorg-input-synaptics`) unless you rely on synaptics settings.".to_owned(),
+        )]
+    );
+    // Without a libinput snippet the message names no file to sort after.
+    tree.remove("/usr/share/X11/xorg.conf.d/40-libinput.conf");
+    let messages = summary(&tree, "INPUT-001");
+    assert!(
+        messages[0]
+            .2
+            .contains("70-synaptics.conf sorts, so the synaptics driver"),
+        "{messages:?}"
+    );
+    // libinput sorting last wins the touchpad back: no finding.
+    tree.file(
+        "/usr/share/X11/xorg.conf.d/90-libinput.conf",
+        "Section \"InputClass\"\n  MatchIsTouchpad \"yes\"\n  Driver \"libinput\"\nEndSection\n",
+    );
+    assert_eq!(summary(&tree, "INPUT-001"), []);
+    // Nor is there one without the synaptics package, or without the i3
+    // session.
+    tree.remove("/usr/share/X11/xorg.conf.d/90-libinput.conf");
+    let status = tree.read("/var/lib/dpkg/status").unwrap();
+    tree.file(
+        "/var/lib/dpkg/status",
+        &status.replace(
+            "Package: xserver-xorg-input-synaptics\n",
+            "Package: other\n",
+        ),
+    );
+    assert_eq!(summary(&tree, "INPUT-001"), []);
+}
+
+#[test]
+fn synaptics_needs_the_i3_session_and_a_touchpad_section() {
+    let tree = Tree::new("synaptics-sway");
+    let installed = "Package: xserver-xorg-input-synaptics\nStatus: install ok installed\nArchitecture: amd64\nVersion: 1.9.2-1\n\n";
+    let status = tree.read("/var/lib/dpkg/status").unwrap() + installed;
+    tree.file("/var/lib/dpkg/status", &status).file(
+        "/usr/share/X11/xorg.conf.d/70-synaptics.conf",
+        "Section \"InputClass\"\n  MatchIsTouchpad \"off\"\n  Driver \"synaptics\"\nEndSection\n",
+    );
+    // A section that does not match touchpads decides nothing.
+    assert_eq!(summary(&tree, "INPUT-001"), []);
+    tree.file(
+        "/usr/share/X11/xorg.conf.d/70-synaptics.conf",
+        "Section \"InputClass\"\n  MatchIsTouchpad \"1\"\n  Driver \"synaptics\"\nEndSection\n",
+    )
+    .file(
+        "/var/lib/dpkg/status",
+        &format!("Package: regolith-session-sway\nStatus: install ok installed\nArchitecture: amd64\nVersion: 1.0-1regolith-resolute\n\n{installed}"),
+    )
+    .remove("/usr/share/xsessions/regolith-x11.desktop");
+    assert_eq!(summary(&tree, "INPUT-001"), []);
+}
+
+/// Adds installed packages to the tree's dpkg status, each with the files
+/// it owns.
+fn install(tree: &Tree, packages: &[(&str, &[&str])]) {
+    let mut status = tree.read("/var/lib/dpkg/status").unwrap();
+    for (name, files) in packages {
+        status.push_str(&format!(
+            "Package: {name}\nStatus: install ok installed\nArchitecture: amd64\nVersion: 1.0-1\n\n"
+        ));
+        let list: String = files.iter().map(|f| format!("{f}\n")).collect();
+        tree.file(&format!("/var/lib/dpkg/info/{name}.list"), &list);
+    }
+    tree.file("/var/lib/dpkg/status", &status);
+}
+
+fn row(
+    severity: &str,
+    sessions: &str,
+    message: &str,
+    path: &str,
+    line: Option<u64>,
+    fix: &str,
+) -> (String, String, String, String, Option<u64>, String) {
+    (
+        severity.to_owned(),
+        sessions.to_owned(),
+        message.to_owned(),
+        path.to_owned(),
+        line,
+        fix.to_owned(),
+    )
+}
+
+#[test]
+fn a_portal_backend_without_its_dbus_service_times_out() {
+    let tree = Tree::new("portal-service");
+    tree.remove("/usr/share/dbus-1/services/org.freedesktop.impl.portal.desktop.gtk.service");
+    let gtk = "/usr/share/xdg-desktop-portal/portals/gtk.portal";
+    let rows = summary(&tree, "PORT-001");
+    let ifaces: Vec<&str> = rows
+        .iter()
+        .map(|r| r.2.split_whitespace().next().unwrap())
+        .collect();
+    assert_eq!(
+        ifaces,
+        [
+            "AppChooser",
+            "FileChooser",
+            "Inhibit",
+            "Notification",
+            "Print",
+            "Settings"
+        ]
+    );
+    assert_eq!(
+        rows[1],
+        row(
+            "warning",
+            "i3,sway",
+            "FileChooser requests go to the gtk portal backend, but no D-Bus service file starts org.freedesktop.impl.portal.desktop.gtk, so they time out (in the i3 and sway sessions)",
+            gtk,
+            None,
+            "Install the package that provides the D-Bus service org.freedesktop.impl.portal.desktop.gtk.",
+        )
+    );
+    assert_eq!(
+        found(&tree, "PORT-001")[1]["evidence"][0]["note"],
+        "org.freedesktop.impl.portal.desktop.gtk"
+    );
+    // With the package that ships the backend known, it is reinstalled.
+    install(&tree, &[("xdg-desktop-portal-gtk", &[gtk])]);
+    assert!(summary(&tree, "PORT-001").iter().all(|r| r.5
+        == "Reinstall xdg-desktop-portal-gtk: `sudo apt install --reinstall xdg-desktop-portal-gtk`."));
+}
+
+#[test]
+fn portal_backends_named_but_not_installed() {
+    let tree = Tree::new("portal-absent");
+    let x11 = "/usr/share/xdg-desktop-portal/regolith-portals.conf";
+    let wayland = "/usr/share/xdg-desktop-portal/regolith-wayland-portals.conf";
+    tree.file(
+        x11,
+        "[preferred]\ndefault=gtk\norg.freedesktop.impl.portal.Screenshot=kde\norg.freedesktop.impl.portal.Secret=kde;lxqt\n",
+    )
+    .file(
+        wayland,
+        // No default: an interface whose backends are all missing falls
+        // back to the backends meant for the session's desktops.
+        "[preferred]\norg.freedesktop.impl.portal.FileChooser=kde\n",
+    );
+    assert_eq!(
+        summary(&tree, "PORT-001"),
+        [
+            row(
+                "warning",
+                "i3",
+                "The portal configuration names kde for Screenshot, but none of them is installed; nothing serves it (in the i3 session)",
+                x11,
+                Some(3),
+                &format!(
+                    "Install xdg-desktop-portal-kde or change line 3 of {x11} to name an installed backend (wlr)."
+                ),
+            ),
+            row(
+                "warning",
+                "i3",
+                "The portal configuration names kde, lxqt for Secret, but none of them is installed; nothing serves it (in the i3 session)",
+                x11,
+                Some(4),
+                "Install xdg-desktop-portal-kde.",
+            ),
+            row(
+                "warning",
+                "sway",
+                "The portal configuration names kde for FileChooser, but none of them is installed; it falls back to gtk (in the sway session)",
+                wayland,
+                Some(2),
+                &format!(
+                    "Install xdg-desktop-portal-kde or change line 2 of {wayland} to name an installed backend (gtk)."
+                ),
+            ),
+        ]
+    );
+}
+
+#[test]
+fn a_users_portals_conf_ahead_of_regoliths_replaces_its_choices() {
+    let tree = Tree::new("portal-shadow");
+    let user = "/home/user/.config/xdg-desktop-portal/portals.conf";
+    tree.file(user, "[preferred]\ndefault=gtk\n");
+    assert_eq!(
+        summary(&tree, "PORT-001"),
+        [row(
+            "warning",
+            "i3,sway",
+            &format!(
+                "{user} answers before Regolith's /usr/share/xdg-desktop-portal/regolith-portals.conf, so its choices replace Regolith's (in the i3 and sway sessions)"
+            ),
+            user,
+            None,
+            &format!("Remove {user}, or keep in it only the interfaces you mean to change."),
+        )]
+    );
+}
+
+#[test]
+fn another_notification_daemon_from_a_service_file_or_autostart() {
+    let tree = Tree::new("notif-others");
+    let service = "/usr/share/dbus-1/services/org.knopwob.dunst.service";
+    tree.file(
+        service,
+        "[D-BUS Service]\nName=org.freedesktop.Notifications\nExec=/usr/bin/dunst\n",
+    );
+    let dunst = |fix: &str| {
+        row(
+            "warning",
+            "i3,sway",
+            &format!(
+                "dunst ({service}) can take org.freedesktop.Notifications in the i3 and sway sessions before or instead of Regolith's rofication-daemon"
+            ),
+            service,
+            Some(2),
+            fix,
+        )
+    };
+    assert_eq!(
+        summary(&tree, "NOTIF-001"),
+        [dunst(&format!("Remove {service}."))]
+    );
+    install(&tree, &[("dunst", &[service])]);
+    tree.file(
+        "/etc/xdg/autostart/mako.desktop",
+        "[Desktop Entry]\nType=Application\nName=mako\nExec=/usr/bin/mako\n",
+    )
+    .program("/usr/bin/mako");
+    let mako = "/etc/xdg/autostart/mako.desktop";
+    assert_eq!(
+        summary(&tree, "NOTIF-001"),
+        [
+            row(
+                "warning",
+                "i3,sway",
+                &format!(
+                    "mako ({mako}) can take org.freedesktop.Notifications in the i3 and sway sessions before or instead of Regolith's rofication-daemon"
+                ),
+                mako,
+                None,
+                "Create /home/user/.config/autostart/mako.desktop with Hidden=true, which hides the entry for you.",
+            ),
+            dunst(&format!(
+                "Remove dunst, which ships {service}: `sudo apt remove dunst`."
+            )),
+        ]
+    );
+    // The user's own autostart file is the entry: it cannot be hidden by
+    // another one of the same id.
+    let own = "/home/user/.config/autostart/mako.desktop";
+    tree.remove(service).file(
+        own,
+        "[Desktop Entry]\nType=Application\nName=mako\nExec=/usr/bin/mako\n",
+    );
+    assert_eq!(
+        summary(&tree, "NOTIF-001"),
+        [row(
+            "warning",
+            "i3,sway",
+            &format!(
+                "mako ({own}) can take org.freedesktop.Notifications in the i3 and sway sessions before or instead of Regolith's rofication-daemon"
+            ),
+            own,
+            None,
+            "Hide the entry for the user: put Hidden=true in a working copy in ~/.config/autostart.",
+        )]
+    );
+}
+
+#[test]
+fn compositor_configuration_regolith_does_not_read() {
+    let tree = Tree::new("comp-config");
+    let xresources = "/home/user/.config/regolith3/Xresources";
+    tree.file("/home/user/.config/picom.conf", "")
+        .file("/home/user/.config/regolith2/picom/config", "")
+        .dir("/home/user/.config/regolith/picom/config")
+        .file(
+            xresources,
+            "a.b: c\nnot a resource\nregolith.compositor.picom.config: /home/user/p.conf\n",
+        );
+    // Without Regolith's compositor init nothing is judged.
+    assert_eq!(summary(&tree, "COMP-003"), []);
+    tree.file("/usr/share/regolith-compositor/init", "");
+    let own = "/home/user/.config/regolith3/picom/config";
+    let unread = |path: &str, used: &str| {
+        row(
+            "info",
+            "i3",
+            &format!("{path} is not read: Regolith's compositor uses {used}"),
+            path,
+            None,
+            &format!("Move the settings you want into {own}."),
+        )
+    };
+    assert_eq!(
+        summary(&tree, "COMP-003"),
+        [
+            unread(
+                "/home/user/.config/picom.conf",
+                "/etc/regolith/picom/config"
+            ),
+            unread(
+                "/home/user/.config/regolith2/picom/config",
+                "/etc/regolith/picom/config"
+            ),
+            row(
+                "info",
+                "i3",
+                &format!(
+                    "{xresources} sets regolith.compositor.picom.config to /home/user/p.conf; the compositor reads it only while {own} does not exist"
+                ),
+                xresources,
+                Some(3),
+                &format!("Put the configuration in {own} instead."),
+            ),
+        ]
+    );
+    // With the user's own configuration, that is the one in use.
+    tree.file(own, "").remove(xresources);
+    assert_eq!(
+        summary(&tree, "COMP-003"),
+        [
+            unread("/home/user/.config/picom.conf", own),
+            unread("/home/user/.config/regolith2/picom/config", own),
+        ]
+    );
+}
+
+#[test]
+fn compositor_checks_without_the_i3_session() {
+    let tree = Tree::new("comp-sway");
+    tree.file(
+        "/var/lib/dpkg/status",
+        "Package: regolith-session-sway\nStatus: install ok installed\nArchitecture: amd64\nVersion: 1.0-1regolith-resolute\n\n",
+    )
+    .remove("/usr/share/xsessions/regolith-x11.desktop")
+    .file("/usr/share/regolith-compositor/init", "")
+    .file("/home/user/.config/picom.conf", "");
+    assert_eq!(summary(&tree, "COMP-003"), []);
+}
+
+#[test]
+fn a_second_compositor_counts_in_i3_only_with_regoliths_compositor() {
+    let tree = Tree::new("comp-second");
+    tree.file(
+        "/etc/xdg/autostart/compton.desktop",
+        "[Desktop Entry]\nType=Application\nName=compton\nExec=/usr/bin/compton\n",
+    )
+    .program("/usr/bin/compton");
+    let status = tree.read("/var/lib/dpkg/status").unwrap();
+    tree.file(
+        "/var/lib/dpkg/status",
+        &status.replace(
+            "Package: regolith-compositor-picom-glx\n",
+            "Package: regolith-compositor-none\n",
+        ),
+    );
+    let rows = summary(&tree, "COMP-002");
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].1, "sway");
+    assert_eq!(
+        rows[0].2,
+        "The autostart entry /etc/xdg/autostart/compton.desktop starts compton in the sway session, next to the compositor Regolith runs itself"
+    );
+}
+
+#[test]
+fn a_forced_input_method_and_a_framework_that_is_not_installed() {
+    let tree = Tree::new("input-method");
+    let envd = "/home/user/.config/environment.d/60-im.conf";
+    tree.file(envd, "GTK_IM_MODULE=xim\n")
+        .file(
+            "/etc/environment",
+            "PATH=\"/usr/local/bin:/usr/bin:/bin\"\nQT_IM_MODULE=xim\n",
+        )
+        .file(
+            "/home/user/.xinputrc",
+            "# im-config\nrun_im\nrun_im fcitx5\n",
+        );
+    let forced = |name: &str, path: &str, line: u64| {
+        row(
+            "warning",
+            "i3,sway",
+            &format!(
+                "{name}=xim from {path} forces an input method on every application of the i3 and sway sessions; a forced xim breaks dead keys and compose"
+            ),
+            path,
+            Some(line),
+            &format!(
+                "Remove the {name} line from {path} and choose the input method with im-config instead."
+            ),
+        )
+    };
+    assert_eq!(
+        summary(&tree, "KBD-005"),
+        [
+            forced("QT_IM_MODULE", "/etc/environment", 2),
+            forced("GTK_IM_MODULE", envd, 1),
+            row(
+                "warning",
+                "i3,sway",
+                "/home/user/.xinputrc selects the fcitx5 input method framework, which is not installed, so no input method starts",
+                "/home/user/.xinputrc",
+                Some(3),
+                "Install fcitx5 (`sudo apt install fcitx5`) or pick another framework with im-config.",
+            ),
+        ]
+    );
+    assert_eq!(
+        found(&tree, "KBD-005")[1]["evidence"][0]["note"],
+        "GTK_IM_MODULE=xim"
+    );
+    // An installed framework, or one im-config does not know, is no
+    // finding.
+    install(&tree, &[("fcitx5", &[])]);
+    tree.remove(envd).file(
+        "/etc/environment",
+        "PATH=\"/usr/local/bin:/usr/bin:/bin\"\n",
+    );
+    assert_eq!(summary(&tree, "KBD-005"), []);
+    tree.file("/home/user/.xinputrc", "run_im missing-framework\n");
+    assert_eq!(summary(&tree, "KBD-005"), []);
+}
+
+impl Tree {
+    /// `(severity, sessions, message, fix)` of one check's findings, for a
+    /// run without a home directory.
+    fn homeless(&self, id: &str) -> Vec<(String, String, String, String)> {
+        let out = Command::new(env!("CARGO_BIN_EXE_regolith-doctor"))
+            .arg("--root")
+            .arg(&self.0)
+            .args(["--json", "check"])
+            .env_clear()
+            .envs(std::env::var_os("LLVM_PROFILE_FILE").map(|v| ("LLVM_PROFILE_FILE", v)))
+            .output()
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        json["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|f| f["id"] == id)
+            .map(|f| {
+                (
+                    f["severity"].as_str().unwrap().to_owned(),
+                    f["sessions"][0].as_str().unwrap().to_owned(),
+                    f["message"].as_str().unwrap().to_owned(),
+                    f["fixes"][0]["summary"].as_str().unwrap().to_owned(),
+                )
+            })
+            .collect()
+    }
+}
+
+#[test]
+fn without_a_home_a_second_compositor_is_hidden_by_hand_and_no_config_is_judged() {
+    let tree = Tree::new("comp-homeless");
+    tree.file(
+        "/etc/xdg/autostart/compton.desktop",
+        "[Desktop Entry]\nType=Application\nName=compton\nExec=/usr/bin/compton\n",
+    )
+    .program("/usr/bin/compton")
+    .file("/usr/share/regolith-compositor/init", "")
+    .file("/home/user/.config/picom.conf", "");
+    assert_eq!(
+        tree.homeless("COMP-002"),
+        [(
+            "warning".to_owned(),
+            "i3".to_owned(),
+            "The autostart entry /etc/xdg/autostart/compton.desktop starts compton in the i3 and sway sessions, next to the compositor Regolith runs itself".to_owned(),
+            "Hide compton.desktop for the user: put Hidden=true in a working ~/.config/autostart/compton.desktop.".to_owned(),
+        )]
+    );
+    assert_eq!(tree.homeless("COMP-003"), []);
+}
+
+#[test]
+fn a_backend_without_a_bus_name_and_a_users_file_with_nothing_after_it() {
+    let tree = Tree::new("portal-odd");
+    let user = "/home/user/.config/xdg-desktop-portal/portals.conf";
+    // A backend whose .portal file names no D-Bus service is not judged
+    // for one; a user portals.conf with no Regolith file after it hides
+    // nothing of Regolith's.
+    tree.file(
+        "/usr/share/xdg-desktop-portal/portals/keyring.portal",
+        "[portal]\nInterfaces=org.freedesktop.impl.portal.Secret;\nUseIn=gnome\n",
+    )
+    .file(
+        user,
+        "[preferred]\ndefault=gtk\norg.freedesktop.impl.portal.Secret=keyring\n",
+    )
+    .remove("/usr/share/xdg-desktop-portal/regolith-portals.conf")
+    .remove("/usr/share/xdg-desktop-portal/regolith-wayland-portals.conf");
+    assert_eq!(summary(&tree, "PORT-001"), []);
+}
+
+#[test]
+fn moz_enable_wayland_breaks_only_the_i3_session() {
+    let tree = Tree::new("moz-wayland");
+    let conf = "/home/user/.config/environment.d/50-firefox.conf";
+    tree.file(conf, "MOZ_ENABLE_WAYLAND=1\n");
+    assert_eq!(
+        tree.findings(),
+        [(
+            "SES-002".into(),
+            "warning".into(),
+            "i3".into(),
+            conf.into(),
+            Some(1)
+        )]
+    );
+}
+
+#[test]
+fn a_line_alone_in_its_file_moves_whole_and_one_that_expands_stays_for_the_user() {
+    let tree = Tree::new("move-whole");
+    let qt = "/home/user/.config/environment.d/50-qt.conf";
+    let gdk = "/home/user/.config/environment.d/60-gdk.conf";
+    let env = "/home/user/.config/regolith3/sway/env";
+    tree.file(qt, "QT_QPA_PLATFORM=wayland")
+        .file(gdk, "GDK_BACKEND=way${EMPTY}land\n");
+    let fixes: Vec<(String, String)> = summary(&tree, "SES-002")
+        .into_iter()
+        .map(|r| (r.2, r.5))
+        .collect();
+    assert_eq!(
+        fixes,
+        [
+            (
+                format!(
+                    "QT_QPA_PLATFORM=wayland is set for every session in {qt}; it is meant for Wayland and breaks applications in the i3 session"
+                ),
+                format!("Move line 1 of {qt} to {env}, which only that session reads."),
+            ),
+            (
+                format!(
+                    "GDK_BACKEND=wayland is set for every session in {gdk}; it is meant for Wayland and breaks applications in the i3 session"
+                ),
+                format!("Remove the GDK_BACKEND line from {gdk} and set it in {env} instead."),
+            ),
+        ]
+    );
+    // The guided fix is left for the user, so a finding remains.
+    let out = tree.doctor(&["fix", "--yes"]);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(tree.read(qt).unwrap(), "");
+    assert_eq!(tree.read(env).unwrap(), "QT_QPA_PLATFORM=wayland\n");
+    assert_eq!(tree.read(gdk).unwrap(), "GDK_BACKEND=way${EMPTY}land\n");
+}
