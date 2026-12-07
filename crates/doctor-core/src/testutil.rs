@@ -74,6 +74,43 @@ impl TempTree {
         std::os::unix::net::UnixListener::bind(self.parent(rel)).unwrap();
         self
     }
+
+    /// Writes an executable shell script running `body` and returns its
+    /// host path, once the script can be started.
+    ///
+    /// A process another test forks while the script is open for writing
+    /// holds it open until that process starts its own program, and
+    /// starting the script meanwhile fails with "Text file busy". So the
+    /// script is started, and killed straight away, until it starts.
+    ///
+    /// # Panics
+    ///
+    /// When the script cannot be written, or does not start within five
+    /// seconds.
+    pub fn script(&self, rel: &str, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::{Command, Stdio};
+        let path = self.path(rel);
+        self.file(rel, format!("#!/bin/sh\n{body}\n"));
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let started = (0..500).any(|_| {
+            let child = Command::new(&path)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn();
+            let wait = if child.is_ok() { 0 } else { 10 };
+            std::thread::sleep(std::time::Duration::from_millis(wait));
+            child
+                .map(|mut child| {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                })
+                .is_ok()
+        });
+        assert!(started, "{} does not start", path.display());
+        path
+    }
 }
 
 impl Default for TempTree {

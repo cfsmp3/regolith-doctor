@@ -171,11 +171,7 @@ pub(crate) mod tests {
 
     /// An executable shell script standing in for `journalctl`.
     pub(crate) fn program(dir: &crate::testutil::TempTree, script: &str) -> std::path::PathBuf {
-        use std::os::unix::fs::PermissionsExt;
-        let path = dir.path("journalctl");
-        dir.file("journalctl", format!("#!/bin/sh\n{script}\n"));
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        path
+        dir.script("journalctl", script)
     }
 
     #[test]

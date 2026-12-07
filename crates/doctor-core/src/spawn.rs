@@ -578,10 +578,7 @@ mod tests {
 
     /// An executable shell script in `tree`, named `name`.
     fn script(tree: &crate::testutil::TempTree, name: &str, body: &str) -> String {
-        let path = tree.path(name);
-        tree.file(name, format!("#!/bin/sh\n{body}\n"));
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        path.to_string_lossy().into_owned()
+        tree.script(name, body).to_string_lossy().into_owned()
     }
 
     /// Starts `program` from a script that prints its arguments, the
