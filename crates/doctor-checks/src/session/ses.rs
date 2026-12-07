@@ -1246,4 +1246,109 @@ mod tests {
         assert!(!names_path("exec /usr/bin/picom.real", "/usr/bin/picom"));
         assert!(!names_path("anything", ""));
     }
+
+    /// An ABRT problem directory with these items.
+    fn abrt(tree: &TempTree, dir: &str, items: &[(&str, &str)]) {
+        for (name, value) in items {
+            tree.file(&format!("/var/spool/abrt/{dir}/{name}"), value);
+        }
+    }
+
+    /// The messages of every SES-009 finding, sorted.
+    fn messages(tree: &TempTree) -> Vec<String> {
+        let cx = Context::new(RootFs::new(tree.root()).unwrap());
+        let mut out: Vec<String> = super::super::CrashReports
+            .run(&cx)
+            .unwrap()
+            .into_iter()
+            .map(|f| f.message)
+            .collect();
+        out.sort();
+        out
+    }
+
+    #[test]
+    fn abrt_reports_of_regolith_and_of_others() {
+        let tree = fedora(vec![
+            Rpm::regolith("regolith-powerd"),
+            Rpm::new("gnome-session").with_files(vec![RpmFile::regular(
+                "/usr/libexec/gnome-session-init-worker",
+                "",
+            )]),
+        ]);
+        // A report ABRT made three times, of a package it named but whose
+        // executable it did not record.
+        abrt(
+            &tree,
+            "ccpp-2026-12-04-10:38:19.1-42",
+            &[
+                ("type", "CCpp"),
+                ("pkg_name", "regolith-powerd"),
+                ("count", "3"),
+                ("time", "1764844699"),
+                ("pkg_version", "0.11.0"),
+                ("pkg_release", "1.fc44"),
+            ],
+        );
+        // A second gnome-session for the same user aborts: not Regolith's.
+        abrt(
+            &tree,
+            "ccpp-2026-12-04-11:00:00.1-43",
+            &[
+                ("type", "CCpp"),
+                ("executable", "/usr/libexec/gnome-session-init-worker"),
+                ("reason", "gnome-session-init-worker killed by SIGABRT"),
+            ],
+        );
+        // A program no package owns, of no named package.
+        abrt(
+            &tree,
+            "ccpp-3",
+            &[("type", "CCpp"), ("executable", "/home/me/bin/tool")],
+        );
+        assert_eq!(
+            messages(&tree),
+            [
+                "regolith-powerd (regolith-powerd) left an ABRT CCpp report, 3 times, last on 2025-12-04T10:38:19Z; the report records version 0.11.0-1.fc44, installed is 1.0-1.fc44"
+            ]
+        );
+    }
+
+    #[test]
+    fn coredumps_without_a_signal_and_of_programs_that_are_not_regoliths() {
+        let tree = fedora(vec![Rpm::new("gnome-session").with_files(vec![
+            RpmFile::regular("/usr/libexec/gnome-session-init-worker", ""),
+        ])]);
+        let entries: Vec<(u64, Vec<(&str, String)>)> = [
+            ("/usr/bin/i3", None),
+            ("/usr/libexec/gnome-session-init-worker", Some("SIGABRT")),
+            ("/home/me/bin/tool", Some("SIGSEGV")),
+        ]
+        .iter()
+        .enumerate()
+        .map(|(i, (exe, signal))| {
+            let micros = (2_000_000_000 + i as u64) * 1_000_000;
+            let mut fields = vec![
+                ("MESSAGE_ID", MESSAGE_ID.to_owned()),
+                ("COREDUMP_EXE", (*exe).to_owned()),
+                ("COREDUMP_PID", (200 + i).to_string()),
+                ("COREDUMP_TIMESTAMP", micros.to_string()),
+            ];
+            if let Some(signal) = signal {
+                fields.push(("COREDUMP_SIGNAL_NAME", (*signal).to_owned()));
+            }
+            (micros, fields)
+        })
+        .collect();
+        tree.file(
+            &format!("/var/log/journal/{MACHINE}/system.journal"),
+            journal_file(&entries, true, &[]),
+        );
+        assert_eq!(
+            messages(&tree),
+            [
+                "/usr/bin/i3 (i3) crashed on 2033-05-18T03:33:20Z; systemd-coredump records version unknown, installed is 1.0-1.fc44"
+            ]
+        );
+    }
 }

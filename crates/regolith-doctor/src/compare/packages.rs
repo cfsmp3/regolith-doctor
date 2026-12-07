@@ -610,4 +610,48 @@ mod tests {
             )]
         );
     }
+
+    #[test]
+    fn rpm_sides_that_cannot_be_read_and_install_only_packages() {
+        // Two kernels, the newer listed first: the newer counts.
+        let (_tree, side) = rpm_side(
+            &[
+                rpm("kernel-core", "6.18.3", "200.fc44", "x86_64"),
+                rpm("kernel-core", "6.17.9", "300.fc44", "x86_64"),
+            ],
+            &[],
+            &[],
+        );
+        let kernel = &side.installed[&("kernel-core".to_owned(), "x86_64".to_owned())];
+        assert_eq!(kernel.version.as_deref(), Some("6.18.3-200.fc44"));
+        // A database that is not one, and a versionlock file that is not
+        // TOML, fail the side.
+        let tree = TempTree::new();
+        tree.file("/etc/os-release", "ID=fedora\nVERSION_ID=44\n")
+            .file(rpmdb::PATHS[0], "not a database");
+        let cx = Context::new(doctor_core::RootFs::new(tree.root()).unwrap());
+        assert!(read_rpm(&cx).is_err());
+        tree.file(
+            rpmdb::PATHS[0],
+            rpm_database(&[rpm("bash", "5.3", "1.fc44", "x86_64")]),
+        )
+        .file("/etc/dnf/versionlock.toml", "[[packages\n");
+        assert!(read_rpm(&cx).unwrap_err().contains("is not valid TOML"));
+        tree.file("/etc/dnf/versionlock.toml", "version = \"1.0\"\n")
+            .file("/usr/lib/sysimage/libdnf5/packages.toml", "[packages\n");
+        assert!(read_rpm(&cx).unwrap_err().contains("is not valid TOML"));
+    }
+
+    #[test]
+    fn version_order_on_either_side() {
+        // rpm's order, Debian's, bytes where Debian's syntax rejects both,
+        // and a missing version that makes no difference.
+        assert_eq!(
+            order(Some("1.0-1.fc44"), Some("1.0~rc1-1.fc44"), true),
+            Ordering::Greater
+        );
+        assert_eq!(order(Some("1.0-1"), Some("1.0-2"), false), Ordering::Less);
+        assert_eq!(order(Some("b_"), Some("a_"), false), Ordering::Greater);
+        assert_eq!(order(None, Some("1"), true), Ordering::Equal);
+    }
 }

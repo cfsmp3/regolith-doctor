@@ -255,4 +255,19 @@ mod tests {
             ]
         );
     }
+
+    #[test]
+    fn rpm_versions_debians_syntax_rejects_are_not_judged() {
+        use doctor_core::testutil::{Rpm, TempTree, rpm_database};
+        use doctor_core::{Check, RootFs};
+        // rpm allows `_` in a version; Debian's syntax does not, so the
+        // known-bug ranges cannot place it.
+        let mut inputd = Rpm::regolith("regolith-inputd");
+        inputd.version = "0.6_0".into();
+        let tree = TempTree::new();
+        tree.file("/etc/os-release", "ID=fedora\nVERSION_ID=44\n")
+            .file(rpmdb::PATHS[0], rpm_database(&[inputd]));
+        let cx = Context::new(RootFs::new(tree.root()).unwrap());
+        assert!(KnownBug.run(&cx).unwrap().is_empty());
+    }
 }

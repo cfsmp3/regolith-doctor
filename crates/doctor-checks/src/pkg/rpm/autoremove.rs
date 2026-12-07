@@ -218,10 +218,11 @@ pub(in crate::pkg) fn fixes(cx: &Context) -> Result<Vec<Proposal>, CheckError> {
             continue;
         }
         let name = &package.name;
+        // A package dnf removes has a recorded reason; the default only
+        // keeps the types whole.
         let (reason, line) = reasons
             .get(&package.name_arch())
-            .cloned()
-            .unwrap_or_else(|| (DEPENDENCY.to_owned(), None));
+            .map_or((DEPENDENCY.to_owned(), None), Clone::clone);
         let mark = if reason == WEAK_DEPENDENCY {
             "weak"
         } else {
@@ -425,6 +426,33 @@ mod tests {
             .file(PACKAGES_TOML, "[packages\n");
         let cx = Context::new(RootFs::new(tree.root()).unwrap());
         assert!(AutoremoveRisk.run(&cx).is_err());
+    }
+
+    #[test]
+    fn state_files_with_other_shapes() {
+        let reasons = [("regolith-desktop.noarch", DEPENDENCY)];
+        let tree = tree(&system(vec![]), &reasons);
+        let fs = RootFs::new(tree.root()).unwrap();
+        // A state without packages (what dnf5 writes before its first
+        // transaction), entries without a reason, and a line opening a
+        // quote it does not close (inside a multi-line string).
+        tree.file(PACKAGES_TOML, "version = \"1.0\"\n");
+        assert_eq!(dependencies(&fs).unwrap().unwrap().len(), 0);
+        tree.file(
+            PACKAGES_TOML,
+            "version = \"1.0\"\nnote = \"\"\"\n\"open\n\"\"\"\n[packages]\n\"regolith-desktop.noarch\" = {from_repo = \"copr\"}\n\"sway-regolith.x86_64\" = {reason = \"Dependency\"}\n",
+        );
+        assert_eq!(
+            dependencies(&fs)
+                .unwrap()
+                .unwrap()
+                .into_iter()
+                .collect::<Vec<_>>(),
+            ["sway-regolith.x86_64"]
+        );
+        // The desktop, whose reason dnf5 does not record, counts as
+        // installed by the user: nothing to report.
+        assert!(reported(&tree).is_empty());
     }
 
     #[test]

@@ -436,4 +436,20 @@ mod tests {
         );
         assert!(diff_dnf(&a, &a, true).is_empty());
     }
+
+    #[test]
+    fn a_removed_repository_and_a_side_that_cannot_be_read() {
+        let (_a, before) = fedora("44", &[]);
+        let (b, after) = fedora("44", &[]);
+        std::fs::remove_file(b.path(&format!("/etc/yum.repos.d/_{COPR}.repo"))).unwrap();
+        let cx = Context::new(doctor_core::RootFs::new(b.root()).unwrap());
+        let after_removal = read_dnf(&cx).unwrap();
+        let changes = diff_dnf(&before, &after_removal, false);
+        assert_eq!(kinds(&changes), [("removed", COPR)]);
+        assert!(diff_dnf(&before, &after, false).is_empty());
+        // A reposdir that loops: the side cannot be read.
+        b.file("/etc/dnf/dnf.conf", "[main]\nreposdir=/loop/x\n")
+            .link("/loop", "/loop");
+        assert!(read_dnf(&cx).is_err());
+    }
 }
