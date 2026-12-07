@@ -1,11 +1,13 @@
 //! PKG-011: the `x-terminal-emulator` or `x-www-browser` alternative leads
-//! nowhere, or to a path that is not one of its registered alternatives.
-//! Which terminal or browser is chosen is never a finding. Runs only when a
-//! Regolith package is installed.
+//! nowhere, to something that is not a program (a folder, or a file nobody
+//! may execute), or to a path that is not one of its registered
+//! alternatives. Which terminal or browser is chosen is never a finding.
+//! Runs only when a Regolith package is installed.
 
 use std::path::{Component, Path};
 
 use doctor_core::dpkg::{self, ALTERNATIVES_LINKS};
+use doctor_core::session::programs;
 use doctor_core::{CheckError, Context, Evidence, Finding, RootFs, Severity};
 
 use super::{BrokenAlternative, finding, is_regolith, read_status};
@@ -31,6 +33,9 @@ pub(super) fn run(cx: &Context) -> Result<Vec<Finding>, CheckError> {
         if !cx.fs.entry_exists(&link)? {
             continue;
         }
+        let mut fix = format!(
+            "Point {name} at an installed alternative with `update-alternatives --config {name}`."
+        );
         let (note, message) = match cx.fs.canonical(&link)? {
             None => (
                 "dangling",
@@ -38,6 +43,23 @@ pub(super) fn run(cx: &Context) -> Result<Vec<Finding>, CheckError> {
                     "the {name} alternative leads nowhere: {link} points at nothing, so {effect}"
                 ),
             ),
+            // A folder, or a file nobody may execute, cannot be started,
+            // whether it is registered or not. (When the doctor may not
+            // look, it judges nothing here.)
+            Some(target)
+                if programs::executable(&cx.fs, &target.to_string_lossy())? == Some(false) =>
+            {
+                fix = format!(
+                    "Point {name} at an installed program with `update-alternatives --config {name}`; an alternative must be the program itself, not the folder it is installed in."
+                );
+                (
+                    "not-executable",
+                    format!(
+                        "the {name} alternative leads to {}, which is not a program anyone may run (a folder, or a file without execute permission), so {effect}",
+                        target.display()
+                    ),
+                )
+            }
             Some(target) => {
                 let Some(admin) = dpkg::read_alternatives(&cx.fs, name)? else {
                     continue;
@@ -60,7 +82,7 @@ pub(super) fn run(cx: &Context) -> Result<Vec<Finding>, CheckError> {
             severity,
             message,
             vec![Evidence::file(&link).with_note(note)],
-            format!("Point {name} at an installed alternative with `update-alternatives --config {name}`."),
+            fix,
         ));
     }
     Ok(findings)
@@ -107,7 +129,15 @@ mod tests {
         .file("/usr/bin/ptyxis", "")
         .file("/usr/bin/foot", "")
         .file("/usr/bin/other-term", "");
+        for program in ["/usr/bin/ptyxis", "/usr/bin/foot", "/usr/bin/other-term"] {
+            runnable(&tree, program);
+        }
         tree
+    }
+
+    fn runnable(tree: &Tree, path: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(tree.host(path), std::fs::Permissions::from_mode(0o755)).unwrap();
     }
 
     fn notes(tree: &Tree) -> Vec<(Severity, String, Option<String>)> {
@@ -146,6 +176,55 @@ mod tests {
                 (Warning, browser, Some("dangling".into())),
                 (Error, terminal, Some("unregistered".into())),
             ]
+        );
+    }
+
+    #[test]
+    fn a_registered_folder_or_a_file_nobody_may_run() {
+        // A terminal installed in the home with its own installer, its
+        // folder registered by hand as an alternative.
+        let admin = "manual\n/usr/bin/x-terminal-emulator\n\n/usr/bin/foot\n20\n/home/u/.local/kitty.app\n50\n\n";
+        let tree = tree(true);
+        tree.file("/var/lib/dpkg/alternatives/x-terminal-emulator", admin)
+            .file("/home/u/.local/kitty.app/bin/kitty", "")
+            .link(
+                "/etc/alternatives/x-terminal-emulator",
+                "/home/u/.local/kitty.app",
+            );
+        runnable(&tree, "/home/u/.local/kitty.app/bin/kitty");
+        let terminal = "/etc/alternatives/x-terminal-emulator".to_owned();
+        assert_eq!(
+            notes(&tree),
+            [(Error, terminal.clone(), Some("not-executable".into()))]
+        );
+        let found = tree.run(BrokenAlternative);
+        assert!(
+            found[0].message.contains("/home/u/.local/kitty.app"),
+            "{found:?}"
+        );
+        assert!(
+            found[0].fixes[0].summary.contains("not the folder"),
+            "{found:?}"
+        );
+
+        // A registered file nobody may execute.
+        let tree = self::tree(true);
+        tree.file("/usr/bin/ptyxis", "#!/bin/sh\n")
+            .link("/etc/alternatives/x-terminal-emulator", "/usr/bin/ptyxis");
+        let mode = std::os::unix::fs::PermissionsExt::from_mode(0o644);
+        std::fs::set_permissions(tree.host("/usr/bin/ptyxis"), mode).unwrap();
+        assert_eq!(
+            notes(&tree),
+            [(Error, terminal.clone(), Some("not-executable".into()))]
+        );
+
+        // A folder that is not registered either: one finding, about the folder.
+        let tree = self::tree(true);
+        tree.file("/opt/term/bin/term", "")
+            .link("/etc/alternatives/x-terminal-emulator", "/opt/term");
+        assert_eq!(
+            notes(&tree),
+            [(Error, terminal, Some("not-executable".into()))]
         );
     }
 
