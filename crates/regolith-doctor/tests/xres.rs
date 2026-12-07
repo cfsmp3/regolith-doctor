@@ -592,6 +592,47 @@ fn a_key_a_binding_presses_is_a_key_name_not_a_number() {
 }
 
 #[test]
+fn values_the_directives_take_beyond_their_defaults_type() {
+    // `smart_gaps` takes inverse_outer in both window managers, sway's
+    // `focus_follows_mouse` takes always (i3 reads it as no).
+    let tree = Tree::new("directive-values");
+    let wm = "set_from_resource $smart wm.gaps.smart on\nsmart_gaps $smart\n\
+              set_from_resource $ffm wm.gaps.focus_follows_mouse no\nfocus_follows_mouse $ffm\n";
+    tree.file("/etc/regolith/i3/config", wm)
+        .file("/etc/regolith/sway/config", wm)
+        .file(
+            USER_FILE,
+            "wm.gaps.smart: inverse_outer\nwm.gaps.focus_follows_mouse: always\n",
+        );
+    let found = |tree: &Tree| -> Vec<(u64, String, String)> {
+        let (_, json) = tree.json(&["check", "--id", "XRES-005"]);
+        json["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| {
+                (
+                    f["evidence"][0]["line"].as_u64().unwrap(),
+                    f["sessions"].to_string(),
+                    f["message"].as_str().unwrap().to_owned(),
+                )
+            })
+            .collect()
+    };
+    let first = found(&tree);
+    assert_eq!(first.len(), 1, "{first:?}");
+    assert_eq!((first[0].0, first[0].1.as_str()), (2, r#"["i3"]"#));
+    tree.file(USER_FILE, "wm.gaps.smart: outer\n");
+    let second = found(&tree);
+    assert_eq!(second.len(), 1, "{second:?}");
+    assert_eq!(second[0].1, r#"["i3","sway"]"#);
+    assert!(
+        second[0].2.ends_with("or `inverse_outer`, not `outer`"),
+        "{second:?}"
+    );
+}
+
+#[test]
 fn terminal_profile_keys_are_known_and_their_dconf_values_checked() {
     // The keys regolith-ftue's terminal profile script reads: the default
     // look documents the optional ones but defines none of them, and the

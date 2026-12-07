@@ -233,6 +233,16 @@ impl Facts {
     ) -> std::collections::BTreeSet<String> {
         catalogue::binding_key_variables(&cx.fs, self.home.as_ref(), session)
     }
+
+    /// For each variable, the directives that take it as an argument in
+    /// `session`.
+    pub fn directive_variables(
+        &self,
+        cx: &Context,
+        session: Session,
+    ) -> BTreeMap<String, std::collections::BTreeSet<String>> {
+        catalogue::directive_variables(&cx.fs, self.home.as_ref(), session)
+    }
 }
 
 /// A finding with its sessions, one piece of evidence and one fix.
