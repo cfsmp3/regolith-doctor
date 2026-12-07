@@ -9,6 +9,8 @@
 # only, and `fedora` is looked up there first. Source for the Fedora
 # names: the Fedora 44 repositories and @regolith/regolith-unstable, asked
 # with `dnf repoquery --whatprovides 'font(<family>)'` on 2026-12-07.
+# On rpm systems a name written as an Xft pattern
+# (`xft:Fira Code:pixelsize=12`) is looked up by the family it starts with.
 
 [[fonts]]
 package = "fonts-nerd-font-bitstreamverasansmono"
@@ -179,6 +181,15 @@ families = ["Liberation Mono"]
 [[fedora]]
 package = "fontawesome-6-free-fonts"
 families = ["Font Awesome 6 Free"]
+
+# Old names of families Fedora packages under their new name. Installed,
+# the package answers the old name with the new family (Fedora's
+# 63-adobe-source-sans-pro-fonts.conf), which is not the family named, so
+# the advice is to install it and name the new family.
+[[fedora_renamed]]
+families = ["Source Sans Pro"]
+family = "Source Sans 3"
+package = "adobe-source-sans-pro-fonts"
 
 # Families no Fedora repository packages, with the Fedora family nearest
 # to each. Ubuntu's own fonts are not in Fedora; Noto is Fedora's default
