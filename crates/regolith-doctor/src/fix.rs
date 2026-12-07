@@ -138,13 +138,12 @@ fn dry_run(plan: &Plan, json: bool) -> Result<ExitStatus, Failure> {
         out.write_all(&Plan::diff(&changes))
             .and_then(|()| out.flush())
             .map_err(|e| Failure::Error(format!("cannot write output: {e}")))?;
-        for item in &manual {
-            for line in manual_lines(item, plan.root()) {
-                eprintln!("{line}");
-            }
-        }
-        for action in &actions {
-            eprintln!("action {} ({}): {}", action.id, action.kind, action.message);
+        let notes = manual
+            .iter()
+            .flat_map(|item| manual_lines(item, plan.root()))
+            .chain(actions.iter().map(action_note));
+        for line in notes {
+            eprintln!("{line}");
         }
     }
     Ok(
@@ -154,6 +153,11 @@ fn dry_run(plan: &Plan, json: bool) -> Result<ExitStatus, Failure> {
             ExitStatus::Warnings
         },
     )
+}
+
+/// A planned action, as a dry run lists it.
+fn action_note(action: &ActionDoc) -> String {
+    format!("action {} ({}): {}", action.id, action.kind, action.message)
 }
 
 /// An action of `fix`, with how it went.
@@ -338,11 +342,9 @@ fn confirm(plan: &Plan, index: usize, answers: &mut impl BufRead) -> Result<bool
     let patch = item_patch(plan, index).map_err(Failure::Error)?;
     let mut err = io::stderr().lock();
     let (path, line) = item.location();
-    let place = match (path, line) {
-        (Some(path), Some(line)) => format!("{path}:{line}: "),
-        (Some(path), None) => format!("{path}: "),
-        _ => String::new(),
-    };
+    let place = place(path, line)
+        .map(|place| format!("{place}: "))
+        .unwrap_or_default();
     let _ = writeln!(err, "{} {place}{}", item.finding.id, item.finding.message);
     let _ = err.write_all(&patch);
     let _ = write!(err, "Apply this fix? [y/N] ");
@@ -373,14 +375,21 @@ fn undo_command(root: &str, txid: &str) -> String {
     format!("{sudo}regolith-doctor{} undo {txid}", root_option(root))
 }
 
+/// Where a finding is: its file and line, its file, or nowhere.
+fn place(path: Option<&str>, line: Option<u32>) -> Option<String> {
+    match (path, line) {
+        (Some(path), Some(line)) => Some(format!("{path}:{line}")),
+        (Some(path), None) => Some(path.to_owned()),
+        _ => None,
+    }
+}
+
 /// A manual item for people: what and why, then the command that fixes
 /// it and the one that undoes it, when it has them.
 fn manual_lines(item: &ManualDoc, root: &str) -> Vec<String> {
-    let place = match (&item.path, item.line) {
-        (Some(path), Some(line)) => format!(" {path}:{line}"),
-        (Some(path), None) => format!(" {path}"),
-        _ => String::new(),
-    };
+    let place = place(item.path.as_deref(), item.line)
+        .map(|place| format!(" {place}"))
+        .unwrap_or_default();
     let mut lines = vec![format!(
         "manual {}{place} ({}): {}",
         item.id, item.reason, item.message
@@ -546,32 +555,42 @@ impl ApplyReport {
             .any(|c| c.path.starts_with("/etc/apt/sources.list"))
     }
 
+    /// One line per action performed: how it went, and what the session
+    /// said when it was not done.
+    pub(crate) fn action_lines(&self) -> Vec<String> {
+        self.actions
+            .iter()
+            .map(|done| {
+                let detail = match &done.detail {
+                    Some(detail) if done.outcome != action::Outcome::Done => format!(": {detail}"),
+                    _ => String::new(),
+                };
+                format!(
+                    "action {} ({}): {}: {}{detail}",
+                    done.id,
+                    done.kind,
+                    done.message,
+                    done.outcome.as_str()
+                )
+            })
+            .collect()
+    }
+
     fn print_text(&self) {
+        let manual = self
+            .manual
+            .iter()
+            .flat_map(|item| manual_lines(item, &self.root))
+            .collect();
         let lines = [
             self.applied_lines(),
             self.transaction_lines(),
             self.skipped_lines(),
+            manual,
+            self.action_lines(),
         ];
         for line in lines.iter().flatten() {
             println!("{line}");
-        }
-        for item in &self.manual {
-            for line in manual_lines(item, &self.root) {
-                println!("{line}");
-            }
-        }
-        for done in &self.actions {
-            let detail = match &done.detail {
-                Some(detail) if done.outcome != action::Outcome::Done => format!(": {detail}"),
-                _ => String::new(),
-            };
-            println!(
-                "action {} ({}): {}: {}{detail}",
-                done.id,
-                done.kind,
-                done.message,
-                done.outcome.as_str()
-            );
         }
         if self.sources_changed() {
             println!("{APT_UPDATE_NOTE}");
@@ -737,4 +756,365 @@ pub fn history(global: &Global) -> Result<ExitStatus, Failure> {
 
 fn print_json<T: Serialize>(value: &T) -> Result<(), Failure> {
     crate::print_json(value)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Read;
+    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::path::PathBuf;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use doctor_core::testutil::TempTree;
+
+    use super::*;
+
+    const RUN_COMMAND: u32 = 0;
+    const SUBSCRIBE: u32 = 2;
+    const GET_VERSION: u32 = 7;
+    const GET_CONFIG: u32 = 9;
+    const WORKSPACE_EVENT: u32 = 0x8000_0000;
+    const WAYLAND_SESSION: &str = "/usr/share/wayland-sessions/regolith-wayland.desktop";
+    const CONFIG: &str = "/etc/sway/config";
+
+    fn frame(kind: u32, payload: &[u8]) -> Vec<u8> {
+        let mut out = b"i3-ipc".to_vec();
+        out.extend_from_slice(&(payload.len() as u32).to_ne_bytes());
+        out.extend_from_slice(&kind.to_ne_bytes());
+        out.extend_from_slice(payload);
+        out
+    }
+
+    /// What the stand-in sway shares between its connections.
+    struct Sway {
+        loaded: String,
+        after: Option<String>,
+        reloaded: AtomicBool,
+        subscribed: Mutex<Vec<UnixStream>>,
+    }
+
+    impl Sway {
+        /// Answers one connection until the client hangs up.
+        fn serve(&self, mut stream: UnixStream) {
+            let mut header = [0u8; 14];
+            while stream.read_exact(&mut header).is_ok() {
+                let length = u32::from_ne_bytes(header[6..10].try_into().unwrap()) as usize;
+                let kind = u32::from_ne_bytes(header[10..14].try_into().unwrap());
+                let mut payload = vec![0u8; length];
+                stream.read_exact(&mut payload).unwrap();
+                let reply = match kind {
+                    GET_VERSION => serde_json::json!({
+                        "variant": "sway",
+                        "human_readable": "1.11",
+                        "loaded_config_file_name": CONFIG,
+                    }),
+                    GET_CONFIG => {
+                        let reloaded = self.reloaded.load(Ordering::SeqCst);
+                        let text = self.after.as_ref().filter(|_| reloaded);
+                        serde_json::json!({ "config": text.unwrap_or(&self.loaded) })
+                    }
+                    SUBSCRIBE => {
+                        let mut subscribed = self.subscribed.lock().unwrap();
+                        subscribed.push(stream.try_clone().unwrap());
+                        serde_json::json!({ "success": true })
+                    }
+                    RUN_COMMAND => {
+                        assert_eq!(payload, b"reload");
+                        self.reloaded.store(true, Ordering::SeqCst);
+                        let event = frame(WORKSPACE_EVENT, br#"{"change":"reload"}"#);
+                        for events in self.subscribed.lock().unwrap().iter_mut() {
+                            events.write_all(&event).unwrap();
+                        }
+                        serde_json::json!([{ "success": true }])
+                    }
+                    // Outputs, workspaces, bars and the binding state.
+                    _ => serde_json::json!([]),
+                };
+                stream
+                    .write_all(&frame(kind, reply.to_string().as_bytes()))
+                    .unwrap();
+            }
+        }
+    }
+
+    /// A sway session that loaded `/etc/sway/config` as `loaded` and, once
+    /// reloaded, runs `after` (`None`: still `loaded`), on a socket in
+    /// `tree`; and the tree with the Wayland session installed and the
+    /// file as `on_disk`.
+    fn sway(tree: &TempTree, loaded: &str, after: Option<&str>, on_disk: &str) -> PathBuf {
+        tree.file(
+            WAYLAND_SESSION,
+            "[Desktop Entry]\nName=Regolith on Wayland\n",
+        )
+        .file(CONFIG, on_disk);
+        tree.dir("/run");
+        let socket = tree.path("/run/sway-ipc.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let state = Arc::new(Sway {
+            loaded: loaded.to_owned(),
+            after: after.map(str::to_owned),
+            reloaded: AtomicBool::new(false),
+            subscribed: Mutex::new(Vec::new()),
+        });
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let state = Arc::clone(&state);
+                std::thread::spawn(move || state.serve(stream));
+            }
+        });
+        socket
+    }
+
+    /// A context on `tree` whose probes ask the session on `socket`.
+    fn live(tree: &TempTree, socket: &Path) -> Context {
+        let mut cx = Context::new(RootFs::new(tree.root()).unwrap());
+        let env = LiveEnv {
+            swaysock: Some(socket.as_os_str().to_owned()),
+            ..LiveEnv::default()
+        };
+        cx.probes = Arc::new(Probes::live(env, None, false));
+        cx
+    }
+
+    const CFG_015: &str = "CFG-015";
+
+    fn running_config_plan(cx: &Context) -> Plan {
+        let id: CheckId = CFG_015.parse().unwrap();
+        Plan::build(cx, &doctor_checks::registry(), &[id]).unwrap()
+    }
+
+    /// The report of a plan with nothing to write and these actions done.
+    fn report(tree: &TempTree, plan: &Plan, actions: Vec<ActionResultDoc>) -> ApplyReport {
+        let state = Stores::new(RootFs::new(tree.root()).unwrap(), None);
+        let mut report = write_accepted(plan, &state, &plan.all()).unwrap();
+        report.actions = actions;
+        report
+    }
+
+    #[test]
+    fn a_reload_is_performed_and_judged_by_the_configuration_running_after_it() {
+        let tree = TempTree::new();
+        let socket = sway(&tree, "old\n", Some("new\n"), "new\n");
+        let cx = live(&tree, &socket);
+        let plan = running_config_plan(&cx);
+        let docs = plan.action_docs();
+        let message = format!(
+            "reload the running sway configuration through {}",
+            socket.display()
+        );
+        assert_eq!(docs.len(), 1);
+        assert_eq!(
+            action_note(&docs[0]),
+            format!("action {CFG_015} (reload): {message}")
+        );
+        // A dry run lists the action and writes nothing.
+        assert_eq!(dry_run(&plan, false).unwrap(), ExitStatus::Warnings);
+        assert_eq!(dry_run(&plan, true).unwrap(), ExitStatus::Warnings);
+        let done = perform_actions(&plan, &cx);
+        assert_eq!(
+            (done[0].outcome, done[0].detail.as_deref(), done[0].session),
+            (action::Outcome::Done, None, Session::Sway)
+        );
+        assert_eq!(
+            (done[0].target.as_str(), done[0].socket.as_str()),
+            (socket.to_str().unwrap(), socket.to_str().unwrap())
+        );
+        let report = report(&tree, &plan, done);
+        assert_eq!(
+            report.action_lines(),
+            [format!("action {CFG_015} (reload): {message}: done")]
+        );
+        report.print_text();
+    }
+
+    #[test]
+    fn a_reload_that_leaves_the_old_configuration_running_failed() {
+        let tree = TempTree::new();
+        let socket = sway(&tree, "old\n", None, "new\n");
+        let cx = live(&tree, &socket);
+        let plan = running_config_plan(&cx);
+        let done = perform_actions(&plan, &cx);
+        let detail = "the window manager reloaded, but the running configuration still differs from the files";
+        assert_eq!(
+            (done[0].outcome, done[0].detail.as_deref()),
+            (action::Outcome::Failed, Some(detail))
+        );
+        let report = report(&tree, &plan, done);
+        assert_eq!(
+            report.action_lines(),
+            [format!(
+                "action {CFG_015} (reload): reload the running sway configuration through {}: failed: {detail}",
+                socket.display()
+            )]
+        );
+    }
+
+    #[test]
+    fn a_reload_or_a_restart_the_session_cannot_do_is_its_verdict() {
+        let tree = TempTree::new();
+        let socket = sway(&tree, "same\n", None, "same\n");
+        let cx = live(&tree, &socket);
+        // Nothing differs: no action is planned.
+        assert!(running_config_plan(&cx).action_docs().is_empty());
+        let env = LiveEnv::default();
+        let gone = tree.path("/run/gone.sock");
+        let reload = SessionAction::reload(Session::Sway, gone.to_str().unwrap());
+        assert_eq!(perform(&reload, &env, &cx).outcome, action::Outcome::Failed);
+        let restart = SessionAction::restart_unit(
+            Session::Sway,
+            socket.to_str().unwrap(),
+            "regolith-compositor-picom.service",
+        );
+        assert_eq!(
+            perform(&restart, &env, &cx),
+            action::Verdict {
+                outcome: action::Outcome::Failed,
+                detail: Some("no session bus address".to_owned()),
+            }
+        );
+    }
+
+    #[test]
+    fn a_fix_with_its_actions_performs_them_and_counts_them_in_the_status() {
+        let tree = TempTree::new();
+        let socket = sway(&tree, "old\n", Some("new\n"), "new\n");
+        let cx = live(&tree, &socket);
+        let plan = running_config_plan(&cx);
+        let state = Stores::new(RootFs::new(tree.root()).unwrap(), None);
+        // The reload is done, and it was the only thing to do.
+        assert_eq!(
+            apply(&plan, &state, &cx, true, true).unwrap(),
+            ExitStatus::Clean
+        );
+        // Without a running session nothing is performed.
+        let off = Context::new(RootFs::new(tree.root()).unwrap());
+        assert!(perform_actions(&plan, &off).is_empty());
+    }
+
+    #[test]
+    fn a_stored_action_whose_session_still_answers_has_nothing_left_to_do() {
+        let tree = TempTree::new();
+        let socket = sway(&tree, "same\n", None, "same\n");
+        let cx = live(&tree, &socket);
+        let mut plan = running_config_plan(&cx);
+        let changes = plan.changes(&plan.all()).unwrap();
+        let mut doc = plan.doc(&changes);
+        let planned = |session: Session| ActionDoc {
+            id: CFG_015.parse().unwrap(),
+            session,
+            kind: Kind::Reload,
+            target: socket.to_string_lossy().into_owned(),
+            message: "reload".to_owned(),
+            socket: socket.to_string_lossy().into_owned(),
+        };
+        // One planned in this sway session, one in an i3 session that no
+        // longer answers on that socket.
+        doc.actions = vec![planned(Session::Sway), planned(Session::I3)];
+        plan.verify(&doc).unwrap();
+        settle_stale_actions(&mut plan, &cx.probes);
+        let manual = plan.manual_docs();
+        assert_eq!(manual.len(), 1);
+        assert_eq!(
+            (manual[0].id.to_string().as_str(), manual[0].reason),
+            (CFG_015, Reason::NeedsSession)
+        );
+    }
+
+    #[test]
+    fn manual_items_name_their_place_and_session() {
+        let item =
+            |path: Option<&str>, line: Option<u32>, command: Option<&str>, undo: Option<&str>| {
+                ManualDoc {
+                    id: "SES-005".parse().unwrap(),
+                    path: path.map(str::to_owned),
+                    line,
+                    reason: Reason::Manual,
+                    message: "a message".to_owned(),
+                    command: command.map(str::to_owned),
+                    undo_command: undo.map(str::to_owned),
+                    resources: None,
+                }
+            };
+        assert_eq!(
+            manual_lines(&item(Some("/etc/a"), Some(3), None, None), "/"),
+            ["manual SES-005 /etc/a:3 (manual): a message"]
+        );
+        assert_eq!(
+            manual_lines(
+                &item(
+                    Some("/etc/a"),
+                    None,
+                    Some("systemctl --user restart x"),
+                    Some("y")
+                ),
+                "/"
+            ),
+            [
+                "manual SES-005 /etc/a (manual): a message",
+                "  run in your session: systemctl --user restart x",
+                "  undo it with: y",
+            ]
+        );
+        assert_eq!(
+            manual_lines(&item(None, Some(3), Some("z"), None), "/srv/tree"),
+            [
+                "manual SES-005 (manual): a message",
+                "  run in a session of the system at /srv/tree, not on this one: z",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_transaction_root_owns_is_undone_with_sudo() {
+        let tree = TempTree::new();
+        // Root's own `/` stands in for a transaction directory root made.
+        tree.link("/var/lib/regolith-doctor/T1", "/");
+        let root = tree.root().to_str().unwrap();
+        assert_eq!(
+            undo_command(root, "T1"),
+            format!("sudo regolith-doctor --root {root} undo T1")
+        );
+        assert_eq!(
+            undo_command(root, "T2"),
+            format!("regolith-doctor --root {root} undo T2")
+        );
+    }
+
+    #[test]
+    fn refusals_carry_their_reason_word_and_transaction() {
+        let plan = FixError::Plan("the plan names no check".to_owned());
+        assert_eq!(refusal(&plan), "the plan names no check");
+        let write = FixError::WriteFailed {
+            message: "cannot write /etc/a".to_owned(),
+            paths: vec!["/etc/a".to_owned()],
+            transaction: Some("T1".to_owned()),
+        };
+        assert_eq!(
+            refusal(&write),
+            "cannot write /etc/a; every change was rolled back (write-failed)"
+        );
+        assert!(matches!(refused(&write, true), Ok(ExitStatus::Failure)));
+        let rollback = FixError::RollbackFailed {
+            message: "cannot roll back".to_owned(),
+            paths: Vec::new(),
+            transaction: "T1".to_owned(),
+        };
+        assert!(matches!(refused(&rollback, true), Ok(ExitStatus::Failure)));
+        assert!(matches!(refused(&plan, false), Ok(ExitStatus::Failure)));
+    }
+
+    #[test]
+    fn a_root_that_cannot_be_opened_is_an_error() {
+        let tree = TempTree::new();
+        let global = Global {
+            root: tree.path("/missing"),
+            home: None,
+            user: None,
+            snapshot: None,
+            json: false,
+            no_color: false,
+        };
+        assert!(matches!(history(&global), Err(Failure::Error(e)) if e.contains("/missing")));
+    }
 }
