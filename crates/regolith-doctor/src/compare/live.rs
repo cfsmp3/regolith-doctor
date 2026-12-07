@@ -135,9 +135,8 @@ fn items<T: Clone + PartialEq + Into<Value>>(
         let key = format!("{prefix}.{name}");
         let change = match (a.get(name), b.get(name)) {
             (Some(x), None) => Some(("removed", x.clone().into(), Value::Null)),
-            (None, Some(y)) => Some(("added", Value::Null, y.clone().into())),
+            (None, y) => y.map(|y| ("added", Value::Null, y.clone().into())),
             (Some(x), Some(y)) => changing(x, y),
-            (None, None) => None,
         };
         if let Some((kind, before, after)) = change {
             changes.push(Change::new(CompareArea::Live, kind, key, before, after));

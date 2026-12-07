@@ -138,12 +138,14 @@ fn compare_session(a: &Composition, b: &Composition, session: Session) -> Vec<Ch
     for key in vars {
         let (x, y) = (a.environment.get(key), b.environment.get(key));
         let value = |s: Option<&EnvState>| s.map_or(Value::Null, |s| s.value.clone());
-        if value(x) != value(y) {
-            push("value", key, value(x), value(y));
-        } else if let (Some(x), Some(y)) = (x, y) {
-            if x.origin != y.origin {
+        // A variable both sides set to one value can still come from
+        // elsewhere; one set on one side only has another value.
+        match (x, y) {
+            (Some(x), Some(y)) if x.value == y.value && x.origin != y.origin => {
                 push("origin", key, origins(x), origins(y));
             }
+            (Some(x), Some(y)) if x.value == y.value => {}
+            _ => push("value", key, value(x), value(y)),
         }
     }
     let ids: BTreeSet<&String> = a.autostart.keys().chain(b.autostart.keys()).collect();

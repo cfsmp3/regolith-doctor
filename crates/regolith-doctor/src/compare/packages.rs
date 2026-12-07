@@ -241,8 +241,8 @@ pub fn diff(before: &Packages, after: &Packages, all: bool) -> Vec<Change> {
             (Some(a), None) => {
                 changes.push(change("removed", text(a.version.as_deref()), Value::Null));
             }
-            (None, Some(b)) => {
-                changes.push(change("added", Value::Null, text(b.version.as_deref())));
+            (None, b) => {
+                changes.extend(b.map(|b| change("added", Value::Null, text(b.version.as_deref()))));
             }
             (Some(a), Some(b)) => {
                 let versions = (text(a.version.as_deref()), text(b.version.as_deref()));
@@ -261,7 +261,6 @@ pub fn diff(before: &Packages, after: &Packages, all: bool) -> Vec<Change> {
                     changes.push(change("auto", json!(a.auto), json!(b.auto)));
                 }
             }
-            (None, None) => {}
         }
     }
     changes

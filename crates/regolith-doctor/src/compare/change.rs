@@ -389,6 +389,13 @@ mod tests {
             r#"{"packages":{"added":1,"upgraded":2},"findings":{"persisting":4}}"#
         );
         assert_eq!(summary.total(), 3);
+        // Findings changes without a persisting count (the findings area
+        // always has one when it was compared) give their kinds alone.
+        let findings = [change(CompareArea::Findings, "new", "APT-001", None)];
+        assert_eq!(
+            serde_json::to_string(&Summary::new(&findings, None)).unwrap(),
+            r#"{"findings":{"new":1}}"#
+        );
     }
 
     #[test]
