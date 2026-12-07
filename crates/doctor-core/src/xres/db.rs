@@ -313,7 +313,7 @@ mod tests {
     #[test]
     fn trawl_drops_patterns_and_invalid_files() {
         let parsed = parse_text(
-            "wm*x: 3\nwm.ok: v\u{a0}\n! c: d\nwm.a:b: c\n".as_bytes(),
+            "wm*x: 3\nwm.ok: v\u{a0}\n! c: d\nwm.a:b: c\nno colon\n".as_bytes(),
             Grammar::Trawl,
         );
         assert_eq!(
@@ -373,5 +373,28 @@ mod tests {
             .map(|d| (d.path.as_str(), d.line))
             .collect();
         assert_eq!(overridden, [("/look", 9)]);
+    }
+
+    #[test]
+    fn blanks_are_trimmed_on_both_sides() {
+        assert_eq!(trim_blanks(b" \t wm.x \t"), b"wm.x");
+        assert_eq!(trim_blanks(b"  "), b"");
+    }
+
+    #[test]
+    fn each_overridden_definition_is_listed_once() {
+        let def = |path: &str| Definition {
+            name: "k".into(),
+            value: path.into(),
+            path: path.into(),
+            line: 1,
+        };
+        let mut db = Database::default();
+        for path in ["/a", "/b", "/c", "/b", "/d"] {
+            db.merge(&[def(path)]);
+        }
+        let entry = db.get(b"k").unwrap();
+        let overridden: Vec<&str> = entry.overridden().iter().map(|d| d.path.as_str()).collect();
+        assert_eq!(overridden, ["/a", "/b", "/c"]);
     }
 }

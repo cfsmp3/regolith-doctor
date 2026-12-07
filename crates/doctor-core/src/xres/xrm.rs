@@ -198,6 +198,12 @@ mod tests {
         );
         assert!(is_pattern(b"wm.?.q") && is_pattern(b"*x") && !is_pattern(b"wm.x"));
         assert!(!matches(b"wm.", b"wm"));
+        assert!(matches(b"wm*x", b"wm.a.x") && !matches(b"wm*x", b"wm.a.y"));
+        // A loose `?`, a name that matches nothing, and a match that
+        // skipping a level does not beat.
+        assert_eq!(pick(&["wm*?"], "wm.a.b"), Some("wm*?"));
+        assert_eq!(pick(&["wm.", "wm.x"], "wm.x"), Some("wm.x"));
+        assert_eq!(pick(&["*a*b"], "a.a.b"), Some("*a*b"));
     }
 
     #[test]
@@ -208,5 +214,6 @@ mod tests {
         assert_eq!(xlib_value(br#"""#), b"");
         assert_eq!(xlib_value(br#""a"#), b"\"a");
         assert_eq!(xlib_value(br"a\000b"), b"a");
+        assert_eq!(xlib_value(br"a\n\n"), b"a");
     }
 }
