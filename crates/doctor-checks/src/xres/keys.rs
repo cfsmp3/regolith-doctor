@@ -407,11 +407,19 @@ pub(super) fn run_wrong_type(cx: &Context) -> Result<Vec<Finding>, CheckError> {
     let mut catalogue_defaults: BTreeMap<String, String> = BTreeMap::new();
     for session in SESSIONS {
         let mut by_key: BTreeMap<String, Option<Type>> = BTreeMap::new();
+        // A variable a binding uses in its key combination holds a key
+        // name, whatever its default looks like (`wm.workspace.01.key`
+        // defaults to `1`, the digit key; `F13` is as good).
+        let key_variables = facts.binding_key_variables(cx, *session);
         for reader in facts.readers(cx, *session) {
             catalogue_defaults
                 .entry(reader.key.clone())
                 .or_insert_with(|| reader.default.clone());
-            let kind = type_of(&reader.default);
+            let kind = if key_variables.contains(&reader.variable) {
+                None
+            } else {
+                type_of(&reader.default)
+            };
             by_key
                 .entry(reader.key)
                 .and_modify(|t| {
