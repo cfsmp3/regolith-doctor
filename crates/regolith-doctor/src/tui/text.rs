@@ -130,9 +130,8 @@ fn tokens(line: &str) -> Vec<&str> {
         }
         blank = Some(is_blank);
     }
-    if start < line.len() {
-        tokens.push(&line[start..]);
-    }
+    // The line is not empty, so a last token is left.
+    tokens.push(&line[start..]);
     tokens
 }
 
@@ -181,5 +180,13 @@ mod tests {
         );
         assert_eq!(UTF8.wrap("abcdefghij", 4), ["abcd", "efgh", "ij"]);
         assert_eq!(UTF8.wrap("a\n\nb\n", 10), ["a", "", "b"]);
+    }
+
+    #[test]
+    fn blanks_at_a_break_disappear_and_a_long_word_starts_its_own_line() {
+        assert_eq!(UTF8.wrap("abcd  efgh", 5), ["abcd", "efgh"]);
+        assert_eq!(UTF8.wrap("ab cdefghij", 4), ["ab", "cdef", "ghij"]);
+        assert_eq!(UTF8.wrap("a ", 4), ["a "]);
+        assert_eq!(UTF8.wrap("abcd  ", 5), ["abcd"]);
     }
 }

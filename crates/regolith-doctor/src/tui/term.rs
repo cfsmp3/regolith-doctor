@@ -53,20 +53,22 @@ static ORIGINAL: Mutex<Option<Termios>> = Mutex::new(None);
 
 /// Whether the terminal is still in the front end's hands.
 fn is_active() -> bool {
-    match ORIGINAL.lock() {
-        Ok(guard) => guard.is_some(),
-        Err(poisoned) => poisoned.into_inner().is_some(),
-    }
+    original().is_some()
+}
+
+/// The saved line settings. Nothing panics while holding the lock, and if
+/// something did, the settings would still be the ones saved.
+fn original() -> std::sync::MutexGuard<'static, Option<Termios>> {
+    ORIGINAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// Puts the terminal back: the screen and cursor first, then the line
 /// settings exactly as they were. Errors are ignored, since the terminal
 /// may be gone. Does nothing once done.
 fn restore() {
-    let original = match ORIGINAL.lock() {
-        Ok(mut guard) => guard.take(),
-        Err(poisoned) => poisoned.into_inner().take(),
-    };
+    let original = original().take();
     let Some(original) = original else {
         return;
     };
@@ -95,10 +97,7 @@ impl Session {
         let original = termios::tcgetattr(io::stdin())?;
         let mut raw = original.clone();
         raw.make_raw();
-        match ORIGINAL.lock() {
-            Ok(mut guard) => *guard = Some(original),
-            Err(poisoned) => *poisoned.into_inner() = Some(original),
-        }
+        *self::original() = Some(original);
         let session = Session { _private: () };
         let main = std::thread::current().id();
         let previous = std::panic::take_hook();
@@ -130,21 +129,36 @@ fn window() -> io::Result<termios::Winsize> {
     Ok(termios::tcgetwinsize(io::stdout())?)
 }
 
+/// The window size ratatui asks for: columns and rows, and pixels.
+fn window_size(size: termios::Winsize) -> WindowSize {
+    WindowSize {
+        columns_rows: Size::new(size.ws_col, size.ws_row),
+        pixels: Size::new(size.ws_xpixel, size.ws_ypixel),
+    }
+}
+
 /// ratatui's crossterm backend, with the size read from standard output
 /// itself (crossterm would open the controlling terminal for it).
-pub struct Screen {
-    inner: CrosstermBackend<Stdout>,
+pub struct Screen<W: Write = Stdout> {
+    inner: CrosstermBackend<W>,
 }
 
 impl Screen {
     pub fn new() -> Screen {
+        Screen::to(io::stdout())
+    }
+}
+
+impl<W: Write> Screen<W> {
+    /// Frames written to `out` (standard output, or a buffer in tests).
+    fn to(out: W) -> Screen<W> {
         Screen {
-            inner: CrosstermBackend::new(io::stdout()),
+            inner: CrosstermBackend::new(out),
         }
     }
 }
 
-impl Backend for Screen {
+impl<W: Write> Backend for Screen<W> {
     fn draw<'a, I>(&mut self, content: I) -> io::Result<()>
     where
         I: Iterator<Item = (u16, u16, &'a Cell)>,
@@ -187,11 +201,7 @@ impl Backend for Screen {
     }
 
     fn window_size(&mut self) -> io::Result<WindowSize> {
-        let size = window()?;
-        Ok(WindowSize {
-            columns_rows: Size::new(size.ws_col, size.ws_row),
-            pixels: Size::new(size.ws_xpixel, size.ws_ypixel),
-        })
+        window().map(window_size)
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -364,5 +374,69 @@ impl Waker {
     pub fn wake(&mut self) {
         // A full pipe already holds a wake-up.
         let _ = self.0.write(&[1]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_cursor_position_is_never_asked_and_sizes_come_whole() {
+        let mut screen = Screen::new();
+        let error = screen.get_cursor_position().unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+        assert_eq!(
+            window_size(termios::Winsize {
+                ws_row: 30,
+                ws_col: 100,
+                ws_xpixel: 800,
+                ws_ypixel: 600,
+            }),
+            WindowSize {
+                columns_rows: Size::new(100, 30),
+                pixels: Size::new(800, 600),
+            }
+        );
+        // The tests' standard output is no terminal: its size cannot be read.
+        assert!(screen.window_size().is_err() || termios::isatty(io::stdout()));
+    }
+
+    /// A writer whose bytes the test keeps.
+    #[derive(Clone, Default)]
+    struct Shared(std::rc::Rc<std::cell::RefCell<Vec<u8>>>);
+
+    impl Write for Shared {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.borrow_mut().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn cursor_and_clearing_go_out_as_escape_sequences() {
+        let out = Shared::default();
+        let mut screen = Screen::to(out.clone());
+        screen.show_cursor().unwrap();
+        screen.set_cursor_position(Position::new(3, 4)).unwrap();
+        screen.clear().unwrap();
+        Backend::flush(&mut screen).unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&out.0.borrow()),
+            "\x1b[?25h\x1b[5;4H\x1b[2J"
+        );
+    }
+
+    #[test]
+    fn each_signal_ends_with_its_own_status() {
+        let statuses: Vec<u8> = [Stop::Interrupt, Stop::Terminate, Stop::Hangup]
+            .into_iter()
+            .map(Stop::status)
+            .collect();
+        assert_eq!(statuses, [130, 143, 129]);
     }
 }
