@@ -423,19 +423,20 @@ impl Connection {
         let left = remaining(deadline)?;
         self.stream
             .set_write_timeout(Some(left))
-            .map_err(|e| Transport::Failed(e.to_string()))?;
-        self.stream.write_all(bytes).map_err(transport)
+            .and_then(|()| self.stream.write_all(bytes))
+            .map_err(transport)
     }
 
     /// Reads more bytes into the input buffer.
     fn fill(&mut self, deadline: Instant) -> Result<(), Transport> {
         let left = remaining(deadline)?;
-        self.stream
-            .set_read_timeout(Some(left))
-            .map_err(|e| Transport::Failed(e.to_string()))?;
         let mut chunk = [0u8; 8192];
         loop {
-            match self.stream.read(&mut chunk) {
+            let read = self
+                .stream
+                .set_read_timeout(Some(left))
+                .and_then(|()| self.stream.read(&mut chunk));
+            match read {
                 Ok(0) => return Err(Transport::Failed("the bus closed the connection".into())),
                 Ok(n) => {
                     self.input.extend_from_slice(&chunk[..n]);
@@ -1042,10 +1043,10 @@ pub(crate) mod tests {
         body: &[u8],
     ) -> Vec<u8> {
         let mut fields: Vec<u8> = Vec::new();
+        // Every number below starts 4-aligned: the header fields begin
+        // 8-aligned, and a code, a one-letter signature and its NUL take 4.
         let put32 = |v: &mut Vec<u8>, n: u32| {
-            while v.len() % 4 != 0 {
-                v.push(0);
-            }
+            debug_assert_eq!(v.len() % 4, 0);
             v.extend_from_slice(&if big {
                 n.to_be_bytes()
             } else {
@@ -1330,5 +1331,364 @@ pub(crate) mod tests {
             Connection::open(&address, Duration::from_secs(1)),
             Err(ConnectError::Unavailable(_))
         ));
+    }
+
+    #[test]
+    fn abstract_addresses_print_and_pairs_without_a_value_are_skipped() {
+        assert_eq!(
+            Address::Abstract(b"/tmp/dbus-x".to_vec()).to_string(),
+            "unix:abstract=/tmp/dbus-x"
+        );
+        assert_eq!(
+            session_address(Some("unix:guid=1,flag,path=/run/bus"), None),
+            Some(Address::Path(PathBuf::from("/run/bus")))
+        );
+    }
+
+    #[test]
+    fn every_value_as_json_and_the_accessors_of_other_kinds() {
+        use serde_json::json;
+        let values = [
+            (Value::Byte(7), json!(7)),
+            (Value::Bool(true), json!(true)),
+            (Value::Int16(-2), json!(-2)),
+            (Value::Uint16(2), json!(2)),
+            (Value::Int32(-3), json!(-3)),
+            (Value::UnixFd(3), json!(3)),
+            (Value::Int64(-5), json!(-5)),
+            (Value::Uint64(5), json!(5)),
+            (Value::Double(1.5), json!(1.5)),
+            (Value::Signature("as".into()), json!("as")),
+            (
+                Value::Struct(vec![Value::Str("a".into()), Value::Uint32(1)]),
+                json!(["a", 1]),
+            ),
+            (
+                Value::Dict(vec![(Value::Uint32(1), Value::Str("one".into()))]),
+                json!([[1, "one"]]),
+            ),
+        ];
+        for (value, expected) in values {
+            assert_eq!(value.to_json(), expected, "{value:?}");
+        }
+        assert_eq!(Value::Str("1".into()).as_u32(), None);
+        assert_eq!(Value::Uint32(1).as_str(), None);
+        assert_eq!(Value::Uint32(1).as_strings(), None);
+    }
+
+    #[test]
+    fn connection_and_call_errors_read_as_sentences() {
+        assert_eq!(
+            ConnectError::Unavailable("/run/bus: refused".into()).to_string(),
+            "cannot connect to the bus: /run/bus: refused"
+        );
+        assert_eq!(
+            ConnectError::Timeout.to_string(),
+            "the bus did not answer in time"
+        );
+        assert_eq!(
+            ConnectError::Failed("no".into()).to_string(),
+            "the bus refused the connection: no"
+        );
+        assert_eq!(CallError::Timeout.to_string(), "no reply in time");
+        assert_eq!(CallError::Failed("gone".into()).to_string(), "gone");
+    }
+
+    /// A bus on a path of its own whose one connection `serve` handles from
+    /// the first byte.
+    fn raw_bus(
+        serve: impl FnOnce(&mut UnixStream) + Send + 'static,
+    ) -> (crate::testutil::TempTree, Address) {
+        let dir = crate::testutil::TempTree::new();
+        let path = dir.path("bus");
+        let listener = UnixListener::bind(&path).unwrap();
+        thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            serve(&mut stream);
+            let mut rest = Vec::new();
+            let _ = stream.read_to_end(&mut rest);
+        });
+        (dir, Address::Path(path))
+    }
+
+    /// Authenticates the client, reads its `Hello` and answers it with
+    /// `out`.
+    fn hello(
+        stream: &mut UnixStream,
+        kind: u8,
+        extra: &[(u8, &str, &str)],
+        sig: &str,
+        body: &[u8],
+    ) {
+        crate::probe::fake::authenticate(stream, "OK 0123456789abcdef\r\n");
+        let call = read_call(stream);
+        assert_eq!(call.member.as_deref(), Some("Hello"));
+        stream
+            .write_all(&reply(false, kind, call.serial, extra, sig, body))
+            .unwrap();
+    }
+
+    #[test]
+    fn a_bus_on_an_abstract_socket() {
+        use std::os::linux::net::SocketAddrExt;
+        let name = format!("/tmp/regolith-doctor-test-bus-{}", std::process::id());
+        let addr = std::os::unix::net::SocketAddr::from_abstract_name(name.as_bytes()).unwrap();
+        let listener = UnixListener::bind_addr(&addr).unwrap();
+        thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            hello(&mut stream, METHOD_RETURN, &[], "s", &le_string(":1.5"));
+            let mut rest = Vec::new();
+            let _ = stream.read_to_end(&mut rest);
+        });
+        let bus = Connection::open(
+            &Address::Abstract(name.into_bytes()),
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        assert_eq!(bus.unique_name(), ":1.5");
+    }
+
+    #[test]
+    fn a_hello_that_fails_has_no_name_or_never_comes() {
+        let open =
+            |address: &Address| Connection::open(address, Duration::from_millis(300)).unwrap_err();
+        let (_dir, address) = raw_bus(|stream| {
+            hello(
+                stream,
+                ERROR,
+                &[(
+                    FIELD_ERROR_NAME,
+                    "s",
+                    "org.freedesktop.DBus.Error.AccessDenied",
+                )],
+                "s",
+                &le_string("no"),
+            );
+        });
+        assert_eq!(
+            open(&address),
+            ConnectError::Failed("Hello: org.freedesktop.DBus.Error.AccessDenied: no".to_owned())
+        );
+        let (_dir, address) =
+            raw_bus(|stream| hello(stream, METHOD_RETURN, &[], "u", &[1, 0, 0, 0]));
+        assert_eq!(
+            open(&address),
+            ConnectError::Failed("Hello returned no name".to_owned())
+        );
+        let (_dir, address) = raw_bus(|stream| {
+            crate::probe::fake::authenticate(stream, "OK 0123456789abcdef\r\n");
+        });
+        assert_eq!(open(&address), ConnectError::Timeout);
+    }
+
+    #[test]
+    fn an_authentication_cut_short_or_without_an_end() {
+        let open =
+            |address: &Address| Connection::open(address, Duration::from_secs(5)).unwrap_err();
+        let (_dir, address) = raw_bus(|stream| {
+            let mut first = [0u8; 1];
+            stream.read_exact(&mut first).unwrap();
+            stream.shutdown(std::net::Shutdown::Both).unwrap();
+        });
+        assert_eq!(
+            open(&address),
+            ConnectError::Failed("the bus closed the connection".to_owned())
+        );
+        let (_dir, address) = raw_bus(|stream| stream.write_all(&[b'x'; 20000]).unwrap());
+        assert_eq!(
+            open(&address),
+            ConnectError::Failed("authentication line too long".to_owned())
+        );
+    }
+
+    #[test]
+    fn signals_are_kept_the_oldest_dropped_and_waited_for() {
+        let (_dir, address, _rx) = fake_bus(|stream, _| {
+            let call = read_call(stream);
+            let signal = |member: &str| {
+                reply(
+                    false,
+                    SIGNAL,
+                    0,
+                    &[
+                        (FIELD_INTERFACE, "s", "org.example.I"),
+                        (FIELD_MEMBER, "s", member),
+                    ],
+                    "",
+                    &[],
+                )
+            };
+            for i in 0..=MAX_QUEUED_SIGNALS {
+                stream.write_all(&signal(&format!("N{i}"))).unwrap();
+            }
+            let answer = reply(false, METHOD_RETURN, call.serial, &[], "", &[]);
+            // The reply in parts: the fixed header not yet whole, then the
+            // header whole but not the rest.
+            stream.write_all(&answer[..10]).unwrap();
+            std::thread::sleep(Duration::from_millis(50));
+            stream.write_all(&answer[10..20]).unwrap();
+            std::thread::sleep(Duration::from_millis(50));
+            stream.write_all(&answer[20..]).unwrap();
+            stream
+                .write_all(&reply(false, METHOD_RETURN, 999, &[], "", &[]))
+                .unwrap();
+            stream.write_all(&signal("Other")).unwrap();
+            stream.write_all(&signal("Late")).unwrap();
+            std::thread::sleep(Duration::from_millis(500));
+        });
+        let mut bus = Connection::open(&address, Duration::from_secs(5)).unwrap();
+        let call = Call {
+            destination: BUS_NAME,
+            path: BUS_PATH,
+            interface: BUS_NAME,
+            member: "AddMatch",
+            args: &[],
+        };
+        assert_eq!(bus.call(&call, Duration::from_secs(5)), Ok(Vec::new()));
+        let named = |name: &'static str| move |m: &Message| m.member.as_deref() == Some(name);
+        let soon = || Instant::now() + Duration::from_secs(2);
+        // Not kept: a reply to another call and another signal pass.
+        assert_eq!(
+            bus.wait_signal(soon(), named("Late"))
+                .unwrap()
+                .member
+                .as_deref(),
+            Some("Late")
+        );
+        // Kept from the wait for the reply, all but the oldest.
+        assert_eq!(
+            bus.wait_signal(soon(), named("N1"))
+                .unwrap()
+                .member
+                .as_deref(),
+            Some("N1")
+        );
+        assert_eq!(
+            bus.wait_signal(Instant::now() + Duration::from_millis(100), named("N0")),
+            Err(CallError::Timeout)
+        );
+    }
+
+    #[test]
+    fn a_call_with_a_nul_byte_or_no_time_left() {
+        let (_dir, address, _rx) = fake_bus(|stream, _| {
+            let _ = read_call(stream);
+        });
+        let mut bus = Connection::open(&address, Duration::from_secs(5)).unwrap();
+        let call = Call {
+            destination: BUS_NAME,
+            path: BUS_PATH,
+            interface: BUS_NAME,
+            member: "GetNameOwner",
+            args: &["a\0b"],
+        };
+        assert_eq!(
+            bus.call(&call, Duration::from_secs(5)),
+            Err(CallError::Failed("a string holds a NUL byte".to_owned()))
+        );
+        let call = Call { args: &[], ..call };
+        assert_eq!(bus.call(&call, Duration::ZERO), Err(CallError::Timeout));
+    }
+
+    #[test]
+    fn big_endian_frames_a_sender_and_frames_that_cannot_be_read() {
+        let mut body = 1u32.to_be_bytes().to_vec();
+        body.extend_from_slice(b"x\0");
+        let bytes = reply(
+            true,
+            METHOD_RETURN,
+            1,
+            &[(FIELD_SENDER, "s", ":1.1")],
+            "s",
+            &body,
+        );
+        assert_eq!(message_length(&bytes).unwrap(), Some(bytes.len()));
+        let message = parse_message(&bytes).unwrap();
+        assert_eq!(message.sender.as_deref(), Some(":1.1"));
+        assert_eq!(message.body, [Value::Str("x".into())]);
+        let mut header = bytes[..16].to_vec();
+        header[4..8].copy_from_slice(&u32::MAX.to_be_bytes());
+        assert!(matches!(
+            message_length(&header),
+            Err(Transport::Failed(why)) if why.ends_with("bytes is too large")
+        ));
+        let mut order = bytes.clone();
+        order[0] = b'x';
+        assert!(matches!(
+            message_length(&order),
+            Err(Transport::Failed(why)) if why == "a message with byte order 0x78"
+        ));
+        let mut version = bytes.clone();
+        version[3] = 2;
+        assert_eq!(parse_message(&version).unwrap_err(), "protocol version 2");
+    }
+
+    #[test]
+    fn signatures_that_cannot_be_read() {
+        let deep = format!("{}y", "a".repeat(70));
+        for (sig, error) in [
+            (deep.as_str(), "signature nested too deeply"),
+            ("{sss}", "bad dictionary entry in a signature"),
+            ("z", "unknown type code 'z'"),
+            ("a", "truncated signature"),
+            ("(s", "unterminated structure in a signature"),
+        ] {
+            assert_eq!(single_type(sig.as_bytes()).unwrap_err(), error, "{sig}");
+        }
+        assert_eq!(single_type(b"(su)as").unwrap(), (&b"(su)"[..], &b"as"[..]));
+    }
+
+    fn decode(ty: &str, bytes: &[u8]) -> Result<Value, String> {
+        let mut d = Decoder {
+            bytes,
+            pos: 0,
+            big: false,
+            depth: 0,
+        };
+        d.value(ty.as_bytes())
+    }
+
+    #[test]
+    fn values_that_cannot_be_read_and_the_rarer_types() {
+        assert_eq!(decode("b", &[1, 0, 0, 0]), Ok(Value::Bool(true)));
+        assert_eq!(decode("h", &[2, 0, 0, 0]), Ok(Value::UnixFd(2)));
+        assert_eq!(decode("q", &[2, 0]), Ok(Value::Uint16(2)));
+        assert_eq!(decode("i", &[0xfe, 0xff, 0xff, 0xff]), Ok(Value::Int32(-2)));
+        assert_eq!(
+            decode("x", &[0xfd; 8]),
+            Ok(Value::Int64(i64::from_le_bytes([0xfd; 8])))
+        );
+        assert_eq!(decode("t", &[1, 0, 0, 0, 0, 0, 0, 0]), Ok(Value::Uint64(1)));
+        assert_eq!(decode("d", &1.5f64.to_le_bytes()), Ok(Value::Double(1.5)));
+        assert_eq!(
+            decode("an", &[4, 0, 0, 0, 1, 0, 2, 0]),
+            Ok(Value::Array(vec![Value::Int16(1), Value::Int16(2)]))
+        );
+        let nested: Vec<u8> = [1u8, b'v', 0].repeat(70);
+        for (ty, bytes, error) in [
+            ("u", &[1u8, 2][..], "truncated message"),
+            (
+                "s",
+                &[1, 0, 0, 0, b'a', b'x'][..],
+                "a string is not NUL-terminated",
+            ),
+            ("s", &[1, 0, 0, 0, 0xff, 0][..], "a string is not UTF-8"),
+            ("v", &nested[..], "value nested too deeply"),
+            (
+                "v",
+                &[2, b's', b'u', 0][..],
+                "a variant holds more than one type",
+            ),
+            ("ay", &[0, 0, 0, 5][..], "array too long"),
+            ("ay", &[10, 0, 0, 0, 1][..], "truncated array"),
+            (
+                "au",
+                &[3, 0, 0, 0, 1, 0, 0, 0][..],
+                "an array's elements overrun its length",
+            ),
+            (")", &[][..], "cannot read type )"),
+        ] {
+            assert_eq!(decode(ty, bytes).unwrap_err(), error, "{ty}");
+        }
     }
 }

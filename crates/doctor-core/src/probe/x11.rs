@@ -284,9 +284,6 @@ fn left(deadline: Instant) -> Result<Duration, X11Error> {
 fn io_error(e: &io::Error) -> X11Error {
     match e.kind() {
         io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => X11Error::Timeout,
-        io::ErrorKind::UnexpectedEof => {
-            X11Error::Failed("the X server closed the connection".to_owned())
-        }
         _ => X11Error::Failed(e.to_string()),
     }
 }
@@ -294,17 +291,17 @@ fn io_error(e: &io::Error) -> X11Error {
 fn write_all(stream: &mut UnixStream, bytes: &[u8], deadline: Instant) -> Result<(), X11Error> {
     stream
         .set_write_timeout(Some(left(deadline)?))
-        .map_err(|e| io_error(&e))?;
-    stream.write_all(bytes).map_err(|e| io_error(&e))
+        .and_then(|()| stream.write_all(bytes))
+        .map_err(|e| io_error(&e))
 }
 
 fn read_exact(stream: &mut UnixStream, buf: &mut [u8], deadline: Instant) -> Result<(), X11Error> {
     let mut filled = 0;
     while filled < buf.len() {
-        stream
+        let read = stream
             .set_read_timeout(Some(left(deadline)?))
-            .map_err(|e| io_error(&e))?;
-        match stream.read(&mut buf[filled..]) {
+            .and_then(|()| stream.read(&mut buf[filled..]));
+        match read {
             Ok(0) => {
                 return Err(X11Error::Failed(
                     "the X server closed the connection".to_owned(),
@@ -490,5 +487,159 @@ pub(crate) mod tests {
             resource_manager("tcp/host:0", None, Duration::from_secs(1)),
             Err(X11Error::Unavailable(_))
         ));
+    }
+
+    #[test]
+    fn errors_read_as_sentences() {
+        assert_eq!(
+            X11Error::Unavailable("no display".into()).to_string(),
+            "no display"
+        );
+        assert_eq!(
+            X11Error::Timeout.to_string(),
+            "the X server did not answer in time"
+        );
+        assert_eq!(X11Error::Failed("bad".into()).to_string(), "bad");
+    }
+
+    /// A server that writes `bytes` and then reads until the client hangs
+    /// up.
+    fn replying(bytes: Vec<u8>) -> UnixStream {
+        let (client, mut server) = UnixStream::pair().unwrap();
+        thread::spawn(move || {
+            server.write_all(&bytes).unwrap();
+            let mut rest = Vec::new();
+            let _ = server.read_to_end(&mut rest);
+        });
+        client
+    }
+
+    /// A setup reply: its status, the second byte, and its body.
+    fn setup_reply(status: u8, second: u8, body: &[u8]) -> Vec<u8> {
+        let mut out = vec![status, second, 11, 0, 0, 0];
+        out.extend_from_slice(&((body.len() / 4) as u16).to_le_bytes());
+        out.extend_from_slice(body);
+        out
+    }
+
+    fn setup_with(reply: Vec<u8>) -> Result<u32, X11Error> {
+        let mut stream = replying(reply);
+        setup(&mut stream, None, Instant::now() + Duration::from_secs(5))
+    }
+
+    #[test]
+    fn a_setup_that_is_refused_wants_more_or_is_malformed_fails() {
+        assert_eq!(
+            setup_with(setup_reply(0, 17, b"No protocol given\0\0\0")),
+            Err(X11Error::Failed(
+                "the X server refused the connection: No protocol given".to_owned()
+            ))
+        );
+        assert_eq!(
+            setup_with(setup_reply(2, 0, b"MIT-MAGIC-COOKIE-1\0\0")),
+            Err(X11Error::Failed(
+                "the X server asks for further authentication".to_owned()
+            ))
+        );
+        // Accepted, but too short to hold the vendor length.
+        assert_eq!(
+            setup_with(setup_reply(1, 0, &[0u8; 8])),
+            Err(X11Error::Failed("malformed setup reply".to_owned()))
+        );
+        // Accepted, with no screen.
+        let mut body = vec![0u8; 32];
+        body[16..18].copy_from_slice(&4u16.to_le_bytes());
+        body.extend_from_slice(b"Test");
+        assert_eq!(
+            setup_with(setup_reply(1, 0, &body)),
+            Err(X11Error::Failed("the X server has no screen".to_owned()))
+        );
+    }
+
+    /// A `GetProperty` reply: format, type, bytes after, items, data.
+    fn property_reply(format: u8, kind: u32, after: u32, items: u32, data: &[u8]) -> Vec<u8> {
+        let mut out = vec![1u8, format, 1, 0];
+        out.extend_from_slice(&(data.len().div_ceil(4) as u32).to_le_bytes());
+        out.extend_from_slice(&kind.to_le_bytes());
+        out.extend_from_slice(&after.to_le_bytes());
+        out.extend_from_slice(&items.to_le_bytes());
+        out.extend_from_slice(&[0u8; 12]);
+        out.extend_from_slice(data);
+        pad4(&mut out);
+        out
+    }
+
+    fn property_with(reply: Vec<u8>) -> Result<Option<Vec<u8>>, X11Error> {
+        let mut stream = replying(reply);
+        get_property(
+            &mut stream,
+            0x1e6,
+            RESOURCE_MANAGER,
+            STRING,
+            Duration::from_secs(5),
+        )
+    }
+
+    #[test]
+    fn property_replies_that_cannot_be_read() {
+        // ATOM, not STRING.
+        assert_eq!(
+            property_with(property_reply(32, 4, 0, 1, &[1, 0, 0, 0])),
+            Err(X11Error::Failed(
+                "the property has type 4, not STRING".to_owned()
+            ))
+        );
+        // Ten items said, none sent.
+        assert_eq!(
+            property_with(property_reply(8, STRING, 0, 10, b"")),
+            Err(X11Error::Failed(
+                "the property reply is shorter than it says".to_owned()
+            ))
+        );
+        // More to come, but nothing in this part.
+        assert_eq!(
+            property_with(property_reply(8, STRING, 4, 0, b"")),
+            Err(X11Error::Failed(
+                "the property reply made no progress".to_owned()
+            ))
+        );
+        // An error packet: BadWindow.
+        let mut error = vec![0u8, 3];
+        error.extend_from_slice(&[0u8; 30]);
+        assert_eq!(
+            property_with(error),
+            Err(X11Error::Failed("the X server answered error 3".to_owned()))
+        );
+        // A reply longer than any property.
+        let mut huge = vec![1u8, 8, 1, 0];
+        huge.extend_from_slice(&(64u32 << 20 | 1).to_le_bytes());
+        huge.extend_from_slice(&[0u8; 24]);
+        assert_eq!(
+            property_with(huge),
+            Err(X11Error::Failed("the reply is too large".to_owned()))
+        );
+    }
+
+    #[test]
+    fn a_closed_server_fails_and_a_spent_deadline_times_out() {
+        let (mut client, server) = UnixStream::pair().unwrap();
+        drop(server);
+        let error = get_property(
+            &mut client,
+            0x1e6,
+            RESOURCE_MANAGER,
+            STRING,
+            Duration::from_secs(5),
+        )
+        .unwrap_err();
+        assert_eq!(
+            error,
+            X11Error::Failed("Broken pipe (os error 32)".to_owned())
+        );
+        let (mut client, _server) = UnixStream::pair().unwrap();
+        assert_eq!(
+            get_property(&mut client, 0x1e6, RESOURCE_MANAGER, STRING, Duration::ZERO),
+            Err(X11Error::Timeout)
+        );
     }
 }
