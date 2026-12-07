@@ -448,9 +448,149 @@ pub fn fonts() -> &'static Fonts {
     &TABLE
 }
 
+/// `data/fedora.toml`: what Fedora has in place of Debian-only commands,
+/// helper paths and Snap applications.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Fedora {
+    /// Debian-only commands.
+    pub commands: Vec<DebianCommand>,
+    /// Helpers by file name.
+    pub helpers: Vec<Helper>,
+    /// Snap applications by name.
+    pub snaps: Vec<Snap>,
+}
+
+/// Where a Debian-only command is recognised.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Position {
+    /// Anywhere on a line.
+    #[default]
+    Any,
+    /// Only where a command starts.
+    Command,
+}
+
+/// A command Debian has and Fedora does not.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DebianCommand {
+    /// The Debian command.
+    pub debian: String,
+    /// The Fedora command to use instead.
+    pub fedora: String,
+    /// The Fedora package with that command; empty when every system has
+    /// it.
+    pub package: String,
+    /// What the Debian command is, for people.
+    pub what: String,
+    /// Where the word counts.
+    #[serde(default)]
+    pub position: Position,
+}
+
+/// A helper program Debian keeps outside the PATH.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Helper {
+    /// Its file name.
+    pub name: String,
+    /// Where Fedora has it, or the program that stands in for it.
+    pub path: String,
+    /// The Fedora package with that file.
+    pub package: String,
+    /// Why another program stands in, when Fedora lacks this one.
+    pub instead: Option<String>,
+}
+
+/// A Snap application and what Fedora offers instead.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Snap {
+    /// The name under `/snap/bin`.
+    pub name: String,
+    /// The Fedora package, when Fedora packages it.
+    pub package: Option<String>,
+    /// The package's command, when it is not `/usr/bin/<name>`.
+    pub command: Option<String>,
+    /// The Flathub application id, when Fedora does not package it.
+    pub flatpak: Option<String>,
+}
+
+impl Fedora {
+    /// The Debian-only command named `word`.
+    pub fn command(&self, word: &str) -> Option<&DebianCommand> {
+        self.commands.iter().find(|c| c.debian == word)
+    }
+
+    /// The helper whose file name is `name`.
+    pub fn helper(&self, name: &str) -> Option<&Helper> {
+        self.helpers.iter().find(|h| h.name == name)
+    }
+
+    /// The Snap application named `name`.
+    pub fn snap(&self, name: &str) -> Option<&Snap> {
+        self.snaps.iter().find(|s| s.name == name)
+    }
+}
+
+const FEDORA_TOML: &str = include_str!("../../../data/fedora.toml");
+
+/// The parsed Fedora table.
+pub fn fedora() -> &'static Fedora {
+    static TABLE: LazyLock<Fedora> = LazyLock::new(|| {
+        toml::from_str(FEDORA_TOML).expect("data/fedora.toml is valid (checked by tests)")
+    });
+    &TABLE
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fedora_table_parses_and_answers_lookups() {
+        let f = fedora();
+        assert_eq!(f.commands.len(), 8);
+        let apt = f.command("apt").unwrap();
+        assert_eq!(
+            (apt.fedora.as_str(), apt.position),
+            ("dnf", Position::Command)
+        );
+        assert_eq!(
+            f.command("x-terminal-emulator").unwrap().position,
+            Position::Any
+        );
+        assert!(f.command("gnome-terminal").is_none());
+        assert_eq!(
+            f.helper("polkit-mate-authentication-agent-1").unwrap().path,
+            "/usr/libexec/polkit-mate-authentication-agent-1"
+        );
+        assert!(
+            f.helper("polkit-gnome-authentication-agent-1")
+                .unwrap()
+                .instead
+                .is_some()
+        );
+        // Every Snap entry names exactly one way to get the program.
+        for snap in &f.snaps {
+            assert!(
+                snap.package.is_some() != snap.flatpak.is_some(),
+                "{}",
+                snap.name
+            );
+            assert!(
+                snap.command.is_none() || snap.package.is_some(),
+                "{}",
+                snap.name
+            );
+        }
+        assert_eq!(
+            f.snap("slack").unwrap().flatpak.as_deref(),
+            Some("com.slack.Slack")
+        );
+    }
 
     #[test]
     fn fonts_table_parses_and_answers_lookups() {

@@ -1,0 +1,187 @@
+# What Fedora has in place of the Debian- and Ubuntu-only commands, paths
+# and Snap applications that configurations copied from those systems
+# start.
+#
+# Source: the Fedora 44 repositories (`dnf repoquery` and `dnf provides`
+# for every package and path below), checked on 2026-12-07, and the
+# Flathub application ids published on https://flathub.org the same day.
+# polkit-gnome is not in Fedora 44; Regolith's sway session on Fedora
+# requires mate-polkit (regolith-sway-polkit), so its agent stands in.
+#
+# Used by CFG-016, and by CFG-012 to recognise a copied Debian default.
+
+# Commands Debian has and Fedora does not. `fedora` is the command to use
+# instead and `package` the Fedora package that has it (empty when every
+# Fedora system has it). `position = "command"` matches the word only
+# where a command starts, since it is also an ordinary word.
+[[commands]]
+debian = "x-terminal-emulator"
+fedora = "xdg-terminal-exec"
+package = "xdg-terminal-exec"
+what = "Debian's alternative for the default terminal"
+
+[[commands]]
+debian = "x-www-browser"
+fedora = "xdg-open"
+package = "xdg-utils"
+what = "Debian's alternative for the default web browser"
+
+[[commands]]
+debian = "sensible-browser"
+fedora = "xdg-open"
+package = "xdg-utils"
+what = "Debian's sensible-utils helper for the web browser"
+
+[[commands]]
+debian = "fdfind"
+fedora = "fd"
+package = "fd-find"
+what = "Debian's name for fd"
+
+[[commands]]
+debian = "batcat"
+fedora = "bat"
+package = "bat"
+what = "Debian's name for bat"
+
+[[commands]]
+debian = "apt"
+fedora = "dnf"
+package = ""
+what = "Debian's package manager"
+position = "command"
+
+[[commands]]
+debian = "apt-get"
+fedora = "dnf"
+package = ""
+what = "Debian's package manager"
+position = "command"
+
+[[commands]]
+debian = "dpkg"
+fedora = "rpm"
+package = ""
+what = "Debian's package tool"
+position = "command"
+
+# Helpers Debian keeps under /usr/lib/<multiarch>/ or a package folder of
+# /usr/lib, by file name, with where Fedora has them. `instead` is set when
+# Fedora lacks the program and another one stands in.
+[[helpers]]
+name = "polkit-gnome-authentication-agent-1"
+path = "/usr/libexec/polkit-mate-authentication-agent-1"
+package = "mate-polkit"
+instead = "Fedora does not package polkit-gnome; mate-polkit's agent, which Regolith's sway session uses, stands in"
+
+[[helpers]]
+name = "polkit-mate-authentication-agent-1"
+path = "/usr/libexec/polkit-mate-authentication-agent-1"
+package = "mate-polkit"
+
+[[helpers]]
+name = "xfce-polkit"
+path = "/usr/libexec/xfce-polkit"
+package = "xfce-polkit"
+
+[[helpers]]
+name = "polkit-kde-authentication-agent-1"
+path = "/usr/libexec/kf6/polkit-kde-authentication-agent-1"
+package = "polkit-kde"
+
+[[helpers]]
+name = "kdeconnectd"
+path = "/usr/bin/kdeconnectd"
+package = "kdeconnectd"
+
+[[helpers]]
+name = "notification-daemon"
+path = "/usr/libexec/notification-daemon"
+package = "notification-daemon"
+
+# Snap applications, by the name under /snap/bin, with the Fedora package
+# (and its command, when that is not /usr/bin/<name>) or the Flathub id.
+[[snaps]]
+name = "firefox"
+package = "firefox"
+
+[[snaps]]
+name = "chromium"
+package = "chromium"
+command = "/usr/bin/chromium-browser"
+
+[[snaps]]
+name = "thunderbird"
+package = "thunderbird"
+
+[[snaps]]
+name = "alacritty"
+package = "alacritty"
+
+[[snaps]]
+name = "kitty"
+package = "kitty"
+
+[[snaps]]
+name = "foot"
+package = "foot"
+
+[[snaps]]
+name = "emacs"
+package = "emacs"
+
+[[snaps]]
+name = "emacsclient"
+package = "emacsclient"
+
+[[snaps]]
+name = "nvim"
+package = "neovim"
+
+[[snaps]]
+name = "vlc"
+package = "vlc"
+
+[[snaps]]
+name = "code"
+flatpak = "com.visualstudio.code"
+
+[[snaps]]
+name = "slack"
+flatpak = "com.slack.Slack"
+
+[[snaps]]
+name = "signal-desktop"
+flatpak = "org.signal.Signal"
+
+[[snaps]]
+name = "spotify"
+flatpak = "com.spotify.Client"
+
+[[snaps]]
+name = "discord"
+flatpak = "com.discordapp.Discord"
+
+[[snaps]]
+name = "telegram-desktop"
+flatpak = "org.telegram.desktop"
+
+[[snaps]]
+name = "obsidian"
+flatpak = "md.obsidian.Obsidian"
+
+[[snaps]]
+name = "teams-for-linux"
+flatpak = "com.github.IsmaelMartinez.teams_for_linux"
+
+[[snaps]]
+name = "zoom-client"
+flatpak = "us.zoom.Zoom"
+
+[[snaps]]
+name = "postman"
+flatpak = "com.getpostman.Postman"
+
+[[snaps]]
+name = "bitwarden"
+flatpak = "com.bitwarden.desktop"

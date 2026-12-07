@@ -70,6 +70,17 @@ const BOTH_INSTALLED: &[&str] = &[
     "regolith-sway-clamshell",
 ];
 
+/// An executable file at `path`.
+fn program(t: &TempTree, path: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    t.file(
+        path,
+        "#!/bin/sh
+",
+    );
+    std::fs::set_permissions(t.path(path), std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
 fn context(t: &TempTree) -> Context {
     let mut cx = Context::new(RootFs::new(t.root()).unwrap());
     cx.home = Some(HOME.into());
@@ -312,6 +323,8 @@ fn execs_regolith_2_names_and_parity() {
             .contains("$i3-wm.gone (now $wm.gone)")
     );
 
+    // The user's terminal is installed, so the Xresources line may name it.
+    program(&t, "/usr/bin/foot");
     let parity = findings(&OneSession, &t);
     assert_eq!(
         summary(&parity),
@@ -427,5 +440,296 @@ fn literal_modifiers_against_swapped_resources() {
     assert_eq!(
         found[0].evidence[1].path.as_deref(),
         Some("/home/user/.config/regolith3/Xresources")
+    );
+}
+
+/// The tree of [`tree`] as a Fedora system: os-release, an rpm database
+/// with both sessions and the shipped partials, Fedora's terminal default
+/// and an installed `xdg-terminal-exec`; `extra` packages too.
+fn fedora_tree(extra: Vec<doctor_core::testutil::Rpm>) -> TempTree {
+    use doctor_core::testutil::{Rpm, RpmFile, rpm_database};
+    let t = tree(&[]);
+    std::fs::remove_file(t.path("/var/lib/dpkg/status")).unwrap();
+    let shipped = |paths: &[&str]| -> Vec<RpmFile> {
+        paths.iter().map(|p| RpmFile::regular(p, "")).collect()
+    };
+    let mut packages = vec![
+        Rpm::regolith("regolith-session-flashback"),
+        Rpm::regolith("regolith-session-sway"),
+        Rpm::regolith("regolith-wm-config").with_files(shipped(&[
+            "/usr/share/regolith/common/config.d/15_base",
+            "/usr/share/regolith/common/config.d/82_daemon",
+        ])),
+        Rpm::regolith("regolith-sway-clamshell")
+            .with_files(shipped(&["/usr/share/regolith/sway/config.d/96_clamshell"])),
+    ];
+    packages.extend(extra);
+    t.file("/etc/os-release", "ID=fedora\nVERSION_ID=44\n")
+        .file(
+            "/usr/lib/sysimage/rpm/rpmdb.sqlite",
+            rpm_database(&packages),
+        )
+        .file(
+            "/usr/share/regolith/common/config.d/15_base",
+            "set_from_resource $term wm.program.terminal /usr/bin/xdg-terminal-exec\n\
+             bindsym $mod+Return exec $term\nbindsym $mod+q kill\n",
+        );
+    program(&t, "/usr/bin/xdg-terminal-exec");
+    t
+}
+
+/// (session, path, line, note) of each finding's first evidence.
+fn places(found: &[Finding]) -> Vec<(Session, String, Option<u32>, String)> {
+    found
+        .iter()
+        .map(|f| {
+            let first = f.evidence.first().cloned().unwrap_or_default();
+            (
+                f.sessions[0],
+                first.path.unwrap_or_default(),
+                first.line,
+                first.note.unwrap_or_default(),
+            )
+        })
+        .collect()
+}
+
+/// User partials with one Debian-only word of each kind.
+const DEBIAN_PARTIAL: &str = "\
+set_from_resource $term wm.program.terminal /usr/bin/x-terminal-emulator
+bindsym $mod+Shift+u exec x-terminal-emulator -e 'sudo apt update && batcat x'
+exec --no-startup-id /usr/lib/policykit-1-gnome/polkit-gnome-authentication-agent-1
+bindsym $mod+s exec /snap/bin/slack
+bindsym $mod+w exec sensible-browser
+# exec fdfind is only a comment
+set $apt_word apt
+";
+
+#[test]
+fn debian_commands_on_fedora() {
+    let t = fedora_tree(vec![]);
+    t.file(&format!("{UI}/50_debian"), DEBIAN_PARTIAL);
+    let found = findings(&DebianCommands, &t);
+    let i3 = |line: u32, word: &str| {
+        (
+            Session::I3,
+            format!("{UI}/50_debian"),
+            Some(line),
+            word.to_owned(),
+        )
+    };
+    assert_eq!(
+        places(&found),
+        [
+            i3(1, "/usr/bin/x-terminal-emulator"),
+            i3(2, "x-terminal-emulator"),
+            i3(2, "apt"),
+            i3(2, "batcat"),
+            i3(
+                3,
+                "/usr/lib/policykit-1-gnome/polkit-gnome-authentication-agent-1"
+            ),
+            i3(4, "/snap/bin/slack"),
+            i3(5, "sensible-browser"),
+        ]
+    );
+    assert!(found.iter().all(|f| f.severity == Severity::Warning));
+    let fix = |at: usize| found[at].fixes[0].summary.clone();
+    // The copied default may go: the shipped one resolves.
+    assert!(fix(0).contains("`xdg-terminal-exec`"), "{}", fix(0));
+    assert!(
+        fix(0).contains("shipped default `/usr/bin/xdg-terminal-exec`"),
+        "{}",
+        fix(0)
+    );
+    assert!(fix(2).contains("`dnf`"), "{}", fix(2));
+    assert!(fix(3).contains("`sudo dnf install bat`"), "{}", fix(3));
+    assert!(
+        fix(4).contains("`sudo dnf install mate-polkit`")
+            && fix(4).contains("/usr/libexec/polkit-mate-authentication-agent-1"),
+        "{}",
+        fix(4)
+    );
+    assert!(
+        fix(5).contains("flatpak install flathub com.slack.Slack"),
+        "{}",
+        fix(5)
+    );
+    assert!(fix(6).contains("xdg-open <URL>"), "{}", fix(6));
+    assert!(
+        found[0]
+            .message
+            .contains("Debian's alternative for the default terminal")
+    );
+}
+
+#[test]
+fn debian_commands_are_silent_on_debian_and_without_them() {
+    // The same partial on a dpkg system.
+    let t = tree(BOTH_INSTALLED);
+    t.file(&format!("{UI}/50_debian"), DEBIAN_PARTIAL);
+    assert!(findings(&DebianCommands, &t).is_empty());
+    // A Fedora configuration without Debian-only words.
+    let t = fedora_tree(vec![]);
+    t.file(
+        &format!("{UC}/50_mine"),
+        "bindsym $mod+Shift+u exec xdg-terminal-exec -e 'sudo dnf upgrade'\nexec /usr/libexec/polkit-mate-authentication-agent-1\n",
+    );
+    assert!(findings(&DebianCommands, &t).is_empty());
+}
+
+#[test]
+fn debian_commands_respect_stand_ins_and_unused_defaults() {
+    let t = fedora_tree(vec![]);
+    t.file(&format!("{UI}/50_debian"), DEBIAN_PARTIAL).file(
+        "/home/user/.config/regolith3/Xresources",
+        "wm.program.terminal: alacritty\n",
+    );
+    // A stand-in someone installed resolves, so it is not reported.
+    program(&t, "/usr/local/bin/x-terminal-emulator");
+    program(&t, "/home/user/.local/bin/batcat");
+    let notes: Vec<String> = places(&findings(&DebianCommands, &t))
+        .into_iter()
+        .map(|(_, _, _, note)| note)
+        .collect();
+    // The set_from_resource default is not in use (the resource is set),
+    // and the two stand-ins resolve.
+    assert_eq!(
+        notes,
+        [
+            "apt",
+            "/usr/lib/policykit-1-gnome/polkit-gnome-authentication-agent-1",
+            "/snap/bin/slack",
+            "sensible-browser",
+        ]
+    );
+}
+
+#[test]
+fn debian_program_resources_and_installed_helpers() {
+    use doctor_core::testutil::{Rpm, RpmFile};
+    let agent = "/usr/libexec/polkit-mate-authentication-agent-1";
+    let t = fedora_tree(vec![
+        Rpm::new("mate-polkit").with_files(vec![RpmFile::regular(agent, "")]),
+    ]);
+    program(&t, agent);
+    program(&t, "/usr/bin/firefox");
+    t.file(
+        "/home/user/.config/regolith3/Xresources",
+        "wm.program.terminal: x-terminal-emulator -e tmux\nwm.program.browser: /snap/bin/firefox\n",
+    )
+    .file(
+        &format!("{UC}/40_browser"),
+        "set_from_resource $browser wm.program.browser firefox\n\
+         exec /usr/lib/x86_64-linux-gnu/polkit-mate/polkit-mate-authentication-agent-1\n",
+    );
+    let found = findings(&DebianCommands, &t);
+    let xres = "/home/user/.config/regolith3/Xresources".to_owned();
+    let partial = format!("{UC}/40_browser");
+    let helper = "/usr/lib/x86_64-linux-gnu/polkit-mate/polkit-mate-authentication-agent-1";
+    assert_eq!(
+        places(&found),
+        [
+            (Session::I3, partial.clone(), Some(2), helper.to_owned()),
+            (
+                Session::I3,
+                xres.clone(),
+                Some(1),
+                "x-terminal-emulator".into()
+            ),
+            (
+                Session::I3,
+                xres.clone(),
+                Some(2),
+                "/snap/bin/firefox".into()
+            ),
+            (Session::Sway, partial, Some(2), helper.to_owned()),
+            (
+                Session::Sway,
+                xres.clone(),
+                Some(1),
+                "x-terminal-emulator".into()
+            ),
+            (Session::Sway, xres, Some(2), "/snap/bin/firefox".into()),
+        ]
+    );
+    let fix = |at: usize| found[at].fixes[0].summary.clone();
+    assert!(
+        fix(0).contains(&format!("Use {agent} instead; mate-polkit has it")),
+        "{}",
+        fix(0)
+    );
+    assert!(
+        fix(1).contains("Use `xdg-terminal-exec` instead."),
+        "{}",
+        fix(1)
+    );
+    assert!(fix(1).contains("shipped default"), "{}", fix(1));
+    assert!(
+        fix(2).contains("Use /usr/bin/firefox instead; it is installed."),
+        "{}",
+        fix(2)
+    );
+    assert!(
+        found[1]
+            .message
+            .starts_with("`wm.program.terminal` runs `x-terminal-emulator`")
+    );
+}
+
+#[test]
+fn parity_advice_never_proposes_a_missing_program() {
+    // Fedora: the user's copy of the Debian default.
+    let t = fedora_tree(vec![]);
+    t.file(
+        &format!("{UI}/15_base_launchers"),
+        "set_from_resource $term wm.program.terminal /usr/bin/x-terminal-emulator\n",
+    );
+    let found = findings(&OneSession, &t);
+    assert_eq!(found.len(), 1);
+    let fix = &found[0].fixes[0].summary;
+    assert_eq!(
+        fix,
+        "Remove the line, so that the shipped default `/usr/bin/xdg-terminal-exec` applies in both sessions."
+    );
+    assert!(!found[0].message.contains("would serve both sessions"));
+    assert!(found[0].message.contains("Debian-only"));
+    // Another program that is not installed: the line may go, or the
+    // program be installed.
+    t.file(
+        &format!("{UI}/15_base_launchers"),
+        "set_from_resource $term wm.program.terminal kitty\n",
+    );
+    assert_eq!(
+        findings(&OneSession, &t)[0].fixes[0].summary,
+        "Remove the line, so that the shipped default `/usr/bin/xdg-terminal-exec` applies in both sessions; to keep kitty, install it first."
+    );
+    // A program that is not installed, with a shipped default that is not
+    // either.
+    std::fs::remove_file(t.path("/usr/bin/xdg-terminal-exec")).unwrap();
+    t.file(
+        &format!("{UI}/15_base_launchers"),
+        "set_from_resource $term wm.program.terminal kitty\n",
+    );
+    let found = findings(&OneSession, &t);
+    assert!(
+        found[0].fixes[0]
+            .summary
+            .starts_with("Install kitty, or remove the line"),
+        "{}",
+        found[0].fixes[0].summary
+    );
+    // Debian: the alternative exists there, so the Xresources line stays
+    // the advice.
+    let t = tree(BOTH_INSTALLED);
+    program(&t, "/usr/bin/foot");
+    t.file(
+        &format!("{UI}/15_base_launchers"),
+        "set_from_resource $term wm.program.terminal /usr/bin/foot\n",
+    );
+    let found = findings(&OneSession, &t);
+    assert_eq!(
+        found[0].fixes[0].summary,
+        "Put `wm.program.terminal: /usr/bin/foot` into ~/.config/regolith3/Xresources instead."
     );
 }
