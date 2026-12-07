@@ -334,4 +334,80 @@ mod tests {
         );
         assert!(tree.run(NoSource).is_empty());
     }
+
+    #[test]
+    fn a_renamed_list_without_facts_and_a_system_with_no_target() {
+        let tree = Tree::new();
+        tree.file(
+            "/etc/apt/sources.list.d/regolith.list.disabled",
+            format!("deb {ARCHIVE}/ubuntu/stable jammy v3.2\n"),
+        );
+        let findings = tree.run(DisabledByUpgrade);
+        assert_eq!(findings.len(), 1);
+        assert!(
+            findings[0]
+                .message
+                .contains("an upgrade renamed its list aside"),
+            "{}",
+            findings[0].message
+        );
+        // A disabled live entry: without os-release there is no codename
+        // to move it to, so switching it on is the whole repair.
+        let tree = Tree::new();
+        tree.file(
+            "/etc/apt/sources.list.d/r.sources",
+            format!("Types: deb\nURIs: {ARCHIVE}/ubuntu/stable\nSuites: jammy\nComponents: v3.2\nEnabled: no\n"),
+        );
+        let enable_only = |tree: &Tree| {
+            assert_eq!(
+                DisabledByUpgrade.fixes(&tree.context()).unwrap()[0].repair,
+                doctor_core::fix::Repair::Edits(vec![doctor_core::fix::FileEdit {
+                    path: "/etc/apt/sources.list.d/r.sources".to_owned(),
+                    edit: doctor_core::fix::Edit::Source {
+                        format: doctor_core::sources::Format::Deb822,
+                        line: 1,
+                        ops: vec![doctor_core::edit::sources::SourceOp::Enable],
+                    },
+                }])
+            );
+        };
+        enable_only(&tree);
+        // An Ubuntu without a codename has no target either.
+        tree.file("/etc/os-release", "ID=ubuntu\n");
+        enable_only(&tree);
+        // On noble the entry also moves to noble.
+        tree.ubuntu("noble");
+        let proposals = DisabledByUpgrade.fixes(&tree.context()).unwrap();
+        assert!(
+            matches!(&proposals[0].repair, doctor_core::fix::Repair::Edits(edits)
+            if matches!(&edits[0].edit, doctor_core::fix::Edit::Source { ops, .. }
+                if ops.contains(&doctor_core::edit::sources::SourceOp::Replace {
+                    field: doctor_core::edit::sources::Field::Suites,
+                    from: "jammy".to_owned(),
+                    to: "noble".to_owned(),
+                }))),
+            "{:?}",
+            proposals[0].repair
+        );
+    }
+
+    #[test]
+    fn no_source_on_an_unknown_system_suggests_no_entry() {
+        let tree = Tree::new();
+        tree.file("/etc/os-release", "ID=arch\n").file(
+            "/var/lib/dpkg/status",
+            "Package: regolith-desktop\nStatus: install ok installed\nVersion: 3.5\nArchitecture: all\n\n",
+        );
+        let findings = tree.run(NoSource);
+        assert_eq!(findings.len(), 1, "{findings:#?}");
+        assert!(
+            !findings[0].fixes[0].summary.contains("deb "),
+            "{:?}",
+            findings[0].fixes
+        );
+        // Nor on an Ubuntu without a codename.
+        tree.file("/etc/os-release", "ID=ubuntu\n");
+        let findings = tree.run(NoSource);
+        assert!(!findings[0].fixes[0].summary.contains("deb "));
+    }
 }

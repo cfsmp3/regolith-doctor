@@ -223,4 +223,23 @@ mod tests {
             ]
         );
     }
+
+    #[test]
+    fn apt_that_verifies_no_certificate_at_all() {
+        let tree = Tree::new();
+        tree.file(
+            "/etc/apt/apt.conf.d/10insecure",
+            "Acquire::https::Verify-Peer \"false\";\nAcquire::https::Verify-Host \"true\";\n",
+        );
+        let findings = tree.run(InsecureOverride);
+        assert_eq!(
+            findings
+                .iter()
+                .map(|f| f.message.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "apt does not verify the HTTPS certificate of any host (Acquire::https::Verify-Peer \"false\")"
+            ]
+        );
+    }
 }

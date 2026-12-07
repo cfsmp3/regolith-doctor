@@ -252,4 +252,27 @@ mod tests {
         tree.link("/usr/bin/regolith-look", "regolith-look");
         assert_eq!(tree.run(Conflicting).len(), 2);
     }
+
+    #[test]
+    fn one_package_listed_twice_is_no_clash() {
+        let tree = Tree::new();
+        tree.file(
+            STATUS,
+            [
+                dpkg(),
+                installed("regolith-lib", R, &["Multi-Arch: same"]),
+                "Package: regolith-lib\nStatus: install ok installed\nArchitecture: all\nVersion: 1.0-1regolith-resolute\n\n".to_owned(),
+            ]
+            .concat(),
+        )
+        .file(
+            "/var/lib/dpkg/info/regolith-lib:amd64.list",
+            "/usr/share/doc/regolith-lib/copyright\n",
+        )
+        .file(
+            "/var/lib/dpkg/info/regolith-lib.list",
+            "/usr/share/doc/regolith-lib/copyright\n",
+        );
+        assert!(tree.run(Conflicting).is_empty());
+    }
 }

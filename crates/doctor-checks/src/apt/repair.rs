@@ -271,4 +271,25 @@ mod tests {
             "testing"
         );
     }
+
+    #[test]
+    fn a_component_the_new_codename_has_stays_and_no_ops_make_no_repair() {
+        let entries = doctor_core::sources::parse(
+            "/etc/apt/sources.list.d/r.list",
+            doctor_core::sources::Format::OneLine,
+            "deb https://archive.regolith-desktop.com/ubuntu/stable jammy v3.5\n",
+        );
+        assert_eq!(
+            move_to(&entries[0], "jammy", Some(("ubuntu", "stable")), "noble"),
+            [SourceOp::Replace {
+                field: Field::Suites,
+                from: "jammy".to_owned(),
+                to: "noble".to_owned(),
+            }]
+        );
+        // Without the archive layout the components are not chosen again.
+        assert_eq!(move_to(&entries[0], "jammy", None, "jammy"), []);
+        assert_eq!(entry_repair(&entries[0], Vec::new()), Repair::None);
+        assert_eq!(layout_of(&Origin::Retired), None);
+    }
 }

@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use doctor_core::fix::{Edit, Repair};
+use doctor_core::fix::{Edit, FileEdit, Repair};
 use doctor_core::probe::action::Kind;
 use doctor_core::probe::{self, Answer, Probes, Recording};
 use doctor_core::testutil::{TempTree, Value, json};
@@ -326,6 +326,20 @@ fn running_config_started_from_another_root_than_the_files_select() {
     // A configuration Regolith does not select at all is CFG-004's, not this check's.
     tree.file("/etc/sway/config", shipped);
     assert!(messages(&RunningConfig, &sway("/etc/sway/config")).is_empty());
+    // A loaded root that was deleted is reported as deleted, not as
+    // another root than the files select.
+    std::fs::remove_file(tree.path("/home/u/.config/regolith3/i3/config")).unwrap();
+    let cx = context(
+        &tree,
+        Some(Session::I3),
+        &[(probe::WM_CONFIG, i3("/home/u/.config/regolith3/i3/config"))],
+    );
+    assert_eq!(
+        messages(&RunningConfig, &cx),
+        [
+            "/home/u/.config/regolith3/i3/config was deleted after i3 loaded it; i3 still runs its contents"
+        ]
+    );
 }
 
 #[test]
@@ -507,33 +521,30 @@ fn the_tray_rules_and_the_fix() {
         proposals[0].finding.evidence[0].probe.as_deref(),
         Some("wm.bars")
     );
-    match &proposals[0].repair {
-        Repair::Edits(edits) => {
-            assert_eq!(edits[0].path, "/home/u/.config/regolith3/Xresources");
-            assert_eq!(
-                edits[0].edit,
-                Edit::Append {
-                    line: b"wm.bar.trayoutput: screen\n".to_vec()
-                }
-            );
-        }
-        other => panic!("{other:?}"),
-    }
+    assert_eq!(
+        proposals[0].repair,
+        Repair::Edits(vec![FileEdit {
+            path: "/home/u/.config/regolith3/Xresources".to_owned(),
+            edit: Edit::Append {
+                line: b"wm.bar.trayoutput: screen\n".to_vec()
+            }
+        }])
+    );
     tree.file(
         "/home/u/.config/regolith3/Xresources",
         "wm.bar.trayoutput: a\nx: y\nwm.bar.trayoutput:  primary\n",
     );
-    match &TrayOutput.fixes(&cx).unwrap()[0].repair {
-        Repair::Edits(edits) => assert_eq!(
-            edits[0].edit,
-            Edit::Splice {
+    assert_eq!(
+        TrayOutput.fixes(&cx).unwrap()[0].repair,
+        Repair::Edits(vec![FileEdit {
+            path: "/home/u/.config/regolith3/Xresources".to_owned(),
+            edit: Edit::Splice {
                 range: 26..53,
                 expect: b"wm.bar.trayoutput:  primary".to_vec(),
                 with: b"wm.bar.trayoutput: screen".to_vec()
             }
-        ),
-        other => panic!("{other:?}"),
-    }
+        }])
+    );
     let none = context(&tree, Some(Session::I3), &bars(json!(["None"])));
     let proposals = TrayOutput.fixes(&none).unwrap();
     assert_eq!(proposals[0].finding.severity, Severity::Info);
@@ -664,4 +675,422 @@ fn two_rofication_daemons() {
     assert!(proposals[0].finding.message.contains(":1.11 (pid 400)"));
     assert!(matches!(&proposals[0].repair,
         Repair::Command(c) if c.command == "kill 100 300" && c.undo.is_none()));
+}
+
+#[test]
+fn words_lines_globs_and_includes_at_their_edges() {
+    // A final line that continues into nothing still counts; a backslash
+    // in double quotes keeps the next character.
+    assert_eq!(config_lines("a \\\n  b \\"), [(1, "a   b".to_owned())]);
+    assert_eq!(config_lines("# only \\"), []);
+    assert_eq!(words(r#"say "a \"b\" c" x"#), ["say", "a \"b\" c", "x"]);
+    assert_eq!(words(r#""ends in \"#), ["ends in "]);
+    // A bracket with nothing left to match fails.
+    assert!(!glob_match("a[b]", "a"));
+    assert!(!glob_match("[", "x"));
+    assert_eq!(parent("/top"), "/");
+    assert_eq!(parent("relative"), "/");
+    assert_eq!(parent("/a/b"), "/a");
+    let tree = tree();
+    tree.file("/etc/wm/partials/p", "")
+        .dir("/etc/wm/partials/sub")
+        .file("/home/u/f", "");
+    let cx = context(&tree, None, &[]);
+    let expand = |word, dir| expand_include(&cx, word, dir, Some("/home/u")).unwrap();
+    // A folder stands for the files in it, not its folders.
+    assert_eq!(expand("partials", "/etc/wm"), ["/etc/wm/partials/p"]);
+    // `..` goes up, never above the top.
+    assert_eq!(expand("../wm/partials/p", "/etc/x"), ["/etc/wm/partials/p"]);
+    assert_eq!(
+        expand("../../../etc/wm/partials/p", "/etc"),
+        ["/etc/wm/partials/p"]
+    );
+    // `~` alone is the home folder.
+    assert_eq!(expand("~", "/"), ["/home/u/f"]);
+}
+
+#[test]
+fn the_tray_fix_without_an_output_with_preprocessor_lines_and_a_file_without_the_resource() {
+    let tree = tree();
+    let probes = |outputs: Value| {
+        vec![
+            (probe::WM_BAR_IDS, json!(["bar-0"])),
+            (
+                probe::WM_BARS,
+                json!({"bar-0": {"id": "bar-0", "tray_outputs": ["DP-9"]}}),
+            ),
+            (probe::WM_OUTPUTS, outputs),
+        ]
+    };
+    let primary = json!([{"name": "eDP-1", "active": true, "primary": true}]);
+    let cx = context(&tree, Some(Session::I3), &probes(primary.clone()));
+    // A file without the resource: the line is added.
+    tree.file(
+        "/home/u/.config/regolith3/Xresources",
+        "! colours\nx.y: z\n",
+    );
+    let proposals = TrayOutput.fixes(&cx).unwrap();
+    assert_eq!(
+        proposals[0].finding.evidence[1].note.as_deref(),
+        Some("active outputs: eDP-1 (primary)")
+    );
+    assert_eq!(
+        proposals[0].repair,
+        Repair::Edits(vec![FileEdit {
+            path: "/home/u/.config/regolith3/Xresources".to_owned(),
+            edit: Edit::Append {
+                line: b"wm.bar.trayoutput: eDP-1\n".to_vec()
+            }
+        }])
+    );
+    // A file with preprocessor lines is left to the user.
+    tree.file("/home/u/.config/regolith3/Xresources", "#define C 1\n");
+    let proposals = TrayOutput.fixes(&cx).unwrap();
+    assert_eq!(proposals[0].repair, Repair::None);
+    assert_eq!(
+        proposals[0].finding.fixes[0].summary,
+        "Set wm.bar.trayoutput to eDP-1 in /home/u/.config/regolith3/Xresources; the change takes effect after `regolith-look refresh` and a window manager reload. The file has preprocessor lines, so the doctor leaves the change to you."
+    );
+    // No active output: nothing to set it to.
+    let dark = context(
+        &tree,
+        Some(Session::I3),
+        &probes(json!([{"name": "eDP-1", "active": false}])),
+    );
+    let proposals = TrayOutput.fixes(&dark).unwrap();
+    assert_eq!(
+        proposals[0].finding.evidence[1].note.as_deref(),
+        Some("active outputs: none")
+    );
+    assert_eq!(proposals[0].repair, Repair::None);
+    // A home at the top of the root.
+    let mut top = context(&tree, Some(Session::I3), &probes(primary));
+    top.home = Some(PathBuf::from("/"));
+    assert!(matches!(&TrayOutput.fixes(&top).unwrap()[0].repair,
+        Repair::Edits(edits) if edits[0].path == "/.config/regolith3/Xresources"));
+    // Entries that select an output draw the tray; without the bars or the
+    // outputs nothing is judged.
+    let shown = |session, tray: Value| {
+        let probes = vec![
+            (probe::WM_BAR_IDS, json!(["bar-0"])),
+            (
+                probe::WM_BARS,
+                json!({"bar-0": {"id": "bar-0", "tray_outputs": tray}}),
+            ),
+            (
+                probe::WM_OUTPUTS,
+                json!([{"name": "eDP-1", "active": true}]),
+            ),
+        ];
+        TrayOutput
+            .run(&context(&tree, Some(session), &probes))
+            .unwrap()
+            .is_empty()
+    };
+    assert!(shown(Session::I3, json!(["DP-9", "EDP-1"])));
+    assert!(shown(Session::Sway, json!(["DP-9", "eDP-1"])));
+    let bars_only = vec![
+        (probe::WM_BAR_IDS, json!(["bar-0"])),
+        (
+            probe::WM_BARS,
+            json!({"bar-0": {"id": "bar-0", "tray_outputs": ["x"]}}),
+        ),
+    ];
+    assert!(
+        TrayOutput
+            .run(&context(&tree, Some(Session::I3), &bars_only))
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        TrayOutput
+            .run(&context(&tree, Some(Session::I3), &[]))
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn workspace_rules_that_are_no_rules_unset_variables_and_missing_answers() {
+    let tree = tree();
+    let root = "workspace 5 gaps inner 4\nbindsym $mod+1 workspace 1\nworkspace 6 output nonprimary\nworkspace 7 output primary\n";
+    let outputs = json!([{"name": "HDMI-1", "active": true, "primary": false}]);
+    let cx = context(
+        &tree,
+        Some(Session::I3),
+        &[
+            (probe::WM_CONFIG, i3_config(root, &[])),
+            (probe::WM_OUTPUTS, outputs.clone()),
+        ],
+    );
+    let findings = WorkspaceOutputs.run(&cx).unwrap();
+    assert_eq!(
+        findings
+            .iter()
+            .map(|f| f.message.as_str())
+            .collect::<Vec<_>>(),
+        ["workspace 7 is assigned to primary, which i3 does not have (active outputs: HDMI-1)"]
+    );
+    // No active output at all.
+    let dark = context(
+        &tree,
+        Some(Session::I3),
+        &[
+            (
+                probe::WM_CONFIG,
+                i3_config("workspace 1 output HDMI-1\n", &[]),
+            ),
+            (
+                probe::WM_OUTPUTS,
+                json!([{"name": "HDMI-1", "active": false}]),
+            ),
+        ],
+    );
+    assert_eq!(
+        messages(&WorkspaceOutputs, &dark),
+        ["workspace 1 is assigned to HDMI-1, which i3 does not have (active outputs: none)"]
+    );
+    // `set` of a name that is no variable assigns nothing.
+    let sway = context(
+        &tree,
+        Some(Session::Sway),
+        &[
+            (
+                probe::WM_VERSION,
+                json!({"variant": "sway", "loaded_config_file_name": "/etc/sway/config"}),
+            ),
+            (
+                probe::WM_CONFIG,
+                json!({"config": "set out DP-1\nworkspace 1 output out\n"}),
+            ),
+            (probe::WM_OUTPUTS, json!([{"name": "DP-1", "active": true}])),
+        ],
+    );
+    assert_eq!(
+        messages(&WorkspaceOutputs, &sway),
+        ["workspace 1 is assigned to out, which sway does not have (active outputs: DP-1)"]
+    );
+    // Without the outputs, the configuration, or the root's name, nothing.
+    let without = |probes: &[(&str, Value)]| {
+        WorkspaceOutputs
+            .run(&context(&tree, Some(Session::Sway), probes))
+            .unwrap()
+            .is_empty()
+    };
+    assert!(without(&[(
+        probe::WM_CONFIG,
+        json!({"config": "workspace 1 output X\n"})
+    )]));
+    assert!(without(&[(probe::WM_OUTPUTS, outputs.clone())]));
+    assert!(without(&[
+        (
+            probe::WM_CONFIG,
+            json!({"config": "workspace 1 output X\n"})
+        ),
+        (probe::WM_OUTPUTS, outputs),
+    ]));
+}
+
+#[test]
+fn phantom_outputs_without_answers_and_workspaces_without_an_output() {
+    let tree = tree();
+    let cx = context(
+        &tree,
+        Some(Session::I3),
+        &[
+            (
+                probe::WM_OUTPUTS,
+                json!([{"name": "A", "active": true, "rect": {"width": 10, "height": 10}}]),
+            ),
+            (
+                probe::WM_WORKSPACES,
+                json!([
+                    {"name": "1", "output": "GONE"},
+                    {"name": "2", "output": "GONE"},
+                    {"name": "3"}
+                ]),
+            ),
+        ],
+    );
+    // One finding for the missing output, naming both of its workspaces.
+    assert_eq!(
+        messages(&PhantomOutputs, &cx),
+        ["workspace 1, 2 is on output GONE, which i3 does not list"]
+    );
+    let without = |probes: &[(&str, Value)]| {
+        PhantomOutputs
+            .run(&context(&tree, Some(Session::I3), probes))
+            .unwrap()
+            .is_empty()
+    };
+    assert!(without(&[(
+        probe::WM_WORKSPACES,
+        json!([{"name": "1", "output": "GONE"}])
+    )]));
+    assert!(without(&[(
+        probe::WM_OUTPUTS,
+        json!([{"name": "A", "active": true}])
+    )]));
+}
+
+#[test]
+fn running_config_deleted_unreadable_or_not_a_file() {
+    let tree = tree();
+    let version = json!({"variant": "sway", "loaded_config_file_name": "/etc/sway/config"});
+    let sway = |probes: &[(&str, Value)]| {
+        messages(&RunningConfig, &context(&tree, Some(Session::Sway), probes))
+    };
+    let config = (probe::WM_CONFIG, json!({"config": "old\n"}));
+    assert_eq!(
+        sway(&[(probe::WM_VERSION, version.clone()), config.clone()]),
+        ["/etc/sway/config was deleted after sway loaded it; sway still runs it"]
+    );
+    // A folder where the file was cannot be compared.
+    tree.dir("/etc/sway/config");
+    assert!(sway(&[(probe::WM_VERSION, version), config.clone()]).is_empty());
+    // Without the root's name, or the configuration, nothing.
+    assert!(sway(&[config]).is_empty());
+    assert!(sway(&[]).is_empty());
+    // A file that cannot be read cannot be compared either.
+    tree.file("/etc/i3/config", "")
+        .file("/etc/i3/config.d/secret", "x\n");
+    std::fs::set_permissions(
+        tree.path("/etc/i3/config.d/secret"),
+        std::os::unix::fs::PermissionsExt::from_mode(0o000),
+    )
+    .unwrap();
+    let i3 = context(
+        &tree,
+        Some(Session::I3),
+        &[(
+            probe::WM_CONFIG,
+            i3_config("", &[("/etc/i3/config.d/secret", "y\n")]),
+        )],
+    );
+    // As root the file can be read anyway, and it changed.
+    let expected = usize::from(std::fs::read(tree.path("/etc/i3/config.d/secret")).is_ok());
+    assert_eq!(messages(&RunningConfig, &i3).len(), expected);
+}
+
+#[test]
+fn loaded_resources_without_a_home_a_file_or_an_answer() {
+    let tree = tree();
+    let answer = [(probe::TRAWL_RESOURCES, json!("a.b :\t2"))];
+    // No file.
+    let cx = context(&tree, Some(Session::Sway), &answer);
+    assert!(messages(&LoadedResources, &cx).is_empty());
+    // A line that is no resource is passed over; no answer, nothing.
+    tree.file(
+        "/home/u/.config/regolith3/Xresources",
+        "! a comment\na.b: 1\n",
+    );
+    assert_eq!(messages(&LoadedResources, &cx).len(), 1);
+    assert!(messages(&LoadedResources, &context(&tree, Some(Session::Sway), &[])).is_empty());
+    // No home.
+    let mut homeless = context(&tree, Some(Session::Sway), &answer);
+    homeless.home = None;
+    assert!(messages(&LoadedResources, &homeless).is_empty());
+}
+
+#[test]
+fn the_compositor_unit_without_its_answers_or_with_another_failure() {
+    let tree = tree();
+    with_package(&tree, "regolith-compositor-picom-glx");
+    let units = |units: Value| {
+        CompositorUnit
+            .fixes(&context(
+                &tree,
+                Some(Session::I3),
+                &[(probe::SYSTEMD_UNITS, units)],
+            ))
+            .unwrap()
+    };
+    assert!(
+        CompositorUnit
+            .run(&context(&tree, Some(Session::I3), &[]))
+            .unwrap()
+            .is_empty()
+    );
+    assert!(units(json!([{"unit": "other.service", "active_state": "failed"}])).is_empty());
+    let proposals = units(json!([{"unit": "regolith-compositor-picom.service",
+        "active_state": "failed", "sub_state": null, "result": null, "n_restarts": null}]));
+    assert_eq!(
+        proposals[0].finding.message,
+        "the compositor regolith-compositor-picom.service failed (result: unknown), so windows are not composited"
+    );
+    assert_eq!(
+        proposals[0].finding.evidence[0].note.as_deref(),
+        Some("regolith-compositor-picom.service: failed (unknown)")
+    );
+    let proposals = units(json!([{"unit": "regolith-compositor-picom.service",
+        "active_state": "failed", "sub_state": "failed", "result": "signal", "n_restarts": null}]));
+    assert_eq!(
+        proposals[0].finding.message,
+        "the compositor regolith-compositor-picom.service failed (result: signal), so windows are not composited"
+    );
+}
+
+#[test]
+fn the_portal_without_its_package_or_its_answer_and_a_silent_settings_read() {
+    let tree = tree();
+    let answer = [(
+        probe::BUS_PORTAL,
+        json!({"owner": ":1.4", "activatable": true,
+        "interfaces": null, "settings_version": 2, "color_scheme": {"timeout": true}}),
+    )];
+    assert!(
+        messages(
+            &PortalAnswers,
+            &context(&tree, Some(Session::Sway), &answer)
+        )
+        .is_empty()
+    );
+    with_package(&tree, "xdg-desktop-portal");
+    assert!(messages(&PortalAnswers, &context(&tree, Some(Session::Sway), &[])).is_empty());
+    assert_eq!(
+        messages(
+            &PortalAnswers,
+            &context(&tree, Some(Session::Sway), &answer)
+        ),
+        [
+            "the portal does not answer a Settings read in time, so dark mode does not reach GTK4 and sandboxed applications"
+        ]
+    );
+}
+
+#[test]
+fn rofication_daemons_one_none_or_without_pids() {
+    let tree = tree();
+    let server = json!(["rofication", "https://regolith-desktop.com", "1.6.0", "1.2"]);
+    let queue = |queue: Value| {
+        Rofications
+            .fixes(&context(
+                &tree,
+                Some(Session::I3),
+                &[(
+                    probe::BUS_NOTIFICATIONS,
+                    json!({"owner": ":1.5", "queue": queue}),
+                )],
+            ))
+            .unwrap()
+    };
+    assert!(
+        Rofications
+            .run(&context(&tree, Some(Session::I3), &[]))
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        queue(json!([{"name": ":1.5", "pid": 1, "server": ["dunst", "x", "1", "1.2"]}])).is_empty()
+    );
+    assert!(queue(json!([{"name": ":1.5", "pid": 1, "server": server}])).is_empty());
+    let proposals = queue(json!([
+        {"name": ":1.5", "pid": null, "server": server},
+        {"name": ":1.9", "pid": null, "server": server}
+    ]));
+    assert_eq!(
+        proposals[0].finding.message,
+        "2 rofication daemons queue for org.freedesktop.Notifications: notifications are delivered to :1.5, but the bar and the viewer talk to the newest, :1.9"
+    );
+    assert_eq!(proposals[0].repair, Repair::None);
 }

@@ -30,14 +30,18 @@ fn accels(value: &Value, xkb: bool) -> Vec<(usize, Accel)> {
             Accel::parse(s)
         }
     };
+    // The keys are of type `s` or `as`: a list, or one string.
     match value {
-        Value::String(s) => parse(s).map(|a| vec![(0, a)]).unwrap_or_default(),
         Value::Array(_, items) => items
             .iter()
             .enumerate()
             .filter_map(|(i, item)| Some((i, parse(item.as_str()?)?)))
             .collect(),
-        _ => Vec::new(),
+        single => single
+            .as_str()
+            .and_then(parse)
+            .map(|a| vec![(0, a)])
+            .unwrap_or_default(),
     }
 }
 
@@ -288,7 +292,6 @@ fn without(value: &Value, regolith: &BTreeSet<Accel>, xkb: bool) -> Value {
         .map(|(i, _)| i)
         .collect();
     match value {
-        Value::String(_) => Value::String(String::new()),
         Value::Array(ty, items) => Value::Array(
             ty.clone(),
             items
@@ -298,6 +301,9 @@ fn without(value: &Value, regolith: &BTreeSet<Accel>, xkb: bool) -> Value {
                 .map(|(_, v)| v.clone())
                 .collect(),
         ),
-        other => other.clone(),
+        // A string becomes empty; the keys hold no other type.
+        single => single
+            .as_str()
+            .map_or(single.clone(), |_| Value::String(String::new())),
     }
 }

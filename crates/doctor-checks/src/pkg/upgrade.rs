@@ -919,4 +919,70 @@ mod tests {
         );
         assert_eq!(tree.run(KeptBack).len(), 1);
     }
+
+    #[test]
+    fn sources_and_lists_that_do_not_count_toward_the_offers() {
+        let status = [dpkg(), installed("regolith-wm-config", OLD, &[])];
+        let lists = [
+            list_stanza("regolith-wm-config", "0.1", "amd64", &[]),
+            list_stanza("regolith-wm-config", NEW, "amd64", &["Depends: brand-new"]),
+            list_stanza("regolith-wm-config", OLD, "amd64", &[]),
+            list_stanza("regolith-x", "not a version!", "amd64", &[]),
+        ];
+        let tree = setup(&status, &lists);
+        // A Regolith source for another architecture gives no candidate.
+        tree.file(
+            "/etc/apt/sources.list.d/other.list",
+            format!("deb [arch=i386] {ARCHIVE}/ubuntu/stable resolute v3.4\n"),
+        );
+        // Sources that offer nothing: switched off, malformed, for another
+        // architecture, and lists that were never fetched. The Ubuntu list
+        // offers brand-new only in an unversioned stanza, and an older one
+        // after a newer one.
+        tree.file(
+            "/etc/apt/sources.list.d/ubuntu.sources",
+            format!("Types: deb\nURIs: {UBUNTU}\nSuites: resolute\nComponents: main universe\n\nTypes: deb\nURIs: {UBUNTU}\nSuites: resolute-updates\nComponents: main\nEnabled: no\n\nTypes: deb\nURIs: {UBUNTU}\nSuites: resolute-security\nComponents: main\nArchitectures: arm64\n"),
+        )
+        .file(
+            "/etc/apt/sources.list.d/broken.list",
+            format!("deb [arch=] {UBUNTU} resolute-backports main\n"),
+        )
+        .file(
+            &apt_state::list_path(UBUNTU, "resolute", "main", "amd64"),
+            [
+                list_stanza("brand-new", "not a version!", "amd64", &[]),
+                list_stanza("regolith-wm-config", "9.0", "amd64", &[]),
+                list_stanza("regolith-wm-config", "1.0", "amd64", &[]),
+            ]
+            .concat(),
+        );
+        assert_eq!(
+            tuples(&tree.run(KeptBack)),
+            [kept_back("regolith-wm-config", 7, "brand-new")]
+        );
+        // A flat repository: what apt can install cannot be told.
+        tree.file(
+            "/etc/apt/sources.list.d/flat.list",
+            "deb http://example.org/flat ./\n",
+        );
+        assert!(tree.run(KeptBack).is_empty());
+    }
+
+    #[test]
+    fn a_list_stanza_without_a_version_is_no_candidate() {
+        let tree = setup(
+            &[dpkg()],
+            &[
+                list_stanza("regolith-x", "not a version!", "amd64", &[]),
+                list_stanza("regolith-y", NEW, "all", &[]),
+            ],
+        );
+        // A source whose list was never fetched offers nothing.
+        tree.file(
+            "/etc/apt/sources.list.d/more.list",
+            format!("deb [arch=amd64] {ARCHIVE}/ubuntu/stable resolute v3.4\n"),
+        );
+        let found = candidates(&tree.context(), Some("amd64")).unwrap();
+        assert_eq!(found.keys().collect::<Vec<_>>(), ["regolith-y"]);
+    }
 }

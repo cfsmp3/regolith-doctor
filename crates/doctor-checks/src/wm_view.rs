@@ -181,13 +181,13 @@ impl WmConfig {
             .map(|s| ((s.file, s.line), s))
             .collect();
         let mut view = WmConfig::default();
-        for b in &config.bindings {
-            if b.kind != doctor_core::wm::bind::BindKind::Bindsym {
-                continue;
-            }
-            let Some(statement) = statements.get(&(b.file, b.line)) else {
-                continue;
-            };
+        // Key bindings (not key codes) with the statement they are on.
+        let bindsyms = config
+            .bindings
+            .iter()
+            .filter(|b| b.kind == doctor_core::wm::bind::BindKind::Bindsym)
+            .filter_map(|b| Some((b, *statements.get(&(b.file, b.line))?)));
+        for (b, statement) in bindsyms {
             let mode = (b.mode != "default").then(|| b.mode.clone());
             let written = written_combo(config.raw(b.file, b.line));
             if let Some(binding) = binding(
@@ -234,11 +234,13 @@ impl WmConfig {
                 command: command.to_owned(),
             });
         }
-        for bar in &config.bars {
+        // Each bar with its file and the index of its opening line there.
+        let bars = config.bars.iter().filter_map(|bar| {
             let file = &config.files[bar.file];
-            let Some(open) = file.lines.iter().position(|l| l.first == bar.origin.line) else {
-                continue;
-            };
+            let open = file.lines.iter().position(|l| l.first == bar.origin.line)?;
+            Some((bar, file, open))
+        });
+        for (bar, file, open) in bars {
             let mut settings = Vec::new();
             let mut depth = usize::from(file.lines[open].text.trim_end().ends_with('{'));
             for (index, line) in file.lines.iter().enumerate().skip(open + 1) {
@@ -478,28 +480,41 @@ mod tests {
 
     #[test]
     fn combos_follow_each_window_manager() {
-        let Combo::Key { keysym, mods } = parse_combo(Session::Sway, "Super+Shift+A") else {
-            panic!()
-        };
-        assert_eq!(
-            (keysym, mods),
-            (Some(0x61), modifier::MOD4 | modifier::SHIFT)
-        );
-        let Combo::Key { keysym, .. } = parse_combo(Session::I3, "Mod4+A") else {
-            panic!()
-        };
-        assert_eq!(keysym, Some(0x41));
-        let Combo::Key { keysym, .. } = parse_combo(Session::I3, "Alt+a") else {
-            panic!()
-        };
-        assert_eq!(keysym, None);
-        let Combo::Key { keysym, mods } = parse_combo(Session::I3, "ctrl+mod1+Return") else {
-            panic!()
-        };
-        assert_eq!(
-            (keysym, mods),
-            (Some(0xff0d), modifier::CONTROL | modifier::MOD1)
-        );
+        assert!(matches!(
+            parse_combo(Session::Sway, "Super+Shift+A"),
+            Combo::Key { keysym: Some(0x61), mods } if mods == modifier::MOD4 | modifier::SHIFT
+        ));
+        assert!(matches!(
+            parse_combo(Session::I3, "Mod4+A"),
+            Combo::Key {
+                keysym: Some(0x41),
+                ..
+            }
+        ));
+        assert!(matches!(
+            parse_combo(Session::I3, "Alt+a"),
+            Combo::Key { keysym: None, .. }
+        ));
+        assert!(matches!(
+            parse_combo(Session::I3, "ctrl+mod1+Return"),
+            Combo::Key { keysym: Some(0xff0d), mods } if mods == modifier::CONTROL | modifier::MOD1
+        ));
+        assert!(matches!(
+            parse_combo(Session::I3, "Mod2+Mod3+Mod5+a"),
+            Combo::Key { keysym: Some(0x61), mods } if mods == modifier::MOD2 | modifier::MOD3 | modifier::MOD5
+        ));
+        // Lock is a modifier name in sway only.
+        assert!(matches!(
+            parse_combo(Session::Sway, "Lock+a"),
+            Combo::Key { keysym: Some(0x61), mods } if mods == modifier::LOCK
+        ));
+        assert!(matches!(
+            parse_combo(Session::I3, "Lock+a"),
+            Combo::Key {
+                keysym: None,
+                mods: 0
+            }
+        ));
         assert!(matches!(parse_combo(Session::I3, "button4"), Combo::Mouse));
         assert_eq!(workspace_key("$mod+$ws10_key"), Some("10".into()));
         assert_eq!(workspace_key("$mod+Shift+$WS3_KEY"), Some("03".into()));
@@ -514,7 +529,9 @@ mod tests {
             "set $mod Mod4\nset $alt Mod1\nset $back $alt+BackSpace\n\
              bindsym $mod+$back \\\n  exec x\nmode \"resize\" {\n  bindsym --release h resize\n}\n\
              bar {\n  font pango:Sans\n  bindsym button4 nop\n  colors {\n    background #000\n  }\n}\n\
-             input type:keyboard {\n  xkb_layout de\n}\ninput * xkb_variant ''\nexec_always --no-startup-id setxkbmap us\n",
+             input type:keyboard {\n  xkb_layout de\n}\ninput * xkb_variant ''\nexec_always --no-startup-id setxkbmap us\n\
+             bindcode 38 exec code\nbindsym button3 kill\nexec picom\nexec dunst --verbose\ninput * xkb_layout\n\
+             bar {\n  # a comment\n\n  position top\n}\n",
         );
         let fs = RootFs::new(tree.root()).unwrap();
         let world = World::read(&fs, Some("/home/u"));
@@ -526,7 +543,7 @@ mod tests {
         assert_eq!(c.bindings[0].place.line, 4);
         assert_eq!(c.bindings[1].mode.as_deref(), Some("resize"));
         assert!(c.bindings[1].release);
-        assert_eq!(c.bars.len(), 1);
+        assert_eq!(c.bars.len(), 2);
         assert_eq!(c.bars[0].settings.len(), 2);
         assert_eq!(c.bars[0].get("font").unwrap().value, "pango:Sans");
         assert_eq!(c.inputs.len(), 2);
@@ -534,6 +551,21 @@ mod tests {
         assert_eq!(c.inputs[0].value, "de");
         assert_eq!(c.inputs[1].value, "");
         assert_eq!(c.execs[0].command, "setxkbmap us");
+        // A key code binding and a mouse binding are no key bindings; an
+        // exec without --no-startup-id keeps its whole command; an input
+        // line without a value sets nothing; a bar's comments and blank
+        // lines are no settings.
+        assert_eq!(c.bindings.len(), 2);
+        assert_eq!(
+            c.execs
+                .iter()
+                .map(|e| e.command.as_str())
+                .collect::<Vec<_>>(),
+            ["setxkbmap us", "picom", "dunst --verbose"]
+        );
+        assert_eq!(c.inputs.len(), 2);
+        assert_eq!(c.bars[1].settings.len(), 1);
+        assert_eq!(c.bars[1].get("position").unwrap().value, "top");
         assert_eq!(c.variable("BACK"), Some("Mod1+BackSpace"));
         assert_eq!(c.definition("mod").map(|p| p.line), Some(1));
     }

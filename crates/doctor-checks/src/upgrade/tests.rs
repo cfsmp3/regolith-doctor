@@ -484,3 +484,213 @@ fn lists_rules() {
         [found(Kind::KeptBack, "regolith-a", Some("missing"))]
     );
 }
+
+#[test]
+fn errors_kinds_and_exit_statuses_read_as_written() {
+    assert_eq!(UpgradeError::Usage("usage".into()).to_string(), "usage");
+    assert_eq!(UpgradeError::Unreadable("read".into()).to_string(), "read");
+    let tree = TempTree::new();
+    let fs_error = RootFs::new(tree.root())
+        .unwrap()
+        .read("relative")
+        .unwrap_err();
+    let text = fs_error.to_string();
+    assert_eq!(UpgradeError::from(fs_error).to_string(), text);
+    let check_error = CheckError::from(
+        RootFs::new(tree.root())
+            .unwrap()
+            .read("relative")
+            .unwrap_err(),
+    );
+    let text = check_error.to_string();
+    assert_eq!(UpgradeError::from(check_error).to_string(), text);
+    let kinds = [
+        Kind::ReleasePath,
+        Kind::Prompt,
+        Kind::DevelopmentOnly,
+        Kind::NoSuite,
+        Kind::SourceDisabled,
+        Kind::Held,
+        Kind::NoCandidate,
+        Kind::KeptBack,
+        Kind::Breaks,
+        Kind::ObsoleteDependency,
+        Kind::Stays,
+    ];
+    assert_eq!(
+        kinds.map(|k| k.to_string()).join(" "),
+        "release-path prompt development-only no-suite source-disabled held no-candidate kept-back breaks obsolete-dependency stays"
+    );
+    let mut forecast = Setup::new(&[]).run("stonking", false).unwrap();
+    forecast.summary = Summary {
+        error: 0,
+        warning: 1,
+        info: 3,
+    };
+    assert_eq!(forecast.exit_status(), ExitStatus::Warnings);
+    forecast.summary.warning = 0;
+    assert_eq!(forecast.exit_status(), ExitStatus::Clean);
+    assert_eq!(packages::and_list(&[]), "");
+}
+
+#[test]
+fn no_os_release_and_lists_that_cannot_be_read() {
+    let setup = Setup::new(&[]);
+    // A lists path that is a file, missing, under a file, a folder that
+    // cannot be read, or a list that cannot be read.
+    setup.lists.file("plain", "");
+    let lists = |path: &std::path::Path| {
+        let cx = Context::new(RootFs::new(setup.root.root()).unwrap());
+        forecast(
+            &cx,
+            &Request {
+                to: "stonking",
+                lists: Some(path),
+            },
+        )
+        .unwrap_err()
+        .to_string()
+    };
+    let plain = setup.lists.path("plain");
+    assert_eq!(
+        lists(&plain),
+        format!("--lists {}: not a directory", plain.display())
+    );
+    let missing = setup.lists.path("missing");
+    assert_eq!(
+        lists(&missing),
+        format!("--lists {}: no such directory", missing.display())
+    );
+    let under = setup.lists.path("plain/sub");
+    assert!(lists(&under).starts_with(&format!("cannot read {}: ", under.display())));
+    use std::os::unix::fs::PermissionsExt;
+    let closed = setup.lists.path("closed");
+    setup.lists.file("closed/x_Packages", "");
+    setup.lists.file("open/y_Packages", "Package: a\n");
+    let open_list = setup.lists.path("open/y_Packages");
+    std::fs::set_permissions(&open_list, std::fs::Permissions::from_mode(0o000)).unwrap();
+    std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o000)).unwrap();
+    // As root both can be read anyway.
+    let root = std::fs::read(&open_list).is_ok();
+    assert_eq!(lists(&closed).starts_with("cannot read "), !root);
+    assert_eq!(
+        lists(&setup.lists.path("open"))
+            .starts_with(&format!("cannot read {}: ", open_list.display())),
+        !root
+    );
+    std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::remove_file(setup.root.path("usr/lib/os-release")).unwrap();
+    assert_eq!(
+        setup.run("stonking", false).unwrap_err().to_string(),
+        "no os-release file under the root"
+    );
+}
+
+#[test]
+fn foreign_versionless_and_unversioned_list_stanzas_are_passed_over() {
+    let setup = Setup::new(&[
+        "Package: regolith-f\nStatus: install ok installed\nArchitecture: i386\nVersion: 1.0\n\n"
+            .to_owned(),
+        "Package: regolith-nover\nStatus: install ok installed\nArchitecture: amd64\n\n".to_owned(),
+    ]);
+    setup.list(
+        "a_Packages",
+        &[
+            listed("regolith-f", NEW, "amd64", &[]),
+            "Package: regolith-nover\nVersion: not a version!\nArchitecture: amd64\n\n".to_owned(),
+        ],
+    );
+    let forecast = setup.run("stonking", true).unwrap();
+    assert_eq!(forecast.lists.as_ref().unwrap().stanzas, 1);
+    assert!(setup.packages().is_empty());
+}
+
+#[test]
+fn prompt_drop_ins_without_a_prompt_a_drop_in_file_and_an_unreadable_folder() {
+    let setup = Setup::new(&[]);
+    setup.root.file(
+        "etc/update-manager/release-upgrades.d/10-x.cfg",
+        "[DEFAULT]\n# nothing\n",
+    );
+    let forecast = setup.run("stonking", false).unwrap();
+    assert_eq!(forecast.from.prompt, Prompt::Lts);
+    // A file where the folder is: no drop-ins.
+    let setup = Setup::new(&[]);
+    setup.root.file("etc/update-manager/release-upgrades.d", "");
+    assert_eq!(
+        setup.run("stonking", false).unwrap().from.prompt,
+        Prompt::Lts
+    );
+    // A folder that cannot be read fails the run, unless root reads it.
+    use std::os::unix::fs::PermissionsExt;
+    let setup = Setup::new(&[]);
+    setup.root.dir("etc/update-manager/release-upgrades.d");
+    let dir = setup.root.path("etc/update-manager/release-upgrades.d");
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let root = std::fs::read_dir(&dir).is_ok();
+    assert_eq!(setup.run("stonking", false).is_err(), !root);
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[test]
+fn missing_components_name_what_the_target_has() {
+    let setup = Setup::new(&[]);
+    setup.root.file(
+        REGOLITH_LIST,
+        "deb https://archive.regolith-desktop.com/ubuntu/stable resolute v3.1\ndeb https://archive.regolith-desktop.com/ubuntu/testing resolute v3.5\ndeb https://archive.regolith-desktop.com/nowhere resolute main\n",
+    );
+    let messages: Vec<String> = setup
+        .run("noble", false)
+        .unwrap()
+        .findings
+        .into_iter()
+        .filter(|v| v.kind == Kind::NoSuite)
+        .map(|v| v.message)
+        .collect();
+    assert_eq!(messages.len(), 2, "{messages:#?}");
+    assert!(
+        messages[0].contains("ubuntu/stable noble has `main` and v3.2, v3.3, v3.4, v3.5"),
+        "{messages:#?}"
+    );
+    assert!(
+        messages[1].contains("ubuntu/testing noble has only `main`"),
+        "{messages:#?}"
+    );
+}
+
+#[test]
+fn verdicts_of_one_kind_and_package_follow_their_dependency() {
+    let verdict = |dependency: &str| {
+        let mut v = Verdict::new(Kind::ObsoleteDependency, "m".into());
+        v.package = Some("regolith-a".into());
+        v.dependency = Some(Dependency {
+            name: dependency.into(),
+            relation: dependency.into(),
+            installed: None,
+            offered: None,
+        });
+        v
+    };
+    assert_eq!(verdict("a").order(&verdict("b")), std::cmp::Ordering::Less);
+}
+
+#[test]
+fn a_dependency_the_lists_offer_only_too_old() {
+    let setup = Setup::new(&[installed("regolith-a", OLD, &[])]);
+    setup.list(
+        "a_Packages",
+        &[
+            listed(
+                "regolith-a",
+                NEW,
+                "amd64",
+                &["Depends: regolith-dep (>= 9)"],
+            ),
+            listed("regolith-dep", "2.0", "amd64", &[]),
+        ],
+    );
+    assert_eq!(
+        setup.packages(),
+        [found(Kind::KeptBack, "regolith-a", Some("regolith-dep"))]
+    );
+}

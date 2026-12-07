@@ -445,10 +445,10 @@ pub(super) fn run_apt008(cx: &Context) -> Result<Vec<Finding>, CheckError> {
     let system = System::read(cx)?;
     let mut findings = Vec::new();
     with_verdicts(cx, system.as_ref(), |target, verdict| {
-        let Verdict::Missing { components } = verdict else {
-            return;
-        };
-        let Origin::Current(Layout::Valid { family, channel }) = &target.origin else {
+        // A missing component is only ever found on the archive layout.
+        let (Verdict::Missing { components }, Origin::Current(Layout::Valid { family, channel })) =
+            (verdict, &target.origin)
+        else {
             return;
         };
         let suite = target.combo.suite;
@@ -483,6 +483,9 @@ pub(super) fn run_apt008(cx: &Context) -> Result<Vec<Finding>, CheckError> {
 #[cfg(test)]
 mod tests {
     use doctor_core::Severity::{Error, Warning};
+
+    use doctor_core::edit::sources::{Field, SourceOp};
+    use doctor_core::fix::{Edit, Repair};
 
     use super::super::testing::{ARCHIVE, Tree, summary};
     use super::super::*;
@@ -688,5 +691,103 @@ mod tests {
             )
             .file(LIST, format!("deb-src {ARCHIVE}/ubuntu/stable jammy main\n# deb {ARCHIVE}/ubuntu/stable jammy main\n"));
         assert!(tree.run(WrongCodename).is_empty());
+    }
+
+    #[test]
+    fn an_unreadable_sources_file_fails_every_check_that_reads_the_sources() {
+        use std::os::unix::fs::PermissionsExt;
+        let tree = Tree::new();
+        tree.ubuntu("noble")
+            .file(LIST, format!("deb {ARCHIVE}/ubuntu/stable noble v3.5\n"));
+        let cx = tree.context();
+        let host = cx.fs.root().join(LIST.trim_start_matches('/'));
+        std::fs::set_permissions(&host, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // Root reads it anyway.
+        let unreadable = std::fs::read(&host).is_err();
+        for check in [
+            &WrongCodename as &dyn Check,
+            &RetiredEndpoint,
+            &PlatformMismatch,
+            &DerivativeCodename,
+            &UnsupportedRelease,
+        ] {
+            assert_eq!(check.run(&cx).is_err(), unreadable, "{}", check.info().id);
+        }
+        assert_eq!(current_sources(&cx).is_err(), unreadable);
+    }
+
+    #[test]
+    fn a_system_without_a_codename_judges_only_the_family() {
+        let tree = Tree::new();
+        tree.file("/etc/os-release", "ID=ubuntu\nVERSION_ID=\"x\"\n").file(
+            LIST,
+            format!(
+                "deb {ARCHIVE}/ubuntu/stable noble v3.5\ndeb {ARCHIVE}/debian/stable bookworm v3.5\n"
+            ),
+        );
+        assert!(tree.run(WrongCodename).is_empty());
+        let proposals = PlatformMismatch.fixes(&tree.context()).unwrap();
+        assert_eq!(
+            proposals
+                .iter()
+                .map(|p| p.finding.message.clone())
+                .collect::<Vec<_>>(),
+            [format!(
+                "Regolith source {ARCHIVE}/debian/stable is for debian, but this system is ubuntu"
+            )]
+        );
+        // Only the URI changes: there is no codename to move to.
+        assert!(matches!(&proposals[0].repair, Repair::Edits(edits) if edits.len() == 1));
+    }
+
+    #[test]
+    fn architectures_the_archive_does_not_build_go_with_the_missing_native_one() {
+        let tree = Tree::new();
+        tree.ubuntu("noble")
+            .file(
+                "/var/lib/dpkg/status",
+                "Package: dpkg\nStatus: install ok installed\nArchitecture: arm64\n",
+            )
+            .file(
+                LIST,
+                format!("deb [arch=amd64,i386] {ARCHIVE}/ubuntu/stable noble v3.5\n"),
+            );
+        let proposals = PlatformMismatch.fixes(&tree.context()).unwrap();
+        assert_eq!(summary(&findings(proposals.clone())), one(LIST, 1, Error));
+        // One edit: the architectures nobody builds out, the native one in.
+        assert_eq!(
+            proposals[0].repair,
+            Repair::Edits(vec![doctor_core::fix::FileEdit {
+                path: LIST.to_owned(),
+                edit: Edit::Source {
+                    format: doctor_core::sources::Format::OneLine,
+                    line: 1,
+                    ops: vec![
+                        SourceOp::Remove {
+                            field: Field::Architectures,
+                            values: vec!["i386".to_owned()],
+                        },
+                        SourceOp::Append {
+                            field: Field::Architectures,
+                            value: "arm64".to_owned(),
+                        },
+                    ],
+                },
+            }])
+        );
+    }
+
+    #[test]
+    fn a_stanza_shared_with_another_archive_is_not_rewritten() {
+        let tree = Tree::new();
+        tree.ubuntu("noble").file(
+            SOURCES,
+            format!("Types: deb\nURIs: {ARCHIVE}/ubuntu/stable http://archive.ubuntu.com/ubuntu\nSuites: jammy\nComponents: v3.5\n"),
+        );
+        let proposals = WrongCodename.fixes(&tree.context()).unwrap();
+        assert_eq!(
+            proposals[0].repair,
+            Repair::Refused(doctor_core::fix::Reason::SharedStanza)
+        );
     }
 }

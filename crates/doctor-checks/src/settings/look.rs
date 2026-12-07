@@ -174,13 +174,9 @@ pub(super) fn evaluate_missing(world: &mut World<'_>) -> Result<Vec<Proposal>, C
                     ..Layers::default()
                 },
             );
-            let fallback_ok = World::from_user(&resolved)
-                && without_user
-                    .value
-                    .as_str()
-                    .map(|n| themes.installed(kind, n))
-                    .transpose()?
-                    .unwrap_or(false);
+            // A fallback that is no name is no installed theme.
+            let fallback = without_user.value.as_str().unwrap_or_default();
+            let fallback_ok = World::from_user(&resolved) && themes.installed(kind, fallback)?;
             let repair = if fallback_ok {
                 command_repair(
                     &resolved,

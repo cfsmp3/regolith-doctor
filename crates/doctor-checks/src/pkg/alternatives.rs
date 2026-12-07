@@ -236,4 +236,18 @@ mod tests {
         let tree = self::tree(true);
         assert!(notes(&tree).is_empty());
     }
+
+    #[test]
+    fn a_registered_path_matches_as_written_or_where_it_leads() {
+        let tree = tree(true);
+        tree.link("/bin", "usr/bin");
+        let cx = tree.context();
+        let admin = dpkg::Alternatives::parse(ADMIN).unwrap();
+        assert!(registered(&cx.fs, &admin, Path::new("/usr/bin/foot")).unwrap());
+        assert!(!registered(&cx.fs, &admin, Path::new("/usr/bin/other-term")).unwrap());
+        // A choice registered through a link matches where the link leads.
+        let linked = ADMIN.replace("/usr/bin/foot\n", "/bin/foot\n");
+        let admin = dpkg::Alternatives::parse(&linked).unwrap();
+        assert!(registered(&cx.fs, &admin, Path::new("/usr/bin/foot")).unwrap());
+    }
 }

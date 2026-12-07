@@ -239,11 +239,12 @@ impl<'a> Desktop<'a> {
         let mut missing = BTreeSet::new();
         let mut out = Vec::new();
         for group in relation::parse(depends) {
-            if group.iter().all(|alt| set.satisfiers(alt).is_empty()) {
-                if let Some(first) = group.first() {
-                    if missing.insert(first.name.clone()) {
-                        out.push(first.name.clone());
-                    }
+            let unmet = group
+                .first()
+                .filter(|_| group.iter().all(|alt| set.satisfiers(alt).is_empty()));
+            if let Some(first) = unmet {
+                if missing.insert(first.name.clone()) {
+                    out.push(first.name.clone());
                 }
             }
         }
@@ -264,5 +265,59 @@ impl<'a> Desktop<'a> {
             path.strip_prefix(home)
                 .is_some_and(|rest| rest.starts_with('/'))
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use doctor_core::testutil::TempTree;
+    use doctor_core::{Context, RootFs};
+
+    use super::*;
+
+    /// A tree with an installed `bar` that depends on `a | b`, `c` and `a`,
+    /// of which only `c` is installed; `bar` ships `/usr/bin/bar`, which
+    /// `/usr/local/bin/bar` links to.
+    fn tree() -> TempTree {
+        let tree = TempTree::new();
+        tree.file(
+            "/var/lib/dpkg/status",
+            "Package: bar\nStatus: install ok installed\nVersion: 1\nArchitecture: all\nDepends: a | b, c, a (>= 2)\n\n\
+             Package: c\nStatus: install ok installed\nVersion: 1\nArchitecture: all\n\n\
+             Package: plain\nStatus: install ok installed\nVersion: 1\nArchitecture: all\n\n",
+        )
+        .file("/var/lib/dpkg/info/bar.list", "/usr/bin/bar\n")
+        .file("/usr/bin/bar", "")
+        .link("/usr/local/bin/bar", "/usr/bin/bar");
+        tree
+    }
+
+    #[test]
+    fn unmet_dependencies_owners_through_links_and_home_paths() {
+        let tree = tree();
+        let mut cx = Context::new(RootFs::new(tree.root()).unwrap());
+        cx.home = Some(PathBuf::from("/home/u/"));
+        let mut desktop = Desktop::load(&cx).unwrap();
+        // The first alternative of each group nothing satisfies, once.
+        assert_eq!(desktop.unmet_depends("bar").unwrap(), ["a"]);
+        assert!(desktop.unmet_depends("plain").unwrap().is_empty());
+        assert!(desktop.unmet_depends("missing").unwrap().is_empty());
+        // A file is owned by its path, or by where a link leads.
+        assert_eq!(
+            desktop.owner("/usr/local/bin/bar").unwrap().as_deref(),
+            Some("bar")
+        );
+        assert_eq!(desktop.owner("/usr/bin/other").unwrap(), None);
+        assert_eq!(desktop.expand_home("~/x/y"), "/home/u/x/y");
+        assert_eq!(desktop.expand_home("/etc/x"), "/etc/x");
+        assert!(desktop.in_home("/home/u/x"));
+        assert!(!desktop.in_home("/home/user/x"));
+        assert!(!desktop.in_home("/home/u"));
+        let bare = Context::new(RootFs::new(tree.root()).unwrap());
+        let homeless = Desktop::load(&bare).unwrap();
+        assert_eq!(homeless.expand_home("~/x"), "~/x");
+        assert!(!homeless.in_home("/home/u/x"));
     }
 }

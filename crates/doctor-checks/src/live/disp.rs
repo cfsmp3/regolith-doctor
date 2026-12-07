@@ -127,9 +127,9 @@ fn loaded_rules(live: &Live<'_>) -> Result<Option<Vec<Rule>>, CheckError> {
                 if replaced.first().map(String::as_str) == Some("include") {
                     for word in &replaced[1..] {
                         for path in expand_include(live.cx, word, parent(&root), home.as_deref())? {
-                            let Some(included) = live.cx.fs.read_to_string(&path)? else {
-                                continue;
-                            };
+                            // The file was just found; it reads as empty if it
+                            // went away since.
+                            let included = live.cx.fs.read_to_string(&path)?.unwrap_or_default();
                             for (line, raw) in config_lines(&included) {
                                 if variables.assign(&words(&raw)) {
                                     continue;

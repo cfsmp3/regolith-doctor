@@ -1,6 +1,6 @@
 //! The GSettings checks against a small Regolith 3.5-like tree.
 
-use doctor_core::fix::{Reason, Repair};
+use doctor_core::fix::{Command, Reason, Repair};
 use doctor_core::gvariant::{Type, Value};
 use doctor_core::testutil::{TempTree, gvdb, variant};
 use doctor_core::{Check, Context, RootFs, Session, Severity};
@@ -196,11 +196,8 @@ fn a_healthy_system_has_nothing_to_report() {
         let tree = system(powerd, &[]);
         for check in checks() {
             let found = check.run(&context(&tree, true)).unwrap();
-            assert!(
-                found.iter().all(|f| f.severity < Severity::Warning),
-                "{}: {found:#?}",
-                check.info().id
-            );
+            // Not even an informational finding.
+            assert!(found.is_empty(), "{}: {found:#?}", check.info().id);
         }
     }
 }
@@ -542,6 +539,15 @@ fn disp_002_mutter_fractional_scaling_is_read_by_no_regolith_session() {
         )],
     );
     assert!(proposals(&tree, &Scaling).is_empty());
+    // Nor is a value that is not a list of features.
+    let tree = system(
+        true,
+        &[(
+            "/org/gnome/mutter/experimental-features",
+            Value::String("x11-randr-fractional-scaling".into()),
+        )],
+    );
+    assert!(proposals(&tree, &Scaling).is_empty());
 }
 
 #[test]
@@ -554,12 +560,8 @@ fn infos_match_the_docs() {
             "{}",
             info.id
         );
-        let class = match info.fix_class {
-            FixClass::ReportOnly => "| Fix class | report-only |",
-            FixClass::Guided => "| Fix class | guided |",
-            FixClass::Auto => "| Fix class | auto |",
-        };
-        assert!(doc.contains(class), "{}: {class}", info.id);
+        let class = format!("| Fix class | {} |", info.fix_class);
+        assert!(doc.contains(&class), "{}: {class}", info.id);
         assert_eq!(
             check.has_commands(),
             info.fix_class == FixClass::Guided,
@@ -597,4 +599,317 @@ fn findings_name_only_installed_sessions() {
             assert_eq!(f.sessions, [Session::I3], "{f:#?}");
         }
     }
+}
+
+/// The test schemas with `from` replaced by `to`.
+fn schemas_with(tree: &TempTree, from: &str, to: &str) {
+    assert!(SCHEMAS.contains(from), "{from}");
+    tree.file(
+        &format!("{DIR}/org.gnome.gschema.xml"),
+        SCHEMAS.replace(from, to),
+    );
+}
+
+const INPUT_SOURCES_SCHEMA: &str = r#"  <schema id="org.gnome.desktop.input-sources" path="/org/gnome/desktop/input-sources/">
+    <key name="xkb-options" type="as"><default>[]</default></key>
+  </schema>
+"#;
+
+const POWER_SCHEMA: &str = r#"  <schema id="org.gnome.settings-daemon.plugins.power" path="/org/gnome/settings-daemon/plugins/power/">
+    <key name="sleep-inactive-ac-type" type="s"><default>'suspend'</default></key>
+  </schema>
+</schemalist>"#;
+
+/// The dpkg status of `system` without `regolith-inputd`.
+fn without_inputd(tree: &TempTree) {
+    let status = std::fs::read_to_string(tree.path("/var/lib/dpkg/status")).unwrap();
+    tree.file(
+        "/var/lib/dpkg/status",
+        status.replace(&stanza("regolith-inputd"), ""),
+    );
+}
+
+#[test]
+#[should_panic(expected = "no command")]
+fn the_command_helper_takes_only_commands() {
+    command(&Repair::None);
+}
+
+#[test]
+fn setting_kinds_their_readers_and_the_texts() {
+    use doctor_core::gsettings::SessionInfo;
+    assert!(matches!(
+        Setting::of(POWER, "sleep-inactive-ac-type"),
+        Setting::Power
+    ));
+    assert!(matches!(Setting::of(SESSION, "idle-delay"), Setting::Power));
+    assert!(matches!(
+        Setting::of(INTERFACE, "scaling-factor"),
+        Setting::ScalingFactor
+    ));
+    let session = |session, components: &[&str]| SessionInfo {
+        session,
+        desktop_file: "",
+        installed: true,
+        desktops: Vec::new(),
+        session_file: "",
+        components: components.iter().map(|c| (*c).to_owned()).collect(),
+    };
+    let packages = Packages::default();
+    let xsettings = session(Session::I3, &["org.gnome.SettingsDaemon.XSettings"]);
+    assert!(Setting::ScalingFactor.consumed(&xsettings, &packages));
+    assert!(!Setting::ScalingFactor.consumed(&session(Session::I3, &[]), &packages));
+    assert!(!Setting::ScalingFactor.consumed(&session(Session::Sway, &[]), &packages));
+    assert!(!Setting::Flashback.consumed(&session(Session::Sway, &[]), &packages));
+    let without_undo = Repair::Command(Command {
+        command: "gsettings reset a b".into(),
+        undo: None,
+    });
+    assert_eq!(
+        fix_summary(&without_undo, "otherwise"),
+        "Run `gsettings reset a b` in the session."
+    );
+    assert_eq!(session_name(Session::Gnome), "GNOME");
+    // The installed set is read once.
+    let tree = system(true, &[]);
+    let cx = context(&tree, true);
+    let mut world = World::load(&cx).unwrap();
+    assert!(world.packages().unwrap().inputd);
+    assert!(world.packages().unwrap().powerd);
+}
+
+#[test]
+fn look_001_icon_and_cursor_themes_and_names_that_name_no_folder() {
+    let tree = system(
+        true,
+        &[
+            (
+                "/org/gnome/desktop/interface/gtk-theme",
+                Value::String("a/b".into()),
+            ),
+            (
+                "/org/gnome/desktop/interface/icon-theme",
+                Value::String("Gone".into()),
+            ),
+            (
+                "/org/gnome/desktop/interface/cursor-theme",
+                Value::String("Loop".into()),
+            ),
+        ],
+    );
+    // The cursor theme inherits a theme that inherits it back, after a
+    // copy of it without an Inherits line, a blank name and a path.
+    tree.file(
+        "/home/user/.icons/Loop/index.theme",
+        "[Icon Theme]\nName=Loop\n",
+    )
+    .file(
+        "/usr/share/icons/Loop/index.theme",
+        "[Icon Theme]\nInherits=Back, ,../x\n",
+    )
+    .file(
+        "/usr/share/icons/Back/index.theme",
+        "[Icon Theme]\nInherits=Loop\n",
+    );
+    let found = proposals(&tree, &MissingTheme);
+    let messages: Vec<&str> = found.iter().map(|p| p.finding.message.as_str()).collect();
+    assert_eq!(
+        messages,
+        [
+            "the GTK theme 'a/b' (org.gnome.desktop.interface gtk-theme) is not installed",
+            "the icon theme 'Gone' (org.gnome.desktop.interface icon-theme) is not installed",
+            "the cursor theme 'Loop' (org.gnome.desktop.interface cursor-theme) is not installed",
+        ]
+    );
+    // GTK's own themes need no folder.
+    let tree = system(
+        true,
+        &[(
+            "/org/gnome/desktop/interface/gtk-theme",
+            Value::String("HighContrast".into()),
+        )],
+    );
+    assert!(proposals(&tree, &MissingTheme).is_empty());
+}
+
+#[test]
+fn look_001_a_locked_missing_theme_and_a_theme_key_that_is_no_string() {
+    let tree = system(true, &[]);
+    tree.file("/etc/dconf/profile/user", "user-db:user\nsystem-db:site\n")
+        .file(
+            "/etc/dconf/db/site",
+            gvdb(
+                &[(
+                    "/org/gnome/desktop/interface/gtk-theme",
+                    variant(&Value::String("Gone".into())),
+                )],
+                &["/org/gnome/desktop/interface/gtk-theme"],
+            ),
+        );
+    let found = proposals(&tree, &MissingTheme);
+    assert_eq!(found[0].repair, Repair::Refused(Reason::Locked));
+    // A theme key of another type names no theme.
+    let tree = system(true, &[]);
+    schemas_with(
+        &tree,
+        r#"<key name="icon-theme" type="s"><default>'Adwaita'</default></key>"#,
+        r#"<key name="icon-theme" type="i"><default>0</default></key>"#,
+    );
+    assert!(proposals(&tree, &MissingTheme).is_empty());
+}
+
+#[test]
+fn kbd_001_without_xkb_options_regolith_keys_inputd_or_custom_bindings() {
+    let user = [(
+        "/org/gnome/settings-daemon/plugins/media-keys/screensaver",
+        strs(&["<Super>L"]),
+    )];
+    // Without the input-sources schema there is no XKB option to judge.
+    let tree = system(true, &user);
+    schemas_with(&tree, INPUT_SOURCES_SCHEMA, "");
+    let found = proposals(&tree, &Shortcuts);
+    assert!(!found.is_empty());
+    assert!(
+        found
+            .iter()
+            .all(|p| !p.finding.message.contains("xkb-options"))
+    );
+    // An xkb-options key of another type is no shortcut.
+    let tree = system(true, &user);
+    schemas_with(
+        &tree,
+        r#"<key name="xkb-options" type="as"><default>[]</default></key>"#,
+        r#"<key name="xkb-options" type="s"><default>''</default></key>"#,
+    );
+    let found = proposals(&tree, &Shortcuts);
+    assert!(!found.is_empty());
+    assert!(
+        found
+            .iter()
+            .all(|p| !p.finding.message.contains("xkb-options"))
+    );
+    // Without Regolith's shortcuts nothing collides.
+    let tree = system(true, &user);
+    std::fs::remove_file(tree.path(REGOLITH_OVERRIDE)).unwrap();
+    assert!(proposals(&tree, &Shortcuts).is_empty());
+    // Without regolith-inputd sway reads no shortcut; with sway gone, the
+    // i3 finding says so.
+    let tree = system(true, &user);
+    without_inputd(&tree);
+    let found = proposals(&tree, &Shortcuts);
+    assert!(!found.is_empty());
+    assert!(found.iter().all(|p| p.finding.sessions == [Session::I3]));
+    assert!(
+        found
+            .iter()
+            .all(|p| p.finding.message.ends_with("the sway session does not")),
+        "{found:#?}"
+    );
+    std::fs::remove_file(tree.path("/usr/share/wayland-sessions/regolith-wayland.desktop"))
+        .unwrap();
+    let found = proposals(&tree, &Shortcuts);
+    assert!(
+        found.iter().all(|p| p
+            .finding
+            .message
+            .ends_with("the sway session is not installed")),
+        "{found:#?}"
+    );
+    // A custom keybinding schema that is missing, or whose binding is no
+    // string, gives no custom collision.
+    let custom = [
+        (
+            "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings",
+            strs(&["/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/custom0/"]),
+        ),
+        (
+            "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/custom0/binding",
+            Value::String("<Mod4>space".into()),
+        ),
+    ];
+    let schema = r#"  <schema id="org.gnome.settings-daemon.plugins.media-keys.custom-keybinding">
+    <key name="binding" type="s"><default>''</default></key>
+  </schema>
+"#;
+    for replacement in [
+        String::new(),
+        schema.replace(r#"type="s"><default>''"#, r#"type="i"><default>0"#),
+    ] {
+        let tree = system(true, &custom);
+        schemas_with(&tree, schema, &replacement);
+        assert!(proposals(&tree, &Shortcuts).is_empty());
+    }
+}
+
+#[test]
+fn pwr_002_power_plugin_keys_readers_and_no_home() {
+    let user = [(
+        "/org/gnome/settings-daemon/plugins/power/sleep-inactive-ac-type",
+        Value::String("nothing".into()),
+    )];
+    let tree = system(false, &user);
+    schemas_with(&tree, "</schemalist>", POWER_SCHEMA);
+    tree.file(
+        "/usr/share/gnome-session/sessions/regolith-x11.session",
+        "[GNOME Session]\nRequiredComponents=org.gnome.SettingsDaemon.Keyboard;gnome-flashback;regolith-x11;\n",
+    );
+    let found = proposals(&tree, &IgnoredPower);
+    let messages: Vec<&str> = found.iter().map(|p| p.finding.message.as_str()).collect();
+    assert!(
+        messages.contains(&"the user's settings set org.gnome.settings-daemon.plugins.power sleep-inactive-ac-type, which nothing reads in the i3 session: gnome-settings-daemon's power plugin is not part of the session"),
+        "{messages:#?}"
+    );
+    // Without a home there is no user setting to judge.
+    assert!(
+        IgnoredPower
+            .fixes(&context(&tree, false))
+            .unwrap()
+            .is_empty()
+    );
+    // With powerd, the power plugin's keys and no idle or lock keys.
+    let tree = system(true, &user);
+    let schemas = SCHEMAS
+        .replace(
+            r#"  <schema id="org.gnome.desktop.session" path="/org/gnome/desktop/session/">
+    <key name="idle-delay" type="u"><default>300</default></key>
+  </schema>
+"#,
+            "",
+        )
+        .replace("</schemalist>", POWER_SCHEMA);
+    tree.file(&format!("{DIR}/org.gnome.gschema.xml"), schemas);
+    assert!(proposals(&tree, &IgnoredPower).is_empty());
+}
+
+#[test]
+fn disp_002_an_invalid_user_value_is_ignored() {
+    let tree = system(
+        true,
+        &[(
+            "/org/gnome/desktop/interface/text-scaling-factor",
+            Value::Double(5.0),
+        )],
+    );
+    let found = proposals(&tree, &Scaling);
+    assert!(
+        found.iter().any(|p| p.finding.message.starts_with(
+            "the user's value 5.0 for org.gnome.desktop.interface text-scaling-factor is ignored: it is not a valid value for the key ("
+        )),
+        "{found:#?}"
+    );
+}
+
+#[test]
+fn ses_007_passes_over_a_regolith_default_the_session_does_not_read() {
+    let tree = system(
+        true,
+        &[("/org/gnome/gnome-flashback/desktop", Value::Bool(true))],
+    );
+    tree.file(
+        REGOLITH_OVERRIDE,
+        format!("{OVERRIDE}\n[org.gnome.gnome-flashback:Regolith-Wayland]\ndesktop=false\n"),
+    );
+    let found = proposals(&tree, &LostDefaults);
+    assert_eq!(found.len(), 1, "{found:#?}");
+    assert_eq!(found[0].finding.sessions, [Session::I3]);
 }
