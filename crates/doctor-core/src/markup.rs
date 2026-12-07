@@ -220,10 +220,8 @@ impl Reader<'_> {
             };
             self.advance(1);
             let start = self.pos;
+            // GMarkup takes any character but the quote, `<` included.
             while self.pos < self.s.len() && self.s[self.pos] != quote {
-                if self.s[self.pos] == b'<' {
-                    return self.fail("'<' in an attribute value");
-                }
                 self.advance(1);
             }
             if self.pos >= self.s.len() {
@@ -355,5 +353,20 @@ mod tests {
         ] {
             assert!(parse(bad).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn a_less_than_sign_in_an_attribute_value_is_kept_as_glib_does() {
+        // GMarkup takes `<` in a quoted attribute value as an ordinary
+        // character: glib-compile-schemas --strict accepts
+        // `<schemalist gettext-domain='a<b'>`.
+        let root = parse("<a b='x<y' c=\"<&lt;\"/>").unwrap();
+        assert_eq!(
+            root.attributes,
+            [
+                ("b".to_owned(), "x<y".to_owned()),
+                ("c".to_owned(), "<<".to_owned())
+            ]
+        );
     }
 }
