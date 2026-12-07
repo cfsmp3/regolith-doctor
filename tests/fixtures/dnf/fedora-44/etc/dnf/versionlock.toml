@@ -1,0 +1,87 @@
+version = "1.0"
+
+[[packages]]
+name = "jq"
+comment = "Added by 'versionlock add' command on 2026-12-07 03:20:01"
+
+[[packages.conditions]]
+key = "evr"
+comparator = "="
+value = "1.8.1-3.fc44"
+
+[[packages]]
+name = "oniguruma"
+comment = "Added by 'versionlock exclude' command on 2026-12-07 03:20:02"
+
+[[packages.conditions]]
+key = "evr"
+comparator = "!="
+value = "6.9.10-4.fc44"
+
+[[packages.conditions]]
+key = "evr"
+comparator = "!="
+value = "6.9.10-4.fc44"
+
+[[packages]]
+name = "regolith-wm-user-programs"
+comment = "Added by 'versionlock add' command on 2026-12-07 03:20:02"
+
+[[packages.conditions]]
+key = "evr"
+comparator = "="
+value = "4.13.1-1.20261120.193158git93f1ff7.fc44"
+
+[[packages]]
+name = "regolith-wm-user-programs"
+comment = "Added by 'versionlock add' command on 2026-12-07 03:20:02"
+
+[[packages.conditions]]
+key = "evr"
+comparator = "="
+value = "4.13.1-1.20261120.203818git0fd5dbd.fc44"
+
+[[packages]]
+name = "regolith-wm-user-programs"
+comment = "Added by 'versionlock add' command on 2026-12-07 03:20:02"
+
+[[packages.conditions]]
+key = "evr"
+comparator = "="
+value = "4.13.1-1.20261202.170433git83a3072.fc44"
+
+[[packages]]
+name = "regolith-wm-user-programs"
+comment = "Added by 'versionlock add' command on 2026-12-07 03:20:02"
+
+[[packages.conditions]]
+key = "evr"
+comparator = "="
+value = "4.13.1-1.20261204.223315gitb5ff699.fc44"
+
+[[packages]]
+name = "regolith-wm-user-programs"
+comment = "Added by 'versionlock add' command on 2026-12-07 03:20:02"
+
+[[packages.conditions]]
+key = "evr"
+comparator = "="
+value = "4.13.1-1.20261204.235934git0d66750.fc44"
+
+[[packages]]
+name = "regolith-wm-user-programs"
+comment = "Added by 'versionlock add' command on 2026-12-07 03:20:02"
+
+[[packages.conditions]]
+key = "evr"
+comparator = "="
+value = "4.13.1-1.20261205.085709git48785b2.fc44"
+
+[[packages]]
+name = "regolith-wm-user-programs"
+comment = "Added by 'versionlock add' command on 2026-12-07 03:20:02"
+
+[[packages.conditions]]
+key = "evr"
+comparator = "="
+value = "4.13.1-1.20261206.014614git0af59d7.fc44"
