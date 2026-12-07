@@ -351,6 +351,45 @@ fn graded_line(severity: &str, line: u64, class: &str) -> (String, u64, String) 
 }
 
 #[test]
+fn a_misspelled_key_behind_the_old_prefix_is_unknown_and_renamed_to_the_real_key() {
+    // Regolith 2 spelled the window manager keys `i3-wm.`; a key whose new
+    // name nothing reads is neither renamed (XRES-002) nor known.
+    let tree = Tree::new("old-prefix-typo");
+    let before =
+        "i3-wm.gaps.innner.size: 8\ni3-wm.gaps.inner.size: 6\ni3-wm.nothing.reads.this: 1\n";
+    tree.file(USER_FILE, before);
+    assert_eq!(
+        of_check(&tree, "XRES-001"),
+        [
+            graded_line("warning", 1, "guided"),
+            graded_line("warning", 3, "report-only")
+        ]
+    );
+    let (_, json) = tree.json(&["check", "--id", "XRES-001"]);
+    let message = json["findings"][0]["message"].as_str().unwrap();
+    assert!(message.contains("`wm.gaps.inner.size`"), "{message}");
+    // The correctly spelled old name stays XRES-002's.
+    assert_eq!(
+        of_check(&tree, "XRES-002"),
+        [graded_line("warning", 2, "auto")]
+    );
+    // The fix renames the key to the real one, prefix and spelling at once.
+    let out = tree.doctor(&["fix", "--id", "XRES-001"], "y\n");
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        tree.read(USER_FILE),
+        before
+            .replace("i3-wm.gaps.innner.size", "wm.gaps.inner.size")
+            .as_bytes()
+    );
+}
+
+#[test]
 fn an_unknown_key_close_to_a_known_one_is_renamed_after_asking() {
     let tree = Tree::new("unknown");
     let before = "wm.gaps.innner.size: 8\nwm.nothing.reads.this: 1\nURxvt*font: x\nXft.dpi: 96\n";
