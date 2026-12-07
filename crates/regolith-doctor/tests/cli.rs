@@ -345,6 +345,8 @@ impl Tree {
         let out = Command::new(env!("CARGO_BIN_EXE_regolith-doctor"))
             .args(["--root", self.0.to_str().unwrap(), "--json", "check"])
             .env_clear()
+            // Under a coverage run, the profile file of the instrumented binary.
+            .envs(std::env::var_os("LLVM_PROFILE_FILE").map(|v| ("LLVM_PROFILE_FILE", v)))
             .output()
             .unwrap();
         (out.status.code().unwrap(), out.stdout)

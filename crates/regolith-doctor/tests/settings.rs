@@ -63,6 +63,8 @@ fn doctor(root: &Path, args: &[&str]) -> Output {
         .arg(root)
         .args(args)
         .env_clear()
+        // Under a coverage run, the profile file of the instrumented binary.
+        .envs(std::env::var_os("LLVM_PROFILE_FILE").map(|v| ("LLVM_PROFILE_FILE", v)))
         .output()
         .expect("binary runs")
 }

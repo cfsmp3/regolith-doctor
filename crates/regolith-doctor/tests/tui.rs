@@ -108,6 +108,8 @@ impl Console {
         let child = Command::new(env!("CARGO_BIN_EXE_regolith-doctor"))
             .args(["--root", root, "tui"])
             .env_clear()
+            // Under a coverage run, the profile file of the instrumented binary.
+            .envs(std::env::var_os("LLVM_PROFILE_FILE").map(|v| ("LLVM_PROFILE_FILE", v)))
             .env("TERM", term)
             .env("LANG", "C.UTF-8")
             .stdin(slave.try_clone().expect("slave"))
