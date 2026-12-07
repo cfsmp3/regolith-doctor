@@ -182,4 +182,12 @@ mod tests {
             ["mod", "i3-wm.foo", "x"]
         );
     }
+
+    #[test]
+    fn an_empty_name_replaces_nothing_and_leftovers_come_once() {
+        let mut table = Table::default();
+        table.define_i3("", "x");
+        assert_eq!(table.expand_i3("set $a b"), "set $a b");
+        assert_eq!(leftovers("exec $prog $prog"), ["prog"]);
+    }
 }

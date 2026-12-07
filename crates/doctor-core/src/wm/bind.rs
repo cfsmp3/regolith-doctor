@@ -104,13 +104,6 @@ pub struct Parsed {
     pub identity: Identity,
 }
 
-impl Parsed {
-    /// Whether the binding carries a flag.
-    pub fn has_flag(&self, flag: &str) -> bool {
-        self.flags.iter().any(|f| f == flag)
-    }
-}
-
 /// The official spelling and value of a keysym name, found as sway finds
 /// it: an exact name first for the spelling, otherwise the names equal
 /// without case, the lower-case one preferred.
@@ -639,5 +632,74 @@ mod tests {
             sway_only("bindsym --locked --no-warn super+x exec y"),
             ["--locked", "--no-warn", "super"]
         );
+    }
+
+    #[test]
+    fn sway_reads_keycodes_devices_and_mouse_flags() {
+        assert_eq!(BindKind::Bindcode.as_str(), "bindcode");
+        assert_eq!(BindKind::Bindswitch.as_str(), "bindswitch");
+        // A keycode is compared as a number, whatever its spelling.
+        let code = sway("bindcode --input-device=1:1:kbd --release --inhibited Mod4+036 exec a");
+        assert_eq!(code.kind, BindKind::Bindcode);
+        assert_eq!(
+            code.flags,
+            ["--inhibited", "--input-device=1:1:kbd", "--release"]
+        );
+        assert_eq!(
+            code.identity,
+            Identity::Sway {
+                input: "1:1:kbd".to_owned(),
+                input_type: KEYCODE,
+                flags: RELEASE | INHIBITED,
+                group: None,
+                modifiers: 1 << 6,
+                keys: vec!["code:36".to_owned()],
+            }
+        );
+        assert_eq!(
+            sway("bindcode x a").identity,
+            Identity::Sway {
+                input: "*".to_owned(),
+                input_type: KEYCODE,
+                flags: 0,
+                group: None,
+                modifiers: 0,
+                keys: vec!["code:x".to_owned()],
+            }
+        );
+        // A button, or a mouse flag, makes a keycode binding a mouse one;
+        // --exclude-titlebar takes the titlebar away again.
+        let mouse = |line: &str, kind: u8, bits: u32| {
+            matches!(
+                sway(line).identity,
+                Identity::Sway { input_type, flags, .. } if input_type == kind && flags == bits
+            )
+        };
+        assert!(mouse("bindcode button3 x", MOUSECODE, TITLEBAR));
+        assert!(mouse(
+            "bindcode --border 275 x",
+            MOUSECODE,
+            BORDER | TITLEBAR
+        ));
+        assert!(mouse("bindsym --exclude-titlebar button1 x", MOUSESYM, 0));
+        // Only a button that comes first makes a mouse binding.
+        assert!(mouse("bindsym a+button3 x", KEYSYM, 0));
+        assert_eq!(sway("bindsym Mode_switch x").key, "Mode_switch");
+        for refused in [
+            "bind x a",
+            "bindsym",
+            "bindswitch lid:on",
+            "bindsym Mod4+Shift+ x",
+        ] {
+            assert!(parse_sway(&split_args(refused)).is_none(), "{refused}");
+        }
+        assert!(parse_i3(BindKind::Bindsym, "--release ").is_none());
+        // Flags only sway has are kept once; a line with flags only has no
+        // modifiers to report.
+        assert_eq!(
+            sway_only("bindsym --release --locked --locked Alt+x y"),
+            ["--locked", "Alt"]
+        );
+        assert_eq!(sway_only("bindsym --to-code"), ["--to-code"]);
     }
 }

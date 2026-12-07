@@ -271,14 +271,13 @@ pub fn validate(
         Wm::Sway => spawn::sway_check(input, home),
     };
     let output = match output {
-        Ok(output) => output,
         // An executable file that cannot be started (not a program the
         // kernel can run) is a checker that failed: no messages.
         Err(RunError::Spawn { .. }) => {
             result.status = Status::Checked;
             return Ok(result);
         }
-        Err(e) => return Err(e),
+        other => other?,
     };
     if output.timed_out {
         result.status = Status::Timeout;
@@ -535,9 +534,9 @@ impl TerminalAlt {
             Wm::I3 => bind::parse_i3(
                 BindKind::Bindsym,
                 lines::first_word(&table.expand_i3(line)).1,
-            ),
-            Wm::Sway => bind::parse_sway(&lines::split_args(&table.expand_sway(line))),
-        }?;
+            )?,
+            Wm::Sway => bind::parse_sway(&lines::split_args(&table.expand_sway(line)))?,
+        };
         let order: HashMap<Origin, usize> = defaults
             .statements
             .iter()
@@ -1174,8 +1173,9 @@ fn attribute(
                 message.line = sources.physical(path, number);
             }
         }
-        (Kind::Duplicate, Detail::Duplicate { .. })
-        | (Kind::Overwrite, Detail::Overwrite { .. }) => {
+        // A duplicate or overwrite whose detail could not be read matches
+        // no binding.
+        (Kind::Duplicate | Kind::Overwrite, _) => {
             let found = same_key_binding(defaults, &raw.detail);
             if let Some((origin, earlier)) = found {
                 message.path = Some(origin.path);
@@ -1183,20 +1183,20 @@ fn attribute(
                 message.related.push(earlier);
             }
         }
-        (Kind::Duplicate | Kind::Overwrite, _) => {}
         (Kind::Directory | Kind::Unreadable, _) => {
-            if let Some(path) = &raw.file {
-                message
-                    .related
-                    .extend(include_of(defaults, sources.fs, raw.kind, path));
-            }
+            let include = raw
+                .file
+                .as_deref()
+                .and_then(|path| include_of(defaults, sources.fs, raw.kind, path));
+            message.related.extend(include);
         }
         (Kind::Variable, _) => {
-            if let Some(path) = &raw.file {
+            message.line = raw.file.as_ref().and_then(|path| {
                 let n = rejected.entry(path.clone()).or_default();
-                message.line = sources.rejected_variables(path).get(*n).copied();
+                let line = sources.rejected_variables(path).get(*n).copied();
                 *n += 1;
-            }
+                line
+            });
         }
     }
     message
@@ -1322,12 +1322,15 @@ impl Changed {
             return false;
         }
         let real = fs.canonical(path).ok().flatten();
-        let Some(file) = config.files.iter().find(|f| {
-            f.path == path || (real.is_some() && fs.canonical(&f.path).ok().flatten() == real)
-        }) else {
-            return false;
-        };
-        let Some(text) = file.lines.iter().find(|l| l.first == line).map(|l| &l.text) else {
+        let Some(text) = config
+            .files
+            .iter()
+            .find(|f| {
+                f.path == path || (real.is_some() && fs.canonical(&f.path).ok().flatten() == real)
+            })
+            .and_then(|file| file.lines.iter().find(|l| l.first == line))
+            .map(|l| &l.text)
+        else {
             return false;
         };
         text.match_indices('$').any(|(at, _)| {
@@ -2376,5 +2379,515 @@ bindsym Ctrl+Mod1+t exec --no-startup-id systemd-run --user --scope $wm.program.
             assert!(rendered.contains(&format!("\ninclude {}\n", names.terminal_alt)));
             assert!(!rendered.contains("$(/usr/bin/regolith-terminal-alt"));
         }
+    }
+
+    use crate::spawn::tests::stand_in_script;
+    use std::os::unix::fs::PermissionsExt;
+
+    /// The checker of `session` installed in `t` (an executable file at its
+    /// path), started as a script running `body`.
+    fn checker(t: &crate::testutil::TempTree, session: Session, body: &str) {
+        let program = match session {
+            Session::Sway => Program::Sway,
+            _ => Program::I3,
+        };
+        t.file(program.path(), "");
+        std::fs::set_permissions(
+            t.path(program.path()),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        stand_in_script(t, program, body);
+    }
+
+    /// `validate` of `session` in `t`, for the home [`HOME`].
+    fn validated(t: &crate::testutil::TempTree, session: Session) -> Validation {
+        let fs = RootFs::new(t.root()).unwrap();
+        let world = super::super::World::read(&fs, Some(HOME));
+        let config = world.config(&fs, session);
+        let defaults = world.config_at_defaults(&fs, session);
+        validate(&fs, &config, &defaults, Some(HOME)).unwrap()
+    }
+
+    /// A message as the tests compare it: kind, place, related places and
+    /// text.
+    type Seen = (
+        Kind,
+        Option<String>,
+        Option<u32>,
+        Vec<(String, u32)>,
+        String,
+    );
+
+    fn seen(validation: &Validation) -> Vec<Seen> {
+        validation
+            .messages
+            .iter()
+            .map(|m| {
+                (
+                    m.kind,
+                    m.path.clone(),
+                    m.line,
+                    m.related.iter().map(|o| (o.path.clone(), o.line)).collect(),
+                    m.text.clone(),
+                )
+            })
+            .collect()
+    }
+
+    fn at(path: &str, line: u32) -> (String, u32) {
+        (path.to_owned(), line)
+    }
+
+    const I3_ROOT: &str = "/etc/regolith/i3/config";
+
+    #[test]
+    fn i3s_messages_are_attributed_to_the_lines_they_are_about() {
+        let t = tree();
+        t.file(
+            I3_ROOT,
+            "set $mod Mod4\n\
+             bindsym $mod+Return nop one\n\
+             frobnicate $gap\n\
+             bindsym $mod+Return nop two\n\
+             set foo bar\n\
+             include /etc/x\n\
+             include /etc/locked\n\
+             set_from_resource $gap wm.gaps 4\n\
+             set $mod Mod4\n",
+        )
+        .file("/home/u/.Xresources", "wm.gaps: 9\n")
+        .file("/etc/other", "y\n")
+        .dir("/etc/x")
+        .file("/etc/locked", "set $a b\n");
+        std::fs::set_permissions(
+            t.path("/etc/locked"),
+            std::fs::Permissions::from_mode(0o000),
+        )
+        .unwrap();
+        checker(
+            &t,
+            Session::I3,
+            r#"cat <<'OUT'
+12/04/26 01:07:46 - Parsing configfile /etc/regolith/i3/config
+12/04/26 01:07:46 - ERROR: Malformed variable assignment, name has to start with $
+12/04/26 01:07:46 - ERROR: CONFIG: a message i3 prints that is no parse error
+12/04/26 01:07:46 - ERROR: CONFIG: Expected one of these tokens: <end>, '#'
+12/04/26 01:07:46 - ERROR: CONFIG: (in file /etc/regolith/i3/config)
+12/04/26 01:07:46 - ERROR: CONFIG: Line   3: frobnicate 9
+12/04/26 01:07:46 - ERROR: CONFIG:           ^^^^^^^^^^^^^^
+12/04/26 01:07:46 - ERROR: CONFIG:           ^^^^^^^^^^^^^^
+12/04/26 01:07:46 - ERROR: CONFIG: Expected one of these tokens: <string>
+12/04/26 01:07:46 - ERROR: CONFIG: Line   1: x
+12/04/26 01:07:46 - ERROR: CONFIG:           ^
+12/04/26 01:07:46 - ERROR: CONFIG: Expected one of these tokens: <end>
+12/04/26 01:07:46 - ERROR: CONFIG: (in file /etc/other)
+12/04/26 01:07:46 - ERROR: CONFIG: Line   1: y
+12/04/26 01:07:46 - ERROR: CONFIG:           ^
+12/04/26 01:07:47 - ERROR: Duplicate keybinding in config file:
+  state mask 0x40 with keysym Return, command "nop two"
+12/04/26 01:07:47 - ERROR: Duplicate keybinding in config file:
+  something i3 never prints
+12/04/26 01:07:47 - ERROR: Duplicate keybinding in config file:
+  state mask 0x40 with keycode 36, command "nop three"
+12/04/26 01:07:47 - ERROR: including config file /etc/x: Is a directory
+12/04/26 01:07:47 - ERROR: including config file /etc/x: Is a directory
+12/04/26 01:07:47 - ERROR: including config file /etc/locked: Permission denied
+OUT
+exit 1"#,
+        );
+        let validation = validated(&t, Session::I3);
+        std::fs::set_permissions(
+            t.path("/etc/locked"),
+            std::fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
+        assert_eq!(validation.status, Status::Checked);
+        assert_eq!(validation.exit_status, Some(1));
+        assert_eq!(validation.files, [I3_ROOT]);
+        assert_eq!(validation.program, "/usr/bin/i3");
+        let root = || Some(I3_ROOT.to_owned());
+        let duplicate = "Duplicate keybinding in config file:";
+        assert_eq!(
+            seen(&validation),
+            [
+                (
+                    Kind::Variable,
+                    root(),
+                    Some(5),
+                    vec![],
+                    "Malformed variable assignment, name has to start with $".to_owned()
+                ),
+                (
+                    Kind::ParseError,
+                    root(),
+                    Some(3),
+                    vec![],
+                    "CONFIG: Expected one of these tokens: <end>, '#'".to_owned()
+                ),
+                // No file named: no place.
+                (
+                    Kind::ParseError,
+                    None,
+                    None,
+                    vec![],
+                    "CONFIG: Expected one of these tokens: <string>".to_owned()
+                ),
+                (
+                    Kind::ParseError,
+                    Some("/etc/other".to_owned()),
+                    Some(1),
+                    vec![],
+                    "CONFIG: Expected one of these tokens: <end>".to_owned()
+                ),
+                (
+                    Kind::Duplicate,
+                    root(),
+                    Some(4),
+                    vec![at(I3_ROOT, 2)],
+                    format!("{duplicate} state mask 0x40 with keysym Return, command \"nop two\"")
+                ),
+                // A detail that cannot be read, and a key no binding has,
+                // match no binding.
+                (
+                    Kind::Duplicate,
+                    None,
+                    None,
+                    vec![],
+                    format!("{duplicate} something i3 never prints")
+                ),
+                (
+                    Kind::Duplicate,
+                    None,
+                    None,
+                    vec![],
+                    format!("{duplicate} state mask 0x40 with keycode 36, command \"nop three\"")
+                ),
+                (
+                    Kind::Directory,
+                    Some("/etc/x".to_owned()),
+                    None,
+                    vec![at(I3_ROOT, 6)],
+                    "including config file /etc/x: Is a directory".to_owned()
+                ),
+                (
+                    Kind::Unreadable,
+                    Some("/etc/locked".to_owned()),
+                    None,
+                    vec![at(I3_ROOT, 7)],
+                    "including config file /etc/locked: Permission denied".to_owned()
+                ),
+            ]
+        );
+        // Only the line using the resource the user changed is marked.
+        let noted: Vec<bool> = validation
+            .messages
+            .iter()
+            .map(|m| m.resource_defaults)
+            .collect();
+        assert_eq!(
+            noted,
+            [false, true, false, false, false, false, false, false, false]
+        );
+    }
+
+    #[test]
+    fn lines_without_a_root_a_variable_or_a_match() {
+        // No root configuration: no helper line.
+        let t = tree();
+        assert!(helper_lines(&config_of(&t, Session::I3)).is_empty());
+        assert!(!i3_rejects_variable(""));
+        let fs = RootFs::new(t.root()).unwrap();
+        assert_eq!(
+            include_of(
+                &config_of(&t, Session::I3),
+                &fs,
+                Kind::Directory,
+                "/etc/gone"
+            ),
+            None
+        );
+        // A printed combination with no key, and a binding of another kind,
+        // are not the same combination.
+        let sway = bind::parse_sway(&lines::split_args("bindsym Mod4+a nop")).unwrap();
+        assert!(!same_combo(BindKind::Bindsym, &sway.identity, "Mod4", None));
+        assert!(!same_combo(
+            BindKind::Bindswitch,
+            &sway.identity,
+            "lid:on",
+            None
+        ));
+        assert!(same_combo(
+            BindKind::Bindsym,
+            &sway.identity,
+            "Mod4+a",
+            Some("*")
+        ));
+    }
+
+    #[test]
+    fn statuses_before_the_checker_runs() {
+        // Not installed: nothing is looked at.
+        let t = crate::testutil::TempTree::new();
+        t.file(I3_ROOT, "set $mod Mod4\n");
+        let validation = validated(&t, Session::I3);
+        assert!(!validation.installed);
+        assert_eq!(
+            (validation.status, validation.root.as_deref()),
+            (Status::NotRun, Some(I3_ROOT))
+        );
+        // Installed without a root configuration.
+        let t = tree();
+        assert_eq!(validated(&t, Session::I3).status, Status::NoConfig);
+        // A root configuration, but no checker.
+        t.file(I3_ROOT, "set $mod Mod4\n");
+        assert_eq!(validated(&t, Session::I3).status, Status::Unavailable);
+        // An include line that would run a command.
+        t.file(I3_ROOT, "include $(echo /tmp/x)\n");
+        checker(&t, Session::I3, "exit 0");
+        let validation = validated(&t, Session::I3);
+        assert_eq!(validation.status, Status::NotRun);
+        assert_eq!(
+            validation.reason,
+            Some(Reason {
+                kind: "runs-commands",
+                path: I3_ROOT.to_owned(),
+                line: 1
+            })
+        );
+        let words: Vec<String> = [
+            Status::Checked,
+            Status::NotRun,
+            Status::Unavailable,
+            Status::Timeout,
+            Status::NoConfig,
+        ]
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+        assert_eq!(
+            words,
+            ["checked", "not-run", "unavailable", "timeout", "no-config"]
+        );
+    }
+
+    #[test]
+    fn a_checker_that_cannot_start_or_runs_too_long() {
+        let t = tree();
+        t.file(I3_ROOT, "set $mod Mod4\n");
+        checker(&t, Session::I3, "exit 0");
+        std::fs::remove_file(t.path("I3")).unwrap();
+        let validation = validated(&t, Session::I3);
+        assert_eq!(
+            (validation.status, validation.exit_status),
+            (Status::Checked, None)
+        );
+        assert!(validation.messages.is_empty());
+        checker(&t, Session::I3, "exec sleep 30");
+        let started = std::time::Instant::now();
+        let validation = validated(&t, Session::I3);
+        assert_eq!(validation.status, Status::Timeout);
+        assert!(started.elapsed() >= spawn::TIMEOUT);
+    }
+
+    const SWAY_ROOT: &str = "/etc/regolith/sway/config";
+
+    #[test]
+    fn sways_messages_are_attributed_and_changed_resources_noted() {
+        let t = tree();
+        t.file(
+            SWAY_ROOT,
+            "set $mod Mod4\n\
+             set_from_resource $gap wm.gaps 4\n\
+             bindsym $mod+Return exec a\n\
+             bindsym $mod+Return exec b\n\
+             bindswitch lid:on exec x\n\
+             bindswitch lid:on exec y\n\
+             gaps inner $gap \\\n\
+             \x20 frob\n\
+             include /etc/x\n\
+             include /etc/locked\n\
+             bar {\n\
+             \x20 id main\n\
+             }\n",
+        )
+        .file("/home/u/.Xresources", "wm.gaps: 9\n")
+        .dir("/etc/x")
+        .file("/etc/locked", "set $a b\n");
+        std::fs::set_permissions(
+            t.path("/etc/locked"),
+            std::fs::Permissions::from_mode(0o000),
+        )
+        .unwrap();
+        checker(
+            &t,
+            Session::Sway,
+            r#"cat >&2 <<'OUT'
+00:00:00.005 [INFO] [sway/config.c:422] Loading config from /etc/regolith/sway/config
+00:00:00.010 [ERROR] [sway/config.c:900] Error on line 8 'gaps inner 9   frob': Invalid gaps command (/etc/regolith/sway/config)
+00:00:00.011 [INFO] [sway/commands/bind.c:470] Overwriting binding 'Mod4+Return' for device '*' to `exec b` from `exec a`
+00:00:00.012 [INFO] [sway/commands/bind.c:470] Overwriting binding 'lid:on' to `exec y` from `exec x`
+00:00:00.013 [ERROR] [sway/config.c:600] /etc/x is a directory not a config file
+00:00:00.014 [ERROR] [sway/config.c:610] Unable to open /etc/locked for reading
+00:00:00.015 [ERROR] [sway/config.c:900] Error on line 12 'id main': Id 'main' already defined for another bar. Id unchanged (main) (/etc/regolith/sway/config)
+sway: not a log line
+OUT
+exit 0"#,
+        );
+        let validation = validated(&t, Session::Sway);
+        std::fs::set_permissions(
+            t.path("/etc/locked"),
+            std::fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
+        assert_eq!(
+            (
+                validation.status,
+                validation.exit_status,
+                validation.program
+            ),
+            (Status::Checked, Some(0), "/usr/bin/sway")
+        );
+        assert_eq!(validation.files, [SWAY_ROOT]);
+        let root = || Some(SWAY_ROOT.to_owned());
+        assert_eq!(
+            seen(&validation),
+            [
+                (
+                    Kind::ParseError,
+                    root(),
+                    Some(7),
+                    vec![],
+                    "Error on line 8 'gaps inner 9   frob': Invalid gaps command (/etc/regolith/sway/config)".to_owned()
+                ),
+                (
+                    Kind::Overwrite,
+                    root(),
+                    Some(4),
+                    vec![at(SWAY_ROOT, 3)],
+                    "Overwriting binding 'Mod4+Return' for device '*' to `exec b` from `exec a`".to_owned()
+                ),
+                (
+                    Kind::Overwrite,
+                    root(),
+                    Some(6),
+                    vec![at(SWAY_ROOT, 5)],
+                    "Overwriting binding 'lid:on' to `exec y` from `exec x`".to_owned()
+                ),
+                (
+                    Kind::Directory,
+                    Some("/etc/x".to_owned()),
+                    None,
+                    vec![at(SWAY_ROOT, 9)],
+                    "/etc/x is a directory not a config file".to_owned()
+                ),
+                (
+                    Kind::Unreadable,
+                    Some("/etc/locked".to_owned()),
+                    None,
+                    vec![at(SWAY_ROOT, 10)],
+                    "Unable to open /etc/locked for reading".to_owned()
+                ),
+                (
+                    Kind::BarId,
+                    root(),
+                    Some(12),
+                    vec![],
+                    "Error on line 12 'id main': Id 'main' already defined for another bar. Id unchanged (main) (/etc/regolith/sway/config)".to_owned()
+                ),
+            ]
+        );
+        // Only the gaps line uses the resource the user changed.
+        let noted: Vec<bool> = validation
+            .messages
+            .iter()
+            .map(|m| m.resource_defaults)
+            .collect();
+        assert_eq!(noted, [true, false, false, false, false, false]);
+    }
+
+    #[test]
+    fn messages_about_the_staged_files_of_a_run_name_the_real_ones() {
+        let t = alt_tree(Session::Sway, ALT_SWAY);
+        t.file(
+            "/home/u/.config/regolith3/sway/config.d/50_mine",
+            "bindsym Ctrl+Alt+t exec mine\n",
+        );
+        checker(
+            &t,
+            Session::Sway,
+            r#"P=$(dirname "$4")
+cat >&2 <<OUT
+00:00:00.001 [INFO] [sway/config.c:422] Loading config from $P/config
+00:00:00.002 [INFO] [sway/config.c:422] Loading config from $P/regolith3/wm-partials/sway
+00:00:00.003 [INFO] [sway/config.c:422] Loading config from $P/regolith3/terminal-alt/sway
+00:00:00.004 [INFO] [sway/commands/bind.c:470] Overwriting binding 'Ctrl+Alt+t' for device '*' to \`exec mine\` from \`exec --no-startup-id systemd-run --user --scope /usr/bin/x-terminal-emulator\`
+00:00:00.005 [ERROR] [sway/config.c:900] Error on line 1 '# a source': x ($P/regolith3/wm-partials/sway)
+OUT
+exit 1"#,
+        );
+        let validation = validated(&t, Session::Sway);
+        assert_eq!(validation.status, Status::Checked);
+        assert_eq!(
+            validation.files.first().map(String::as_str),
+            Some(SWAY_ROOT)
+        );
+        assert_eq!(
+            validation.files.last().map(String::as_str),
+            Some("$XDG_RUNTIME_DIR/regolith3/terminal-alt/sway")
+        );
+        assert!(
+            validation
+                .files
+                .contains(&"/home/u/.config/regolith3/sway/config.d/50_mine".to_owned()),
+            "{:?}",
+            validation.files
+        );
+        assert_eq!(
+            seen(&validation),
+            [
+                (
+                    Kind::Overwrite,
+                    Some("/home/u/.config/regolith3/sway/config.d/50_mine".to_owned()),
+                    Some(1),
+                    vec![at(&alt_partial(Session::Sway), 2)],
+                    "Overwriting binding 'Ctrl+Alt+t' for device '*' to `exec mine` from `exec --no-startup-id systemd-run --user --scope /usr/bin/x-terminal-emulator`".to_owned()
+                ),
+                // The comment line naming a source belongs to no partial.
+                (
+                    Kind::ParseError,
+                    None,
+                    None,
+                    vec![],
+                    "Error on line 1 '# a source': x ($XDG_RUNTIME_DIR/regolith3/wm-partials/sway)".to_owned()
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_terminal_alt_line_whose_default_does_not_qualify_refuses() {
+        let t = alt_tree(Session::I3, ALT_I3);
+        // The user's resource makes the combination one word; the default
+        // the checker reads does not.
+        t.file(
+            "/usr/share/regolith/common/config.d/15_base_launchers",
+            "set_from_resource $wm.binding.terminal_alt wm.binding.terminal_alt Ctrl+Alt+t'x\n",
+        )
+        .file(
+            "/home/u/.Xresources",
+            "wm.binding.terminal_alt: Ctrl+Alt+t\n",
+        );
+        checker(&t, Session::I3, "exit 0");
+        let validation = validated(&t, Session::I3);
+        assert_eq!(validation.status, Status::NotRun);
+        assert_eq!(
+            validation.reason,
+            Some(Reason {
+                kind: "runs-commands",
+                path: alt_partial(Session::I3),
+                line: 2
+            })
+        );
     }
 }

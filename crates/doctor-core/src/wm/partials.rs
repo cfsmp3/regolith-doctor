@@ -352,4 +352,20 @@ mod tests {
         assert!(ignored_name(".hidden"));
         assert!(!leftover_name(".hidden"));
     }
+
+    #[test]
+    fn links_to_dev_null_absolute_or_in_a_loop() {
+        let t = TempTree::new();
+        t.link(&format!("{US}/10_abs"), "/dev/null")
+            .link(&format!("{US}/20_dot"), "./../config.d/./10_abs")
+            .link(&format!("{US}/30_a"), "30_b")
+            .link(&format!("{US}/30_b"), "30_a")
+            .dir(&format!("{SS}/40_dir"));
+        let fs = RootFs::new(t.root()).unwrap();
+        assert!(leads_to_dev_null(&fs, &format!("{US}/10_abs")));
+        assert!(leads_to_dev_null(&fs, &format!("{US}/20_dot")));
+        assert!(!leads_to_dev_null(&fs, &format!("{US}/30_a")));
+        // A directory among the shipped partials is no partial.
+        assert!(names(&select(&fs, &dirs())).is_empty());
+    }
 }

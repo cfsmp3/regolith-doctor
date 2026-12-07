@@ -309,3 +309,159 @@ fn programs_are_normalised() {
     assert_eq!(program("systemd-run --user --scope -- foo"), "--");
     assert_eq!(program(""), "");
 }
+
+#[test]
+fn blocks_bars_modes_and_bindings_of_every_spelling() {
+    let t = tree();
+    t.file(
+        "/etc/regolith/i3/config",
+        "bar {\n  status_command i3status -c \"x y\"\n}\n\
+         mode --pango_markup \"<b>resize</b>\" {\n  bindsym x nop\n  nested {\n    bindsym y nop\n  }\n}\n\
+         bindcode 36 nop a\nbind 37 nop b\n\
+         set_from_resource nodollar key value\nexec --no-startup-id\nexec /usr/bin/foo\n",
+    )
+    .file(
+        "/etc/regolith/sway/config",
+        "bar {\n  id\n}\ninput * {\n  xkb_layout us\n}\n",
+    );
+    let c = config(&t, Session::I3);
+    assert_eq!(
+        c.bars[0].status_command.as_deref(),
+        Some("i3status -c \"x y\"")
+    );
+    let bindings: Vec<(&str, &str, &str)> = c
+        .bindings
+        .iter()
+        .map(|b| (b.mode.as_str(), b.key.as_str(), b.command.as_str()))
+        .collect();
+    // The nested block's binding is no binding of the mode.
+    assert_eq!(
+        bindings,
+        [
+            ("<b>resize</b>", "x", "nop"),
+            ("default", "36", "nop a"),
+            ("default", "37", "nop b")
+        ]
+    );
+    // A `set_from_resource` whose name has no `$` defines nothing.
+    assert!(c.variables.is_empty());
+    // An exec without a program starts the same program as no other.
+    assert_eq!(c.execs[0].program, "");
+    assert!(!c.execs[0].same_program(&c.execs[0]));
+    assert!(c.execs[1].same_program(&c.execs[1]));
+    // A sway bar's id line without an id keeps the assigned one.
+    assert_eq!(config(&t, Session::Sway).bars[0].id, "bar-0");
+}
+
+#[test]
+fn includes_of_other_kinds_of_file_and_home_paths() {
+    use std::os::unix::fs::PermissionsExt;
+    let t = tree();
+    t.file(
+        "/etc/regolith/i3/config",
+        "include /run/sock\ninclude ~nobody/x\ninclude ~/.config/a\ninclude /usr/share/regolith/locked\n",
+    )
+    .socket("/run/sock")
+    .file("/home/u/.config/a", "set $a A\n")
+    .file("/usr/share/regolith/locked", "set $b B\n");
+    std::fs::set_permissions(
+        t.path("/usr/share/regolith/locked"),
+        std::fs::Permissions::from_mode(0o000),
+    )
+    .unwrap();
+    let c = config(&t, Session::I3);
+    // A socket is neither read nor skipped; `~nobody` is no home path.
+    assert_eq!(paths(&c), ["/etc/regolith/i3/config", "/home/u/.config/a"]);
+    assert!(c.skipped.is_empty());
+    let unreadable: Vec<&str> = c.unreadable.iter().map(|u| u.path.as_str()).collect();
+    assert_eq!(unreadable, ["/usr/share/regolith/locked"]);
+    // Without a home, a home path is not followed.
+    let fs = RootFs::new(t.root()).unwrap();
+    let c = World::read(&fs, None).config(&fs, Session::I3);
+    assert_eq!(paths(&c), ["/etc/regolith/i3/config"]);
+    std::fs::set_permissions(
+        t.path("/usr/share/regolith/locked"),
+        std::fs::Permissions::from_mode(0o644),
+    )
+    .unwrap();
+}
+
+#[test]
+fn partials_switched_off_or_passed_over() {
+    use std::os::unix::fs::PermissionsExt;
+    let t = tree();
+    t.file(
+        "/etc/regolith/i3/config",
+        "include $(/usr/bin/regolith-wm-partials i3)\n",
+    )
+    .file("/usr/share/regolith/i3/config.d/40_d", "set $d D\n")
+    .file("/home/u/.config/regolith3/i3/config.d/40_d", "")
+    .dir("/home/u/.config/regolith3/i3/config.d/50_dir")
+    .file(
+        "/home/u/.config/regolith3/i3/config.d/60_locked",
+        "set $l L\n",
+    );
+    std::fs::set_permissions(
+        t.path("/home/u/.config/regolith3/i3/config.d/60_locked"),
+        std::fs::Permissions::from_mode(0o000),
+    )
+    .unwrap();
+    let c = config(&t, Session::I3);
+    std::fs::set_permissions(
+        t.path("/home/u/.config/regolith3/i3/config.d/60_locked"),
+        std::fs::Permissions::from_mode(0o644),
+    )
+    .unwrap();
+    assert_eq!(
+        skipped(&c),
+        [
+            (
+                "/usr/share/regolith/i3/config.d/40_d",
+                SkipReason::SwitchedOff
+            ),
+            (
+                "/home/u/.config/regolith3/i3/config.d/50_dir",
+                SkipReason::PassedOver
+            ),
+            (
+                "/home/u/.config/regolith3/i3/config.d/60_locked",
+                SkipReason::PassedOver
+            ),
+        ]
+    );
+    assert_eq!(paths(&c), ["/etc/regolith/i3/config"]);
+}
+
+#[test]
+fn package_files_dpkg_leaves_out_or_cannot_list() {
+    use std::os::unix::fs::PermissionsExt;
+    let t = tree();
+    t.file(
+        "/etc/regolith/i3/config",
+        "include /usr/share/regolith/common/config.d/10_a\n",
+    )
+    .file("/usr/share/regolith/common/config.d/10_a", "set $a A\n")
+    .file(
+        "/etc/dpkg/dpkg.cfg.d/excludes",
+        "path-exclude=/usr/share/regolith/common/*\n",
+    );
+    assert_eq!(config(&t, Session::I3).files[1].package, None);
+    std::fs::remove_file(t.path("/etc/dpkg/dpkg.cfg.d/excludes")).unwrap();
+    assert_eq!(
+        config(&t, Session::I3).files[1].package.as_deref(),
+        Some("regolith-wm-config")
+    );
+    let list = t.path("/var/lib/dpkg/info/regolith-wm-config.list");
+    std::fs::set_permissions(&list, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let package = config(&t, Session::I3).files[1].package.clone();
+    std::fs::set_permissions(&list, std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert_eq!(package, None);
+}
+
+#[test]
+fn globs_from_the_root_and_names_that_do_not_match() {
+    let t = TempTree::new();
+    t.file("/a1", "").file("/b1", "").dir("/a2");
+    let fs = RootFs::new(t.root()).unwrap();
+    assert_eq!(glob(&fs, "/a*"), ["/a1", "/a2"]);
+}

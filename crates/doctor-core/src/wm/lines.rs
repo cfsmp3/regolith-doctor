@@ -219,4 +219,9 @@ mod tests {
         assert_eq!(strip_quotes("\"x y\""), "x y");
         assert_eq!(first_word("  set $a  b c "), ("set", "$a  b c "));
     }
+
+    #[test]
+    fn a_final_backslash_stays() {
+        assert_eq!(split_args("exec a\\"), ["exec", "a\\"]);
+    }
 }
