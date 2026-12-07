@@ -179,6 +179,34 @@ fn a_sway_only_duplicate_gets_no_warn() {
 }
 
 #[test]
+fn a_duplicate_in_the_users_own_sway_config_says_nothing_of_i3() {
+    // The user's own sway root configuration, which i3 never reads.
+    let t = tree(BOTH_INSTALLED);
+    t.file(
+        "/home/user/.config/regolith3/sway/config",
+        format!(
+            "{}bindsym Mod4+q exec mine\n",
+            ROOT_I3.replace("/i3/", "/sway/")
+        ),
+    );
+    let proposals = DuplicateBinding.fixes(&context(&t)).unwrap();
+    let sway: Vec<_> = proposals
+        .iter()
+        .filter(|p| p.finding.sessions == [Session::Sway])
+        .collect();
+    assert_eq!(sway.len(), 1);
+    let finding = &sway[0].finding;
+    assert_eq!(
+        finding.evidence[0].path.as_deref(),
+        Some("/home/user/.config/regolith3/sway/config")
+    );
+    assert_eq!(
+        finding.fixes[0].summary,
+        "Under sway the user binding wins anyway: to end the swaynag warning, remove it, bind it to another key, or add --no-warn to it."
+    );
+}
+
+#[test]
 fn same_names_load_on_top_and_move_aside() {
     let t = tree(BOTH_INSTALLED);
     t.file(&format!("{UI}/70_bar"), "bar {\n}\n");

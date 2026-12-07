@@ -120,6 +120,8 @@ pub(super) fn duplicates(_cx: &Context, facts: &Facts) -> Vec<Proposal> {
             let edit = (wm == Wm::Sway && sway_only_file)
                 .then(|| no_warn(config, binding))
                 .flatten();
+            // Nor does i3 read the user's own sway configuration.
+            let i3_reads = !sway_only_file && file.kind != Role::Root;
             let finding = match (&edit, wm) {
                 (Some(_), _) => finding.with_fix(
                     FixClass::Guided,
@@ -129,9 +131,13 @@ pub(super) fn duplicates(_cx: &Context, facts: &Facts) -> Vec<Proposal> {
                     FixClass::ReportOnly,
                     "In i3 the earlier binding keeps the key: remove the user binding or bind it to another key.",
                 ),
-                (None, _) => finding.with_fix(
+                (None, _) if i3_reads => finding.with_fix(
                     FixClass::ReportOnly,
                     "In i3, which reads this file too, the earlier binding keeps the key: remove the user binding or bind it to another key.",
+                ),
+                (None, _) => finding.with_fix(
+                    FixClass::ReportOnly,
+                    "Under sway the user binding wins anyway: to end the swaynag warning, remove it, bind it to another key, or add --no-warn to it.",
                 ),
             };
             proposals.push(proposal(finding, edit.map(|e| vec![e])));
