@@ -111,17 +111,16 @@ fn be32(bytes: &[u8], at: usize) -> Option<u32> {
 /// An SQLite variable-length integer at `at`: the value and its length.
 fn varint(bytes: &[u8], at: usize) -> Option<(u64, usize)> {
     let mut value: u64 = 0;
-    for i in 0..9 {
+    for i in 0..8 {
         let byte = *bytes.get(at + i)?;
-        if i == 8 {
-            return Some(((value << 8) | u64::from(byte), 9));
-        }
         value = (value << 7) | u64::from(byte & 0x7f);
         if byte & 0x80 == 0 {
             return Some((value, i + 1));
         }
     }
-    None
+    // The ninth byte counts all its eight bits.
+    let byte = *bytes.get(at + 8)?;
+    Some(((value << 8) | u64::from(byte), 9))
 }
 
 impl Database {
@@ -733,5 +732,311 @@ pub(crate) mod tests {
         broken[last] ^= 1;
         let db = Database::open(main, Some(broken)).unwrap();
         assert_eq!(db.table("T").unwrap()[0].values, vec![text("old")]);
+    }
+
+    #[test]
+    fn values_answer_only_for_their_own_kind() {
+        let blob = Value::Blob(b"x".to_vec());
+        assert_eq!(blob.as_text(), None);
+        assert_eq!(blob.as_bytes(), Some(&b"x"[..]));
+        assert_eq!(text("t").as_bytes(), Some(&b"t"[..]));
+        assert_eq!(Value::Text(vec![0xff]).as_text(), None);
+        assert_eq!(Value::Null.as_bytes(), None);
+        assert_eq!(Value::Integer(3).as_integer(), Some(3));
+        assert_eq!(Value::Real(1.5).as_integer(), None);
+        assert_eq!(text("1").as_integer(), None);
+    }
+
+    #[test]
+    fn page_sizes_and_reserved_bytes() {
+        // 65536 is written as 1 in the header.
+        let mut b = Builder::new(65536);
+        let root = b.table(&[(1, vec![text("big pages")])], 4);
+        let db = Database::open(b.finish(&[("T", root)]), None).unwrap();
+        assert_eq!(db.table("T").unwrap()[0].values, vec![text("big pages")]);
+        // Reserved bytes that leave fewer than 480 usable bytes a page.
+        let mut bytes = Builder::new(512).finish(&[]);
+        bytes[20] = 40;
+        assert_eq!(
+            Database::open(bytes.clone(), None).unwrap_err(),
+            malformed("usable page size below 480")
+        );
+        bytes[20] = 32;
+        assert!(Database::open(bytes, None).is_ok());
+        // A header that is not SQLite's, at full length.
+        let mut other = Builder::new(512).finish(&[]);
+        other[0] = b's';
+        assert!(Database::open(other, None).is_err());
+    }
+
+    /// A one-row table `T` in a 512-byte page database, and the bytes of
+    /// its root page (page 2) with `new` as the row instead.
+    fn one_row(old: &str, new: &str) -> (Vec<u8>, Vec<u8>) {
+        let mut b = Builder::new(512);
+        let root = b.table(&[(1, vec![text(old)])], 4);
+        let main = b.finish(&[("T", root)]);
+        let mut fresh = Builder::new(512);
+        fresh.table(&[(1, vec![text(new)])], 4);
+        let page = fresh.finish(&[("T", root)])[512..1024].to_vec();
+        (main, page)
+    }
+
+    /// `wal` with big-endian checksums, as SQLite writes on a big-endian
+    /// machine (magic 0x377f0683).
+    fn wal_big_endian(page_size: usize, page: u32, bytes: &[u8], salts: [u8; 8]) -> Vec<u8> {
+        let sum = |data: &[u8], mut s: (u32, u32)| {
+            for c in data.chunks(8) {
+                let a = u32::from_be_bytes(c[..4].try_into().unwrap());
+                let b = u32::from_be_bytes(c[4..].try_into().unwrap());
+                s.0 = s.0.wrapping_add(a).wrapping_add(s.1);
+                s.1 = s.1.wrapping_add(b).wrapping_add(s.0);
+            }
+            s
+        };
+        let mut out = Vec::new();
+        out.extend(0x377f_0683u32.to_be_bytes());
+        out.extend(3_007_000u32.to_be_bytes());
+        out.extend((page_size as u32).to_be_bytes());
+        out.extend(0u32.to_be_bytes());
+        out.extend(salts);
+        let mut s = sum(&out, (0, 0));
+        out.extend(s.0.to_be_bytes());
+        out.extend(s.1.to_be_bytes());
+        let mut header = Vec::new();
+        header.extend(page.to_be_bytes());
+        header.extend(2u32.to_be_bytes());
+        s = sum(&header, s);
+        s = sum(bytes, s);
+        header.extend(salts);
+        header.extend(s.0.to_be_bytes());
+        header.extend(s.1.to_be_bytes());
+        out.extend(header);
+        out.extend(bytes);
+        out
+    }
+
+    #[test]
+    fn logs_of_big_endian_machines_apply_and_foreign_logs_do_not() {
+        let (main, page) = one_row("old", "new");
+        let salts = [9, 8, 7, 6, 5, 4, 3, 2];
+        let rows = |log: Vec<u8>| {
+            Database::open(main.clone(), Some(log))
+                .unwrap()
+                .table("T")
+                .unwrap()[0]
+                .values
+                .clone()
+        };
+        assert_eq!(
+            rows(wal_big_endian(512, 2, &page, salts)),
+            vec![text("new")]
+        );
+        let good = wal(512, &[(2, page.clone(), true)], salts);
+        assert_eq!(rows(good.clone()), vec![text("new")]);
+        // Another magic number: not a log.
+        let mut magic = good.clone();
+        magic[3] = 0x84;
+        assert_eq!(rows(magic), vec![text("old")]);
+        // A log of a database with another page size.
+        assert_eq!(
+            rows(wal(
+                1024,
+                &[(2, [page.clone(), page.clone()].concat(), true)],
+                salts
+            )),
+            vec![text("old")]
+        );
+        // A log cut inside its header, and one with a damaged header.
+        assert_eq!(rows(good[..16].to_vec()), vec![text("old")]);
+        let mut damaged = good.clone();
+        damaged[12] ^= 1;
+        assert_eq!(rows(damaged), vec![text("old")]);
+        assert_eq!(rows(Vec::new()), vec![text("old")]);
+    }
+
+    #[test]
+    fn pages_out_of_range_or_beyond_the_file() {
+        let mut b = Builder::new(512);
+        b.table(&[(1, vec![text("x")])], 4);
+        let db = Database::open(b.finish(&[("Far", 99), ("Zero", 0)]), None).unwrap();
+        assert_eq!(
+            db.table("Far").unwrap_err(),
+            malformed("page 99 out of range")
+        );
+        // A table whose root page is 0 is no table.
+        assert_eq!(db.table("Zero").unwrap_err(), Error::NoTable("Zero".into()));
+        // A committed frame that grows the database names pages the main
+        // file does not hold.
+        let (main, page) = one_row("old", "new");
+        let mut grown = Builder::new(512);
+        grown.table(&[(1, vec![text("new")])], 4);
+        let schema = grown.finish(&[("T", 2), ("Gone", 7)])[..512].to_vec();
+        let log = wal(512, &[(2, page, false), (1, schema, true)], [1; 8]);
+        let db = Database::open(main, Some(log)).unwrap();
+        assert_eq!(db.table("T").unwrap()[0].values, vec![text("new")]);
+        assert_eq!(
+            db.table("Gone").unwrap_err(),
+            malformed("page 7 beyond the end of the file")
+        );
+    }
+
+    #[test]
+    fn damaged_pages_and_cells_are_errors() {
+        // A root page that is not a table b-tree page (all zeros).
+        let mut b = Builder::new(512);
+        let empty = b.alloc();
+        let db = Database::open(b.finish(&[("T", empty)]), None).unwrap();
+        assert_eq!(
+            db.table("T").unwrap_err(),
+            malformed("page 2 has type 0x00, not a table b-tree page")
+        );
+        // A cell pointer so near the end of the page that the cell's
+        // first field does not fit: an interior cell's child page number,
+        // a leaf cell's varints.
+        for (kind, pointer) in [(0x05u8, 12), (0x0d, 8)] {
+            let mut b = Builder::new(512);
+            let root = b.alloc();
+            b.lay_out(root, kind, &[], Some(root));
+            let mut bytes = b.finish(&[("T", root)]);
+            bytes[512 + 3..512 + 5].copy_from_slice(&1u16.to_be_bytes());
+            bytes[512 + pointer..512 + pointer + 2].copy_from_slice(&510u16.to_be_bytes());
+            bytes[512 + 510] = 0x81;
+            bytes[512 + 511] = 0x81;
+            let db = Database::open(bytes, None).unwrap();
+            assert_eq!(db.table("T").unwrap_err(), malformed("page 2 truncated"));
+        }
+        // A cell whose payload runs past its page: 127 bytes from offset
+        // 502.
+        let mut b = Builder::new(512);
+        let root = b.table(&[(1, vec![text("abc")])], 4);
+        let mut bytes = b.finish(&[("T", root)]);
+        bytes[512 + 8..512 + 10].copy_from_slice(&500u16.to_be_bytes());
+        bytes[512 + 500] = 0x7f;
+        bytes[512 + 501] = 0x01;
+        let db = Database::open(bytes, None).unwrap();
+        assert_eq!(
+            db.table("T").unwrap_err(),
+            malformed("cell beyond its page")
+        );
+    }
+
+    #[test]
+    fn overflow_chains_that_loop_or_leave_the_file() {
+        let big: Vec<u8> = (0..3000u32).map(|i| (i % 253) as u8).collect();
+        let build = || {
+            let mut b = Builder::new(512);
+            let root = b.table(&[(1, vec![Value::Blob(big.clone())])], 1);
+            (root, b.finish(&[("T", root)]))
+        };
+        let (root, bytes) = build();
+        let db = Database::open(bytes.clone(), None).unwrap();
+        assert_eq!(
+            db.table("T").unwrap()[0].values[0].as_bytes().unwrap(),
+            &big[..]
+        );
+        // The first overflow page is the page after the root; point its
+        // next link at itself.
+        let first = root as usize + 1;
+        let mut looped = bytes.clone();
+        looped[(first - 1) * 512..(first - 1) * 512 + 4]
+            .copy_from_slice(&(first as u32).to_be_bytes());
+        let db = Database::open(looped, None).unwrap();
+        assert_eq!(
+            db.table("T").unwrap_err(),
+            malformed("overflow chain loops")
+        );
+        let mut gone = bytes;
+        gone[(first - 1) * 512..(first - 1) * 512 + 4].copy_from_slice(&500u32.to_be_bytes());
+        let db = Database::open(gone, None).unwrap();
+        assert_eq!(
+            db.table("T").unwrap_err(),
+            malformed("page 500 out of range")
+        );
+    }
+
+    #[test]
+    fn payloads_split_at_the_minimum_local_size() {
+        // With 512-byte pages a payload whose remainder does not fit keeps
+        // only the minimum local part on its page.
+        for size in [478usize, 600, 900, 1000] {
+            let blob: Vec<u8> = (0..size).map(|i| (i % 7) as u8).collect();
+            let mut b = Builder::new(512);
+            let root = b.table(&[(1, vec![Value::Blob(blob.clone())])], 1);
+            let db = Database::open(b.finish(&[("T", root)]), None).unwrap();
+            assert_eq!(
+                db.table("T").unwrap()[0].values[0].as_bytes().unwrap(),
+                &blob[..],
+                "{size}"
+            );
+        }
+    }
+
+    #[test]
+    fn schema_rows_other_than_tables_are_passed_over() {
+        let mut b = Builder::new(512);
+        let root = b.table(&[(1, vec![text("x")])], 4);
+        let mut bytes = b.finish(&[("Idx", root), ("T", root)]);
+        // Turn the first schema row into an index of the same name.
+        let at = bytes.windows(5).rposition(|w| w == b"table").unwrap();
+        bytes[at..at + 5].copy_from_slice(b"index");
+        let db = Database::open(bytes, None).unwrap();
+        assert_eq!(db.table("Idx").unwrap_err(), Error::NoTable("Idx".into()));
+        assert_eq!(db.table("T").unwrap()[0].values, vec![text("x")]);
+    }
+
+    #[test]
+    fn record_serial_types() {
+        // header: length 6; types: real, 0, 1, int8, null; body.
+        let mut payload = vec![6, 7, 8, 9, 1, 0];
+        payload.extend(2.5f64.to_bits().to_be_bytes());
+        payload.push(0xfe);
+        assert_eq!(
+            record(&payload).unwrap(),
+            vec![
+                Value::Real(2.5),
+                Value::Integer(0),
+                Value::Integer(1),
+                Value::Integer(-2),
+                Value::Null
+            ]
+        );
+        for reserved in [10u8, 11] {
+            assert_eq!(
+                record(&[2, reserved]).unwrap_err(),
+                malformed(format!("reserved serial type {reserved}"))
+            );
+        }
+        // A header longer than the payload, or shorter than its own length.
+        assert_eq!(record(&[9, 1]).unwrap_err(), malformed("record truncated"));
+        assert_eq!(record(&[0]).unwrap_err(), malformed("record truncated"));
+        // A real cut short, and a text running past the payload.
+        assert_eq!(
+            record(&[2, 7, 0, 0]).unwrap_err(),
+            malformed("record truncated")
+        );
+        assert_eq!(
+            record(&[2, 21, b'a']).unwrap_err(),
+            malformed("record truncated")
+        );
+        assert_eq!(record(&[]).unwrap_err(), malformed("record truncated"));
+    }
+
+    #[test]
+    fn a_real_rpm_database_written_by_rpm() {
+        // rpm 6.0 of Fedora 44 installing three small packages into an
+        // empty root (`rpm --root … --initdb`, `rpm --root … -i`), the WAL
+        // checkpointed into the main file: every one of rpm's tables, the
+        // index b-trees included, is in the file.
+        let bytes = include_bytes!("../../../tests/fixtures/rpmdb/fedora-44/rpmdb.sqlite");
+        let db = Database::open(bytes.to_vec(), None).unwrap();
+        let packages = db.table("Packages").unwrap();
+        assert_eq!(packages.len(), 3);
+        assert!(
+            packages
+                .iter()
+                .all(|row| row.values[1].as_bytes().is_some())
+        );
+        // An index table rpm keeps beside the headers.
+        assert!(db.table("Name").is_ok());
     }
 }
