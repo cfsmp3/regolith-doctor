@@ -155,14 +155,11 @@ impl Facts {
     /// The move that turns a user partial off, when it sits in a user
     /// folder inside the home.
     pub fn move_aside(&self, file: &File, wm: Wm) -> Option<FileEdit> {
-        if !self.world.in_home(&file.entry) {
-            return None;
-        }
+        let in_home = self.world.in_home(&file.entry);
+        let to = self.disabled(file, wm).filter(|_| in_home)?;
         Some(FileEdit {
             path: file.entry.clone(),
-            edit: Edit::Move {
-                to: self.disabled(file, wm)?,
-            },
+            edit: Edit::Move { to },
         })
     }
 }
