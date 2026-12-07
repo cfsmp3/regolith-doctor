@@ -503,7 +503,7 @@ mod tests {
     #[test]
     fn packages_table_parses_and_fixed_versions_are_outside_the_ranges() {
         let p = packages();
-        assert_eq!(p.known_bugs.len(), 9);
+        assert_eq!(p.known_bugs.len(), 10);
         for bug in &p.known_bugs {
             assert!(!bug.affected.is_empty(), "{}", bug.package);
             assert!(!bug.sources.is_empty(), "{}", bug.package);

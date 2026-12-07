@@ -61,6 +61,16 @@ sources = [
 
 [[known_bugs]]
 package = "regolith-inputd"
+affected = ["<< 0.5.0"]
+fixed = "0.5.0"
+symptom = "In the sway session the touchpad click method set in Settings (two-finger right click) is ignored, touchpad settings are not applied at login, and GNOME's cursor theme never reaches sway, so programs such as Firefox cannot load cursors like the hand"
+sources = [
+    "https://github.com/regolith-linux/regolith-desktop/issues/1076",
+    "https://github.com/regolith-linux/regolith-inputd/blob/v0.5.0/debian/changelog",
+]
+
+[[known_bugs]]
+package = "regolith-inputd"
 affected = [">= 0.6.0", "<< 0.6.1"]
 fixed = "0.6.1"
 symptom = "Typing stops in Wayland applications after a monitor is unplugged, with the automatic IBus integration"

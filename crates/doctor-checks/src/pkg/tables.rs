@@ -170,6 +170,36 @@ mod tests {
     }
 
     #[test]
+    fn inputd_before_0_5_misses_touchpad_and_cursor_settings_under_sway() {
+        let fix_of = |version: &str| -> Vec<(String, String)> {
+            let tree = Tree::new();
+            tree.file(
+                STATUS,
+                [dpkg(), installed("regolith-inputd", version, &[])].concat(),
+            );
+            tree.run(KnownBug)
+                .iter()
+                .map(|f| (f.message.clone(), f.fixes[0].summary.clone()))
+                .collect()
+        };
+        let old = fix_of("0.4.1-1regolith-noble");
+        assert_eq!(old.len(), 1, "{old:?}");
+        assert!(old[0].0.contains("click method"), "{old:?}");
+        assert!(old[0].0.contains("cursor theme"), "{old:?}");
+        assert!(
+            old[0]
+                .1
+                .starts_with("Upgrade regolith-inputd to 0.5.0 or later"),
+            "{old:?}"
+        );
+        assert!(fix_of("0.5.0-1regolith-resolute").is_empty());
+        // 0.6.0 has only the later bug.
+        let later = fix_of("0.6.0-1regolith-resolute");
+        assert_eq!(later.len(), 1, "{later:?}");
+        assert!(later[0].1.contains("0.6.1"), "{later:?}");
+    }
+
+    #[test]
     fn known_bugs_of_rpm_packages_by_upstream_version() {
         use doctor_core::testutil::{Rpm, TempTree, rpm_database};
         use doctor_core::{Check, RootFs};
