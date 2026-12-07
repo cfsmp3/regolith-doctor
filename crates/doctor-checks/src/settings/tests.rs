@@ -504,6 +504,47 @@ fn disp_002_compares_with_the_recorded_scaling() {
 }
 
 #[test]
+fn disp_002_mutter_fractional_scaling_is_read_by_no_regolith_session() {
+    let tree = system(
+        true,
+        &[(
+            "/org/gnome/mutter/experimental-features",
+            strs(&["x11-randr-fractional-scaling", "autoclose-xwayland"]),
+        )],
+    );
+    let found = proposals(&tree, &Scaling);
+    let infos: Vec<(Severity, Vec<Session>, String)> = found
+        .iter()
+        .map(|p| {
+            (
+                p.finding.severity,
+                p.finding.sessions.clone(),
+                p.finding.message.clone(),
+            )
+        })
+        .collect();
+    assert_eq!(infos.len(), 2, "{infos:#?}");
+    assert!(infos.iter().all(|i| i.0 == Severity::Info), "{infos:#?}");
+    assert_eq!(infos[0].1, [Session::I3]);
+    assert!(
+        infos[0].2.contains("x11-randr-fractional-scaling"),
+        "{infos:#?}"
+    );
+    assert!(infos[0].2.contains("Xft.dpi"), "{infos:#?}");
+    assert_eq!(infos[1].1, [Session::Sway]);
+    assert!(infos[1].2.contains("scale"), "{infos:#?}");
+    // Other experimental features are none of Regolith's business.
+    let tree = system(
+        true,
+        &[(
+            "/org/gnome/mutter/experimental-features",
+            strs(&["autoclose-xwayland"]),
+        )],
+    );
+    assert!(proposals(&tree, &Scaling).is_empty());
+}
+
+#[test]
 fn infos_match_the_docs() {
     for check in checks() {
         let info = check.info();

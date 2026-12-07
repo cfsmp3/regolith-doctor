@@ -9,6 +9,13 @@ use super::{INTERFACE, Scaling, World, finding, merge, note};
 /// Where the session records the text scaling it derived from `Xft.dpi`.
 const RECORDED: &str = ".local/state/regolith/xft-dpi-text-scaling-factor";
 
+/// mutter's experimental-features key, read from the user's database as
+/// it stands (mutter's schema need not be installed).
+const MUTTER_FEATURES: &str = "/org/gnome/mutter/experimental-features";
+
+/// The experimental features that turn on mutter's fractional scaling.
+const FRACTIONAL: [&str; 2] = ["x11-randr-fractional-scaling", "scale-monitor-framebuffer"];
+
 fn report(
     severity: Severity,
     session: Session,
@@ -97,6 +104,42 @@ pub(super) fn evaluate(world: &mut World<'_>) -> Result<Vec<Proposal>, CheckErro
                     ));
                 }
                 Ok(_) => {}
+            }
+        }
+    }
+    // GNOME's fractional scaling is mutter's: neither i3 nor sway reads it.
+    if let Some(features) = world.settings.user_value(MUTTER_FEATURES) {
+        let on: Vec<&str> = match &features {
+            Value::Array(_, items) => items
+                .iter()
+                .filter_map(Value::as_str)
+                .filter(|f| FRACTIONAL.contains(f))
+                .collect(),
+            _ => Vec::new(),
+        };
+        if !on.is_empty() {
+            let list = on.join(", ");
+            for session in world.installed() {
+                let instead = match session.session {
+                    Session::Sway => {
+                        "sway scales each output itself (`output <name> scale <factor>`)"
+                    }
+                    _ => {
+                        "i3 scales with Xft.dpi in ~/.config/regolith3/Xresources, or text-scaling-factor"
+                    }
+                };
+                proposals.push(report(
+                    Severity::Info,
+                    session.session,
+                    format!(
+                        "the user's settings turn on mutter's fractional scaling ({list}), which nothing reads in the {} session: it does not run mutter; {instead}",
+                        session.session
+                    ),
+                    vec![Evidence::file(&user_db).with_note(format!(
+                        "org.gnome.mutter experimental-features {}",
+                        features.print()
+                    ))],
+                ));
             }
         }
     }
