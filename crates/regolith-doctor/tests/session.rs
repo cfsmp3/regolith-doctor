@@ -316,6 +316,61 @@ fn session_json_reports_the_model() {
 }
 
 #[test]
+fn the_i3_only_rofication_partial_starts_regolith_daemon_in_i3() {
+    // regolith-i3-rofication (rofi viewer) instead of regolith-wm-rofication-ilia:
+    // its partial is i3-only and starts the same daemon.
+    let tree = Tree::new("rofication-i3");
+    let partial = "/usr/share/regolith/i3/config.d/82_rofication";
+    tree.remove("/usr/share/regolith/common/config.d/82_rofication-ilia")
+        .file(
+            partial,
+            "set_from_resource $wm.program.notification_ui wm.program.notification_ui /usr/bin/rofication-gui\nbindsym $mod+n exec --no-startup-id $wm.program.notification_ui\nset_from_resource $wm.program.notifications wm.program.notifications /usr/bin/rofication-daemon\nexec --no-startup-id $wm.program.notifications\n",
+        );
+    let notif = |tree: &Tree| -> Vec<(String, String, String, String, Option<u64>)> {
+        tree.findings()
+            .into_iter()
+            .filter(|f| f.0 == "NOTIF-001")
+            .collect()
+    };
+    // i3 has its daemon; sway really has none.
+    assert_eq!(
+        notif(&tree),
+        [(
+            "NOTIF-001".into(),
+            "error".into(),
+            "sway".into(),
+            "/usr/share/regolith/common/config.d/82_rofication-ilia".into(),
+            None
+        )]
+    );
+    let (_, json) = tree.json(&["session"]);
+    assert_eq!(
+        json["sessions"]["i3"]["notifications"],
+        serde_json::json!([{ "source": "partial", "path": partial, "name": "rofication-daemon" }])
+    );
+    assert_eq!(
+        json["sessions"]["sway"]["notifications"],
+        serde_json::json!([])
+    );
+    // Another daemon competes with it in i3 only.
+    tree.file(
+        "/etc/xdg/autostart/dunst.desktop",
+        "[Desktop Entry]\nType=Application\nName=Dunst\nExec=dunst\n",
+    )
+    .program("/usr/bin/dunst");
+    assert_eq!(
+        notif(&tree),
+        [(
+            "NOTIF-001".into(),
+            "warning".into(),
+            "i3".into(),
+            "/etc/xdg/autostart/dunst.desktop".into(),
+            None
+        )]
+    );
+}
+
+#[test]
 fn profiles_run_before_the_launcher_on_x11_and_after_it_on_wayland() {
     let tree = Tree::new("profiles");
     tree.file("/home/user/.profile", "export XDG_CONFIG_DIRS=/etc/xdg\n");

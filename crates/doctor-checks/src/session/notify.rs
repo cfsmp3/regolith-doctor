@@ -23,7 +23,7 @@ pub(super) fn daemon_fixes(world: &World) -> Result<Vec<Proposal>, CheckError> {
     let mut others: Grouped<String, Candidate> = Grouped::new();
     let mut none: Grouped<(), ()> = Grouped::new();
     for (session, items) in &autostart {
-        let list = notify::candidates(&world.inputs, items)?;
+        let list = notify::candidates(&world.inputs, *session, items)?;
         let regolith = list.iter().any(|c| c.source == Source::Partial);
         if list.is_empty() {
             none.add((), *session, ());

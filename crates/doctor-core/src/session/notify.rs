@@ -1,19 +1,36 @@
 //! Who can own `org.freedesktop.Notifications` in a session: D-Bus
 //! service files that declare it, started autostart entries whose program
-//! is a known notification daemon, and Regolith's own daemon, which the
-//! partial `82_rofication-ilia` starts when it is installed. Rofication
-//! ships no service file, so a notification sent before the window manager
-//! starts it activates another daemon, which keeps the name.
+//! is a known notification daemon, and Regolith's own daemon, which a
+//! rofication partial starts when it is installed: `82_rofication-ilia`
+//! (regolith-wm-rofication-ilia) in both sessions, `82_rofication`
+//! (regolith-i3-rofication) in i3 only. Rofication ships no service file,
+//! so a notification sent before the window manager starts it activates
+//! another daemon, which keeps the name.
 
 use super::autostart::Item;
 use super::{Inputs, dbus};
+use crate::Session;
 use crate::rootfs::{FileKind, FsError};
 
 /// Programs that are notification daemons.
 pub const DAEMONS: [&str; 4] = ["dunst", "mako", "xfce4-notifyd", "notify-osd"];
 
-/// The partial that starts Regolith's own daemon.
+/// The partial that starts Regolith's own daemon in both sessions
+/// (regolith-wm-rofication-ilia, the default).
 pub const ROFICATION_PARTIAL: &str = "/usr/share/regolith/common/config.d/82_rofication-ilia";
+
+/// The i3-only partial of regolith-i3-rofication (rofi's viewer), which
+/// starts the same daemon; it conflicts with the ilia one.
+pub const ROFICATION_I3_PARTIAL: &str = "/usr/share/regolith/i3/config.d/82_rofication";
+
+/// The partials that start Regolith's daemon in `session`.
+pub fn rofication_partials(session: Session) -> &'static [&'static str] {
+    match session {
+        Session::I3 => &[ROFICATION_PARTIAL, ROFICATION_I3_PARTIAL],
+        Session::Sway => &[ROFICATION_PARTIAL],
+        Session::Gnome => &[],
+    }
+}
 
 /// Regolith's notification daemon.
 pub const ROFICATION: &str = "rofication-daemon";
@@ -62,7 +79,11 @@ pub fn base(program: &str) -> &str {
 
 /// A session's candidates, sorted by path; `autostart` is the session's
 /// autostart entries.
-pub fn candidates(inputs: &Inputs, autostart: &[Item]) -> Result<Vec<Candidate>, FsError> {
+pub fn candidates(
+    inputs: &Inputs,
+    session: Session,
+    autostart: &[Item],
+) -> Result<Vec<Candidate>, FsError> {
     let mut out: Vec<Candidate> = dbus::services(inputs)?
         .into_iter()
         .filter(|s| s.name == dbus::NOTIFICATIONS)
@@ -96,14 +117,16 @@ pub fn candidates(inputs: &Inputs, autostart: &[Item]) -> Result<Vec<Candidate>,
             });
         }
     }
-    if inputs.fs.kind(ROFICATION_PARTIAL)? == FileKind::File {
-        out.push(Candidate {
-            source: Source::Partial,
-            path: ROFICATION_PARTIAL.to_owned(),
-            name: ROFICATION.to_owned(),
-            line: None,
-            id: None,
-        });
+    for partial in rofication_partials(session) {
+        if inputs.fs.kind(partial)? == FileKind::File {
+            out.push(Candidate {
+                source: Source::Partial,
+                path: (*partial).to_owned(),
+                name: ROFICATION.to_owned(),
+                line: None,
+                id: None,
+            });
+        }
     }
     out.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(out)

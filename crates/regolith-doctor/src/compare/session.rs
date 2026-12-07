@@ -98,7 +98,7 @@ pub fn read(cx: &Context) -> Result<Sessions, String> {
             .iter()
             .map(|(iface, choice)| (*iface, choice.backend().map(str::to_owned)))
             .collect();
-        let notifications = notify::candidates(&inputs, &items)
+        let notifications = notify::candidates(&inputs, model.spec.session, &items)
             .map_err(error)?
             .into_iter()
             .map(|c| c.name)
