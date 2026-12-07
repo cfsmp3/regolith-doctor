@@ -171,4 +171,36 @@ mod tests {
         );
         assert_eq!(name(0xff55), "Prior");
     }
+
+    #[test]
+    fn malformed_unicode_and_hexadecimal_names_are_unknown() {
+        // `U` alone is the keysym of the letter.
+        assert_eq!(from_name("U"), Some(0x55));
+        assert_eq!(from_name("Uzz"), None);
+        assert_eq!(from_name("U110000"), None);
+        assert_eq!(from_name("U123456789"), None);
+        assert_eq!(from_name("0x"), None);
+        assert_eq!(from_name("0xzz"), None);
+        assert_eq!(from_name("0x123456789"), None);
+    }
+
+    #[test]
+    fn case_insensitive_lookups_of_unicode_hexadecimal_and_unknown_names() {
+        assert_eq!(from_name_case_insensitive("u+20ac"), Some(0x0100_20ac));
+        assert_eq!(from_name_case_insensitive("u20AC"), Some(0x0100_20ac));
+        assert_eq!(from_name_case_insensitive("0X61"), Some(0x61));
+        assert_eq!(from_name_case_insensitive("nosuchkey"), None);
+        // Among Armenian_AYB and Armenian_ayb, the lower-case one.
+        assert_eq!(
+            from_name_case_insensitive("ARMENIAN_AYB"),
+            Some(0x0100_0561)
+        );
+    }
+
+    #[test]
+    fn keysyms_without_a_name_are_written_as_code_points_or_values() {
+        assert_eq!(name(0x0101_f600), "U1F600");
+        assert_eq!(name(0x1234_5678), "0x12345678");
+        assert!(is_keypad(0xff8d) && !is_keypad(0xff0d));
+    }
 }

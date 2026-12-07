@@ -221,10 +221,7 @@ pub fn read_report(stdout: &[u8], status: Option<i32>) -> Option<Vec<Problem>> {
                 (&item[..at], Some(fix))
             }
         };
-        if body.is_empty() {
-            return None;
-        }
-        let first = body[0].strip_prefix(&format!("{}. ", k + 1))?;
+        let first = body.first()?.strip_prefix(&format!("{}. ", k + 1))?;
         let mut diagnosis = first.to_owned();
         for line in &body[1..] {
             diagnosis.push('\n');
@@ -552,5 +549,24 @@ Problems (2)
             fix: None,
         };
         assert_eq!(problem.line(), Some(1));
+    }
+
+    #[test]
+    fn the_version_is_asked_with_one_argument() {
+        assert_eq!(version_args(), ["--version"]);
+    }
+
+    #[test]
+    fn a_section_without_problems_holds_nothing_else() {
+        assert_eq!(
+            read_report(b"Problems: none found\n\n\n", Some(0)),
+            Some(vec![])
+        );
+        assert_eq!(read_report(b"Problems: none found\nstray\n", Some(0)), None);
+        // A count of glyphs that is neither kind of glyph problem.
+        assert_eq!(
+            Diagnosis::of("3 icon glyph(s) look odd"),
+            Diagnosis::of("Something else entirely")
+        );
     }
 }

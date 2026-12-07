@@ -594,4 +594,111 @@ mod tests {
             "unknown field `regolith_look`"
         );
     }
+
+    #[test]
+    fn outcome_words_and_settings_as_json() {
+        let words: Vec<&str> = [Outcome::Loaded, Outcome::Refused, Outcome::Missing]
+            .into_iter()
+            .map(Outcome::as_str)
+            .collect();
+        assert_eq!(words, ["loaded", "refused", "missing"]);
+        let tree = TempTree::new();
+        let config = load(
+            &tree,
+            "[[block]]\nblock = \"time\"\nformat = \"%H:%M\"\ninterval = 5\nratio = 1.5\nodd = nan\nshow = true\nsince = 1979-05-27T07:32:00Z\nlist = [1, \"a\"]\n[block.click]\nbutton = \"left\"\n",
+        );
+        assert_eq!(config.outcome, Outcome::Loaded);
+        assert_eq!(
+            config.blocks[0].settings_json(),
+            serde_json::json!({
+                "format": "%H:%M",
+                "interval": 5,
+                "ratio": 1.5,
+                "odd": null,
+                "show": true,
+                "since": "1979-05-27T07:32:00Z",
+                "list": [1, "a"],
+                "click": { "button": "left" },
+            })
+        );
+    }
+
+    #[test]
+    fn values_of_the_wrong_kind_are_refused() {
+        let tree = TempTree::new();
+        tree.file("/usr/share/i3status-rust/themes/plain.toml", "");
+        let refusal = |text: &str| {
+            let config = load(&tree, text);
+            assert_eq!(config.outcome, Outcome::Refused, "{text}");
+            let refusal = config.refusal.unwrap();
+            (refusal.line, refusal.message)
+        };
+        assert_eq!(
+            refusal("block = 1\n"),
+            (Some(1), "`block` must be a list of tables".to_owned())
+        );
+        assert_eq!(
+            refusal("[[block]]\nblock = 1\n"),
+            (Some(2), "block must be a string".to_owned())
+        );
+        assert_eq!(
+            refusal("theme = 1\n"),
+            (Some(1), "`theme` must be a table".to_owned())
+        );
+        // Refusals of the look name the line of its table.
+        assert_eq!(
+            refusal("[theme]\ntheme = 1\n"),
+            (Some(1), "`theme.theme` must be a string".to_owned())
+        );
+        // A known top-level setting is no block and no look.
+        assert_eq!(
+            load(&tree, "invert_scrolling = true\n").outcome,
+            Outcome::Loaded
+        );
+    }
+
+    #[test]
+    fn files_that_cannot_be_read() {
+        let tree = TempTree::new();
+        let fs = RootFs::new(tree.root()).unwrap();
+        // A configuration and a theme the user may not read.
+        let config = load(&tree, "[theme]\ntheme = \"locked\"\n");
+        let path = tree.path("/home/u/.config/i3status-rust/config.toml");
+        tree.file("/usr/share/i3status-rust/themes/locked.toml", "");
+        let locked = |path: &std::path::Path| {
+            std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o000))
+                .unwrap();
+        };
+        assert_eq!(config.outcome, Outcome::Refused);
+        locked(&tree.path("/usr/share/i3status-rust/themes/locked.toml"));
+        let config = StatusConfig::load(&fs, "config", Some("/home/u")).unwrap();
+        let refusal = config.refusal.unwrap();
+        assert_eq!(refusal.path, "/usr/share/i3status-rust/themes/locked.toml");
+        assert_eq!(
+            refusal.message,
+            "Failed to read file: /usr/share/i3status-rust/themes/locked.toml"
+        );
+        locked(&path);
+        let config = StatusConfig::load(&fs, "config", Some("/home/u")).unwrap();
+        assert_eq!(
+            config.refusal.unwrap().message,
+            "Failed to read file: /home/u/.config/i3status-rust/config.toml"
+        );
+        // A file too large to read, and a name that is no path in the root,
+        // are errors of the reader.
+        tree.file("/etc/big.toml", "");
+        let big = std::fs::File::options()
+            .write(true)
+            .open(tree.path("/etc/big.toml"))
+            .unwrap();
+        big.set_len(crate::rootfs::MAX_FILE_SIZE + 1).unwrap();
+        assert!(matches!(
+            StatusConfig::load(&fs, "/etc/big.toml", None),
+            Err(FsError::TooLarge(_))
+        ));
+        assert!(matches!(
+            find(&fs, "/etc/../x", None, None),
+            Err(FsError::Forbidden(_))
+        ));
+    }
 }

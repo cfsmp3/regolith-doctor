@@ -28,7 +28,6 @@
 //!   files are not read.
 
 use std::collections::BTreeMap;
-use std::io::ErrorKind;
 use std::os::unix::fs::FileTypeExt;
 use std::path::Path;
 
@@ -432,9 +431,6 @@ fn read_entry(fs: &RootFs, path: &str) -> Result<Content, FsError> {
         FileKind::File => match fs.read(path) {
             Ok(Some(bytes)) => Ok(Content::Bytes(bytes)),
             Ok(None) => Ok(Content::Failed(FailReason::NotAFile)),
-            Err(FsError::Io { source, .. }) if source.kind() == ErrorKind::PermissionDenied => {
-                Ok(Content::Failed(FailReason::Unreadable))
-            }
             Err(FsError::Io { .. }) => Ok(Content::Failed(FailReason::Unreadable)),
             Err(e) => Err(e),
         },
@@ -646,5 +642,120 @@ mod tests {
         for name in ["a", "#a", "a.conf", "#"] {
             assert!(!is_leftover(name), "{name}");
         }
+    }
+
+    #[test]
+    fn reasons_have_words() {
+        let words: Vec<&str> = [
+            FailReason::Syntax,
+            FailReason::TrailingCharacters,
+            FailReason::MissingEquals,
+            FailReason::LineTooLong,
+            FailReason::NotAFile,
+            FailReason::Unreadable,
+        ]
+        .into_iter()
+        .map(FailReason::as_str)
+        .collect();
+        assert_eq!(
+            words,
+            [
+                "syntax",
+                "trailing-characters",
+                "missing-equals",
+                "line-too-long",
+                "not-a-file",
+                "unreadable"
+            ]
+        );
+    }
+
+    #[test]
+    fn links_to_dev_null_fifos_nul_bytes_and_sockets() {
+        let tree = TempTree::new();
+        tree.link("/w/a_null", "/dev/null")
+            .file("/w/c_nul", "# blocks\n[x]\nlabel=a\0b\n")
+            .socket("/w/d_socket")
+            .file("/w/e_after", "[y]\n");
+        let fifo = std::process::Command::new("mkfifo")
+            .arg(tree.path("/w/b_fifo"))
+            .status()
+            .unwrap();
+        assert!(fifo.success());
+        let fs = RootFs::new(tree.root()).unwrap();
+        let bar = Bar::load(&fs, "/w", "/none").unwrap();
+        let outcomes: Vec<(&str, Outcome)> = bar
+            .files
+            .iter()
+            .map(|f| (f.name.as_str(), f.outcome))
+            .collect();
+        // A link to /dev/null and a fifo read as empty files; a NUL byte
+        // ends its line; a socket fails and the rest is not read.
+        assert_eq!(
+            outcomes,
+            [
+                ("a_null", Outcome::Loaded),
+                ("b_fifo", Outcome::Loaded),
+                ("c_nul", Outcome::Loaded),
+                (
+                    "d_socket",
+                    Outcome::Failed(Failure {
+                        line: None,
+                        reason: FailReason::NotAFile
+                    })
+                ),
+                ("e_after", Outcome::NotRead),
+            ]
+        );
+        assert_eq!(bar.blocks[0].get("label"), Some("a"));
+        assert_eq!(bar.blocks[0].origin("label"), Some(("/w/c_nul", 3)));
+        assert_eq!(bar.blocks[0].origin("color"), None);
+        assert!(bar.fatal);
+    }
+
+    #[test]
+    fn files_and_folders_that_cannot_be_read() {
+        let tree = TempTree::new();
+        tree.file("/u/10_locked", "[a]\n").file("/s/10_b", "[b]\n");
+        let mode = |path: &str, mode: u32| {
+            std::fs::set_permissions(
+                tree.path(path),
+                std::os::unix::fs::PermissionsExt::from_mode(mode),
+            )
+            .unwrap();
+        };
+        mode("/u/10_locked", 0o000);
+        let fs = RootFs::new(tree.root()).unwrap();
+        let bar = Bar::load(&fs, "/u", "/s").unwrap();
+        assert_eq!(
+            bar.files[0].outcome,
+            Outcome::Failed(Failure {
+                line: None,
+                reason: FailReason::Unreadable
+            })
+        );
+        // The shipped folder takes over.
+        assert_eq!(bar.read, ["/u", "/s"]);
+        // A user folder that cannot be listed counts as absent.
+        mode("/u", 0o000);
+        let bar = Bar::load(&fs, "/u", "/s").unwrap();
+        mode("/u", 0o755);
+        assert!(!bar.user_dir_exists);
+        assert_eq!(bar.read, ["/s"]);
+        // A file too large to read is an error of the reader.
+        tree.file("/v/big", "");
+        std::fs::File::options()
+            .write(true)
+            .open(tree.path("/v/big"))
+            .unwrap()
+            .set_len(crate::rootfs::MAX_FILE_SIZE + 1)
+            .unwrap();
+        assert!(matches!(
+            Bar::load(&fs, "/v", "/s"),
+            Err(FsError::TooLarge(_))
+        ));
+        // The shipped blocks of a folder that is not there are none.
+        assert!(Bar::shipped_blocks(&fs, "/none").unwrap().is_empty());
+        assert_eq!(Bar::shipped_blocks(&fs, "/s").unwrap()[0].name, "b");
     }
 }

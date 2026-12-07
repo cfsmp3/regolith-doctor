@@ -496,4 +496,42 @@ mod tests {
         append(&mut s, "evdev");
         assert_eq!(s, "evdev+aliases(qwerty)");
     }
+
+    #[test]
+    fn odd_lines_and_headers_are_skipped() {
+        // A rule before any header, a header without `=`, comments, a rule
+        // with too many columns or none, and headers naming an index that
+        // is no layout number, an unknown column, an index on the model or
+        // an unknown component: each is left out.
+        let rules = Rules::parse(
+            "  * = before\n\
+             ! no equals here\n\
+             ! model = keycodes geometry // two components\n\
+               * = evdev pc(pc105) // the default\n\
+               * extra = dropped dropped\n\
+               no equals\n\
+             ! layout[x] = symbols\n\
+               * = broken\n\
+             ! colour = symbols\n\
+               * = broken\n\
+             ! model[1] = symbols\n\
+               * = broken\n\
+             ! model = flavour\n\
+               * = broken\n\
+             ! model = symbols\n\
+               * = pc+%+m%_l%x%\n",
+        );
+        let k = rules.resolve(&Rmlvo {
+            layout: "us".into(),
+            ..Rmlvo::default()
+        });
+        assert_eq!(k.keycodes, "evdev");
+        assert_eq!(k.geometry, "pc(pc105)");
+        // An empty model is pc105; `%+m` and `%_l` keep their prefix, an
+        // unknown `%x` and a final `%` give nothing.
+        assert_eq!(k.symbols, "pc++pc105_us");
+        let mut s = "pc".to_owned();
+        append(&mut s, "");
+        assert_eq!(s, "pc");
+    }
 }

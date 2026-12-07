@@ -369,4 +369,34 @@ mod tests {
             ]
         );
     }
+
+    #[test]
+    fn rejects_these_too_as_glib_does() {
+        // GLib's schema compiler refuses each of these documents in its
+        // markup parser (or, for a doubled attribute, right after it).
+        let message = |text: &str| parse(text).unwrap_err().message;
+        assert_eq!(message("<a><!-- c"), "unterminated comment");
+        assert_eq!(message("<a><></a>"), "expected a name");
+        assert_eq!(message("<a "), "unterminated start tag");
+        assert_eq!(message("<a x></a>"), "attribute 'x' has no value");
+        assert_eq!(message("<a x='1/>"), "unterminated attribute value");
+        assert_eq!(message("<a x='1' x='2'/>"), "attribute 'x' given twice");
+        assert_eq!(message("<a>&amp</a>"), "'&' does not start an entity");
+        assert_eq!(message("<a>&#0;</a>"), "'&#0;' is not a character");
+        assert_eq!(message("<a>&#xD800;</a>"), "'&#xD800;' is not a character");
+        assert_eq!(message("<?pi"), "unterminated processing instruction");
+        // The doctor's own bound on nesting.
+        let deep = format!("{}{}", "<a>".repeat(300), "</a>".repeat(300));
+        assert_eq!(message(&deep), "elements nested too deeply");
+    }
+
+    #[test]
+    fn accepts_a_document_type_with_an_internal_subset_and_misc_in_the_prolog() {
+        let root =
+            parse("<!DOCTYPE x [<!ENTITY y 'z'>]>\n<!-- c --><?pi x?><a><?pi?>t</a>").unwrap();
+        assert_eq!(
+            (root.name.as_str(), root.line, root.text()),
+            ("a", 2, "t".to_owned())
+        );
+    }
 }

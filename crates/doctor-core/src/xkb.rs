@@ -407,4 +407,65 @@ mod tests {
         assert_eq!(k.layouts.len(), 1);
         assert!(k.layouts[0].keys.is_ok());
     }
+
+    #[test]
+    fn keys_without_groups_or_keycodes_and_trailing_empty_levels() {
+        let tree = tree();
+        tree.file(
+            "/usr/share/X11/xkb/symbols/zz",
+            "default xkb_symbols \"z\" { key <AE01> { }; key <AE02> {[ 2, NoSymbol ]}; key <NONE> {[ x ]}; };",
+        );
+        let k = keymap(&tree, "zz", "");
+        let keys = k.layouts[0].keys.as_ref().unwrap();
+        // A key with no group and one the keycodes do not name are left out;
+        // a trailing empty level is dropped.
+        assert!(!keys.contains_key(&10));
+        assert_eq!(keys[&11], [0x32]);
+        assert_eq!(keys.len(), 3);
+        assert_eq!(k.layouts[0].levels(12), [0, 0]);
+        let k = keymap(&tree, "xx", "");
+        assert_eq!(k.layouts[0].levels(9), [0, 0]);
+    }
+
+    #[test]
+    fn requests_keep_what_they_name_and_rules_must_be_a_plain_name() {
+        let rmlvo = Rmlvo {
+            rules: "base".into(),
+            model: "pc104".into(),
+            layout: "de".into(),
+            ..Rmlvo::default()
+        };
+        assert_eq!(with_defaults(rmlvo.clone()), rmlvo);
+        let tree = tree();
+        let fs = RootFs::new(tree.root()).unwrap();
+        for rules in ["../evdev", ".evdev", "nosuch"] {
+            let request = Rmlvo {
+                rules: rules.into(),
+                ..Rmlvo::default()
+            };
+            assert_eq!(
+                compile(&fs, &request).unwrap_err().to_string(),
+                format!("there is no rules file {rules}")
+            );
+        }
+    }
+
+    #[test]
+    fn sections_are_looked_up_only_inside_the_folder() {
+        let tree = tree();
+        let fs = RootFs::new(tree.root()).unwrap();
+        let mut data = Data::new(&fs);
+        for file in ["/usr/share/X11/xkb/symbols/us", "x/../us", "x//us"] {
+            assert!(
+                data.section("symbols", "xkb_symbols", file, None)
+                    .unwrap()
+                    .is_none(),
+                "{file}"
+            );
+        }
+        let us = data
+            .section("symbols", "xkb_symbols", "us", Some("one"))
+            .unwrap();
+        assert_eq!(us.unwrap().name, "one");
+    }
 }
