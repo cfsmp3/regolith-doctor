@@ -151,6 +151,20 @@ fn evidence(binding: &Binding) -> doctor_core::Evidence {
     )
 }
 
+/// The level-1 keysym of the keypad key whose NumLock level (level 2) is
+/// `sym`, in `layout`: the window manager takes the key as that keysym
+/// with modifiers that do not select NumLock's level.
+fn numlock_level(layout: &Layout, sym: u32) -> Option<u32> {
+    if !keysym::is_keypad(sym) {
+        return None;
+    }
+    let keys = layout.keys.as_ref().ok()?;
+    keys.keys().find_map(|&code| {
+        let [one, two] = layout.levels(code);
+        (two == sym && one != sym && one != 0).then_some(one)
+    })
+}
+
 /// Findings of one session.
 struct Report<'a> {
     session: Session,
@@ -163,13 +177,22 @@ impl Report<'_> {
     }
 
     fn unreachable(&self, binding: &Binding) -> Proposal {
-        let why = match binding.keysym {
-            Some(sym) => format!(
+        let numlock = binding
+            .keysym
+            .and_then(|sym| numlock_level(self.first, sym).map(|other| (sym, other)));
+        let why = match (binding.keysym, numlock) {
+            (_, Some((sym, other))) => format!(
+                "{} is the second level of a keypad key (NumLock or Shift), and with these modifiers the {} session matches the key's first level, {}",
+                keysym::name(sym),
+                self.session_name(),
+                keysym::name(other)
+            ),
+            (Some(sym), None) => format!(
                 "no key of {} types {}",
                 layout_name(self.first),
                 keysym::name(sym)
             ),
-            None => {
+            (None, None) => {
                 "the combo names a keysym or modifier the window manager does not know".to_owned()
             }
         };
@@ -184,7 +207,19 @@ impl Report<'_> {
                 message.push_str(&format!("; {hint}"));
                 format!("To keep this workspace binding, {hint}.")
             }
-            None => "Bind a keysym the layout types, or bind the key with bindcode.".to_owned(),
+            None => match numlock {
+                // i3 grabs the NumLock level when the combo holds Mod2;
+                // sway never counts NumLock as a modifier.
+                Some((_, other)) if self.session == Session::I3 => format!(
+                    "Add Mod2 (NumLock) to the combo, or bind {} instead.",
+                    keysym::name(other)
+                ),
+                Some((_, other)) => format!(
+                    "Bind {} instead, or bind the key with bindcode.",
+                    keysym::name(other)
+                ),
+                None => "Bind a keysym the layout types, or bind the key with bindcode.".to_owned(),
+            },
         };
         Proposal::manual(finding(
             UnreachableBindings::ID,

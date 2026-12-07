@@ -1050,3 +1050,62 @@ fn a_collision_with_a_workspace_binding_names_its_resource() {
         "{collisions:#?}"
     );
 }
+
+#[test]
+fn a_keypad_digit_is_explained_by_its_numlock_level() {
+    // `wm.binding.sleep: KP_5` and the like: the keypad key types KP_5 on
+    // its second level only. i3 binds `Mod4+KP_5` on the level Mod4
+    // selects (KP_Begin) and takes `Mod4+Mod2+KP_5`; sway matches
+    // `Mod4+KP_5` with Shift consumed, never `Mod4+Shift+KP_5`.
+    let tree = system(&[]);
+    tree.file(
+        "/usr/share/X11/xkb/keycodes/evdev",
+        KEYCODES.replace("<ESC> = 9;", "<ESC> = 9; <KP5> = 84;"),
+    )
+    .file(
+        "/usr/share/X11/xkb/symbols/us",
+        "default xkb_symbols \"basic\" { key <AE01> {[ 1, exclam ]}; key <AD01> {[ q, Q ]}; \
+         key <AE11> {[ minus, underscore ]}; key <KP5> {[ KP_Begin, KP_5 ]}; };",
+    )
+    .file(
+        &format!("{HOME}/.config/regolith3/common-wm/config.d/50_mine"),
+        "bindsym Mod4+KP_5 exec a\nbindsym Mod4+Mod2+KP_5 exec b\nbindsym Mod4+Shift+KP_5 exec c\n",
+    );
+    let found = run(&tree, &UnreachableBindings);
+    let keypad: Vec<(Vec<Session>, &str, &str)> = found
+        .iter()
+        .filter(|f| f.message.contains("KP_5"))
+        .map(|f| {
+            (
+                f.sessions.clone(),
+                f.message.as_str(),
+                f.fixes[0].summary.as_str(),
+            )
+        })
+        .collect();
+    assert_eq!(keypad.len(), 2, "{keypad:#?}");
+    let i3 = keypad
+        .iter()
+        .find(|(s, m, _)| s == &[Session::I3] && m.starts_with("The binding Mod4+KP_5 "))
+        .unwrap();
+    assert!(
+        i3.1.ends_with("KP_5 is the second level of a keypad key (NumLock or Shift), and with these modifiers the i3 session matches the key's first level, KP_Begin"),
+        "{}",
+        i3.1
+    );
+    assert_eq!(
+        i3.2,
+        "Add Mod2 (NumLock) to the combo, or bind KP_Begin instead."
+    );
+    // sway: the Shift binding only, and Mod2 is no advice there.
+    let sway: Vec<_> = keypad
+        .iter()
+        .filter(|(s, _, _)| s == &[Session::Sway])
+        .collect();
+    assert_eq!(sway.len(), 1, "{sway:#?}");
+    assert!(
+        sway.iter()
+            .any(|(_, m, fix)| m.starts_with("The binding Mod4+Shift+KP_5 ")
+                && fix == &"Bind KP_Begin instead, or bind the key with bindcode.")
+    );
+}
