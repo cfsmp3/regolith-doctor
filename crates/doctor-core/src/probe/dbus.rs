@@ -1450,8 +1450,10 @@ pub(crate) mod tests {
 
     #[test]
     fn a_hello_that_fails_has_no_name_or_never_comes() {
-        let open =
-            |address: &Address| Connection::open(address, Duration::from_millis(300)).unwrap_err();
+        // Time enough for a bus that answers, even on a loaded machine; the
+        // bus that never answers is given less, since it waits all of it.
+        let open = |address: &Address, timeout| Connection::open(address, timeout).unwrap_err();
+        let answered = Duration::from_secs(5);
         let (_dir, address) = raw_bus(|stream| {
             hello(
                 stream,
@@ -1466,19 +1468,22 @@ pub(crate) mod tests {
             );
         });
         assert_eq!(
-            open(&address),
+            open(&address, answered),
             ConnectError::Failed("Hello: org.freedesktop.DBus.Error.AccessDenied: no".to_owned())
         );
         let (_dir, address) =
             raw_bus(|stream| hello(stream, METHOD_RETURN, &[], "u", &[1, 0, 0, 0]));
         assert_eq!(
-            open(&address),
+            open(&address, answered),
             ConnectError::Failed("Hello returned no name".to_owned())
         );
         let (_dir, address) = raw_bus(|stream| {
             crate::probe::fake::authenticate(stream, "OK 0123456789abcdef\r\n");
         });
-        assert_eq!(open(&address), ConnectError::Timeout);
+        assert_eq!(
+            open(&address, Duration::from_millis(300)),
+            ConnectError::Timeout
+        );
     }
 
     #[test]
