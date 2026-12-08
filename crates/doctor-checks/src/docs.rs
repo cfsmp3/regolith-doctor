@@ -60,6 +60,7 @@ docs![
     "DNF-003",
     "DNF-004",
     "DNF-005",
+    "DNF-006",
     "ENV-001",
     "INPUT-001",
     "KBD-001",
@@ -201,6 +202,6 @@ mod tests {
         sorted.sort_unstable();
         sorted.dedup();
         assert_eq!(ids, sorted);
-        assert_eq!(ids.len(), 99);
+        assert_eq!(ids.len(), 100);
     }
 }

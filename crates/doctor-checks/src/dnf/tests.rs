@@ -1491,3 +1491,212 @@ fn a_directory_whose_real_path_is_not_utf8_names_nothing() {
         Some("/alias/x")
     );
 }
+
+// ------------------------------------------- DNF-006 on dnf's real cache
+
+const STABLE_ID: &str = "copr:copr.fedorainfracloud.org:group_regolith:regolith";
+
+/// Copies a fixture of `tests/fixtures/dnf-cache` under `root/`: the
+/// `@regolith/regolith` and `@regolith/regolith-unstable` repository files
+/// `dnf copr enable` wrote, and the metadata `dnf makecache` cached for
+/// both.
+fn cache_tree(release: &str) -> TempTree {
+    fn copy(from: &std::path::Path, tree: &TempTree, rel: &str) {
+        for entry in std::fs::read_dir(from).unwrap() {
+            let entry = entry.unwrap();
+            let name = entry.file_name().into_string().unwrap();
+            let rel = format!("{rel}/{name}");
+            if entry.file_type().unwrap().is_dir() {
+                copy(&entry.path(), tree, &rel);
+            } else {
+                tree.file(&rel, std::fs::read(entry.path()).unwrap());
+            }
+        }
+    }
+    let tree = TempTree::new();
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/dnf-cache")
+        .join(format!("fedora-{release}"));
+    copy(&fixture, &tree, "root");
+    tree.file("root/proc/sys/kernel/arch", "x86_64\n");
+    tree
+}
+
+fn empty_proposals(tree: &TempTree) -> Vec<Proposal> {
+    let cx = Context::new(RootFs::new(tree.path("root")).unwrap());
+    let proposals = Empty.fixes(&cx).unwrap();
+    assert_eq!(Empty.run(&cx).unwrap().len(), proposals.len());
+    proposals
+}
+
+#[test]
+fn cache_directories_are_named_by_the_first_expanded_baseurl() {
+    // The names `dnf makecache` gave on Fedora 44 and 45.
+    for (url, dir) in [
+        (
+            "https://download.copr.fedorainfracloud.org/results/@regolith/regolith-unstable/fedora-44-x86_64/",
+            "b2655adbcb051bbf",
+        ),
+        (
+            "https://download.copr.fedorainfracloud.org/results/@regolith/regolith/fedora-44-x86_64/",
+            "00b67bf2598eef62",
+        ),
+        (
+            "https://download.copr.fedorainfracloud.org/results/@regolith/regolith-unstable/fedora-45-x86_64/",
+            "f7b917c953f8e083",
+        ),
+        (
+            "https://download.copr.fedorainfracloud.org/results/@regolith/regolith/fedora-45-x86_64/",
+            "1d6ad50610d25219",
+        ),
+    ] {
+        assert_eq!(
+            crate::offer::cache_dir("id", url),
+            format!("/var/cache/libdnf5/id-{dir}")
+        );
+    }
+}
+
+#[test]
+fn the_empty_stable_project_beside_unstable_is_a_warning_with_a_command() {
+    for release in ["44", "45"] {
+        let tree = cache_tree(release);
+        let proposals = empty_proposals(&tree);
+        assert_eq!(proposals.len(), 1, "{release}");
+        let finding = &proposals[0].finding;
+        assert_eq!(finding.severity, Severity::Warning);
+        assert_eq!(
+            finding.message,
+            format!(
+                "the stable COPR repository `{STABLE_ID}` (regolith) has no packages for fedora-{release}-x86_64: the metadata dnf keeps for it lists none, so it adds nothing"
+            )
+        );
+        assert_eq!(
+            finding.evidence[0].path.as_deref(),
+            Some(format!("/etc/yum.repos.d/_{STABLE_ID}.repo").as_str())
+        );
+        assert_eq!(finding.evidence[0].line, Some(3));
+        assert_eq!(finding.evidence[0].note.as_deref(), Some("empty"));
+        let list = finding.evidence[1].path.as_deref().unwrap();
+        assert!(
+            list.starts_with(&format!("/var/cache/libdnf5/{STABLE_ID}-"))
+                && list.ends_with("-primary.xml.gz"),
+            "{list}"
+        );
+        assert_eq!(finding.evidence[1].note.as_deref(), Some("no-packages"));
+        let Repair::Command(command) = &proposals[0].repair else {
+            panic!("expected a command: {:?}", proposals[0].repair);
+        };
+        assert_eq!(
+            command.command,
+            format!("sudo dnf config-manager setopt {STABLE_ID}.enabled=0")
+        );
+        assert_eq!(
+            command.undo.as_deref(),
+            Some(format!("sudo dnf config-manager unsetopt {STABLE_ID}.enabled").as_str())
+        );
+    }
+}
+
+#[test]
+fn the_empty_stable_project_alone_is_an_error_that_points_at_unstable() {
+    for release in ["44", "45"] {
+        let tree = cache_tree(release);
+        std::fs::remove_file(tree.path(&format!("root/etc/yum.repos.d/_{UNSTABLE_ID}.repo")))
+            .unwrap();
+        let proposals = empty_proposals(&tree);
+        assert_eq!(proposals.len(), 1);
+        let finding = &proposals[0].finding;
+        assert_eq!(finding.severity, Severity::Error);
+        assert!(
+            finding.message.ends_with(
+                "and no other enabled Regolith repository has any, so dnf finds no Regolith package"
+            ),
+            "{}",
+            finding.message
+        );
+        assert_eq!(
+            finding.fixes[0].summary,
+            format!(
+                "Enable the project Regolith publishes its packages in, `sudo dnf copr enable @regolith/regolith-unstable`, and switch this one off: `sudo dnf config-manager setopt {STABLE_ID}.enabled=0`."
+            )
+        );
+        assert_eq!(proposals[0].repair, Repair::None);
+    }
+}
+
+#[test]
+fn a_project_with_packages_or_switched_off_is_quiet() {
+    let tree = cache_tree("44");
+    std::fs::remove_file(tree.path(&format!("root/etc/yum.repos.d/_{STABLE_ID}.repo"))).unwrap();
+    assert!(empty_proposals(&tree).is_empty());
+    let tree = cache_tree("44");
+    tree.file(
+        "root/etc/dnf/repos.override.d/99-config_manager.repo",
+        format!("[{STABLE_ID}]\nenabled=0\n"),
+    );
+    assert!(empty_proposals(&tree).is_empty());
+}
+
+#[test]
+fn without_a_cache_for_this_release_nothing_is_known() {
+    // No cache at all.
+    let tree = cache_tree("44");
+    std::fs::remove_dir_all(tree.path("root/var/cache/libdnf5")).unwrap();
+    assert!(empty_proposals(&tree).is_empty());
+    // The cache of Fedora 44 after an upgrade to 45: dnf has not fetched
+    // the new release's metadata, whose directory has another name.
+    let tree = cache_tree("44");
+    tree.file(
+        "root/etc/os-release",
+        "NAME=\"Fedora Linux\"\nID=fedora\nVERSION_ID=45\n",
+    );
+    assert!(empty_proposals(&tree).is_empty());
+    // A list the doctor cannot read tells nothing either.
+    let tree = cache_tree("44");
+    let dir = tree.path(&format!(
+        "root/var/cache/libdnf5/{STABLE_ID}-00b67bf2598eef62/repodata"
+    ));
+    let repomd = std::fs::read_to_string(dir.join("repomd.xml")).unwrap();
+    std::fs::write(
+        dir.join("repomd.xml"),
+        repomd.replace("-primary.xml.gz", "-primary.xml.zst"),
+    )
+    .unwrap();
+    assert!(empty_proposals(&tree).is_empty());
+}
+
+#[test]
+fn an_empty_unstable_project_has_nothing_to_point_at() {
+    let tree = fedora_tree();
+    copr_repo(
+        &tree,
+        "https://download.copr.fedorainfracloud.org/results/@regolith/regolith-unstable/fedora-$releasever-$basearch/",
+    );
+    let dir = format!("root/var/cache/libdnf5/{UNSTABLE_ID}-b2655adbcb051bbf/repodata");
+    tree.file(
+        &format!("{dir}/repomd.xml"),
+        "<repomd><data type=\"primary\"><location href=\"repodata/p-primary.xml\"/></data></repomd>",
+    )
+    .file(
+        &format!("{dir}/p-primary.xml"),
+        "<metadata packages=\"1\">\n<package type=\"rpm\"><name>only-source</name><arch>src</arch></package>\n</metadata>\n",
+    );
+    let proposals = empty_proposals(&tree);
+    assert_eq!(proposals.len(), 1);
+    assert_eq!(proposals[0].finding.severity, Severity::Error);
+    assert_eq!(
+        proposals[0].finding.fixes[0].summary,
+        "Regolith has published no packages for fedora-44-x86_64 yet; until it does, use a Fedora release it builds for."
+    );
+    assert_eq!(
+        proposals[0].finding.evidence[1].path.as_deref(),
+        Some(
+            format!("/var/cache/libdnf5/{UNSTABLE_ID}-b2655adbcb051bbf/repodata/p-primary.xml")
+                .as_str()
+        )
+    );
+    // Off Fedora, nothing.
+    tree.file("root/etc/os-release", "ID=ubuntu\n");
+    assert!(empty_proposals(&tree).is_empty());
+}

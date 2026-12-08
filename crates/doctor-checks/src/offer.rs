@@ -123,6 +123,24 @@ fn is_cache_dir(name: &str, id: &str) -> bool {
 /// The names in the primary list `dir/repodata/repomd.xml` names, when it
 /// is plain or gzip-compressed XML.
 fn primary_names(fs: &RootFs, dir: &str) -> Option<BTreeSet<String>> {
+    primary_list(fs, dir).map(|(_, names)| names)
+}
+
+/// The cache directory dnf5 keeps the metadata of the repository `id` in,
+/// when `first_url` is the first item of its expanded `baseurl`: `<id>-`
+/// and the first sixteen hexadecimal digits of that item's SHA-256, as
+/// libdnf5 names it (a metalink or a mirror list would be hashed in its
+/// place; COPR's repository files set neither). The directory follows the
+/// release, so the cache of the release before an upgrade is another one.
+pub(crate) fn cache_dir(id: &str, first_url: &str) -> String {
+    let hash = doctor_core::sha256::hex(first_url.as_bytes());
+    format!("{CACHE}/{id}-{}", &hash[..16])
+}
+
+/// The path of the primary list `dir/repodata/repomd.xml` names and the
+/// binary packages it lists, when it is plain or gzip-compressed XML;
+/// `None` when either file is missing or cannot be read.
+pub(crate) fn primary_list(fs: &RootFs, dir: &str) -> Option<(String, BTreeSet<String>)> {
     let repomd = fs
         .read_to_string(format!("{dir}/repodata/repomd.xml"))
         .ok()??;
@@ -130,7 +148,8 @@ fn primary_names(fs: &RootFs, dir: &str) -> Option<BTreeSet<String>> {
     if href.contains("..") || href.starts_with('/') {
         return None;
     }
-    let bytes = fs.read(format!("{dir}/{href}")).ok()??;
+    let path = format!("{dir}/{href}");
+    let bytes = fs.read(&path).ok()??;
     let xml = if href.ends_with(".gz") {
         inflate::gunzip(&bytes, LIMIT).ok()?
     } else if href.ends_with(".xml") {
@@ -138,7 +157,7 @@ fn primary_names(fs: &RootFs, dir: &str) -> Option<BTreeSet<String>> {
     } else {
         return None;
     };
-    Some(package_names(&String::from_utf8_lossy(&xml)))
+    Some((path, package_names(&String::from_utf8_lossy(&xml))))
 }
 
 /// The `href` of the primary list's location in `repomd.xml`.

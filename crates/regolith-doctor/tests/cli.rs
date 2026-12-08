@@ -71,6 +71,7 @@ fn clean_system_exits_zero_with_an_empty_report() {
             "DNF-003",
             "DNF-004",
             "DNF-005",
+            "DNF-006",
             "ENV-001",
             "INPUT-001",
             "KBD-001",
@@ -136,10 +137,12 @@ fn clean_system_exits_zero_with_an_empty_report() {
             .map(|s| s["id"].as_str().unwrap())
             .collect()
     };
-    assert_eq!(json["skipped"].as_array().unwrap().len(), 17);
+    assert_eq!(json["skipped"].as_array().unwrap().len(), 18);
     assert_eq!(
         skipped("needs-rpm"),
-        ["DNF-001", "DNF-002", "DNF-003", "DNF-004", "DNF-005"]
+        [
+            "DNF-001", "DNF-002", "DNF-003", "DNF-004", "DNF-005", "DNF-006"
+        ]
     );
     assert_eq!(
         skipped("needs-session"),
@@ -188,7 +191,7 @@ fn text_output_names_the_check_and_the_file() {
     assert!(text.contains("ENV-001 error [i3, sway]:"), "{text}");
     assert!(text.contains("at /proc/sys/kernel/arch"), "{text}");
     assert!(
-        text.contains("88 checks run: 1 error, 0 warnings, 0 info"),
+        text.contains("89 checks run: 1 error, 0 warnings, 0 info"),
         "{text}"
     );
 }
@@ -228,7 +231,7 @@ fn apt_checks_can_be_selected_by_id_and_session() {
     assert_eq!(json["checks"], serde_json::json!(["APT-001", "APT-010"]));
     // Nine checks concern one session only: SES-003, PWR-001, DISP-001,
     // BAR-006 and BAR-007 sway, COMP-003, COMP-004, INPUT-001 and BAR-001 i3.
-    for (session, count) in [("i3", 83), ("sway", 84)] {
+    for (session, count) in [("i3", 84), ("sway", 85)] {
         let out = doctor(&["--json", "check", "--root", root, "--session", session]);
         let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
         assert_eq!(json["checks"].as_array().unwrap().len(), count, "{session}");
@@ -485,7 +488,7 @@ fn link_loops_fail_only_the_checks_that_need_the_file() {
             "SES-010"
         ]
     );
-    assert_eq!(json["checks"].as_array().unwrap().len(), 88);
+    assert_eq!(json["checks"].as_array().unwrap().len(), 89);
     assert_eq!(json["findings"][0]["id"], "APT-002");
 }
 
@@ -722,7 +725,9 @@ fn findings_name_only_the_installed_sessions() {
     assert!(text.contains("0 errors, 0 warnings, 0 info"), "{text}");
 }
 
-const DNF_IDS: [&str; 5] = ["DNF-001", "DNF-002", "DNF-003", "DNF-004", "DNF-005"];
+const DNF_IDS: [&str; 6] = [
+    "DNF-001", "DNF-002", "DNF-003", "DNF-004", "DNF-005", "DNF-006",
+];
 
 #[test]
 fn dnf_checks_can_be_selected_and_explained() {
