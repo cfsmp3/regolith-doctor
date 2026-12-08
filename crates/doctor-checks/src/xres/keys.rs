@@ -5,6 +5,7 @@
 
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 
 use doctor_core::fix::{FileEdit, Proposal};
 use doctor_core::installed::{self, PackageSystem};
@@ -21,6 +22,7 @@ use super::{
 };
 use crate::data::{self, ProgramType, Rename};
 use crate::offer::{Offer, Offered};
+use crate::wm::debian;
 
 /// First components of the keys XRES-001 judges.
 const JUDGED: &[&[u8]] = &[
@@ -176,8 +178,15 @@ const USER_PROGRAMS: &str = "regolith-wm-user-programs";
 /// On an rpm system, the advice for `wm.program.1` to `wm.program.3`
 /// while regolith-wm-user-programs, whose partial reads them, is not
 /// installed: install it, unless the enabled Regolith repositories are
-/// known not to offer it.
-fn user_programs_advice(cx: &Context, key: &str, offer: &OnceCell<Offer>) -> Option<String> {
+/// known not to offer it. When `value` names a Debian-only program that
+/// CFG-016 would report, the advice also asks for its Fedora equivalent,
+/// in CFG-016's words.
+fn user_programs_advice(
+    cx: &Context,
+    key: &str,
+    value: &str,
+    offer: &OnceCell<Offer>,
+) -> Option<String> {
     let number = key.strip_prefix("wm.program.")?;
     if !matches!(number, "1" | "2" | "3")
         || !matches!(PackageSystem::of(&cx.fs), Ok(PackageSystem::Rpm))
@@ -193,9 +202,15 @@ fn user_programs_advice(cx: &Context, key: &str, offer: &OnceCell<Offer>) -> Opt
     if installed || offer.get_or_init(|| Offer::read(cx)).offers(USER_PROGRAMS) == Offered::No {
         return None;
     }
-    Some(format!(
+    let mut advice = format!(
         "Install {USER_PROGRAMS} with `sudo dnf install {USER_PROGRAMS}`: its partial starts the programs `wm.program.1` to `wm.program.3` name when the session starts."
-    ))
+    );
+    let home = cx.home.as_deref().and_then(Path::to_str);
+    if let Some(replace) = debian::replacement_advice(&cx.fs, home, value) {
+        advice.push(' ');
+        advice.push_str(&replace);
+    }
+    Some(advice)
 }
 
 pub(super) fn run_unknown(cx: &Context) -> Result<Vec<Finding>, CheckError> {
@@ -239,7 +254,7 @@ pub(super) fn unknown(cx: &Context) -> Result<Vec<Proposal>, CheckError> {
             });
         let programs = suggested
             .is_none()
-            .then(|| user_programs_advice(cx, key, &offer))
+            .then(|| user_programs_advice(cx, key, &text(&def.value), &offer))
             .flatten();
         let message = match (suggested, &programs) {
             (Some(s), _) => format!(
@@ -649,7 +664,7 @@ mod tests {
     fn user_program_keys_point_at_their_package_on_rpm() {
         let advice = |tree: &TempTree, key: &str| {
             let cx = Context::new(RootFs::new(tree.root()).unwrap());
-            user_programs_advice(&cx, key, &OnceCell::new())
+            user_programs_advice(&cx, key, "/usr/bin/nm-applet", &OnceCell::new())
         };
         let uncached = TempTree::new();
         fedora_with_copr(&uncached, None);
@@ -683,6 +698,114 @@ mod tests {
 ",
         );
         assert_eq!(advice(&debian, "wm.program.1"), None);
+    }
+
+    const INSTALL: &str = "Install regolith-wm-user-programs with `sudo dnf install regolith-wm-user-programs`: its partial starts the programs `wm.program.1` to `wm.program.3` name when the session starts.";
+
+    /// A system XRES-001 judges, with `xresources` as the user's file: on
+    /// rpm with the Regolith COPR enabled and nothing cached, or on dpkg.
+    fn judged_tree(rpm: bool, xresources: &str) -> TempTree {
+        let tree = TempTree::new();
+        if rpm {
+            fedora_with_copr(&tree, None);
+            tree.file(
+                "/usr/lib/sysimage/rpm/rpmdb.sqlite",
+                rpm_database(&[Rpm::regolith("regolith-session-common")]),
+            );
+        } else {
+            tree.file("/etc/os-release", "ID=ubuntu\n").file(
+                "/var/lib/dpkg/status",
+                "Package: regolith-session-common\nStatus: install ok installed\nArchitecture: all\nVersion: 1\n\n",
+            );
+        }
+        tree.file("/home/user/.config/regolith3/Xresources", xresources);
+        tree
+    }
+
+    /// (key, fix) of each XRES-001 finding.
+    fn unknown_fixes(tree: &TempTree) -> Vec<(String, String)> {
+        let mut cx = Context::new(RootFs::new(tree.root()).unwrap());
+        cx.home = Some("/home/user".into());
+        unknown(&cx)
+            .unwrap()
+            .into_iter()
+            .map(|p| {
+                let finding = p.finding;
+                (
+                    finding.evidence[0].note.clone().unwrap_or_default(),
+                    finding.fixes[0].summary.clone(),
+                )
+            })
+            .collect()
+    }
+
+    const DEBIAN_PROGRAMS: &str = "\
+wm.program.1: /usr/lib/policykit-1-gnome/polkit-gnome-authentication-agent-1
+wm.program.2: x-terminal-emulator -e htop
+wm.program.3: /usr/bin/nm-applet
+";
+
+    #[test]
+    fn user_program_keys_with_debian_programs_ask_for_the_fedora_ones_on_rpm() {
+        let tree = judged_tree(true, DEBIAN_PROGRAMS);
+        let polkit = "/usr/lib/policykit-1-gnome/polkit-gnome-authentication-agent-1";
+        assert_eq!(
+            unknown_fixes(&tree),
+            [
+                (
+                    "wm.program.1".to_owned(),
+                    format!(
+                        "{INSTALL} Then replace the program with its Fedora equivalent, since `{polkit}` is a Debian path that Fedora does not have. Fedora does not package polkit-gnome; mate-polkit's agent, which Regolith's sway session uses, stands in: install mate-polkit with `sudo dnf install mate-polkit` and use /usr/libexec/polkit-mate-authentication-agent-1 instead."
+                    )
+                ),
+                (
+                    "wm.program.2".to_owned(),
+                    format!(
+                        "{INSTALL} Then replace the program with its Fedora equivalent, since `x-terminal-emulator` is Debian's alternative for the default terminal, which Fedora does not have. Fedora calls it `xdg-terminal-exec`: install it with `sudo dnf install xdg-terminal-exec` and use it instead."
+                    )
+                ),
+                ("wm.program.3".to_owned(), INSTALL.to_owned()),
+            ]
+        );
+
+        // CFG-016's lookup: what is installed is named as installed, and a
+        // stand-in that resolves is respected.
+        use std::os::unix::fs::PermissionsExt;
+        tree.file(
+            "/home/user/.config/regolith3/Xresources",
+            "wm.program.1: /snap/bin/firefox\nwm.program.2: x-terminal-emulator -e htop\n",
+        );
+        for path in ["/usr/bin/firefox", "/usr/bin/x-terminal-emulator"] {
+            tree.file(path, "#!/bin/sh\n");
+            std::fs::set_permissions(tree.path(path), std::fs::Permissions::from_mode(0o755))
+                .unwrap();
+        }
+        assert_eq!(
+            unknown_fixes(&tree),
+            [
+                (
+                    "wm.program.1".to_owned(),
+                    format!(
+                        "{INSTALL} Then replace the program with its Fedora equivalent, since `/snap/bin/firefox` is a Snap application that is not installed. Use /usr/bin/firefox instead; it is installed."
+                    )
+                ),
+                ("wm.program.2".to_owned(), INSTALL.to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn user_program_keys_with_debian_programs_are_unchanged_on_dpkg() {
+        let tree = judged_tree(false, DEBIAN_PROGRAMS);
+        let remove = "Remove the line, or use a key the installed configuration reads (`regolith-doctor keys` lists them).";
+        assert_eq!(
+            unknown_fixes(&tree),
+            [
+                ("wm.program.1".to_owned(), remove.to_owned()),
+                ("wm.program.2".to_owned(), remove.to_owned()),
+                ("wm.program.3".to_owned(), remove.to_owned()),
+            ]
+        );
     }
 
     #[test]

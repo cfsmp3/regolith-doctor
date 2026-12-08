@@ -717,12 +717,104 @@ fn debian_program_resources_and_installed_helpers() {
             "`wm.program.browser` at {xres}:2 runs `/snap/bin/firefox`, a Snap application that is not installed, so the command fails"
         )
     );
-    // A line's message is as before.
+    // A line's message names the place right after the word.
     assert_eq!(
         found[0].message,
         format!(
-            "`{helper}` is a Debian path, which Fedora does not have at {partial}:2, so the command fails"
+            "`{helper}` at {partial}:2 is a Debian path that Fedora does not have, so the command fails"
         )
+    );
+}
+
+/// Each kind of Debian-only word, with what CFG-016's message calls it.
+const DEBIAN_WORDS: &[(&str, &str)] = &[
+    (
+        "x-terminal-emulator",
+        "Debian's alternative for the default terminal, which Fedora does not have",
+    ),
+    (
+        "x-www-browser",
+        "Debian's alternative for the default web browser, which Fedora does not have",
+    ),
+    (
+        "sensible-browser",
+        "Debian's sensible-utils helper for the web browser, which Fedora does not have",
+    ),
+    ("fdfind", "Debian's name for fd, which Fedora does not have"),
+    (
+        "batcat",
+        "Debian's name for bat, which Fedora does not have",
+    ),
+    (
+        "apt",
+        "Debian's package manager, which Fedora does not have",
+    ),
+    (
+        "apt-get",
+        "Debian's package manager, which Fedora does not have",
+    ),
+    ("dpkg", "Debian's package tool, which Fedora does not have"),
+    (
+        "/usr/lib/x86_64-linux-gnu/libexec/kdeconnectd",
+        "a Debian path that Fedora does not have",
+    ),
+    (
+        "/usr/lib/policykit-1-gnome/polkit-gnome-authentication-agent-1",
+        "a Debian path that Fedora does not have",
+    ),
+    (
+        "/snap/bin/ghostty",
+        "a Snap application that is not installed",
+    ),
+];
+
+#[test]
+fn debian_command_messages_read_as_sentences_for_lines_and_resources() {
+    let t = fedora_tree(vec![]);
+    // xrdb's preprocessor turns `linux` into `1`, so a multiarch path never
+    // reaches the session from a resource file: lines only.
+    let in_resources = |word: &str| !word.contains("-linux-");
+    let mut partial = String::new();
+    let mut declarations = String::new();
+    let mut resources = String::new();
+    for (n, (word, _)) in DEBIAN_WORDS.iter().enumerate() {
+        partial.push_str(&format!("bindsym $mod+F{} exec {word}\n", n + 1));
+        declarations.push_str(&format!(
+            "set_from_resource $p{n} wm.program.p{n} xdg-terminal-exec\n"
+        ));
+        resources.push_str(&format!("wm.program.p{n}: {word} --flag\n"));
+    }
+    let xres = "/home/user/.config/regolith3/Xresources";
+    t.file(&format!("{UI}/50_lines"), &partial)
+        .file(&format!("{UI}/60_programs"), &declarations)
+        .file(xres, &resources);
+    let found = findings(&DebianCommands, &t);
+    let messages: Vec<&str> = found.iter().map(|f| f.message.as_str()).collect();
+    let mut expected: Vec<String> = Vec::new();
+    for (n, (word, what)) in DEBIAN_WORDS.iter().enumerate() {
+        expected.push(format!(
+            "`{word}` at {UI}/50_lines:{} is {what}, so the command fails",
+            n + 1
+        ));
+    }
+    for (n, (word, what)) in DEBIAN_WORDS.iter().enumerate() {
+        if !in_resources(word) {
+            continue;
+        }
+        expected.push(format!(
+            "`wm.program.p{n}` at {xres}:{} runs `{word}`, {what}, so the command fails",
+            n + 1
+        ));
+    }
+    assert_eq!(messages, expected);
+    // The verb is never doubled, as in "runs `x` is ...".
+    assert!(messages.iter().all(|m| !m.contains("` is ")));
+    // The ghostty example from a copied configuration.
+    assert!(
+        messages.contains(
+            &"`wm.program.p10` at /home/user/.config/regolith3/Xresources:11 runs `/snap/bin/ghostty`, a Snap application that is not installed, so the command fails"
+        ),
+        "{messages:#?}"
     );
 }
 
