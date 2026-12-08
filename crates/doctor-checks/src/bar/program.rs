@@ -97,11 +97,15 @@ impl StatusProgram {
 
 /// Every sway bar that starts i3status-rs, in bar order, read for `cx`.
 pub fn sway_programs(cx: &Context) -> Result<Vec<StatusProgram>, CheckError> {
-    status_programs(&mut Desktop::load(cx)?)
+    status_programs(&mut Desktop::load(cx)?, cx.programs_allowed())
 }
 
-/// Every sway bar that starts i3status-rs, in bar order.
-pub(crate) fn status_programs(desktop: &mut Desktop<'_>) -> Result<Vec<StatusProgram>, CheckError> {
+/// Every sway bar that starts i3status-rs, in bar order; `allowed` is
+/// whether programs may run ([`Context::programs_allowed`]).
+pub(crate) fn status_programs(
+    desktop: &mut Desktop<'_>,
+    allowed: bool,
+) -> Result<Vec<StatusProgram>, CheckError> {
     let bars = desktop.wm(Session::Sway)?.bars.clone();
     let mut wm_path: Option<Option<Vec<String>>> = None;
     let mut out = Vec::new();
@@ -151,7 +155,7 @@ pub(crate) fn status_programs(desktop: &mut Desktop<'_>) -> Result<Vec<StatusPro
             fragments: doctor::uses_fragments(&words[1..]),
             font,
         };
-        version(desktop, &mut program)?;
+        version(desktop, &mut program, allowed)?;
         out.push(program);
     }
     Ok(out)
@@ -159,15 +163,19 @@ pub(crate) fn status_programs(desktop: &mut Desktop<'_>) -> Result<Vec<StatusPro
 
 /// The sway session's window manager `PATH`; `None` when it is not known.
 fn sway_wm_path(cx: &Context) -> Result<Option<Vec<String>>, CheckError> {
-    let Some(spec) = Spec::of(Session::Sway) else {
-        return Ok(None);
-    };
     let inputs = Inputs::read(cx)?;
-    Ok(SessionModel::build(&inputs, spec)?.wm_path())
+    Spec::of(Session::Sway).map_or(Ok(None), |spec| {
+        Ok(SessionModel::build(&inputs, spec)?.wm_path())
+    })
 }
 
-/// Fills in the program's package and version.
-fn version(desktop: &Desktop<'_>, program: &mut StatusProgram) -> Result<(), CheckError> {
+/// Fills in the program's package and version, asking the program itself
+/// only when `allowed`.
+pub(super) fn version(
+    desktop: &Desktop<'_>,
+    program: &mut StatusProgram,
+    allowed: bool,
+) -> Result<(), CheckError> {
     let Some(path) = program.path.clone() else {
         return Ok(());
     };
@@ -178,7 +186,7 @@ fn version(desktop: &Desktop<'_>, program: &mut StatusProgram) -> Result<(), Che
         return Ok(());
     }
     let cx = desktop.cx;
-    if !cx.programs_allowed() {
+    if !allowed {
         return Ok(());
     }
     let args = doctor::version_args();
@@ -208,21 +216,14 @@ fn owner(
     path: &str,
 ) -> Result<Option<(String, Option<String>)>, CheckError> {
     let fs = &desktop.cx.fs;
-    let Some(real) = fs.canonical(path)? else {
-        return Ok(None);
-    };
-    let Some(name) = real.file_name() else {
-        return Ok(None);
-    };
+    // `path` is an executable file, so it resolves.
+    let real = fs.canonical(path)?;
     let set = desktop.set()?;
     let files = set.files(fs, |_| true)?;
     for (index, package) in set.packages().iter().enumerate() {
         for listed in files.of(index) {
             let on_disk = files.diversions().locate(listed, package.name());
-            if std::path::Path::new(on_disk).file_name() != Some(name) {
-                continue;
-            }
-            if std::path::Path::new(on_disk) == real.as_path() {
+            if real.as_deref() == Some(std::path::Path::new(on_disk)) {
                 return Ok(Some((
                     package.name().to_owned(),
                     package.stanza.version.clone(),

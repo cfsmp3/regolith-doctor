@@ -20,6 +20,8 @@ mod doctor;
 mod files;
 pub mod program;
 mod programs;
+#[cfg(test)]
+mod tests;
 mod version;
 
 use doctor_core::i3status_rs::StatusConfig;

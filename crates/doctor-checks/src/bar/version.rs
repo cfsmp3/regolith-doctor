@@ -22,7 +22,8 @@ pub(super) fn evaluate(desktop: &mut Desktop<'_>) -> Result<Vec<Proposal>, Check
     }
     let mut seen = BTreeSet::new();
     let mut out = Vec::new();
-    for program in status_programs(desktop)? {
+    let allowed = desktop.cx.programs_allowed();
+    for program in status_programs(desktop, allowed)? {
         let (Some(path), Some(version)) = (&program.path, program.version) else {
             continue;
         };
