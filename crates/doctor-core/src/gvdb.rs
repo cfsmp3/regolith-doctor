@@ -265,4 +265,226 @@ mod tests {
         assert!(Table::open(b"garbage that is not gvdb\n").is_none());
         assert!(Table::open(b"").is_none());
     }
+
+    fn hash(key: &str) -> u32 {
+        key.bytes().fold(5381u32, |h, b| {
+            h.wrapping_mul(33).wrapping_add(b as i8 as u32)
+        })
+    }
+
+    /// One raw item: hash, parent, own name part, kind and data.
+    struct Raw {
+        hash: u32,
+        parent: u32,
+        part: &'static str,
+        kind: u8,
+        data: Vec<u8>,
+    }
+
+    /// An item named `full` (its own part `part`) under `parent`.
+    fn raw(full: &str, parent: u32, part: &'static str, kind: u8, data: Vec<u8>) -> Raw {
+        Raw {
+            hash: hash(full),
+            parent,
+            part,
+            kind,
+            data,
+        }
+    }
+
+    /// A GVDB file with one root table: `bloom` (shift, words), `buckets`
+    /// (first item of each) and `items`. `swapped` writes the signature of
+    /// the other byte order; `table` changes the table's header and size
+    /// before it is written: (bloom header, bucket count, extra bytes).
+    fn file(
+        bloom: (u32, &[u32]),
+        buckets: &[u32],
+        items: &[Raw],
+        swapped: bool,
+        table: Option<(u32, u32, usize)>,
+    ) -> Vec<u8> {
+        let sig = if swapped {
+            [SIGNATURE[0].swap_bytes(), SIGNATURE[1].swap_bytes()]
+        } else {
+            SIGNATURE
+        };
+        let start = HEADER_SIZE;
+        let size = 8 + bloom.1.len() * 4 + buckets.len() * 4 + items.len() * ITEM_SIZE;
+        let (bloom_header, n_buckets, extra) = table.unwrap_or((
+            (bloom.0 << 27) | bloom.1.len() as u32,
+            buckets.len() as u32,
+            0,
+        ));
+        let end = start + size + extra;
+        let mut out = Vec::new();
+        for word in [sig[0], sig[1], 0, 0, start as u32, end as u32] {
+            out.extend_from_slice(&word.to_le_bytes());
+        }
+        out.extend_from_slice(&bloom_header.to_le_bytes());
+        out.extend_from_slice(&n_buckets.to_le_bytes());
+        for word in bloom.1.iter().chain(buckets) {
+            out.extend_from_slice(&word.to_le_bytes());
+        }
+        let mut heap = vec![0u8; extra];
+        let mut placed = Vec::new();
+        let heap_start = end;
+        for item in items {
+            let key_start = heap_start + heap.len();
+            heap.extend_from_slice(item.part.as_bytes());
+            while (heap_start + heap.len()) % 8 != 0 {
+                heap.push(0);
+            }
+            let data_start = heap_start + heap.len();
+            heap.extend_from_slice(&item.data);
+            placed.push((key_start, data_start, data_start + item.data.len()));
+        }
+        for (item, (key_start, data_start, data_end)) in items.iter().zip(placed) {
+            for word in [item.hash, item.parent, key_start as u32] {
+                out.extend_from_slice(&word.to_le_bytes());
+            }
+            out.extend_from_slice(&(item.part.len() as u16).to_le_bytes());
+            out.extend_from_slice(&[item.kind, 0]);
+            out.extend_from_slice(&(data_start as u32).to_le_bytes());
+            out.extend_from_slice(&(data_end as u32).to_le_bytes());
+        }
+        out.truncate(start + size);
+        out.extend(heap);
+        out
+    }
+
+    /// The bloom filter words dconf writes for `keys` with `n` words and
+    /// `shift`.
+    fn bloom_words(keys: &[&str], n: u32, shift: u32) -> Vec<u32> {
+        let mut words = vec![0u32; n as usize];
+        for key in keys {
+            let h = hash(key);
+            words[((h / 32) % n) as usize] |= (1 << (h & 31)) | (1 << ((h >> shift) & 31));
+        }
+        words
+    }
+
+    #[test]
+    fn names_are_followed_up_their_parents_through_buckets_and_the_bloom_filter() {
+        let u = |n: u32| variant(&Value::Uint32(n));
+        let items = [
+            raw("/a/", u32::MAX, "/a/", b'L', Vec::new()),
+            raw("/a/b", 0, "b", b'v', u(1)),
+            raw("/a/c", 0, "c", b'v', u(2)),
+            // The hash of /a/d under another name.
+            raw("/a/d", 0, "x", b'v', u(3)),
+            // A parent that is no item.
+            raw("/a/e", 7, "e", b'v', u(4)),
+            // A name part that is not in the file.
+            Raw {
+                hash: hash("/a/f"),
+                parent: u32::MAX,
+                part: "/a/f",
+                kind: b'v',
+                data: u(5),
+            },
+        ];
+        let words = bloom_words(&["/a/", "/a/b", "/a/c", "/a/d", "/a/e", "/a/f"], 2, 5);
+        let mut data = file((5, &words), &[0], &items, false, None);
+        // Point the last item's name past the end of the file.
+        let last = HEADER_SIZE + 8 + 2 * 4 + 4 + 5 * ITEM_SIZE;
+        data[last + 8..last + 12].copy_from_slice(&u32::MAX.to_le_bytes());
+        let table = Table::open(&data).unwrap();
+        assert_eq!(table.value("/a/b"), Some(Value::Uint32(1)));
+        assert_eq!(table.value("/a/c"), Some(Value::Uint32(2)));
+        for absent in ["/a/d", "/a/e", "/a/f", "/a/", "/zz", "b"] {
+            assert_eq!(table.value(absent), None, "{absent}");
+        }
+        assert!(table.table("/a/b").is_none());
+    }
+
+    #[test]
+    fn a_bucket_past_the_items_ends_at_the_last_item() {
+        // A key of the first of two buckets; the second bucket's first item
+        // is past the items.
+        let key = ["/j", "/k"].into_iter().find(|k| hash(k) % 2 == 0).unwrap();
+        let items = [raw(key, u32::MAX, key, b'v', variant(&Value::Byte(9)))];
+        let data = file((0, &[]), &[0, 5], &items, false, None);
+        assert_eq!(Table::open(&data).unwrap().value(key), Some(Value::Byte(9)));
+        // And a second bucket that starts at the end of the first.
+        let data = file((0, &[]), &[0, 1], &items, false, None);
+        assert_eq!(Table::open(&data).unwrap().value(key), Some(Value::Byte(9)));
+    }
+
+    #[test]
+    fn a_name_longer_than_the_key_or_a_parent_loop_is_no_match() {
+        let byte = variant(&Value::Byte(1));
+        // An item with the hash of `k` but a longer name, and one whose
+        // parent is itself.
+        let long = Raw {
+            hash: hash("k"),
+            parent: u32::MAX,
+            part: "longer",
+            kind: b'v',
+            data: byte.clone(),
+        };
+        let looping = Raw {
+            hash: hash("aaaa"),
+            parent: 1,
+            part: "a",
+            kind: b'v',
+            data: byte,
+        };
+        let data = file((0, &[]), &[0], &[long, looping], false, None);
+        let table = Table::open(&data).unwrap();
+        assert_eq!(table.value("k"), None);
+        assert_eq!(table.value("aaaa"), None);
+    }
+
+    #[test]
+    fn a_swapped_signature_reads_values_of_the_other_byte_order() {
+        let mut value = 7u32.to_be_bytes().to_vec();
+        value.extend_from_slice(b"\0u");
+        let data = file(
+            (0, &[]),
+            &[0],
+            &[raw("/k", u32::MAX, "/k", b'v', value)],
+            true,
+            None,
+        );
+        assert_eq!(
+            Table::open(&data).unwrap().value("/k"),
+            Some(Value::Uint32(7))
+        );
+    }
+
+    #[test]
+    fn headers_and_tables_that_do_not_make_sense() {
+        let items = [raw("/k", u32::MAX, "/k", b'v', variant(&Value::Byte(1)))];
+        let good = file((0, &[]), &[0], &items, false, None);
+        // Another version.
+        let mut data = good.clone();
+        data[8] = 1;
+        assert!(Table::open(&data).is_none());
+        // A root pointer past the end, a table smaller than its header, too
+        // many bloom words, too many buckets, and a size that is no whole
+        // number of items: each an empty table.
+        let mut past = good.clone();
+        past[20..24].copy_from_slice(&u32::MAX.to_le_bytes());
+        let mut small = good.clone();
+        small[20..24].copy_from_slice(&((HEADER_SIZE + 4) as u32).to_le_bytes());
+        for data in [
+            past,
+            small,
+            file((0, &[]), &[0], &items, false, Some((1000, 1, 0))),
+            file((0, &[]), &[0], &items, false, Some((0, 1000, 0))),
+            file((0, &[]), &[0], &items, false, Some((0, 1, 4))),
+        ] {
+            let table = Table::open(&data).unwrap();
+            assert_eq!(table.value("/k"), None);
+            assert!(!table.has_value("/k"));
+        }
+        // A value whose pointer is not aligned.
+        let mut data = good;
+        let item = HEADER_SIZE + 8 + 4;
+        let start = u32::from_le_bytes(data[item + 16..item + 20].try_into().unwrap());
+        data[item + 16..item + 20].copy_from_slice(&(start + 1).to_le_bytes());
+        let table = Table::open(&data).unwrap();
+        assert_eq!(table.value("/k"), None);
+        assert!(!table.has_value("/k"));
+    }
 }

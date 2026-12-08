@@ -509,11 +509,12 @@ impl Ast {
                     .collect::<Result<_, ParseError>>()?;
                 Ok(Value::Array(ty.clone(), values))
             }
-            Ast::Variant(child) => match ty.as_str() {
-                "v" => Ok(Value::Variant(Box::new(child.resolve()?))),
-                _ => type_error(ty),
-            },
-            Ast::Nothing | Ast::Just(_) | Ast::Typed(..) => self.value(ty),
+            Ast::Variant(child) if ty.as_str() == "v" => {
+                Ok(Value::Variant(Box::new(child.resolve()?)))
+            }
+            // A variant of another type; `nothing`, `just` and declared
+            // types never get here, [`Ast::value`] reads them.
+            _ => type_error(ty),
         }
     }
 
@@ -619,8 +620,8 @@ fn pattern_len(p: &[u8], pos: usize) -> usize {
             }
             end + 1 - pos
         }
-        Some(_) => 1,
-        None => 0,
+        // A pattern always ends in a complete type: this is one character.
+        _ => 1,
     }
 }
 
@@ -900,7 +901,20 @@ mod tests {
         assert_eq!(v("0x1e3").unwrap(), "483");
         assert_eq!(v("-0x10").unwrap(), "-16");
         assert_eq!(v("-1e3").unwrap(), "-1000.0");
-        for text in ["-Infinity", "1E2", "-x", "0x", "-0x", "-5e"] {
+        for text in [
+            "-Infinity",
+            "1E2",
+            "-x",
+            "0x",
+            "-0x",
+            "-5e",
+            "0x.",
+            "0X.p2",
+            "-0X.",
+            "--inf",
+            "-+infinity",
+            "--nan",
+        ] {
             assert_eq!(
                 v(text).unwrap_err().0,
                 "invalid character in number",
@@ -948,5 +962,364 @@ mod tests {
         assert_eq!(v("{'a': 1}").unwrap(), "{'a': 1}");
         assert!(v("[]").is_err());
         assert!(v("[1, 'a']").is_err());
+    }
+
+    /// What `g_variant_parse` gives for `text` (as type `ty` with `P`,
+    /// inferring one with `U`): the value as `g_variant_print` writes it,
+    /// or `ERR` and the error's message without its position.
+    fn answer(op: &str, ty: &str, text: &str) -> String {
+        let parsed = match op {
+            "P" => parse(text, &Type::of(ty)),
+            _ => parse_untyped(text),
+        };
+        match parsed {
+            Ok(value) => {
+                // A value parsed as a type has that type.
+                assert!(op == "U" || value.type_string() == ty, "{value:?} as {ty}");
+                value.print()
+            }
+            Err(e) => format!("ERR {e}"),
+        }
+    }
+
+    #[test]
+    fn texts_parse_as_glib_parses_them() {
+        // Each expected answer is GLib 2.88's, from `g_variant_parse` and
+        // `g_variant_print`.
+        for (op, ty, text, glib) in [
+            ("U", "", "1 2", "ERR expected end of input"),
+            (
+                "P",
+                "s",
+                "'abc\u{0000}def'",
+                "ERR unterminated string constant",
+            ),
+            ("P", "(si)", "@(si) ('a', 1)", "('a', 1)"),
+            ("P", "a{sv}", "@a{sv} {}", "@a{sv} {}"),
+            ("U", "", "@a{sv} {}", "@a{sv} {}"),
+            ("U", "", "@(s(ii)) ('a', (1, 2))", "('a', (1, 2))"),
+            ("P", "a{si}", "{}", "@a{si} {}"),
+            ("U", "", "{}", "ERR unable to infer type"),
+            ("P", "i", "nope", "ERR unknown keyword"),
+            ("P", "i", "@zz 1", "ERR invalid type declaration"),
+            ("P", "i", "@a* []", "ERR type declarations must be definite"),
+            ("P", "b", "boolean true", "true"),
+            ("P", "q", "uint16 7", "uint16 7"),
+            ("P", "h", "handle 3", "handle 3"),
+            ("P", "x", "int64 -4", "int64 -4"),
+            ("P", "t", "uint64 5", "uint64 5"),
+            ("P", "d", "double 1", "1.0"),
+            ("P", "s", "string 'x'", "'x'"),
+            ("P", "o", "objectpath '/x'", "objectpath '/x'"),
+            ("P", "g", "signature 'as'", "signature 'as'"),
+            ("U", "", "handle 3", "handle 3"),
+            ("U", "", "uint16 7", "uint16 7"),
+            ("U", "", "boolean true", "true"),
+            ("U", "", "double 1", "1.0"),
+            ("U", "", "signature 'as'", "signature 'as'"),
+            (
+                "P",
+                "s",
+                "'\\a\\b\\f\\n\\r\\t\\v'",
+                "'\\a\\b\\f\\n\\r\\t\\v'",
+            ),
+            (
+                "P",
+                "s",
+                "'\\u12'",
+                "ERR invalid 4-character unicode escape",
+            ),
+            ("P", "s", "'\\U0001F600'", "'😀'"),
+            (
+                "P",
+                "s",
+                "'\\u0000'",
+                "ERR invalid 4-character unicode escape",
+            ),
+            (
+                "P",
+                "s",
+                "'\\uzzzz'",
+                "ERR invalid 4-character unicode escape",
+            ),
+            ("P", "s", "'abc\\'", "ERR unterminated string constant"),
+            ("P", "ay", "b'abc", "ERR unterminated string constant"),
+            ("P", "ay", "b'abc\\'", "ERR unterminated string constant"),
+            ("P", "ay", "b'\\101\\7\\1234'", "b'A\\007S4'"),
+            (
+                "P",
+                "ay",
+                "b'\\a\\b\\f\\n\\r\\t\\v\\q'",
+                "b'\\007\\b\\f\\n\\r\\t\\vq'",
+            ),
+            ("P", "s", "true", "ERR can not parse as value of type 's'"),
+            ("P", "b", "1", "ERR can not parse as value of type 'b'"),
+            ("P", "g", "'zz'", "ERR not a valid signature"),
+            ("P", "g", "'a{sv}'", "signature 'a{sv}'"),
+            ("P", "g", "'m'", "ERR not a valid signature"),
+            ("P", "s", "b'x'", "ERR can not parse as value of type 's'"),
+            ("P", "s", "[1]", "ERR can not parse as value of type 's'"),
+            (
+                "P",
+                "ai",
+                "[1, 'a']",
+                "ERR can not parse as value of type 'i'",
+            ),
+            ("P", "s", "(1,)", "ERR can not parse as value of type 's'"),
+            (
+                "P",
+                "(ii)",
+                "(1,)",
+                "ERR can not parse as value of type '(ii)'",
+            ),
+            ("P", "s", "{1, 2}", "ERR can not parse as value of type 's'"),
+            (
+                "P",
+                "{si}",
+                "{'a', 'b'}",
+                "ERR can not parse as value of type 'i'",
+            ),
+            (
+                "P",
+                "s",
+                "{'a': 1}",
+                "ERR can not parse as value of type 's'",
+            ),
+            (
+                "P",
+                "as",
+                "{'a': 1}",
+                "ERR can not parse as value of type 'as'",
+            ),
+            (
+                "P",
+                "a{si}",
+                "{'a': 'b'}",
+                "ERR can not parse as value of type 'i'",
+            ),
+            ("P", "s", "<1>", "ERR can not parse as value of type 's'"),
+            ("P", "i", "just 1", "ERR can not parse as value of type 'i'"),
+            (
+                "P",
+                "mi",
+                "just 'a'",
+                "ERR can not parse as value of type 'i'",
+            ),
+            ("U", "", "true", "true"),
+            ("U", "", "b'x'", "b'x'"),
+            ("U", "", "{'a', 1}", "{'a', 1}"),
+            (
+                "U",
+                "",
+                "{[1], 2}",
+                "ERR dictionary keys must have basic types",
+            ),
+            (
+                "U",
+                "",
+                "{[1]: 2}",
+                "ERR dictionary keys must have basic types",
+            ),
+            ("U", "", "<1>", "<1>"),
+            ("U", "", "[<1>, <'a'>]", "[<1>, <'a'>]"),
+            ("U", "", "[[], [1]]", "[@ai [], [1]]"),
+            ("U", "", "[[], [(1, 'a')]]", "[@a(is) [], [(1, 'a')]]"),
+            ("U", "", "[{}, {'a': 1}]", "[@a{si} {}, {'a': 1}]"),
+            ("U", "", "[nothing, [1]]", "[@mai nothing, [1]]"),
+            ("U", "", "[1, just 2]", "[@mi 1, 2]"),
+            ("U", "", "[just 1, 2]", "[@mi 1, 2]"),
+            ("U", "", "['a', @o '/x']", "ERR not a valid object path"),
+            ("U", "", "[@o '/x', 'a']", "ERR not a valid object path"),
+            ("U", "", "[1, @y 2]", "[byte 0x01, 0x02]"),
+            ("U", "", "[@t 1, 2]", "[uint64 1, 2]"),
+            ("U", "", "nothing", "ERR unable to infer type"),
+            ("U", "", "[nothing]", "ERR unable to infer type"),
+            (
+                "U",
+                "",
+                "[(1, 'a'), (2,)]",
+                "ERR unable to find a common type",
+            ),
+            (
+                "U",
+                "",
+                "[(1,), (2, 3)]",
+                "ERR unable to find a common type",
+            ),
+            ("P", "d", "inf", "inf"),
+            ("P", "d", "nan", "nan"),
+            ("P", "d", "1.2.3", "ERR invalid character in number"),
+            ("P", "d", "1e999", "ERR number too big for any type"),
+            ("P", "d", "1e5", "100000.0"),
+            ("P", "n", "40000", "ERR number out of range for type 'n'"),
+            ("P", "n", "-32768", "int16 -32768"),
+            ("P", "n", "-32769", "ERR number out of range for type 'n'"),
+            (
+                "P",
+                "q",
+                "uint16 70000",
+                "ERR number out of range for type 'q'",
+            ),
+            ("P", "q", "-1", "ERR number out of range for type 'q'"),
+            (
+                "P",
+                "h",
+                "2147483648",
+                "ERR number out of range for type 'h'",
+            ),
+            ("P", "h", "-2147483648", "handle -2147483648"),
+            (
+                "P",
+                "x",
+                "9223372036854775808",
+                "ERR number out of range for type 'x'",
+            ),
+            (
+                "P",
+                "x",
+                "-9223372036854775808",
+                "int64 -9223372036854775808",
+            ),
+            (
+                "P",
+                "t",
+                "18446744073709551615",
+                "uint64 18446744073709551615",
+            ),
+            ("P", "t", "-1", "ERR number out of range for type 't'"),
+            ("P", "y", "0x", "ERR invalid character in number"),
+            ("P", "i", "0xg", "ERR invalid character in number"),
+            ("P", "i", "08", "ERR invalid character in number"),
+            ("P", "i", "-0", "0"),
+            ("P", "s", "1", "ERR can not parse as value of type 's'"),
+            ("P", "o", "'/'", "objectpath '/'"),
+            ("P", "o", "'/a//b'", "ERR not a valid object path"),
+            ("P", "o", "'a'", "ERR not a valid object path"),
+            ("P", "o", "'/a/'", "ERR not a valid object path"),
+            ("P", "o", "'/a-b'", "ERR not a valid object path"),
+            ("U", "", "[1, 1e3]", "[1.0, 1000.0]"),
+            ("U", "", "[0x1e3]", "[483]"),
+            ("U", "", "[1.5e3]", "[1500.0]"),
+            ("U", "", "[inf, 1]", "[inf, 1.0]"),
+            ("U", "", "[nan]", "[nan]"),
+            ("P", "as", "@a\u{0000}s []", "ERR invalid type declaration"),
+            ("P", "s", "'ab\\", "ERR unterminated string constant"),
+            ("U", "", "[1, just 2]", "[@mi 1, 2]"),
+            ("U", "", "{'a': 1, 'b': 2}", "{'a': 1, 'b': 2}"),
+            (
+                "U",
+                "",
+                "{'a': 1, 2: 2}",
+                "ERR unable to find a common type",
+            ),
+            ("U", "", "[{'a', 1}, {'b', 2}]", "{'a': 1, 'b': 2}"),
+            ("U", "", "[b'a', b'bc']", "[b'a', b'bc']"),
+            ("U", "", "[[1], [just 2]]", "[[@mi 1], [2]]"),
+            (
+                "U",
+                "",
+                "[(1, nothing), (nothing, 'a')]",
+                "[(@mi 1, @ms nothing), (nothing, 'a')]",
+            ),
+            ("U", "", "[{'a': 1}, {}]", "[{'a': 1}, {}]"),
+            ("U", "", "[@a{sv} {}, {}]", "[@a{sv} {}, {}]"),
+            ("U", "", "[@ay [], b'x']", "[@ay [], b'x']"),
+            ("P", "b", "true", "true"),
+            ("P", "b", "false", "false"),
+            ("P", "y", "7", "byte 0x07"),
+            ("P", "n", "-7", "int16 -7"),
+            ("P", "q", "7", "uint16 7"),
+            ("P", "i", "7", "7"),
+            ("P", "u", "7", "uint32 7"),
+            ("P", "x", "7", "int64 7"),
+            ("P", "t", "7", "uint64 7"),
+            ("P", "h", "7", "handle 7"),
+            ("P", "d", "nan", "nan"),
+            ("P", "d", "-1.5", "-1.5"),
+            ("P", "s", "'x'", "'x'"),
+            ("P", "o", "'/a'", "objectpath '/a'"),
+            ("P", "g", "'a{sv}'", "signature 'a{sv}'"),
+            ("P", "v", "<byte 1>", "<byte 0x01>"),
+            ("P", "ao", "['/a', '/b']", "[objectpath '/a', '/b']"),
+            ("P", "ag", "['s', 'i']", "[signature 's', 'i']"),
+            ("P", "aq", "[1, 2]", "[uint16 1, 2]"),
+            ("P", "at", "[1, 2]", "[uint64 1, 2]"),
+            ("P", "ah", "[1, 2]", "[handle 1, 2]"),
+            ("P", "an", "[1, 2]", "[int16 1, 2]"),
+            ("P", "ax", "[1, 2]", "[int64 1, 2]"),
+            ("P", "ab", "[true, false]", "[true, false]"),
+            ("P", "ad", "[1, 2]", "[1.0, 2.0]"),
+            ("P", "aas", "[['a'], []]", "[['a'], []]"),
+            ("P", "a{si}", "{'a': 1, 'b': 2}", "{'a': 1, 'b': 2}"),
+            ("P", "{si}", "{'a', 1}", "{'a', 1}"),
+            ("P", "a{yv}", "{1: <2>}", "{byte 0x01: <2>}"),
+            (
+                "P",
+                "(yqtgh)",
+                "(1, 2, 3, 'i', 4)",
+                "(byte 0x01, uint16 2, uint64 3, signature 'i', handle 4)",
+            ),
+            ("P", "v", "<{'a', 1}>", "<{'a', 1}>"),
+            ("P", "v", "<[{1, 'x'}]>", "<{1: 'x'}>"),
+            (
+                "P",
+                "s",
+                "'\\a\\b\\f\\n\\r\\t\\v'",
+                "'\\a\\b\\f\\n\\r\\t\\v'",
+            ),
+            ("P", "s", "'\\U000e0001'", "'\\U000e0001'"),
+            ("P", "s", "'\\u0007x'", "'\\ax'"),
+            ("P", "s", "'\\U0001F600'", "'😀'"),
+            ("P", "s", "'\\ufdd0'", "'\\ufdd0'"),
+            (
+                "P",
+                "ay",
+                "b'\\b\\f\\n\\r\\t\\v\\\\x\"'",
+                "b'\\b\\f\\n\\r\\t\\v\\\\x\\\"'",
+            ),
+            ("P", "ay", "b'\\001\\177\\200'", "b'\\001\\177\\200'"),
+            ("P", "ay", "b'q\"\\''", "b\"q\\\"'\""),
+            ("P", "mo", "'/a'", "@mo '/a'"),
+            ("P", "as", "['it\\'s', 'a\"b']", "[\"it's\", 'a\"b']"),
+            ("P", "(iai)", "(1, @ai)", "ERR expected value"),
+            (
+                "P",
+                "(ii)",
+                "(1, 'a')",
+                "ERR can not parse as value of type 'i'",
+            ),
+        ] {
+            assert_eq!(answer(op, ty, text), glib, "{op} {ty} {text:?}");
+        }
+        // `-inf` as GLib reads it, as the number parser has it (the
+        // tokenizer does not hand it over yet).
+        assert_eq!(
+            number("-inf", &Type::of("d")),
+            Ok(Value::Double(f64::NEG_INFINITY))
+        );
+        // Tokens the tokenizer never makes: a string ending in a lone
+        // backslash, and bytes that are not UTF-8.
+        assert_eq!(
+            unescape_string(b"'ab\\'"),
+            err("unterminated string constant")
+        );
+        assert_eq!(unescape_string(b"'\xff'"), err("invalid UTF-8 in string"));
+        assert_eq!(
+            unescape_bytes(b"b'ab\\'"),
+            err("unterminated string constant")
+        );
+        // Refused as GLib refuses them, with other words.
+        let deep = |inner: &str, n: usize| format!("{}{inner}{}", "[".repeat(n), "]".repeat(n));
+        // The deepest nesting GLib reads.
+        assert_eq!(answer("U", "", &deep("1", 127)), deep("1", 127));
+        for (ty, text) in [
+            ("d", "Infinity".to_owned()),
+            ("i", "99999999999999999999".to_owned()),
+            ("", deep("1", 128)),
+            ("", deep("@aaaaaaaaaai []", 120)),
+        ] {
+            let op = if ty.is_empty() { "U" } else { "P" };
+            assert!(answer(op, ty, &text).starts_with("ERR "), "{text}");
+        }
     }
 }

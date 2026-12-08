@@ -42,12 +42,6 @@ impl Type {
         !self.0.bytes().any(|b| matches!(b, b'*' | b'?' | b'r'))
     }
 
-    /// Whether this is one of the basic types (numbers, booleans and the
-    /// three string types).
-    pub fn is_basic(&self) -> bool {
-        self.0.len() == 1 && b"bynqiuxthdsog".contains(&self.class())
-    }
-
     /// How many levels of nesting the type holds, as GLib counts them for
     /// its limit: one for a basic type, a variant or the empty tuple, one
     /// more for each array or maybe, and one more than its deepest member
@@ -225,5 +219,14 @@ mod tests {
         assert_eq!(Type::of("()").fixed_size(), Some(1));
         assert_eq!(Type::of("{yd}").fixed_size(), Some(16));
         assert_eq!(Type::of("ax").alignment(), 8);
+        // Only tuples and entries have items.
+        assert!(Type::of("as").items().is_empty());
+    }
+
+    #[test]
+    fn types_nest_128_deep_at_most() {
+        let nested = |n: usize| format!("{}i", "a".repeat(n));
+        assert!(Type::parse(&nested(128)).is_some());
+        assert!(Type::parse(&nested(129)).is_none());
     }
 }

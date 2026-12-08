@@ -521,4 +521,52 @@ mod tests {
         assert_eq!(bytes(&[1, 2]).print(), "[byte 0x01, 0x02]");
         assert_eq!(bytes(&[]).print(), "@ay []");
     }
+
+    #[test]
+    fn numbers_read_as_doubles_and_compare_within_their_type() {
+        let numbers = [
+            Value::Byte(200),
+            Value::Int16(-3),
+            Value::Uint16(3),
+            Value::Int32(-4),
+            Value::Handle(4),
+            Value::Uint32(5),
+            Value::Int64(-6),
+            Value::Uint64(6),
+            Value::Double(0.5),
+        ];
+        let doubles: Vec<Option<f64>> = numbers.iter().map(Value::as_f64).collect();
+        assert_eq!(
+            doubles,
+            [200.0, -3.0, 3.0, -4.0, 4.0, 5.0, -6.0, 6.0, 0.5].map(Some)
+        );
+        for n in &numbers {
+            assert_eq!(n.compare(n), Some(Ordering::Equal), "{n:?}");
+        }
+        assert_eq!(
+            Value::Uint64(1).compare(&Value::Uint64(2)),
+            Some(Ordering::Less)
+        );
+        assert_eq!(Value::Double(f64::NAN).compare(&Value::Double(1.0)), None);
+        // Different types, or no number at all.
+        assert_eq!(Value::Int32(1).compare(&Value::Uint32(1)), None);
+        assert_eq!(Value::Bool(true).as_f64(), None);
+        assert_eq!(Value::Bool(true).as_str(), None);
+        assert_eq!(Value::Bool(true).as_strs(), None);
+        assert_eq!(Value::Signature("as".into()).as_str(), Some("as"));
+        assert_eq!(strs(&["a"]).as_strs(), Some(vec!["a"]));
+        assert!(Value::Double(f64::NAN).same(&Value::Double(f64::NAN)));
+        assert!(!Value::Int32(1).same(&Value::Uint32(1)));
+        assert_eq!(print_double(-f64::NAN), "-nan");
+    }
+
+    #[test]
+    fn items_that_do_not_fit_their_array_print_as_far_as_they_can() {
+        // Values built by hand, not read: an entry list holding no entry,
+        // a byte array holding another number.
+        let entries = Value::Array(Type::of("a{si}"), vec![Value::Int32(1)]);
+        assert_eq!(entries.print(), "{}");
+        let bytes = Value::Array(Type::of("ay"), vec![Value::Int32(7), Value::Byte(0)]);
+        assert_eq!(bytes.print(), "[7, 0x00]");
+    }
 }
