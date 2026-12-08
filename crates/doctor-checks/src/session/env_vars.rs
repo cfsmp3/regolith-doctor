@@ -573,6 +573,11 @@ mod tests {
         let text = "A=1\nQT_QPA_PLATFORM=\"wayland\"";
         let (range, _) = plain_line(text.as_bytes(), &step(text)).unwrap();
         assert_eq!(&text[range], "\nQT_QPA_PLATFORM=\"wayland\"");
+        // The only line of a file without a final newline: the whole file.
+        let text = "GDK_BACKEND=wayland";
+        let (range, _) = plain_line(text.as_bytes(), &step(text)).unwrap();
+        assert_eq!(range, 0..text.len());
+        assert!(plain_line(b"Q=\n", &step("Q=\n")).is_none());
         assert!(plain_line(b"Q=$X\n", &step("Q=$X\n")).is_none());
         assert!(plain_line(b"Q=a\\\nb\n", &step("Q=a\\\nb\n")).is_none());
     }
