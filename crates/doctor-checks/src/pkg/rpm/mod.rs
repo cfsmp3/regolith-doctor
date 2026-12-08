@@ -8,7 +8,9 @@
 //!   missing or changed, and configuration rpm set aside on an update
 //!   ([`verify`]);
 //! - PKG-008: installed versions with a known bug, by upstream version
-//!   (in `tables`).
+//!   (in `tables`);
+//! - PKG-012, which has no dpkg counterpart: Regolith packages another
+//!   COPR or source built, known by name ([`foreign`]).
 //!
 //! A *Regolith package* on an rpm system is one the Regolith COPR built:
 //! COPR writes `Fedora Copr - group @regolith` as the vendor of every
@@ -20,6 +22,7 @@
 //! rpm systems: their pages in `docs/checks/` say why.
 
 pub(super) mod autoremove;
+pub(super) mod foreign;
 pub(super) mod lock;
 pub(super) mod verify;
 

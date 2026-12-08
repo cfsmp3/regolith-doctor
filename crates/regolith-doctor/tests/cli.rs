@@ -97,6 +97,7 @@ fn clean_system_exits_zero_with_an_empty_report() {
             "PKG-008",
             "PKG-010",
             "PKG-011",
+            "PKG-012",
             "PORT-001",
             "PORT-002",
             "PWR-001",
@@ -284,9 +285,9 @@ fn explain_covers_every_apt_check() {
     }
 }
 
-const PKG_IDS: [&str; 9] = [
+const PKG_IDS: [&str; 10] = [
     "PKG-001", "PKG-002", "PKG-003", "PKG-005", "PKG-006", "PKG-007", "PKG-008", "PKG-010",
-    "PKG-011",
+    "PKG-011", "PKG-012",
 ];
 
 #[test]

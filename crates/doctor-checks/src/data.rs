@@ -200,6 +200,65 @@ pub fn copr() -> &'static Copr {
     &TABLE
 }
 
+/// `data/copr-packages.toml`: the packages Regolith builds for Fedora.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CoprPackages {
+    /// Names Fedora's own repositories have too.
+    pub fedora: Vec<String>,
+    /// Regolith programs only other COPRs build for Fedora.
+    pub elsewhere: Vec<String>,
+    /// The binary packages of the unstable project, debug packages left
+    /// out.
+    pub packages: Vec<String>,
+}
+
+/// What a package name is to Regolith on Fedora.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RegolithName {
+    /// Regolith's COPR builds it; `fedora` when Fedora's repositories
+    /// have it too.
+    Built {
+        /// Whether Fedora's repositories have it too.
+        fedora: bool,
+    },
+    /// A Regolith program only other COPRs build.
+    Elsewhere,
+}
+
+impl CoprPackages {
+    /// What `name` is, a `-debuginfo` or `-debugsource` package counting
+    /// as the package it belongs to; `None` for a name that is not
+    /// Regolith's.
+    pub fn lookup(&self, name: &str) -> Option<RegolithName> {
+        let base = name
+            .strip_suffix("-debuginfo")
+            .or_else(|| name.strip_suffix("-debugsource"))
+            .unwrap_or(name);
+        let has = |list: &[String]| list.iter().any(|n| n == base);
+        if has(&self.packages) {
+            Some(RegolithName::Built {
+                fedora: has(&self.fedora),
+            })
+        } else if has(&self.elsewhere) {
+            Some(RegolithName::Elsewhere)
+        } else {
+            None
+        }
+    }
+}
+
+const COPR_PACKAGES_TOML: &str = include_str!("../../../data/copr-packages.toml");
+
+/// The parsed table of the packages Regolith builds for Fedora.
+pub fn copr_packages() -> &'static CoprPackages {
+    static TABLE: LazyLock<CoprPackages> = LazyLock::new(|| {
+        toml::from_str(COPR_PACKAGES_TOML)
+            .expect("data/copr-packages.toml is valid (checked by tests)")
+    });
+    &TABLE
+}
+
 /// `data/packages.toml`: package versions with known bugs and obsolete
 /// packages.
 #[derive(Debug, Clone, Deserialize)]
@@ -1131,6 +1190,30 @@ mod tests {
             assert_eq!(project.chroots.len(), 8, "{}", project.name);
             assert!(project.chroots.contains(&"fedora-45-x86_64".to_owned()));
         }
+    }
+
+    #[test]
+    fn copr_packages_table_parses_and_answers_lookups() {
+        let t = copr_packages();
+        assert_eq!(t.packages.len(), 161);
+        let mut sorted = t.packages.clone();
+        sorted.sort();
+        sorted.dedup();
+        assert_eq!(sorted, t.packages);
+        assert!(t.packages.iter().all(|n| !n.ends_with("-debuginfo")));
+        assert!(t.fedora.iter().all(|n| t.packages.contains(n)));
+        assert!(t.elsewhere.iter().all(|n| !t.packages.contains(n)));
+        let built = Some(RegolithName::Built { fedora: false });
+        assert_eq!(t.lookup("regolith-desktop"), built);
+        assert_eq!(t.lookup("ilia-debuginfo"), built);
+        assert_eq!(t.lookup("i3xrocks-debugsource"), built);
+        assert_eq!(
+            t.lookup("gnome-flashback"),
+            Some(RegolithName::Built { fedora: true })
+        );
+        assert_eq!(t.lookup("remontoire"), Some(RegolithName::Elsewhere));
+        assert_eq!(t.lookup("bash"), None);
+        assert_eq!(t.lookup("-debuginfo"), None);
     }
 
     #[test]
