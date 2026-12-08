@@ -1,9 +1,12 @@
 //! CFG-015: the running window manager configuration is older than the
-//! files.
+//! files: a loaded file changed or was deleted since, or the files now
+//! select another root configuration than the one it was started with.
 
 use doctor_core::fix::{Proposal, Repair, SessionAction};
 use doctor_core::probe::view::{self, LoadedConfig};
-use doctor_core::{CheckError, FileKind, Finding, Severity};
+use doctor_core::xres::catalogue::root_config;
+use doctor_core::xres::session::HomeFiles;
+use doctor_core::{CheckError, FileKind, Finding, FixClass, Severity};
 
 use super::{Live, RunningConfig, at};
 
@@ -38,6 +41,7 @@ pub(crate) fn stale(live: &Live<'_>) -> Result<Vec<Proposal>, CheckError> {
         return Ok(Vec::new());
     };
     let wm = live.session;
+    let switched = switched_root(live, &config);
     let mut findings = Vec::new();
     let mut add = |path: &str, message: String| {
         findings.push(
@@ -92,7 +96,7 @@ pub(crate) fn stale(live: &Live<'_>) -> Result<Vec<Proposal>, CheckError> {
         }
     }
     let action = SessionAction::reload(live.session, live.socket());
-    Ok(findings
+    let mut out: Vec<Proposal> = findings
         .into_iter()
         .map(|finding: Finding| Proposal {
             finding: finding.with_fix(
@@ -101,5 +105,55 @@ pub(crate) fn stale(live: &Live<'_>) -> Result<Vec<Proposal>, CheckError> {
             ),
             repair: Repair::Action(action.clone()),
         })
-        .collect())
+        .collect();
+    out.extend(switched);
+    Ok(out)
+}
+
+/// The root configuration the running window manager was started with,
+/// when the files now select the other one of Regolith's two: the user's
+/// `~/.config/regolith3/<session>/config` and `/etc/regolith/<session>/config`.
+/// A reload reads the root it was started with again, so only a new session
+/// switches. A root Regolith does not select is not judged here, nor a
+/// loaded root that is gone (reported above).
+fn switched_root(live: &Live<'_>, config: &LoadedConfig) -> Option<Proposal> {
+    let loaded = match config {
+        LoadedConfig::Root(_) => view::version(live.probes)?.loaded_config_file_name?,
+        LoadedConfig::Files(files) => files.first()?.path.clone(),
+    };
+    let home = live.home()?;
+    let session_dir = if live.session == doctor_core::Session::Sway {
+        "sway"
+    } else {
+        "i3"
+    };
+    let user = format!("{home}/.config/regolith3/{session_dir}/config");
+    let shipped = format!("/etc/regolith/{session_dir}/config");
+    if loaded != user && loaded != shipped {
+        return None;
+    }
+    if live.cx.fs.kind(&loaded).ok()? == FileKind::Missing {
+        return None;
+    }
+    let selected = root_config(&live.cx.fs, Some(&HomeFiles::new(&home)), live.session);
+    if selected == loaded {
+        return None;
+    }
+    let wm = live.session;
+    let finding = live
+        .finding(
+            RunningConfig::ID,
+            Severity::Warning,
+            format!(
+                "{wm} runs {loaded} as its root configuration, but the files now select {selected}; {wm} reads it only when the session starts again"
+            ),
+        )
+        .with_evidence(at(&selected, None))
+        .with_fix(
+            FixClass::ReportOnly,
+            format!(
+                "Log out and log in again: a reload or restart of {wm} reads {loaded} again."
+            ),
+        );
+    Some(Proposal::manual(finding))
 }

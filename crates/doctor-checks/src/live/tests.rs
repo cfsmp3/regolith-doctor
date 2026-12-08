@@ -248,6 +248,87 @@ fn running_config_on_sway_compares_the_root_only() {
 }
 
 #[test]
+fn running_config_started_from_another_root_than_the_files_select() {
+    // The user staged their own root configuration after the session
+    // started: the window manager still runs the shipped one.
+    let tree = tree();
+    let shipped = "include /usr/share/regolith/i3/config.d/*\n";
+    tree.file("/etc/regolith/i3/config", shipped)
+        .file("/home/u/.config/regolith3/i3/config", shipped);
+    let i3 = |root_path: &str| {
+        json!({"config": shipped, "included_configs": [
+            {"path": root_path, "raw_contents": shipped, "variable_replaced_contents": shipped}
+        ]})
+    };
+    let cx = context(
+        &tree,
+        Some(Session::I3),
+        &[(probe::WM_CONFIG, i3("/etc/regolith/i3/config"))],
+    );
+    let proposals = RunningConfig.fixes(&cx).unwrap();
+    assert_eq!(proposals.len(), 1, "{proposals:?}");
+    let found = &proposals[0].finding;
+    assert_eq!(
+        found.evidence[0].path.as_deref(),
+        Some("/home/u/.config/regolith3/i3/config")
+    );
+    assert!(
+        found.message.contains("/etc/regolith/i3/config"),
+        "{}",
+        found.message
+    );
+    assert!(
+        matches!(proposals[0].repair, Repair::None),
+        "a reload keeps the root"
+    );
+    assert!(
+        found.fixes[0].summary.contains("Log out"),
+        "{:?}",
+        found.fixes
+    );
+
+    // Running the root the files select: nothing.
+    let cx = context(
+        &tree,
+        Some(Session::I3),
+        &[(probe::WM_CONFIG, i3("/home/u/.config/regolith3/i3/config"))],
+    );
+    assert!(messages(&RunningConfig, &cx).is_empty());
+
+    // sway names its root in the version reply; a user root that is not a
+    // regular file does not count for sway.
+    tree.file("/etc/regolith/sway/config", shipped)
+        .file("/home/u/.config/regolith3/sway/config", shipped);
+    let sway = |root_path: &str| {
+        context(
+            &tree,
+            Some(Session::Sway),
+            &[
+                (
+                    probe::WM_VERSION,
+                    json!({"variant": "sway", "loaded_config_file_name": root_path}),
+                ),
+                (probe::WM_CONFIG, json!({"config": shipped})),
+            ],
+        )
+    };
+    assert_eq!(
+        messages(&RunningConfig, &sway("/etc/regolith/sway/config")).len(),
+        1
+    );
+    assert!(
+        messages(
+            &RunningConfig,
+            &sway("/home/u/.config/regolith3/sway/config")
+        )
+        .is_empty()
+    );
+    // A configuration Regolith does not select at all is CFG-004's, not this check's.
+    tree.file("/etc/sway/config", shipped);
+    assert!(messages(&RunningConfig, &sway("/etc/sway/config")).is_empty());
+}
+
+#[test]
 fn loaded_resources_against_the_file() {
     let tree = tree();
     tree.file(
