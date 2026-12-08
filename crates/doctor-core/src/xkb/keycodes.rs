@@ -134,3 +134,82 @@ fn include(
     into.merge(included, first);
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rootfs::RootFs;
+    use crate::testutil::TempTree;
+
+    fn tree() -> TempTree {
+        let tree = TempTree::new();
+        tree.file(
+            "/usr/share/X11/xkb/keycodes/base",
+            "default xkb_keycodes \"base\" {\n\
+               <AE01> = 10; <AE02> = 10; <AD01> = 23; <AD01> = 24; <BIG> = 0x;\n\
+               alias <LatQ> = <AD01>; alias <GONE> = <NOWHERE>;\n\
+               include \"extra\"\n\
+               augment \"extra(aug)\"\n\
+             };",
+        )
+        .file(
+            "/usr/share/X11/xkb/keycodes/extra",
+            "default xkb_keycodes \"e\" { <ESC> = 9; alias <MENU> = <ESC>; };\n\
+             xkb_keycodes \"aug\" { <ESC> = 99; <TLDE> = 49; alias <MENU> = <AE02>; };",
+        )
+        .file(
+            "/usr/share/X11/xkb/keycodes/loop",
+            "xkb_keycodes \"loop\" { include \"loop(loop)\" };",
+        );
+        tree
+    }
+
+    fn load_from(tree: &TempTree, component: &str) -> Result<Keycodes, XkbError> {
+        let fs = RootFs::new(tree.root()).unwrap();
+        load(&mut Data::new(&fs), component)
+    }
+
+    #[test]
+    fn later_names_take_a_taken_keycode_and_augment_keeps_what_is_there() {
+        let tree = tree();
+        let k = load_from(&tree, "base").unwrap();
+        // <AE02> takes keycode 10 from <AE01>; a second <AD01> replaces the
+        // first; a keycode that is no number is ignored.
+        assert_eq!(k.code("AE02"), Some(10));
+        assert_eq!(k.code("AE01"), None);
+        assert_eq!(k.code("BIG"), None);
+        // An included file adds its keys; an augmenting one adds only keys
+        // and aliases not there yet.
+        assert_eq!(k.code("ESC"), Some(9));
+        assert_eq!(k.code("TLDE"), Some(49));
+        assert_eq!(k.code("MENU"), Some(9));
+        // Aliases of a real key and of nothing.
+        assert_eq!(k.code("LatQ"), Some(24));
+        assert_eq!(k.real_name("LatQ"), "AD01");
+        assert_eq!(k.real_name("AD01"), "AD01");
+        assert_eq!(k.code("GONE"), None);
+        assert_eq!(k.real_name("GONE"), "GONE");
+    }
+
+    #[test]
+    fn includes_that_loop_are_malformed_or_missing_are_errors() {
+        let tree = tree();
+        let message = |component: &str| load_from(&tree, component).unwrap_err().to_string();
+        assert_eq!(
+            message("loop"),
+            "keycodes include loop(loop) nests too deep"
+        );
+        assert_eq!(message("base+(x)"), "bad keycodes include base+(x)");
+        assert_eq!(message("nosuch(sec)"), "no keycodes nosuch(sec)");
+        assert_eq!(message("base(nosuch)"), "no keycodes base(nosuch)");
+        assert_eq!(message("nosuch"), "no keycodes nosuch");
+        // A file that cannot be read stops the load.
+        tree.file("/usr/share/X11/xkb/keycodes/locked", "");
+        std::fs::set_permissions(
+            tree.path("/usr/share/X11/xkb/keycodes/locked"),
+            std::os::unix::fs::PermissionsExt::from_mode(0o000),
+        )
+        .unwrap();
+        assert!(matches!(load_from(&tree, "locked"), Err(XkbError::Fs(_))));
+    }
+}

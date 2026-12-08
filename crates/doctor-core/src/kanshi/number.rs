@@ -252,4 +252,33 @@ mod tests {
         t.next(b"@");
         assert_eq!(t.next(b""), None);
     }
+
+    #[test]
+    fn overflows_infinities_partial_nans_and_hexadecimal_floats_as_c_reads_them() {
+        // Each expectation is what glibc's strtol and strtof give.
+        assert!(!is_int(b"99999999999999999999"));
+        assert!(!is_int(b"-99999999999999999999"));
+        let end = |s: &[u8]| strtof(s).end;
+        assert_eq!(end(b"infinity"), 8);
+        assert_eq!(end(b"INFINITYx"), 8);
+        assert_eq!(end(b"nan(ab"), 3);
+        assert_eq!(end(b"0x.8"), 4);
+        assert_eq!(end(b"0x1.8p1"), 7);
+        assert_eq!(end(b"0x1p+3"), 6);
+        assert_eq!(end(b"0x1p"), 3);
+        assert_eq!(end(b"0x1p-2"), 6);
+        assert_eq!(end(b"0x.8p0x"), 6);
+        for (s, range_error) in [
+            (&b"0x1p-200"[..], true),
+            (b"0x1p200", true),
+            (b"0x1.8p1", false),
+        ] {
+            assert_eq!(
+                strtof(s).range_error,
+                range_error,
+                "{}",
+                String::from_utf8_lossy(s)
+            );
+        }
+    }
 }

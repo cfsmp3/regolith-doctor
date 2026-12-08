@@ -153,3 +153,86 @@ fn every_refused_file_is_named() {
     assert_eq!(kanshi.includes[0].targets.len(), 3);
     assert_eq!(kanshi.files.len(), 5);
 }
+
+#[test]
+fn more_refusals_kanshi_makes() {
+    // The real kanshi refuses each of these at the same line.
+    let tree = TempTree::new();
+    let refusal = |text: &str| {
+        let kanshi = judge(&tree, text.as_bytes());
+        assert!(kanshi.refused(), "{text}");
+        let first = &kanshi.refusals[0];
+        (first.line, first.message.clone())
+    };
+    assert_eq!(
+        refusal("profile {\n exec\n}\n"),
+        (Some(2), "exec needs a command".to_owned())
+    );
+    assert_eq!(
+        refusal("output $x enable\n"),
+        (Some(1), "aliases can only be used in a profile".to_owned())
+    );
+    assert_eq!(
+        refusal("include $XDG/x\n"),
+        (
+            Some(1),
+            "cannot expand '$XDG/x': the variable `XDG` is not modelled".to_owned()
+        )
+    );
+    assert_eq!(
+        refusal("profile {\n output a {\n  mode x\n }\n}\n"),
+        (Some(3), "invalid mode 'x'".to_owned())
+    );
+    assert_eq!(
+        refusal("profile {\n output a mode --custom 1920\n}\n"),
+        (Some(2), "invalid mode '1920'".to_owned())
+    );
+    assert_eq!(
+        refusal("profile {\n output a mode axb\n}\n"),
+        (Some(2), "invalid mode 'axb'".to_owned())
+    );
+    assert!(!judge(&tree, b"profile {\n output a mode 1920x1080\n}\n").refused());
+}
+
+#[test]
+fn backslashes_before_a_newline_are_refused() {
+    let tree = TempTree::new();
+    let refusal = |text: &str| judge(&tree, text.as_bytes()).refusals[0].clone();
+    let bare = refusal("profile {\n output a\\\n enable\n}\n");
+    assert_eq!(bare.message, "a bare word cannot escape a newline");
+    let quoted = refusal("profile {\n output \"a\\\nb\" enable\n}\n");
+    assert_eq!(quoted.message, "a quoted word cannot escape a newline");
+    assert_eq!((bare.line, quoted.line), (Some(3), Some(3)));
+}
+
+#[test]
+fn includes_that_loop_and_files_that_cannot_be_read() {
+    let tree = TempTree::new();
+    // The real kanshi recurses until it crashes; the doctor stops.
+    let kanshi = judge(&tree, format!("include {CONFIG}\n").as_bytes());
+    assert_eq!(kanshi.refusals[0].message, "includes nest too deep");
+    assert_eq!(kanshi.files.len(), 17);
+    // A configuration that is a socket, or that the user may not read.
+    tree.socket("/home/u/socket");
+    let fs = RootFs::new(tree.root()).unwrap();
+    let socket = Kanshi::load(&fs, "/home/u/socket", None).unwrap().unwrap();
+    assert_eq!(socket.refusals[0].message, "the path is not a regular file");
+    tree.file("/home/u/locked", "");
+    std::fs::set_permissions(
+        tree.path("/home/u/locked"),
+        std::os::unix::fs::PermissionsExt::from_mode(0o000),
+    )
+    .unwrap();
+    let locked = Kanshi::load(&fs, "/home/u/locked", None).unwrap().unwrap();
+    assert_eq!(
+        locked.refusals[0].message,
+        "the file cannot be read: Permission denied (os error 13)"
+    );
+    // A file too large to read is an error of the reader.
+    let big = std::fs::File::create(tree.path("/home/u/big")).unwrap();
+    big.set_len(crate::rootfs::MAX_FILE_SIZE + 1).unwrap();
+    assert!(matches!(
+        Kanshi::load(&fs, "/home/u/big", None),
+        Err(FsError::TooLarge(_))
+    ));
+}

@@ -522,4 +522,162 @@ mod tests {
         assert_eq!(k.groups[1].levels, [Some(0x61), Some(0x41)]);
         assert_eq!(k.group_count(), 2);
     }
+
+    #[test]
+    fn key_bodies_with_too_many_groups_odd_items_and_odd_levels() {
+        // A fifth group is dropped.
+        let k = key("{ [ a ], [ b ], [ c ], [ d ], [ e ] }");
+        let firsts: Vec<Option<u32>> = k.groups.iter().map(|g| g.levels[0]).collect();
+        assert_eq!(firsts, [Some(0x61), Some(0x62), Some(0x63), Some(0x64)]);
+        // `symbols = […]` fills the next empty group, `symbols[2]` group 2;
+        // an empty level, `none`, a string and a trailing comma; an item
+        // without a value and one that is no field are ignored.
+        let k = key(
+            "{ symbols = [ x, , none, \"s\", ], vmods, <K>, symbols[2] = [ y ], symbols = [ z ] }",
+        );
+        assert_eq!(
+            k.groups[0].levels,
+            [Some(0x78), None, Some(keysym::VOID_SYMBOL), None]
+        );
+        assert_eq!(k.groups[1].levels, [Some(0x79)]);
+        assert_eq!(k.groups[2].levels, [Some(0x7a)]);
+        let k = key("{ [ a ], [ b ], [ c ], [ d ], symbols = [ w ] }");
+        assert_eq!(k.groups.len(), 4);
+        // A group index that is neither `GroupN` nor a number is no group;
+        // an empty list has no levels.
+        let k = key("{ type[\"g\"] = \"EIGHT_LEVEL\", [ ] }");
+        assert_eq!(k.kind(0), Some("EIGHT_LEVEL"));
+        assert!(k.groups[0].levels.is_empty());
+        // A key without a body has nothing.
+        assert!(parse_key("X", &tokens(";"), &[]).groups.is_empty());
+    }
+
+    #[test]
+    fn key_type_defaults_apply_to_the_keys_after_them() {
+        let defaults = [
+            (None, "ONE_LEVEL".to_owned()),
+            (Some(1), "TWO_LEVEL".to_owned()),
+        ];
+        let k = parse_key("X", &tokens("{ [ a ], [ b ] }"), &defaults);
+        assert_eq!(k.kind(0), Some("ONE_LEVEL"));
+        assert_eq!(k.kind(1), Some("TWO_LEVEL"));
+        assert_eq!(k.kind(2), Some("ONE_LEVEL"));
+    }
+
+    #[test]
+    fn groups_merge_types_and_levels() {
+        // A group with a type only takes the new levels whole; an
+        // overriding type replaces the old one.
+        let mut into = key("{ type[Group1] = \"TWO_LEVEL\" }");
+        let mut from = key("{ type[Group1] = \"ALPHABETIC\", [ a, A, b ] }");
+        from.merge = Merge::Override;
+        merge_keys(&mut into, from);
+        assert_eq!(into.kind(0), Some("ALPHABETIC"));
+        assert_eq!(into.groups[0].levels, [Some(0x61), Some(0x41), Some(0x62)]);
+        // Levels past the old ones are added.
+        let mut into = key("{ [ a ] }");
+        let mut from = key("{ [ NoSymbol, B, c ] }");
+        from.merge = Merge::Override;
+        merge_keys(&mut into, from);
+        assert_eq!(into.groups[0].levels, [Some(0x61), Some(0x42), Some(0x63)]);
+        // `:1` keeps group 1 where it is and drops the others.
+        let mut k = key("{ [ a ], [ b ] }");
+        set_explicit_group(&mut k, Some(0));
+        assert_eq!(k.groups.len(), 1);
+        assert_eq!(k.groups[0].levels, [Some(0x61)]);
+    }
+
+    use crate::rootfs::RootFs;
+    use crate::testutil::TempTree;
+
+    fn symbols_tree() -> TempTree {
+        let tree = TempTree::new();
+        tree.file(
+            "/usr/share/X11/xkb/keycodes/k",
+            "default xkb_keycodes \"k\" { <AE01> = 10; <AE09> = 18; <AE10> = 19; };",
+        )
+        .file(
+            "/usr/share/X11/xkb/symbols/letters",
+            "default xkb_symbols \"l\" { key <AE01> {[ a, A ]}; };",
+        )
+        .file(
+            "/usr/share/X11/xkb/symbols/grp",
+            "default xkb_symbols \"g\" {\n\
+               include \"letters:2\"\n\
+               include \"letters:1\"\n\
+               key.type = \"ONE_LEVEL\";\n\
+               key.type[Group2] = \"TWO_LEVEL\";\n\
+               key.type = \"ALPHABETIC\";\n\
+               key.repeat = true;\n\
+               key.;\n\
+               key.type[Group3];\n\
+               key \"x\";\n\
+               name[Group1] = \"G\";\n\
+               key <AE09> {[ n, N ]};\n\
+               key <AE10>;\n\
+             };",
+        )
+        .file(
+            "/usr/share/X11/xkb/symbols/loop",
+            "default xkb_symbols \"l\" { include \"loop(l)\" };",
+        )
+        .file(
+            "/usr/share/X11/xkb/symbols/bad",
+            "default xkb_symbols \"b\" { include \"(x)\" };",
+        )
+        .file("/usr/share/X11/xkb/symbols/locked", "");
+        tree
+    }
+
+    fn compiled(tree: &TempTree, component: &str) -> Result<Compiled, XkbError> {
+        let fs = RootFs::new(tree.root()).unwrap();
+        let mut data = Data::new(&fs);
+        let keycodes = super::super::keycodes::load(&mut data, "k").unwrap();
+        compile(&mut data, component, &keycodes)
+    }
+
+    #[test]
+    fn statements_set_type_defaults_and_includes_place_groups() {
+        let tree = symbols_tree();
+        let c = compiled(&tree, "grp").unwrap();
+        assert!(c.failed.is_empty());
+        let key = |name: &str| c.keys.iter().find(|k| k.name == name).unwrap();
+        // `letters:2` put a's group 1 in group 2, `letters:1` in group 1.
+        assert_eq!(key("AE01").groups[0].levels, [Some(0x61), Some(0x41)]);
+        assert_eq!(key("AE01").groups[1].levels, [Some(0x61), Some(0x41)]);
+        // The last `key.type` is the default; `key.type[Group2]` sets group 2;
+        // `key.type[Group3]` without a value sets nothing.
+        assert_eq!(key("AE09").kind(0), Some("ALPHABETIC"));
+        assert_eq!(key("AE09").kind(1), Some("TWO_LEVEL"));
+        assert_eq!(key("AE09").kind(2), Some("ALPHABETIC"));
+        assert_eq!(key("AE09").groups[0].levels, [Some(0x6e), Some(0x4e)]);
+        assert!(key("AE10").groups.iter().all(|g| g.levels.is_empty()));
+    }
+
+    #[test]
+    fn components_and_includes_that_fail() {
+        let tree = symbols_tree();
+        let message = compiled(&tree, "pc+(x)").unwrap_err().to_string();
+        assert_eq!(message, "bad symbols component pc+(x)");
+        let c = compiled(&tree, "letters+letters:5+loop+bad").unwrap();
+        assert_eq!(
+            c.failed,
+            [
+                (0, "letters names a group past 4".to_owned()),
+                (0, "symbols include loop nests too deep".to_owned()),
+                (0, "bad symbols include (x)".to_owned()),
+            ]
+        );
+        assert_eq!(c.keys.len(), 1);
+        // A file that cannot be read stops the whole compile.
+        std::fs::set_permissions(
+            tree.path("/usr/share/X11/xkb/symbols/locked"),
+            std::os::unix::fs::PermissionsExt::from_mode(0o000),
+        )
+        .unwrap();
+        assert!(matches!(
+            compiled(&tree, "letters+locked"),
+            Err(XkbError::Fs(_))
+        ));
+    }
 }

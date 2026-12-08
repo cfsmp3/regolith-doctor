@@ -347,4 +347,73 @@ mod tests {
         let list = include_list("macintosh_vndr/apple(alukbd)", Merge::Default).unwrap();
         assert_eq!(list[0].file, "macintosh_vndr/apple");
     }
+
+    #[test]
+    fn block_comments_strings_numbers_and_other_characters_tokenize() {
+        let t = tokens("/* a\n comment */ <AE01> \"a\\nb\\tc\\\"d\\q\" 0x1F 0x 12 é /* open");
+        assert_eq!(
+            t,
+            [
+                Token::Key("AE01".into()),
+                Token::Str("a\nb\tc\"dq".into()),
+                Token::Int(31),
+                Token::Int(-1),
+                Token::Int(12),
+                Token::Punct('é'),
+            ]
+        );
+    }
+
+    #[test]
+    fn sections_without_a_name_or_a_body_and_flags_cut_by_punctuation() {
+        // A section with no name; a kind word not followed by a body (its
+        // flags do not carry over); a flag cut off by a semicolon; an
+        // unclosed last section running to the end.
+        let t = tokens(
+            "xkb_symbols { key <A> {[ a ]}; };\ndefault xkb_symbols \"x\";\ndefault ; xkb_symbols \"y\" { };\nxkb_symbols \"z\" { key <B> {[ b ]",
+        );
+        let found = sections(&t, "xkb_symbols");
+        let names: Vec<(&str, bool)> = found.iter().map(|s| (s.name.as_str(), s.default)).collect();
+        assert_eq!(names, [("", false), ("y", false), ("z", false)]);
+        assert_eq!(found[2].body.len(), 6);
+        assert_eq!(matching(&t, t.len() - 7), t.len());
+    }
+
+    #[test]
+    fn statements_take_every_merge_word_and_skip_empty_ones() {
+        let t = tokens(
+            ";; augment \"a\" override \"b\" replace \"c\" override key <A> {[ a ]}; augment key <B> {[ b ]}; include ; key <C> {[ c ]}",
+        );
+        let found = statements(&t);
+        let merges: Vec<Merge> = found
+            .iter()
+            .map(|s| match s {
+                Statement::Include(m, _) | Statement::Other(m, _) => *m,
+            })
+            .collect();
+        assert_eq!(
+            merges,
+            [
+                Merge::Augment,
+                Merge::Override,
+                Merge::Replace,
+                Merge::Override,
+                Merge::Augment,
+                Merge::Default,
+                Merge::Default,
+            ]
+        );
+        // `include` without a string is a statement of its own.
+        assert!(
+            matches!(&found[5], Statement::Other(_, t) if *t == [Token::Ident("include".into())])
+        );
+    }
+
+    #[test]
+    fn bad_include_strings_are_refused() {
+        for text in ["(basic)", "us:x", "us(basic", "pc+:2"] {
+            assert_eq!(include_list(text, Merge::Default), None, "{text}");
+        }
+        assert_eq!(include_list("", Merge::Default), Some(Vec::new()));
+    }
 }

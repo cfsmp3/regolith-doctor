@@ -370,4 +370,62 @@ mod tests {
         assert!(matches(&unquoted("[x"), b"[x"));
         assert!(!matches(&unquoted("?h"), b".h"));
     }
+
+    #[test]
+    fn blanks_backslashes_double_quotes_and_dollars_as_wordexp_reads_them() {
+        // Each expected answer is what glibc's wordexp(3) gives, with HOME
+        // set to /home/u.
+        let tree = TempTree::new();
+        let fs = RootFs::new(tree.root()).unwrap();
+        let p = |s: &str| (s.to_owned(), false);
+        assert_eq!(expanded(&fs, "a  b").unwrap(), [p("a"), p("b")]);
+        assert_eq!(expanded(&fs, " a ").unwrap(), [p("a")]);
+        assert_eq!(expanded(&fs, "a\\ b").unwrap(), [p("a b")]);
+        assert_eq!(expanded(&fs, "\"a\\\"b\"").unwrap(), [p("a\"b")]);
+        assert_eq!(expanded(&fs, "\"\\$HOME\"").unwrap(), [p("$HOME")]);
+        assert_eq!(expanded(&fs, "\"$HOME/x\"").unwrap(), [p("/home/u/x")]);
+        assert_eq!(expanded(&fs, "\"\\q\"").unwrap(), [p("\\q")]);
+        assert_eq!(expanded(&fs, "a$").unwrap(), [p("a$")]);
+        assert_eq!(expanded(&fs, "$/x").unwrap(), [p("$/x")]);
+        assert_eq!(
+            expanded(&fs, "\"abc").unwrap_err(),
+            "unterminated double quote"
+        );
+        assert_eq!(
+            expanded(&fs, "\"a`id`\"").unwrap_err(),
+            "command substitution is not modelled"
+        );
+    }
+
+    #[test]
+    fn globs_with_quoted_parts_later_names_and_unreadable_folders() {
+        let tree = TempTree::new();
+        tree.file("/d/xa/f", "")
+            .dir("/d/xb")
+            .dir("/d/ya")
+            .dir("/locked/x");
+        let fs = RootFs::new(tree.root()).unwrap();
+        let p = |s: &str| (s.to_owned(), false);
+        // A quoted part matches only itself.
+        assert_eq!(expanded(&fs, "/d/'x'*").unwrap(), [p("/d/xa"), p("/d/xb")]);
+        // A name after a pattern keeps only the matches that hold it.
+        assert_eq!(expanded(&fs, "/d/*/f").unwrap(), [p("/d/xa/f")]);
+        assert_eq!(
+            expanded(&fs, "/d/x*/missing").unwrap(),
+            [("/d/x*/missing".to_owned(), true)]
+        );
+        // A folder that cannot be read matches nothing.
+        std::fs::set_permissions(
+            tree.path("/locked"),
+            std::os::unix::fs::PermissionsExt::from_mode(0o000),
+        )
+        .unwrap();
+        let locked = expanded(&fs, "/locked/*");
+        std::fs::set_permissions(
+            tree.path("/locked"),
+            std::os::unix::fs::PermissionsExt::from_mode(0o755),
+        )
+        .unwrap();
+        assert_eq!(locked.unwrap(), [("/locked/*".to_owned(), true)]);
+    }
 }
