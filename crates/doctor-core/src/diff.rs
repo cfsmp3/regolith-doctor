@@ -365,5 +365,24 @@ mod tests {
         assert_eq!(quote(b"a/", b"etc/a b"), b"\"a/etc/a b\"");
         assert_eq!(quote(b"a/", b"etc/\xe9"), b"\"a/etc/\\351\"");
         assert_eq!(quote(b"a/", b"etc/apt/x.list"), b"a/etc/apt/x.list");
+        assert_eq!(quote(b"a/", b"q\"b\\t\tn\n"), b"\"a/q\\\"b\\\\t\\tn\\n\"");
+    }
+
+    #[test]
+    fn the_edit_script_keeps_a_common_head_when_asked_alone() {
+        // diff_lines takes the common head off first; the search itself
+        // handles one too.
+        let a: Vec<&[u8]> = vec![b"x\n", b"y\n", b"w\n"];
+        let b: Vec<&[u8]> = vec![b"x\n", b"z\n", b"w\n"];
+        let steps = myers(&a, &b);
+        assert_eq!(
+            steps,
+            [
+                Step::Same(0, 0),
+                Step::Delete(1),
+                Step::Insert(1),
+                Step::Same(2, 2)
+            ]
+        );
     }
 }

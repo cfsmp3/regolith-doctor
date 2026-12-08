@@ -807,4 +807,103 @@ mod tests {
         assert_eq!(fs.entries("/missing").unwrap(), None);
         assert_eq!(fs.entries("/real/b.conf").unwrap(), None);
     }
+
+    #[test]
+    fn the_last_component_of_a_path_that_leads_nowhere() {
+        let tree = TempTree::new();
+        tree.file("root/etc/plain", "");
+        tree.link("root/etc/link", "plain");
+        let fs = RootFs::new(tree.path("root")).unwrap();
+        // The root itself exists and is no link.
+        assert!(fs.entry_exists("/").unwrap());
+        assert!(!fs.is_link("/").unwrap());
+        assert_eq!(fs.link_target("/").unwrap(), None);
+        // A missing directory or a file on the way.
+        for path in ["/missing/x", "/etc/plain/x"] {
+            assert!(!fs.entry_exists(path).unwrap(), "{path}");
+            assert!(!fs.is_link(path).unwrap(), "{path}");
+            assert_eq!(fs.link_target(path).unwrap(), None, "{path}");
+        }
+        assert_eq!(
+            fs.link_target("/etc/link").unwrap(),
+            Some(PathBuf::from("plain"))
+        );
+        assert_eq!(fs.link_target("/etc/plain").unwrap(), None);
+        assert_eq!(fs.link_target("/etc/none").unwrap(), None);
+    }
+
+    #[test]
+    fn a_directory_the_user_may_not_search_or_read_is_an_error() {
+        let tree = TempTree::new();
+        tree.file("root/locked/f", "x").link("root/locked/l", "f");
+        let fs = RootFs::new(tree.path("root")).unwrap();
+        let locked = tree.path("root/locked");
+        let set = |mode| std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(mode));
+        // Readable but not searchable: the names are there, what they are
+        // is not.
+        set(0o600).unwrap();
+        let denied = |r: Result<bool, FsError>| matches!(r, Err(FsError::Io { source, .. }) if source.kind() == io::ErrorKind::PermissionDenied);
+        // The tests run as an unprivileged user, as CI does.
+        assert!(denied(fs.entry_exists("/locked/f")));
+        assert!(denied(fs.is_link("/locked/l")));
+        assert!(matches!(
+            fs.link_target("/locked/l"),
+            Err(FsError::Io { .. })
+        ));
+        // Searchable but not readable: the listing fails.
+        set(0o300).unwrap();
+        assert!(matches!(fs.read_dir("/locked"), Err(FsError::Io { .. })));
+        assert!(matches!(fs.entries("/locked"), Err(FsError::Io { .. })));
+        set(0o755).unwrap();
+    }
+
+    #[test]
+    fn names_that_are_not_utf8_are_left_out_and_text_is_repaired() {
+        use std::os::unix::ffi::OsStrExt;
+        let tree = TempTree::new();
+        tree.file("root/d/ok", b"caf\xc3\xa9 \xff\n");
+        std::fs::write(
+            tree.path("root/d")
+                .join(std::ffi::OsStr::from_bytes(b"bad\xff")),
+            "",
+        )
+        .unwrap();
+        let fs = RootFs::new(tree.path("root")).unwrap();
+        assert_eq!(fs.read_dir("/d").unwrap(), ["ok"]);
+        let names: Vec<String> = fs
+            .entries("/d")
+            .unwrap()
+            .unwrap()
+            .into_iter()
+            .map(|e| e.name)
+            .collect();
+        assert_eq!(names, ["ok"]);
+        assert_eq!(
+            fs.read_to_string("/d/ok").unwrap().as_deref(),
+            Some("caf\u{e9} \u{fffd}\n")
+        );
+    }
+
+    #[test]
+    fn a_file_that_fails_to_read_or_is_too_large_is_an_error() {
+        // The kernel's own memory file is a regular file whose first read
+        // fails: nothing is mapped at address 0.
+        let fs = RootFs::new("/").unwrap();
+        assert!(matches!(
+            fs.read("/proc/self/mem"),
+            Err(FsError::Io { path, .. }) if path == Path::new("/proc/self/mem")
+        ));
+        let tree = TempTree::new();
+        tree.file("root/big", "");
+        let big = std::fs::OpenOptions::new()
+            .write(true)
+            .open(tree.path("root/big"))
+            .unwrap();
+        big.set_len(MAX_FILE_SIZE + 1).unwrap();
+        let fs = RootFs::new(tree.path("root")).unwrap();
+        assert!(matches!(
+            fs.read("/big"),
+            Err(FsError::TooLarge(path)) if path == Path::new("/big")
+        ));
+    }
 }

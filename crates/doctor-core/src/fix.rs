@@ -372,3 +372,100 @@ impl FixError {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_reason_word_is_its_name_in_json() {
+        let all = [
+            Reason::Manual,
+            Reason::SharedStanza,
+            Reason::ConflictingSignedBy,
+            Reason::Hardlinked,
+            Reason::NeedsRoot,
+            Reason::NotPermitted,
+            Reason::Declined,
+            Reason::Changed,
+            Reason::StateNotWritable,
+            Reason::WriteFailed,
+            Reason::RollbackFailed,
+            Reason::Locked,
+            Reason::ThroughLink,
+            Reason::Occupied,
+            Reason::NeedsSession,
+            Reason::DestinationExists,
+            Reason::FileMoved,
+        ];
+        for reason in all {
+            assert_eq!(
+                serde_json::to_value(reason).unwrap(),
+                serde_json::Value::from(reason.as_str())
+            );
+            assert_eq!(reason.to_string(), reason.as_str());
+        }
+    }
+
+    #[test]
+    fn each_error_has_its_reason_files_and_text() {
+        let paths = vec!["/etc/a".to_owned()];
+        let errors = [
+            (
+                FixError::Changed {
+                    message: "/etc/a changed".into(),
+                    paths: paths.clone(),
+                },
+                Some(Reason::Changed),
+                "/etc/a changed".to_owned(),
+            ),
+            (
+                FixError::StateNotWritable {
+                    dir: STATE_DIR.into(),
+                    message: "read-only".into(),
+                },
+                Some(Reason::StateNotWritable),
+                format!("cannot use the state directory {STATE_DIR}: read-only"),
+            ),
+            (
+                FixError::WriteFailed {
+                    message: "cannot write /etc/a".into(),
+                    paths: paths.clone(),
+                    transaction: None,
+                },
+                Some(Reason::WriteFailed),
+                "cannot write /etc/a; every change was rolled back".to_owned(),
+            ),
+            (
+                FixError::RollbackFailed {
+                    message: "cannot roll back".into(),
+                    paths: paths.clone(),
+                    transaction: "T1".into(),
+                },
+                Some(Reason::RollbackFailed),
+                format!(
+                    "cannot roll back; the journal and the backups of the files' previous bytes are kept in {STATE_DIR}/T1, and fix and undo refuse to run until the transaction can be rolled back"
+                ),
+            ),
+            (
+                FixError::NotPermitted {
+                    reason: Reason::NeedsRoot,
+                    paths: vec!["/etc/a".into(), "/etc/b".into()],
+                },
+                Some(Reason::NeedsRoot),
+                "cannot restore /etc/a, /etc/b with the current rights".to_owned(),
+            ),
+            (FixError::Plan("no plan".into()), None, "no plan".to_owned()),
+        ];
+        for (error, reason, text) in errors {
+            assert_eq!(error.reason(), reason, "{error:?}");
+            assert_eq!(error.to_string(), text);
+            let expected: &[&str] = match &error {
+                FixError::StateNotWritable { .. } | FixError::Plan(_) => &[],
+                FixError::NotPermitted { .. } => &["/etc/a", "/etc/b"],
+                _ => &["/etc/a"],
+            };
+            assert_eq!(error.paths(), expected);
+        }
+    }
+}

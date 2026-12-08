@@ -392,6 +392,16 @@ Version: 2.0
     }
 
     #[test]
+    fn a_name_provided_twice_by_one_package_is_listed_once() {
+        let packages = dpkg::parse_status(
+            "Package: dup\nStatus: install ok installed\nArchitecture: amd64\nVersion: 1\nProvides: same, same (= 1)\n",
+        );
+        let set = InstalledSet::new(&packages);
+        assert_eq!(set.providers["same"], [0]);
+        assert_eq!(set.satisfiers(&alternative("same")), [0]);
+    }
+
+    #[test]
     fn file_lists_diversions_and_disk() {
         let packages = dpkg::parse_status(STATUS);
         let set = InstalledSet::new(&packages);

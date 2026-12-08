@@ -99,4 +99,10 @@ mod tests {
         let before = UNIX_EPOCH - std::time::Duration::from_millis(1500);
         assert_eq!(Utc::from_system(before).rfc3339(), "1969-12-31T23:59:58Z");
     }
+
+    #[test]
+    fn a_system_time_after_the_epoch() {
+        let time = UNIX_EPOCH + std::time::Duration::from_millis(951_782_400_750);
+        assert_eq!(Utc::from_system(time).rfc3339(), "2000-02-29T00:00:00Z");
+    }
 }

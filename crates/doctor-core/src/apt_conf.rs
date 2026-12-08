@@ -401,6 +401,22 @@ mod tests {
     }
 
     #[test]
+    fn a_scope_without_a_name_a_stray_close_and_an_empty_name() {
+        // A scope that opens with no name adds nothing to the names inside
+        // it; a close with nothing open is passed over; a name of only
+        // `::` names nothing and assigns nothing.
+        let text = "{ A::B \"1\"; };\n};\n\"::\" \"2\";\nC \"3\";\n";
+        let summary: Vec<(String, String)> = parse("/p", text)
+            .into_iter()
+            .map(|a| (a.key.join("::"), a.value))
+            .collect();
+        assert_eq!(
+            summary,
+            [("A::B".into(), "1".into()), ("C".into(), "3".into())]
+        );
+    }
+
+    #[test]
     fn flat_and_nested_assignments_with_comments() {
         let text = r#"
 // comment "x";

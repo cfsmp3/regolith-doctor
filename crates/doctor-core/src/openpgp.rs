@@ -512,15 +512,10 @@ pub mod testing {
         pub self_sigs: Vec<(u32, Option<u32>)>,
     }
 
+    /// A new-format packet with a one-octet length: every packet these
+    /// keys hold is shorter than 192 bytes.
     fn new_packet(tag: u8, body: &[u8]) -> Vec<u8> {
-        let mut out = vec![0xC0 | tag];
-        let len = body.len();
-        if len < 192 {
-            out.push(len as u8);
-        } else {
-            out.push(255);
-            out.extend_from_slice(&(len as u32).to_be_bytes());
-        }
+        let mut out = vec![0xC0 | tag, u8::try_from(body.len()).unwrap()];
         out.extend_from_slice(body);
         out
     }
@@ -767,5 +762,136 @@ mod tests {
         assert_eq!(read_keyring(with_crc.as_bytes()).len(), 1);
         let headerless = spec.armored().replace("Comment: test\n\n", "");
         assert_eq!(read_keyring(headerless.as_bytes()).len(), 1);
+    }
+
+    #[test]
+    fn packet_lengths_in_every_form() {
+        // New format: one, two and five octets; a partial length is not
+        // read.
+        assert_eq!(packet_header(&[0xC6, 5]), Some((6, 2, 5)));
+        assert_eq!(packet_header(&[0xC6, 192, 0]), Some((6, 3, 192)));
+        assert_eq!(packet_header(&[0xC6, 223, 255]), Some((6, 3, 8383)));
+        assert_eq!(packet_header(&[0xC6, 255, 0, 0, 1, 0]), Some((6, 6, 256)));
+        assert_eq!(packet_header(&[0xC6, 224]), None);
+        assert_eq!(packet_header(&[0xC6, 192]), None);
+        // Old format: one, two and four octets, and the rest of the data.
+        assert_eq!(packet_header(&[0x98, 5]), Some((6, 2, 5)));
+        assert_eq!(packet_header(&[0x99, 1, 0]), Some((6, 3, 256)));
+        assert_eq!(packet_header(&[0x9A, 0, 0, 1, 0]), Some((6, 5, 256)));
+        assert_eq!(packet_header(&[0x9B, 1, 2, 3]), Some((6, 1, 3)));
+        assert_eq!(packet_header(&[0x18]), None);
+        // A packet longer than the data ends the list.
+        let list = packets(&[0xCD, 2, b'a', b'b', 0xCD, 9, b'c']);
+        assert_eq!(list.len(), 1);
+        assert_eq!((list[0].tag, list[0].body), (13, &b"ab"[..]));
+    }
+
+    #[test]
+    fn subpacket_lengths_in_every_form() {
+        // One octet, two octets, an empty subpacket, five octets.
+        let mut area = vec![2, 9, 0xAA, 192, 0, 7];
+        area.extend([7; 191]);
+        area.extend([0, 255, 0, 0, 0, 2, 16, 0xBB]);
+        assert_eq!(
+            subpackets(&area),
+            vec![(9, &[0xAA][..]), (7, &[7; 191][..]), (16, &[0xBB][..])]
+        );
+        // A length or a body cut short ends the list.
+        assert!(subpackets(&[192]).is_empty());
+        assert!(subpackets(&[255, 0, 0]).is_empty());
+        assert!(subpackets(&[5, 1]).is_empty());
+    }
+
+    /// A version 4 signature body of `sig_type` with these subpacket areas.
+    fn v4_signature(sig_type: u8, hashed: &[u8], unhashed: &[u8]) -> Vec<u8> {
+        let mut body = vec![4, sig_type, 1, 8];
+        body.extend_from_slice(&(hashed.len() as u16).to_be_bytes());
+        body.extend_from_slice(hashed);
+        body.extend_from_slice(&(unhashed.len() as u16).to_be_bytes());
+        body.extend_from_slice(unhashed);
+        body
+    }
+
+    #[test]
+    fn which_signatures_are_self_signatures() {
+        let fingerprint = [7u8; 20];
+        let key_id = [7u8; 8];
+        // Version 3: type, creation and issuer at fixed places, no expiry.
+        let mut v3 = vec![3, 5, 0x13, 0, 0, 0, 42];
+        v3.extend(key_id);
+        let read =
+            |body: &[u8]| self_signature(body, &fingerprint).map(|s| (s.created, s.key_expiry));
+        assert_eq!(read(&v3), Some((42, None)));
+        let mut other = v3.clone();
+        other[7] = 8;
+        assert_eq!(read(&other), None);
+        assert_eq!(read(&v3[..10]), None);
+        // Version 4: a binding of a subkey is no self-signature; unknown
+        // subpackets are passed over; another issuer is no self-signature.
+        let created = [5, 2, 0, 0, 0, 42];
+        assert_eq!(read(&v4_signature(0x18, &created, &[])), None);
+        let flags = [2, 27, 3];
+        let hashed = [&created[..], &flags[..]].concat();
+        assert_eq!(read(&v4_signature(0x13, &hashed, &[])), Some((42, None)));
+        let issuer = [&[9u8, 16][..], &[8u8; 8][..]].concat();
+        assert_eq!(read(&v4_signature(0x13, &hashed, &issuer)), None);
+        // Any other version is not read.
+        assert_eq!(read(&[5, 0x13]), None);
+    }
+
+    /// A new-format packet.
+    fn packet(tag: u8, body: &[u8]) -> Vec<u8> {
+        let mut out = vec![0xC0 | tag, body.len() as u8];
+        out.extend_from_slice(body);
+        out
+    }
+
+    #[test]
+    fn only_the_primary_keys_own_signatures_count() {
+        let spec = KeySpec {
+            seed: 6,
+            created: 10,
+            self_sigs: vec![(10, Some(5))],
+        };
+        let expired_later = v4_signature(0x13, &[5, 2, 0, 0, 0, 20, 5, 9, 0, 0, 0, 90], &[]);
+        // A signature before any key, one by no self-signature type, a
+        // subkey with a signature of its own, a trust packet, and a key that
+        // is not version 4 with its signature: none of them changes the
+        // key, and the old key is not reported.
+        let mut data = packet(TAG_SIGNATURE, &expired_later);
+        data.extend(spec.packets());
+        data.extend(packet(
+            TAG_SIGNATURE,
+            &v4_signature(0x00, &[5, 2, 0, 0, 0, 30], &[]),
+        ));
+        data.extend(packet(TAG_PUBLIC_SUBKEY, &[4, 0, 0, 0, 10, 1]));
+        data.extend(packet(TAG_SIGNATURE, &expired_later));
+        data.extend(packet(12, b"trust"));
+        let keys = read_packets(&data);
+        assert_eq!(keys.len(), 1);
+        assert_eq!(keys[0].expires, Some(15));
+        let mut old = packet(TAG_PUBLIC_KEY, &[3, 0, 0, 0, 10, 1]);
+        old.extend(packet(TAG_SIGNATURE, &expired_later));
+        assert!(read_packets(&old).is_empty());
+        assert!(read_packets(&packet(TAG_PUBLIC_KEY, &[4, 0, 0])).is_empty());
+    }
+
+    #[test]
+    fn armour_lines_after_the_checksum_and_broken_base64() {
+        let spec = KeySpec {
+            seed: 7,
+            created: 10,
+            self_sigs: vec![(10, None)],
+        };
+        let after_crc = spec
+            .armored()
+            .replace("-----END", "=abcd\nstray line\n-----END");
+        assert_eq!(read_keyring(after_crc.as_bytes()).len(), 1);
+        let broken = spec
+            .armored()
+            .replace("Comment: test\n\n", "Comment: test\n\n*\n");
+        assert!(read_armored(&broken).is_empty());
+        // Padding where the data does not fill the last group of three.
+        assert!(super::testing::armor(&[1, 2, 3, 4]).contains("\nAQIDBA==\n"));
     }
 }

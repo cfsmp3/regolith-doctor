@@ -230,4 +230,17 @@ mod tests {
         assert_eq!(Lines::new(b"").count(), 0);
         assert_eq!(Lines::new(b"\n").count(), 1);
     }
+
+    #[test]
+    fn a_splice_outside_the_bytes_or_backwards_is_refused() {
+        assert_eq!(
+            apply(b"abc", vec![Splice::delete(2..4)]),
+            Err(EditError::Overlap)
+        );
+        let backwards = Splice {
+            range: Range { start: 2, end: 1 },
+            with: Vec::new(),
+        };
+        assert_eq!(apply(b"abc", vec![backwards]), Err(EditError::Overlap));
+    }
 }

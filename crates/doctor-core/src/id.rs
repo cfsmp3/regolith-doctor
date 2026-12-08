@@ -136,11 +136,6 @@ impl CheckId {
     pub const fn area(self) -> Area {
         self.area
     }
-
-    /// The number part.
-    pub const fn number(self) -> u16 {
-        self.number
-    }
 }
 
 impl fmt::Display for CheckId {
@@ -172,7 +167,8 @@ impl FromStr for CheckId {
         if number.len() != 3 || !number.bytes().all(|b| b.is_ascii_digit()) {
             return Err(malformed());
         }
-        let number: u16 = number.parse().map_err(|_| malformed())?;
+        // Three ASCII digits always parse.
+        let number: u16 = number.parse().unwrap_or(0);
         if number == 0 {
             return Err(malformed());
         }

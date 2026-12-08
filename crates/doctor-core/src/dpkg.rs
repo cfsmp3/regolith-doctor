@@ -620,9 +620,8 @@ Version: 1..2-
     #[test]
     fn status_parts_versions_and_fields() {
         let packages = parse_status(STATUS_TEXT);
-        let [desktop, dpkg, flashback, ghost, apt, libfoo] = &packages[..] else {
-            panic!("six stanzas");
-        };
+        let [desktop, dpkg, flashback, ghost, apt, libfoo]: &[Package; 6] =
+            packages.as_slice().try_into().unwrap();
         assert!(desktop.is_config_files() && !desktop.is_held());
         assert_eq!(
             desktop.recorded_version(),
@@ -759,6 +758,25 @@ Version: 1..2-
         assert_eq!(paths, ["/usr/bin/mawk", "/usr/bin/gawk"]);
         assert_eq!(alternatives.choices[1].slaves, ["", ""]);
         assert!(Alternatives::parse("manual\n").is_none());
+        // An alternative cut short of its slave paths is left out.
+        let cut = "auto\n/usr/bin/awk\nnawk\n/usr/bin/nawk\n\n/usr/bin/mawk\n5\n/usr/bin/mawk\n/usr/bin/gawk\n10\n";
+        let alternatives = Alternatives::parse(cut).unwrap();
+        let paths: Vec<&str> = alternatives
+            .choices
+            .iter()
+            .map(|c| c.path.as_str())
+            .collect();
+        assert_eq!(paths, ["/usr/bin/mawk"]);
+    }
+
+    #[test]
+    fn lines_without_a_field_name_and_their_continuations_are_passed_over() {
+        // Blank lines before and between stanzas separate nothing.
+        let text = "\n\nPackage: a\nnot a field\n continued\nVersion: 1\n\n\n";
+        let packages = parse_status(text);
+        assert_eq!(packages.len(), 1);
+        assert_eq!(packages[0].fields.len(), 2);
+        assert_eq!(packages[0].fields["version"], "1");
     }
 
     #[test]

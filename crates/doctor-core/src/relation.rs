@@ -299,6 +299,33 @@ mod tests {
     }
 
     #[test]
+    fn each_operator_reads_back_and_judges_versions() {
+        let v = |text: &str| Version::parse(text).unwrap();
+        // (operator, written, fulfilled by 1.0, 2.0 and 3.0 against 2.0)
+        for (op, text, wanted) in [
+            (Op::Earlier, "<<", [true, false, false]),
+            (Op::EarlierOrEqual, "<=", [true, true, false]),
+            (Op::Equal, "=", [false, true, false]),
+            (Op::LaterOrEqual, ">=", [false, true, true]),
+            (Op::Later, ">>", [false, false, true]),
+        ] {
+            assert_eq!(op.as_str(), text);
+            let relation = Relation {
+                op,
+                version: "2.0".into(),
+            };
+            let got = [v("1.0"), v("2.0"), v("3.0")].map(|version| relation.fulfilled_by(&version));
+            assert_eq!(got, wanted, "{text}");
+            assert_eq!(
+                parse(&format!("p ({text} 2.0)"))[0][0].to_string(),
+                format!("p ({text} 2.0)")
+            );
+        }
+        assert_eq!(parse("p:native")[0][0].to_string(), "p:native");
+        assert_eq!(parse("p")[0][0].to_string(), "p");
+    }
+
+    #[test]
     fn obsolete_operators_and_garbage() {
         assert_eq!(
             parse("a (< 1), b (> 2)")[0][0],

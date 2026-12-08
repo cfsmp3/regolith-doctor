@@ -128,25 +128,6 @@ impl Drop for TempTree {
 /// The serialised form of a GVariant value (normal form, little-endian).
 pub fn serialize(value: &crate::gvariant::Value) -> Vec<u8> {
     use crate::gvariant::Value;
-    fn align(out: &mut Vec<u8>, base: usize, alignment: usize) {
-        while (out.len() - base) % alignment != 0 {
-            out.push(0);
-        }
-    }
-    fn offsets(body: Vec<u8>, ends: &[usize]) -> Vec<u8> {
-        let mut size = 1;
-        while size < 8 && body.len() + ends.len() * size > (1usize << (8 * size)) - 1 {
-            size *= 2;
-        }
-        if ends.is_empty() {
-            return body;
-        }
-        let mut out = body;
-        for end in ends {
-            out.extend_from_slice(&end.to_le_bytes()[..size]);
-        }
-        out
-    }
     match value {
         Value::Bool(b) => vec![u8::from(*b)],
         Value::Byte(b) => vec![*b],
@@ -178,7 +159,7 @@ pub fn serialize(value: &crate::gvariant::Value) -> Vec<u8> {
             let mut body = Vec::new();
             let mut ends = Vec::new();
             for item in items {
-                align(&mut body, 0, element.alignment());
+                align(&mut body, element.alignment());
                 body.extend(serialize(item));
                 ends.push(body.len());
             }
@@ -188,34 +169,55 @@ pub fn serialize(value: &crate::gvariant::Value) -> Vec<u8> {
                 offsets(body, &ends)
             }
         }
-        Value::Tuple(_) | Value::DictEntry(..) => {
-            let items: Vec<&Value> = match value {
-                Value::Tuple(items) => items.iter().collect(),
-                Value::DictEntry(k, v) => vec![k, v],
-                _ => unreachable!(),
-            };
-            let ty = value.ty();
-            if items.is_empty() {
-                return vec![0];
-            }
-            let mut body = Vec::new();
-            let mut ends = Vec::new();
-            for (i, item) in items.iter().enumerate() {
-                let item_ty = item.ty();
-                align(&mut body, 0, item_ty.alignment());
-                body.extend(serialize(item));
-                if item_ty.fixed_size().is_none() && i + 1 < items.len() {
-                    ends.push(body.len());
-                }
-            }
-            if ty.fixed_size().is_some() {
-                align(&mut body, 0, ty.alignment());
-                return body;
-            }
-            ends.reverse();
-            offsets(body, &ends)
+        Value::Tuple(items) => members(value, items.iter().collect()),
+        Value::DictEntry(k, v) => members(value, vec![k, v]),
+    }
+}
+
+/// The serialised form of a tuple or dictionary entry `value` whose
+/// members are `items`: each aligned, with the end offsets of the
+/// variable-size ones but the last, last first.
+fn members(value: &crate::gvariant::Value, items: Vec<&crate::gvariant::Value>) -> Vec<u8> {
+    let ty = value.ty();
+    if items.is_empty() {
+        return vec![0];
+    }
+    let mut body = Vec::new();
+    let mut ends = Vec::new();
+    for (i, item) in items.iter().enumerate() {
+        let item_ty = item.ty();
+        align(&mut body, item_ty.alignment());
+        body.extend(serialize(item));
+        if item_ty.fixed_size().is_none() && i + 1 < items.len() {
+            ends.push(body.len());
         }
     }
+    if ty.fixed_size().is_some() {
+        align(&mut body, ty.alignment());
+        return body;
+    }
+    ends.reverse();
+    offsets(body, &ends)
+}
+
+/// Pads `out` to a multiple of `alignment`.
+fn align(out: &mut Vec<u8>, alignment: usize) {
+    while out.len() % alignment != 0 {
+        out.push(0);
+    }
+}
+
+/// `body` followed by the offsets `ends`, each as wide as the whole needs.
+fn offsets(body: Vec<u8>, ends: &[usize]) -> Vec<u8> {
+    let mut size = 1;
+    while size < 8 && body.len() + ends.len() * size > (1usize << (8 * size)) - 1 {
+        size *= 2;
+    }
+    let mut out = body;
+    for end in ends {
+        out.extend_from_slice(&end.to_le_bytes()[..size]);
+    }
+    out
 }
 
 /// The serialised form of a value inside a variant, as dconf stores it.
@@ -755,4 +757,66 @@ pub fn journal_file(
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gvariant::parse_untyped;
+
+    fn hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    #[test]
+    fn values_serialise_as_glib_writes_them() {
+        // Each text and what GLib 2.88's g_variant_get_data gives for it.
+        for (text, glib) in [
+            (
+                "(byte 1, int16 -2, uint16 3, int64 -4, uint64 5)",
+                "0100feff03000000fcffffffffffffff0500000000000000",
+            ),
+            ("@ms just \"a\"", "610000"),
+            ("@mi just 7", "07000000"),
+            ("@ms nothing", ""),
+            ("<int32 5>", "050000000069"),
+            (
+                "(@as [\"a\", \"bc\"], int32 1)",
+                "61006263000205000100000007",
+            ),
+            ("{\"k\", <uint32 9>}", "6b0000000000000009000000007502"),
+            ("(int32 1, byte 2)", "0100000002000000"),
+            ("@a(sv) [(\"x\", <true>)]", "7800000000000000010062020c"),
+            ("()", "00"),
+            ("(byte 1, \"s\", byte 2)", "0173000203"),
+            ("@ai [1, 2]", "0100000002000000"),
+            ("(1.5, byte 7)", "000000000000f83f0700000000000000"),
+        ] {
+            let value = parse_untyped(text).unwrap();
+            assert_eq!(hex(&serialize(&value)), glib, "{text}");
+        }
+    }
+
+    #[test]
+    fn offsets_grow_past_one_byte() {
+        // 30 strings of ten bytes: the 300-byte body needs two-byte ends.
+        let text = format!("[{}]", vec!["\"abcdefghi\""; 30].join(", "));
+        let bytes = serialize(&parse_untyped(&text).unwrap());
+        assert_eq!(bytes.len(), 360);
+        let ends: Vec<u16> = bytes[300..]
+            .chunks(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        assert_eq!(ends, (1..=30).map(|i| i * 10).collect::<Vec<u16>>());
+    }
+
+    #[test]
+    fn a_tree_is_a_default_temporary_directory_removed_on_drop() {
+        let tree = TempTree::default();
+        let dir = tree.root().to_owned();
+        tree.file("/a/b", "x");
+        assert_eq!(std::fs::read(tree.path("a/b")).unwrap(), b"x");
+        drop(tree);
+        assert!(!dir.exists());
+    }
 }

@@ -216,7 +216,13 @@ mod tests {
     use super::*;
 
     fn v(text: &str) -> Version {
-        Version::parse(text).unwrap_or_else(|e| panic!("{text}: {e}"))
+        Version::parse(text).expect(text)
+    }
+
+    #[test]
+    fn versions_parse_from_str_as_parse_does() {
+        assert_eq!("1:2.0-3".parse::<Version>().unwrap(), v("1:2.0-3"));
+        assert!("".parse::<Version>().is_err());
     }
 
     #[test]
