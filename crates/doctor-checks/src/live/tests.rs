@@ -125,14 +125,16 @@ fn live_checks_are_skipped_without_session_data() {
     // The tree is no Fedora system: the DNF checks are skipped too.
     assert_eq!(
         skipped(&report, "needs-rpm"),
-        ["DNF-001", "DNF-002", "DNF-003", "DNF-004", "DNF-005"]
+        [
+            "DNF-001", "DNF-002", "DNF-003", "DNF-004", "DNF-005", "DNF-006"
+        ]
     );
     // The checks that start programs are skipped too: the root is not `/`.
     assert_eq!(
         skipped(&report, "needs-programs"),
         ["BAR-006", "CFG-011", "LOOK-004", "SES-005"]
     );
-    assert_eq!(report.skipped.len(), 17);
+    assert_eq!(report.skipped.len(), 18);
     // A snapshot without a session is session data: no live check is
     // skipped, but nothing is started for a snapshot.
     let cx = context(&tree, None, &[]);

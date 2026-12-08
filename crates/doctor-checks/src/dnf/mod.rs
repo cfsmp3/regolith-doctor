@@ -4,9 +4,10 @@
 //! files-only [`model`] and judge the Regolith COPR repositories of
 //! `data/copr.toml`: no packages for this release (DNF-001), updates
 //! switched off (DNF-002), package signature and server certificate
-//! checking (DNF-003), competing definitions (DNF-004) and files dnf
-//! refuses to read (DNF-005). On a system that is not Fedora or a non-RHEL
-//! Fedora derivative they report nothing.
+//! checking (DNF-003), competing definitions (DNF-004), files dnf
+//! refuses to read (DNF-005) and a project whose metadata in dnf's cache
+//! lists no package (DNF-006). On a system that is not Fedora or a
+//! non-RHEL Fedora derivative they report nothing.
 
 pub(crate) mod model;
 
@@ -33,6 +34,7 @@ pub fn checks() -> Vec<Box<dyn Check>> {
         Box::new(Signatures),
         Box::new(Competing),
         Box::new(Unreadable),
+        Box::new(Empty),
     ]
 }
 
@@ -895,6 +897,135 @@ impl Check for Unreadable {
                 )],
                 "Fix or remove the line; dnf reads no repository while any repository, override or main configuration file has a parse error.".to_owned(),
             ));
+        }
+        Ok(out)
+    }
+}
+
+/// DNF-006: a Regolith COPR repository whose cached metadata lists no
+/// package.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Empty;
+
+impl Empty {
+    /// The check's id.
+    pub const ID: CheckId = CheckId::new(Area::Dnf, 6);
+}
+
+/// What dnf's cache tells of one enabled Regolith repository: the
+/// repository, the project of its first Regolith item, the chroot that
+/// item asks for, and the primary list's path and package names, when the
+/// cache has a list the doctor can read.
+type Cached<'a> = (
+    &'a Repo,
+    &'a CoprProject,
+    String,
+    Option<(String, std::collections::BTreeSet<String>)>,
+);
+
+impl Check for Empty {
+    fn info(&self) -> CheckInfo {
+        CheckInfo {
+            id: Self::ID,
+            title: "Regolith COPR repository is empty for this Fedora release",
+            sessions: SESSIONS,
+            fix_class: FixClass::Guided,
+        }
+    }
+
+    fn package_system(&self) -> Option<PackageSystem> {
+        Some(PackageSystem::Rpm)
+    }
+
+    fn run(&self, cx: &Context) -> Result<Vec<Finding>, CheckError> {
+        Ok(self.fixes(cx)?.into_iter().map(|p| p.finding).collect())
+    }
+
+    fn has_commands(&self) -> bool {
+        true
+    }
+
+    fn fixes(&self, cx: &Context) -> Result<Vec<Proposal>, CheckError> {
+        let Some(model) = load(cx)? else {
+            return Ok(Vec::new());
+        };
+        if !model.parse_errors.is_empty() {
+            return Ok(Vec::new());
+        }
+        let cached: Vec<Cached> = model
+            .repos
+            .iter()
+            .filter(|repo| repo.enabled.value)
+            .filter_map(|repo| {
+                let items = repo.regolith_items(&model.vars, data::copr());
+                let first = items.first()?;
+                let url = repo.baseurl_items(&model.vars).into_iter().next()?;
+                let dir = crate::offer::cache_dir(&repo.id, &url);
+                let list = crate::offer::primary_list(&cx.fs, &dir);
+                Some((repo, project(&first.project), first.chroot.clone(), list))
+            })
+            .collect();
+        let has_packages = |repo: &Repo| {
+            cached.iter().any(|(other, _, _, list)| {
+                other.id != repo.id && list.as_ref().is_some_and(|(_, names)| !names.is_empty())
+            })
+        };
+        let unstable = data::copr()
+            .projects
+            .iter()
+            .find(|p| p.channel == "unstable");
+        let mut out = Vec::new();
+        for (repo, proj, chroot, list) in &cached {
+            let Some((path, names)) = list else {
+                continue;
+            };
+            if !names.is_empty() {
+                continue;
+            }
+            let others = has_packages(repo);
+            let line = decided_at(&repo.baseurl.line, repo);
+            let evidence = vec![
+                line_evidence(&line, "empty"),
+                Evidence::file(path.clone()).with_note("no-packages"),
+            ];
+            let message = format!(
+                "the {} COPR repository `{}` ({}) has no packages for {chroot}: the metadata dnf keeps for it lists none{}",
+                proj.channel,
+                repo.id,
+                proj.name,
+                if others {
+                    ", so it adds nothing"
+                } else {
+                    ", and no other enabled Regolith repository has any, so dnf finds no Regolith package"
+                }
+            );
+            let (severity, repair, summary) = if others {
+                let (repair, summary) = repair_or_blocked(&model, &repo.id, "enabled", "0");
+                (Severity::Warning, repair, summary)
+            } else {
+                let summary = match unstable {
+                    Some(unstable) if unstable.name != proj.name => format!(
+                        "Enable the project Regolith publishes its packages in, `sudo dnf copr enable @regolith/{}`, and switch this one off: `sudo dnf config-manager setopt {}`.",
+                        unstable.name,
+                        shell_word(&format!("{}.enabled=0", repo.id))
+                    ),
+                    _ => format!(
+                        "Regolith has published no packages for {chroot} yet; until it does, use a Fedora release it builds for."
+                    ),
+                };
+                (Severity::Error, Repair::None, summary)
+            };
+            out.push(Proposal {
+                finding: finding(
+                    Self::ID,
+                    severity,
+                    FixClass::Guided,
+                    message,
+                    evidence,
+                    summary,
+                ),
+                repair,
+            });
         }
         Ok(out)
     }

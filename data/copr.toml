@@ -10,7 +10,7 @@
 # is `regolith`. The packages.redhat.com prefix is the host COPR redirects
 # repository downloads to, observed the same day.
 #
-# Used by DNF-001 to DNF-005.
+# Used by DNF-001 to DNF-006.
 
 [[hosts]]
 host = "download.copr.fedorainfracloud.org"
