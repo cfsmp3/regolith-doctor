@@ -370,8 +370,13 @@ impl Registry {
         for check in ran {
             check.reconcile(cx, &mut findings);
         }
+        // On Fedora Atomic, dnf advice becomes rpm-ostree's (see
+        // [`atomic`](crate::atomic)); a root whose files cannot tell keeps
+        // the advice as the checks wrote it.
+        let atomic = crate::atomic::is_atomic(&cx.fs).unwrap_or(false);
         report.findings = findings
             .into_iter()
+            .map(|f| if atomic { crate::atomic::finding(f) } else { f })
             .filter_map(|f| selection.scope(only_installed(f, &installed)))
             .collect();
         report.finish();
@@ -432,6 +437,56 @@ mod tests {
 
     fn context() -> Context {
         Context::new(RootFs::new(env!("CARGO_MANIFEST_DIR")).unwrap())
+    }
+
+    /// A check whose one finding advises a dnf command.
+    struct Advises;
+
+    impl Check for Advises {
+        fn info(&self) -> CheckInfo {
+            CheckInfo {
+                id: CheckId::new(Area::Pkg, 7),
+                title: "advises",
+                sessions: &[Session::I3, Session::Sway],
+                fix_class: FixClass::Guided,
+            }
+        }
+
+        fn run(&self, _cx: &Context) -> Result<Vec<Finding>, CheckError> {
+            Ok(vec![
+                Finding::new(self.info().id, Severity::Warning, "changed").with_fix(
+                    FixClass::Guided,
+                    "Restore it with `sudo dnf reinstall regolith-wm-config`.",
+                ),
+            ])
+        }
+    }
+
+    #[test]
+    fn dnf_advice_is_rewritten_on_fedora_atomic_only() {
+        let mut r = Registry::new();
+        r.register(Box::new(Advises));
+        let tree = crate::testutil::TempTree::new();
+        let advice = |tree: &crate::testutil::TempTree| {
+            let cx = Context::new(RootFs::new(tree.root()).unwrap());
+            r.run(&cx, &Selection::default()).findings[0].fixes[0]
+                .summary
+                .clone()
+        };
+        let plain = "Restore it with `sudo dnf reinstall regolith-wm-config`.";
+        tree.file("/etc/os-release", "ID=fedora\nVERSION_ID=44\n");
+        assert_eq!(advice(&tree), plain);
+        tree.file(
+            "/etc/os-release",
+            "ID=fedora\nVERSION_ID=44\nVARIANT_ID=kinoite\n",
+        );
+        assert!(
+            advice(&tree).starts_with(
+                "On Fedora Atomic, dnf cannot change the image's packages: `sudo dnf reinstall regolith-wm-config` does not work there"
+            ),
+            "{}",
+            advice(&tree)
+        );
     }
 
     #[test]

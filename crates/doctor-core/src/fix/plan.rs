@@ -372,6 +372,11 @@ impl Plan {
                 .map_err(|e| FixError::Plan(format!("{id} failed to run: {e}")))?;
             proposals.extend(found);
         }
+        // On Fedora Atomic, dnf commands and advice become rpm-ostree's,
+        // as in a report (see [`atomic`](crate::atomic)).
+        if crate::atomic::is_atomic(&cx.fs).unwrap_or(false) {
+            proposals = proposals.into_iter().map(crate::atomic::proposal).collect();
+        }
         proposals.sort_by(|a, b| report::order(&a.finding, &b.finding));
         let root = fs::canonicalize(cx.fs.root())
             .unwrap_or_else(|_| cx.fs.root().to_owned())
@@ -1578,6 +1583,79 @@ mod tests {
 
     fn manual_reasons(plan: &Plan) -> Vec<Reason> {
         plan.manual_docs().iter().map(|m| m.reason).collect()
+    }
+
+    #[test]
+    fn dnf_commands_become_rpm_ostree_commands_on_fedora_atomic() {
+        let proposals = || {
+            vec![
+                proposal(
+                    found(1, "install", None)
+                        .with_fix(FixClass::Guided, "Run `sudo dnf install x`."),
+                    Repair::Command(Run {
+                        command: "sudo dnf install x".into(),
+                        undo: Some("sudo dnf remove x".into()),
+                    }),
+                ),
+                proposal(
+                    found(2, "mark", None).with_fix(
+                        FixClass::Guided,
+                        "Run `sudo dnf mark user x`; `sudo dnf mark dependency x` undoes it.",
+                    ),
+                    Repair::Command(Run {
+                        command: "sudo dnf mark user x".into(),
+                        undo: Some("sudo dnf mark dependency x".into()),
+                    }),
+                ),
+            ]
+        };
+        let commands = |tree: &TempTree| -> Vec<(Option<String>, String)> {
+            build(tree, vec![check(1, proposals())])
+                .unwrap()
+                .items()
+                .iter()
+                .map(|item| {
+                    (
+                        item.command.as_ref().map(|c| c.command.clone()),
+                        item.finding.fixes[0].summary.clone(),
+                    )
+                })
+                .collect()
+        };
+        let tree = TempTree::new();
+        tree.file("/etc/os-release", "ID=fedora\nVERSION_ID=44\n");
+        assert_eq!(
+            commands(&tree),
+            [
+                (
+                    Some("sudo dnf install x".to_owned()),
+                    "Run `sudo dnf install x`.".to_owned()
+                ),
+                (
+                    Some("sudo dnf mark user x".to_owned()),
+                    "Run `sudo dnf mark user x`; `sudo dnf mark dependency x` undoes it."
+                        .to_owned()
+                ),
+            ]
+        );
+        tree.file(crate::atomic::OSTREE_BOOTED, "");
+        let atomic = commands(&tree);
+        assert_eq!(
+            atomic[0],
+            (
+                Some("sudo rpm-ostree install x".to_owned()),
+                "Run `sudo rpm-ostree install x`. rpm-ostree applies the change at the next boot."
+                    .to_owned()
+            )
+        );
+        assert_eq!(atomic[1].0, None);
+        assert!(
+            atomic[1]
+                .1
+                .starts_with("On Fedora Atomic, dnf cannot change the image's packages: "),
+            "{}",
+            atomic[1].1
+        );
     }
 
     #[test]

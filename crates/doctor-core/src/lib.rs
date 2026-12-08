@@ -25,6 +25,8 @@
 //! - [`relation`]: dependency expressions such as `Depends`.
 //! - [`installed`]: the installed set: installed packages, what satisfies a
 //!   dependency, and the files each package owns on disk.
+//! - [`atomic`]: Fedora Atomic systems, and the rewriting of dnf advice
+//!   into rpm-ostree's there.
 //! - [`md5`]: the digest dpkg records for package files.
 //! - [`openpgp`]: public keys, fingerprints and expiry from apt keyrings.
 //! - [`gvariant`]: GVariant types and values, their text format and their
@@ -82,6 +84,7 @@ pub mod accel;
 pub mod apt_conf;
 pub mod apt_state;
 pub mod archive;
+pub mod atomic;
 pub mod deflate;
 pub mod diff;
 pub mod dpkg;
