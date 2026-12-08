@@ -44,6 +44,14 @@ On an rpm system the fonts table also holds Fedora's own package names, looked u
 - Ubuntu's own fonts (`Ubuntu`, `Ubuntu Mono`, `Ubuntu Sans`, ...): Noto Sans or Noto Sans Mono;
 - a Nerd Font (`<base> Nerd Font`, or `<base> NF`) that Regolith's COPR does not ship: the same font from the COPR under the name Nerd Fonts 3 gave it (`BitstreamVeraSansMono Nerd Font` is now `BitstromWera Nerd Font`), or its plain `<base> Nerd Font` variant (the COPR has no `Propo` variants); else the base family's Fedora package, which lacks the icons, together with `fonts-nerd-font-symbols`, which adds them; Nerd Fonts' own names for bases (`SauceCodePro`, `BlexMono`, `CaskaydiaCove`, ...) are mapped back; a base Fedora does not have gets DejaVu Sans Mono.
 
+An old name of a family Fedora packages under a new one gets the new name: `Source Sans Pro` is now `Source Sans 3` (adobe-source-sans-pro-fonts). Installed, that package answers the old name with the new family, which is not the family named, so the advice is to install it and name the new family.
+
+A name written as an Xft pattern (`xft:Fira Code:pixelsize=12`, `Fira Code-12`) is looked up on an rpm system by the family it starts with: a leading `xft:`, everything from the first `:` on, a trailing `-<size>` and a trailing `;` are left out. This lookup is all it changes: the family the finding reports and asks fontconfig about is the one read above.
+
+Packages rpm's database lists as installed are left out of the advice. When the package that has the family, or the font to name instead, is already installed, the advice says so and only which family to name: `BitstreamVeraSansMono Nerd Font` with fonts-nerd-font-bitstreamverasansmono installed (Regolith's desktop pulls it in) gets "write BitstromWera Nerd Font in its place", without a `dnf install`.
+
+The advice on a dpkg system is unchanged by the Fedora tables, the Xft lookup and the installed packages.
+
 | Family | Package |
 |---|---|
 | `BitstromWera Nerd Font`, `BitstromWera Nerd Font Mono` | `fonts-nerd-font-bitstreamverasansmono` |

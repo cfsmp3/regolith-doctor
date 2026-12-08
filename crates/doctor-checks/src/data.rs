@@ -414,6 +414,8 @@ pub struct Fonts {
     pub fonts: Vec<FontPackage>,
     /// One entry per Fedora package.
     pub fedora: Vec<FontPackage>,
+    /// Old names of families Fedora packages under a new name.
+    pub fedora_renamed: Vec<RenamedFamilies>,
     /// Families no Fedora repository packages.
     pub not_in_fedora: Vec<AbsentFamilies>,
     /// What stands in for a Nerd Font on Fedora.
@@ -428,6 +430,18 @@ pub struct FontPackage {
     pub package: String,
     /// The families, as fontconfig names them.
     pub families: Vec<String>,
+}
+
+/// Old family names, and the family and Fedora package they are now.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RenamedFamilies {
+    /// The old names.
+    pub families: Vec<String>,
+    /// The family's name today.
+    pub family: String,
+    /// Its Fedora package.
+    pub package: String,
 }
 
 /// Families Fedora does not package, and the nearest Fedora family.
@@ -463,9 +477,10 @@ pub struct NerdFonts {
 pub enum FedoraFont<'a> {
     /// This package has the family.
     Install(&'a str),
-    /// The family is Nerd Fonts 2's name of `family`, which `package`
-    /// (Regolith's COPR) has.
+    /// The family is an old name of `family`, which `package` has.
     Renamed {
+        /// Who gave the old name, and so which repository has `package`.
+        by: Renaming,
         /// The family's name today.
         family: String,
         /// The package.
@@ -481,6 +496,53 @@ pub enum FedoraFont<'a> {
         /// The packages to install.
         packages: Vec<&'a str>,
     },
+}
+
+/// Where an old family name comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Renaming {
+    /// Nerd Fonts 2 named the font so; Regolith's COPR has it under its
+    /// Nerd Fonts 3 name.
+    NerdFonts2,
+    /// The font's makers renamed it; Fedora packages it under the new name.
+    Upstream,
+}
+
+/// The family an Xft or fontconfig pattern names first
+/// (`xft:Fira Code:pixelsize=12`, `Fira Code-12`): the name without a
+/// leading `xft:`, what follows the first `:`, a trailing `-<size>` and a
+/// trailing `;`, with `\` escapes undone. A plain family name comes back
+/// as it is, trimmed. This reads only as much of a pattern as a lookup by
+/// name needs; it is not a pattern parser.
+pub fn pattern_family(name: &str) -> String {
+    let name = name.trim();
+    let name = match name.get(..4) {
+        Some(prefix) if prefix.eq_ignore_ascii_case("xft:") => &name[4..],
+        _ => name,
+    };
+    let mut out = String::with_capacity(name.len());
+    let mut dash: Option<usize> = None;
+    let mut chars = name.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => out.extend(chars.next()),
+            ':' => break,
+            '-' => {
+                dash = Some(out.len());
+                out.push(c);
+            }
+            c => out.push(c),
+        }
+    }
+    if let Some(at) = dash {
+        let size = out[at + 1..].trim();
+        if size.bytes().any(|b| b.is_ascii_digit())
+            && size.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+        {
+            out.truncate(at);
+        }
+    }
+    out.trim().trim_end_matches(';').trim_end().to_owned()
 }
 
 /// What a Nerd Font no repository has is, for people.
@@ -537,11 +599,27 @@ impl Fonts {
     /// else, for an Ubuntu font or a Nerd Font no repository has, the
     /// nearest family a repository has: for a Nerd Font, the same font in
     /// Regolith's COPR under its Nerd Fonts 3 name or as its plain variant,
-    /// else the base family's Fedora package with the icons.
+    /// else the base family's Fedora package with the icons. An old name
+    /// of a family Fedora packages under a new one gives that one. A name
+    /// written as an Xft pattern is looked up by its family
+    /// ([`pattern_family`]).
     pub fn on_fedora<'a>(&'a self, family: &str) -> Option<FedoraFont<'a>> {
+        let family = pattern_family(family);
+        let family = family.as_str();
         let folded = doctor_core::fonts::fold_family(family);
         if let Some(package) = self.fedora_package(&folded) {
             return Some(FedoraFont::Install(package));
+        }
+        if let Some(r) = self
+            .fedora_renamed
+            .iter()
+            .find(|r| names(&r.families, &folded))
+        {
+            return Some(FedoraFont::Renamed {
+                by: Renaming::Upstream,
+                family: r.family.clone(),
+                package: &r.package,
+            });
         }
         if let Some(package) = self.package_for(family) {
             return Some(FedoraFont::Install(package));
@@ -572,6 +650,7 @@ impl Fonts {
         if let Some(package) = self.package_for(&format!("{today} {rest}")) {
             if renamed.is_some() {
                 return Some(FedoraFont::Renamed {
+                    by: Renaming::NerdFonts2,
                     family: format!("{today} {rest}"),
                     package,
                 });
@@ -800,6 +879,7 @@ mod tests {
         assert_eq!(
             on("BitstreamVeraSansMono Nerd Font Mono"),
             Some(FedoraFont::Renamed {
+                by: Renaming::NerdFonts2,
                 family: "BitstromWera Nerd Font Mono".into(),
                 package: "fonts-nerd-font-bitstreamverasansmono",
             })
@@ -846,6 +926,100 @@ mod tests {
                 f.package_for(&format!("{today} Nerd Font")).is_some(),
                 "{today}"
             );
+        }
+        // Every renamed family's new name is a family its package has.
+        for r in &f.fedora_renamed {
+            assert_eq!(
+                f.fedora_package(&fold(&r.family)),
+                Some(r.package.as_str()),
+                "{}",
+                r.family
+            );
+        }
+    }
+
+    #[test]
+    fn fedora_font_advice_for_the_families_fedora_has() {
+        let f = fonts();
+        let on = |family: &str| f.on_fedora(family);
+        assert_eq!(
+            on("Source Code Pro"),
+            Some(FedoraFont::Install("adobe-source-code-pro-fonts"))
+        );
+        assert_eq!(
+            on("Fira Code"),
+            Some(FedoraFont::Install("fira-code-fonts"))
+        );
+        assert_eq!(on("FiraCode"), Some(FedoraFont::Install("fira-code-fonts")));
+        // Fedora has Source Sans Pro under its new name.
+        let source_sans = Some(FedoraFont::Renamed {
+            by: Renaming::Upstream,
+            family: "Source Sans 3".into(),
+            package: "adobe-source-sans-pro-fonts",
+        });
+        assert_eq!(on("Source Sans Pro"), source_sans);
+        assert_eq!(on("sourcesanspro"), source_sans);
+        assert_eq!(
+            on("Source Sans 3"),
+            Some(FedoraFont::Install("adobe-source-sans-pro-fonts"))
+        );
+    }
+
+    #[test]
+    fn xft_patterns_are_looked_up_by_their_family() {
+        let f = fonts();
+        let on = |family: &str| f.on_fedora(family);
+        assert_eq!(
+            on("Source Code Pro:pixelsize=16:antialias=true:autohint=true"),
+            Some(FedoraFont::Install("adobe-source-code-pro-fonts"))
+        );
+        assert_eq!(
+            on("Fira Code:pixelsize=12:style=Light:antialias=true:autohint=true;"),
+            Some(FedoraFont::Install("fira-code-fonts"))
+        );
+        assert_eq!(
+            on("xft:FiraCode:pixelsize=13:antialias=true:hinting=true"),
+            Some(FedoraFont::Install("fira-code-fonts"))
+        );
+        assert_eq!(on("XFT:Source Sans Pro-11"), on("Source Sans Pro"),);
+        // The Nerd Font tables see the family, not the decorations.
+        assert_eq!(
+            on("xft:BitstreamVeraSansMono Nerd Font:size=12"),
+            Some(FedoraFont::Renamed {
+                by: Renaming::NerdFonts2,
+                family: "BitstromWera Nerd Font".into(),
+                package: "fonts-nerd-font-bitstreamverasansmono",
+            })
+        );
+        assert_eq!(
+            on("xft:Hack Nerd Font Mono:size=10"),
+            Some(FedoraFont::Install("fonts-nerd-font-hack"))
+        );
+        assert_eq!(on("xft:Berkeley Mono:size=12"), None);
+        // dpkg's table is not read leniently.
+        assert_eq!(f.package_for("xft:Hack:size=10"), None);
+    }
+
+    #[test]
+    fn pattern_families() {
+        for (name, family) in [
+            ("Fira Code", "Fira Code"),
+            ("  Fira Code  ", "Fira Code"),
+            ("xft:Fira Code", "Fira Code"),
+            ("Xft:Fira Code:size=12", "Fira Code"),
+            ("Fira Code-12", "Fira Code"),
+            ("Fira Code-10.5:antialias=true", "Fira Code"),
+            ("Fira Code:pixelsize=12;", "Fira Code"),
+            ("Fira Code;", "Fira Code"),
+            ("Iosevka-Term", "Iosevka-Term"),
+            ("Iosevka\\-12", "Iosevka-12"),
+            ("Foo\\:Bar:size=1", "Foo:Bar"),
+            ("xft:", ""),
+            (":size=12", ""),
+            ("Font-", "Font-"),
+            ("Ünïcode Sans", "Ünïcode Sans"),
+        ] {
+            assert_eq!(pattern_family(name), family, "{name}");
         }
     }
 

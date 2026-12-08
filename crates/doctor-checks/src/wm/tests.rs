@@ -671,14 +671,19 @@ fn debian_program_resources_and_installed_helpers() {
                 Some(2),
                 "/snap/bin/firefox".into()
             ),
-            (Session::Sway, partial, Some(2), helper.to_owned()),
+            (Session::Sway, partial.clone(), Some(2), helper.to_owned()),
             (
                 Session::Sway,
                 xres.clone(),
                 Some(1),
                 "x-terminal-emulator".into()
             ),
-            (Session::Sway, xres, Some(2), "/snap/bin/firefox".into()),
+            (
+                Session::Sway,
+                xres.clone(),
+                Some(2),
+                "/snap/bin/firefox".into()
+            ),
         ]
     );
     let fix = |at: usize| found[at].fixes[0].summary.clone();
@@ -698,10 +703,26 @@ fn debian_program_resources_and_installed_helpers() {
         "{}",
         fix(2)
     );
-    assert!(
-        found[1]
-            .message
-            .starts_with("`wm.program.terminal` runs `x-terminal-emulator`")
+    // A resource's message is one sentence: the key, where it is set, and
+    // what it runs.
+    assert_eq!(
+        found[1].message,
+        format!(
+            "`wm.program.terminal` at {xres}:1 runs `x-terminal-emulator`, Debian's alternative for the default terminal, which Fedora does not have, so the command fails"
+        )
+    );
+    assert_eq!(
+        found[2].message,
+        format!(
+            "`wm.program.browser` at {xres}:2 runs `/snap/bin/firefox`, a Snap application that is not installed, so the command fails"
+        )
+    );
+    // A line's message is as before.
+    assert_eq!(
+        found[0].message,
+        format!(
+            "`{helper}` is a Debian path, which Fedora does not have at {partial}:2, so the command fails"
+        )
     );
 }
 
