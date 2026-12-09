@@ -85,18 +85,23 @@ pub(super) fn evaluate(desktop: &mut Desktop<'_>) -> Result<Vec<Proposal>, Check
         // A folder that loads completely hides the shipped blocks, an empty
         // one included (i3xrocks then shows an empty bar).
         if !shipped.is_empty() {
+            let (hidden, verb) = match shipped.len() {
+                1 => ("the shipped block".to_owned(), "is"),
+                n => (format!("the {n} shipped blocks"), "are"),
+            };
             out.push(Proposal::manual(finding(
                 BarFiles::ID,
                 Severity::Info,
                 FixClass::Auto,
                 &[Session::I3],
                 format!(
-                    "The i3xrocks folder {} loads completely, so the {} shipped blocks of {} are not shown",
-                    bar.user_dir,
-                    shipped.len(),
-                    bar.package_dir
+                    "The i3xrocks folder {} loads completely, so {hidden} of {} {verb} not shown",
+                    bar.user_dir, bar.package_dir
                 ),
-                vec![folder, at(&bar.package_dir, None, "the shipped folder, not read")],
+                vec![
+                    folder,
+                    at(&bar.package_dir, None, "the shipped folder, not read"),
+                ],
                 "Copy the shipped blocks you want into the folder.",
             )));
         }
