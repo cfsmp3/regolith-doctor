@@ -86,7 +86,7 @@ fn lines_the_preprocessor_and_the_parsers_read_differently() {
             .collect::<Vec<_>>(),
         [
             format!(
-                "Warning this `#` line is not a preprocessor directive, so the line is dropped; comments in resource files start with `!`\n  at {USER}:1 #not a directive\n  fix Auto: Start the comment with `!` instead of `#`."
+                "Info this `#` line is not a preprocessor directive, so the line is dropped; comments in resource files start with `!`\n  at {USER}:1 #not a directive\n  fix Auto: Start the comment with `!` instead of `#`."
             ),
             format!(
                 "Warning `#include` names `missing-file`, which does not exist; the preprocessor stops there and nothing after this line loads\n  at {USER}:16 missing-file\n  fix ReportOnly: Create the file, correct its name, or remove the line."
