@@ -216,6 +216,7 @@ const COPIED: &str = "\
 bindsym $mod+Shift+Return exec --no-startup-id x-terminal-emulator -e 'sudo apt-get upgrade'
 exec --no-startup-id /usr/lib/x86_64-linux-gnu/polkit-mate/polkit-mate-authentication-agent-1
 bindsym $mod+Shift+s exec /snap/bin/spotify
+exec --no-startup-id sh -c 'if dpkg-query -W redshift; then redshift; fi'
 ";
 
 #[test]
@@ -240,6 +241,7 @@ fn debian_commands_are_reported_on_fedora_only() {
                     .to_owned()
             ),
             (at(3), "/snap/bin/spotify".to_owned()),
+            (at(4), "dpkg-query".to_owned()),
         ]
     );
     let fix = |note: &str| {
@@ -254,6 +256,10 @@ fn debian_commands_are_reported_on_fedora_only() {
         "Use `xdg-terminal-exec` instead."
     );
     assert!(fix("apt-get").starts_with("Use `dnf` instead"));
+    assert_eq!(
+        fix("dpkg-query"),
+        "Use `rpm` instead: Fedora installs packages with dnf and queries them with rpm."
+    );
     assert!(fix("polkit-mate-authentication-agent-1").contains("`sudo dnf install mate-polkit`"));
     assert!(fix("spotify").contains("com.spotify.Client"));
 

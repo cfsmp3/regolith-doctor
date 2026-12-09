@@ -996,6 +996,10 @@ const DEBIAN_WORDS: &[(&str, &str)] = &[
     ),
     ("dpkg", "Debian's package tool, which Fedora does not have"),
     (
+        "dpkg-query",
+        "Debian's package query tool, which Fedora does not have",
+    ),
+    (
         "/usr/lib/x86_64-linux-gnu/libexec/kdeconnectd",
         "a Debian path that Fedora does not have",
     ),
@@ -1053,7 +1057,7 @@ fn debian_command_messages_read_as_sentences_for_lines_and_resources() {
     // The ghostty example from a copied configuration.
     assert!(
         messages.contains(
-            &"`wm.program.p10` at /home/user/.config/regolith3/Xresources:11 runs `/snap/bin/ghostty`, a Snap application that is not installed, so the command fails"
+            &"`wm.program.p11` at /home/user/.config/regolith3/Xresources:12 runs `/snap/bin/ghostty`, a Snap application that is not installed, so the command fails"
         ),
         "{messages:#?}"
     );
