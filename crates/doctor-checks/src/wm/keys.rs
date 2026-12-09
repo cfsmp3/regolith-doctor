@@ -68,22 +68,15 @@ pub(super) fn no_warn(config: &Config, binding: &Binding) -> Option<FileEdit> {
     })
 }
 
-/// Whether a binding repeats another word for word: the same line as
-/// written (blanks aside) and the same binding once variables are
-/// expanded.
-fn repeats(config: &Config, binding: &Binding, other: &Binding) -> bool {
-    let words = |b: &Binding| {
-        config
-            .raw(b.file, b.line)
-            .split_ascii_whitespace()
-            .collect::<Vec<_>>()
-    };
+/// Whether a binding repeats another: the same binding once variables are
+/// expanded (kind, flags, modifiers, key and command), however each line
+/// spells it (a Regolith 2 variable name, the modifier written out).
+fn repeats(binding: &Binding, other: &Binding) -> bool {
     binding.kind == other.kind
         && binding.flags == other.flags
         && binding.modifiers == other.modifiers
         && binding.key == other.key
         && binding.command == other.command
-        && words(binding) == words(other)
 }
 
 /// The edit that removes a binding's line, with its newline (the newline
@@ -161,9 +154,10 @@ pub(super) fn duplicates(cx: &Context, facts: &Facts) -> Vec<Proposal> {
                 Some(Folder::UserCommon) => !facts.world.is_installed(Session::I3),
                 _ => false,
             };
-            // A user line that repeats the shipped one word for word only
-            // doubles it in i3: removing it changes nothing, and the error
-            // goes. Only from a file sway does not read.
+            // A user line that gives the shipped binding again once
+            // variables are expanded only doubles it in i3: removing it
+            // changes nothing, and the error goes. Only from a file sway
+            // does not read.
             let i3_only_file = match file.folder {
                 Some(Folder::UserSession) => true,
                 Some(Folder::UserCommon) => !facts.world.is_installed(Session::Sway),
@@ -171,7 +165,7 @@ pub(super) fn duplicates(cx: &Context, facts: &Facts) -> Vec<Proposal> {
             };
             let edit = match wm {
                 Wm::Sway if sway_only_file => no_warn(config, binding),
-                Wm::I3 if i3_only_file && repeats(config, binding, twin) => {
+                Wm::I3 if i3_only_file && repeats(binding, twin) => {
                     Some(remove_line(config, binding))
                 }
                 _ => None,
@@ -181,7 +175,7 @@ pub(super) fn duplicates(cx: &Context, facts: &Facts) -> Vec<Proposal> {
             let finding = match (&edit, wm) {
                 (Some(_), Wm::I3) => finding.with_fix(
                     FixClass::Guided,
-                    "Remove the user binding: it repeats the shipped binding word for word, so i3 keeps the same binding and stops reporting the duplicate.",
+                    "Remove the user binding: once variables are expanded it is the shipped binding again, so i3 keeps the same binding and stops reporting the duplicate.",
                 ),
                 (Some(_), _) => finding.with_fix(
                     FixClass::Guided,
