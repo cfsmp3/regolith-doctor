@@ -359,7 +359,9 @@ fn execs_regolith_2_names_and_parity() {
         &format!("{UI}/80_old"),
         "set_from_resource $i3-wm.bar.font i3-wm.bar.font mono\nbindsym Mod4+F2 exec $i3-wm.bar.font $i3-wm.gone\n\
          set_from_resource $term wm.program.terminal /usr/bin/foot\n",
-    );
+    )
+    // The home configures sway too, so the sessions are compared.
+    .file(&format!("{US}/50_border"), "default_border pixel 2\n");
     let execs = DoubleExec.fixes(&context(&t)).unwrap();
     assert_eq!(execs.len(), 2);
     assert!(
@@ -467,6 +469,47 @@ fn a_user_root_that_defines_less_leaves_shipped_variables_undefined() {
         found[0].1
     );
     assert!(found[0].1.ends_with("the user root configuration /home/user/.config/regolith3/i3/config does not set it as the shipped root configuration does"));
+}
+
+#[test]
+fn a_home_that_configures_one_session_is_not_compared() {
+    // An i3 user's partial: their own bindings and a terminal default, the
+    // kind of file most homes with Regolith configuration hold. Nothing in
+    // the sway folder, so nothing is "for one session only".
+    let t = tree(BOTH_INSTALLED);
+    t.file(
+        &format!("{UI}/90_mine"),
+        "set_from_resource $term wm.program.terminal /usr/bin/foot\n\
+         bindsym Mod4+F2 exec firefox\nbindsym Mod4+F3 exec thunar\n",
+    );
+    assert!(findings(&OneSession, &t).is_empty());
+    // A common-wm line i3 misreads is still reported: both sessions read it.
+    t.file(&format!("{UC}/20_input"), "input * xkb_layout us\n");
+    assert_eq!(
+        summary(&findings(&OneSession, &t)),
+        [
+            (
+                Severity::Warning,
+                vec![Session::I3],
+                format!("{UC}/20_input"),
+                Some(1)
+            ),
+            (
+                Severity::Warning,
+                vec![Session::Sway],
+                format!("{UC}/20_input"),
+                Some(1)
+            )
+        ]
+    );
+    // With a sway partial of its own, the i3 bindings are compared again.
+    t.file(&format!("{US}/90_mine"), "bindsym Mod4+F2 exec firefox\n");
+    let lines: Vec<Option<u32>> = findings(&OneSession, &t)
+        .iter()
+        .filter(|f| f.evidence[0].path.as_deref() == Some(&format!("{UI}/90_mine")))
+        .map(|f| f.evidence[0].line)
+        .collect();
+    assert_eq!(lines, [Some(1), Some(3)]);
 }
 
 #[test]
@@ -900,11 +943,13 @@ fn debian_command_messages_read_as_sentences_for_lines_and_resources() {
 #[test]
 fn parity_advice_never_proposes_a_missing_program() {
     // Fedora: the user's copy of the Debian default.
+    // The home configures both sessions, so they are compared.
     let t = fedora_tree(vec![]);
     t.file(
         &format!("{UI}/15_base_launchers"),
         "set_from_resource $term wm.program.terminal /usr/bin/x-terminal-emulator\n",
-    );
+    )
+    .file(&format!("{US}/90_mine"), "# sway only\n");
     let found = findings(&OneSession, &t);
     assert_eq!(found.len(), 1);
     let fix = &found[0].fixes[0].summary;
@@ -946,7 +991,8 @@ fn parity_advice_never_proposes_a_missing_program() {
     t.file(
         &format!("{UI}/15_base_launchers"),
         "set_from_resource $term wm.program.terminal /usr/bin/foot\n",
-    );
+    )
+    .file(&format!("{US}/90_mine"), "# sway only\n");
     let found = findings(&OneSession, &t);
     assert_eq!(
         found[0].fixes[0].summary,
@@ -1085,7 +1131,9 @@ fn mode_bindings_and_common_lines_only_sway_reads() {
     .file(
         &format!("{UI}/50_only"),
         "bindsym Mod4+F8 nop\nset $v $nothing\n",
-    );
+    )
+    // The home configures both sessions, so they are compared.
+    .file(&format!("{US}/90_mine"), "# sway only\n");
     assert_eq!(
         shown(&DuplicateBinding, &t),
         [format!(
@@ -1301,7 +1349,9 @@ fn parity_advice_for_settings_and_for_a_debian_default_with_nothing_installed() 
     .file(
         &format!("{UI}/40_gaps"),
         "set_from_resource $gaps wm.gaps.inner.size 10\n",
-    );
+    )
+    // The home configures both sessions, so they are compared.
+    .file(&format!("{US}/90_mine"), "# sway only\n");
     let found = findings(&OneSession, &t);
     assert_eq!(found.len(), 1);
     assert_eq!(
@@ -1322,7 +1372,8 @@ fn parity_advice_for_settings_and_for_a_debian_default_with_nothing_installed() 
     t.file(
         &format!("{UI}/15_base_launchers"),
         "set_from_resource $term wm.program.terminal /usr/bin/x-terminal-emulator\n",
-    );
+    )
+    .file(&format!("{US}/90_mine"), "# sway only\n");
     let found = findings(&OneSession, &t);
     assert_eq!(found.len(), 1);
     assert_eq!(

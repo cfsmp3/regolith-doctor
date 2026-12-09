@@ -203,10 +203,24 @@ fn parity_advice(cx: &Context, key: &str, default: &str, theirs: &str) -> (Strin
     (ours, fix)
 }
 
+/// Whether the home configures the session on its own: a file of the
+/// session's user folder (`~/.config/regolith3/<wm>/config.d`) or a user
+/// root configuration that the session loads. `common-wm` says nothing
+/// about which sessions the user runs.
+fn configures(config: &Config) -> bool {
+    config.files.iter().any(|f| {
+        is_home(config, f) && (f.folder == Some(Folder::UserSession) || f.kind == Role::Root)
+    })
+}
+
 pub(super) fn one_session(cx: &Context, facts: &Facts) -> Vec<Proposal> {
     let mut findings = Vec::new();
     let pair = (facts.config(Session::I3), facts.config(Session::Sway));
     if let (Some(i3), Some(sway)) = pair {
+        // A home that configures only i3 (or only sway) runs that session:
+        // its session folder's changes are not "for one session only".
+        // A `common-wm` line reaches both sessions and is judged anyway.
+        let both = configures(i3) && configures(sway);
         // A user default that disagrees with the shipped one, once per line
         // and session.
         for (config, other) in [(i3, sway), (sway, i3)] {
@@ -215,7 +229,10 @@ pub(super) fn one_session(cx: &Context, facts: &Facts) -> Vec<Proposal> {
                     continue;
                 };
                 let file = &config.files[var.file];
-                if var.kind != VarKind::SetFromResource || !is_home(config, file) {
+                if var.kind != VarKind::SetFromResource
+                    || !is_home(config, file)
+                    || (!both && file.folder != Some(Folder::UserCommon))
+                {
                     continue;
                 }
                 // The shipped declaration of the key: the session's own,
@@ -252,7 +269,8 @@ pub(super) fn one_session(cx: &Context, facts: &Facts) -> Vec<Proposal> {
         for (config, other) in [(i3, sway), (sway, i3)] {
             for binding in &config.bindings {
                 let file = &config.files[binding.file];
-                if file.folder != Some(Folder::UserSession)
+                if !both
+                    || file.folder != Some(Folder::UserSession)
                     || !is_home(config, file)
                     || binding.kind == BindKind::Bindswitch
                 {
