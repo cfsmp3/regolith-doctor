@@ -1507,9 +1507,8 @@ fn a_sway_duplicate_in_the_sway_folder_gets_no_warn() {
 #[test]
 fn an_i3_duplicate_that_repeats_the_shipped_line_is_removed() {
     // A renamed copy of a shipped partial, as seen live: a line that repeats
-    // the shipped binding word for word (blanks aside) is removed, one with
-    // another command, or the same binding written another way, is left to
-    // the user.
+    // the shipped binding (blanks aside) is removed, one with another
+    // command is left to the user.
     let t = tree(BOTH_INSTALLED);
     let path = format!("{UI}/15_my-base");
     let copy = "bindsym $mod+Return exec mine\nbindsym  $mod+q   kill\n";
@@ -1525,7 +1524,7 @@ fn an_i3_duplicate_that_repeats_the_shipped_line_is_removed() {
     assert_eq!(proposals[1].finding.evidence[0].line, Some(2));
     assert_eq!(
         proposals[1].finding.fixes[0].summary,
-        "Remove the user binding: it repeats the shipped binding word for word, so i3 keeps the same binding and stops reporting the duplicate."
+        "Remove the user binding: once variables are expanded it is the shipped binding again, so i3 keeps the same binding and stops reporting the duplicate."
     );
     let removal = |range: std::ops::Range<usize>, expect: &[u8]| {
         Repair::Edits(vec![FileEdit {
@@ -1550,17 +1549,66 @@ fn an_i3_duplicate_that_repeats_the_shipped_line_is_removed() {
         proposals[0].repair,
         removal(6..26, b"\nbindsym $mod+q kill")
     );
-    // The same binding with the modifier spelled out is no repeat.
+    // The same binding with the modifier spelled out gives the same
+    // binding once expanded: removed too.
     t.file(&path, "bindsym Mod4+q kill\n");
     let proposals = DuplicateBinding.fixes(&context(&t)).unwrap();
     assert_eq!(proposals.len(), 1);
-    assert_eq!(proposals[0].repair, Repair::None);
+    assert_eq!(
+        proposals[0].repair,
+        removal(0..20, b"bindsym Mod4+q kill\n")
+    );
     // Nor is a repeat removed from a file sway reads too.
     std::fs::remove_file(t.path(&path)).unwrap();
     t.file(&format!("{UC}/15_my-base"), "bindsym $mod+q kill\n");
     let proposals = DuplicateBinding.fixes(&context(&t)).unwrap();
     assert!(!proposals.is_empty());
     assert!(proposals.iter().all(|p| p.repair == Repair::None));
+}
+
+#[test]
+fn an_i3_duplicate_that_repeats_the_shipped_binding_once_expanded_is_removed() {
+    // A Regolith 2 copy of a shipped partial, as seen live: the user line
+    // reads the key through a variable of the old name that defaults to the
+    // shipped key, so the line differs from the shipped one as written but
+    // i3 expands both to the same binding and reports the duplicate. The
+    // line is removed; a binding that expands to another command is left
+    // to the user.
+    let t = tree(BOTH_INSTALLED);
+    let path = format!("{UI}/15_old-base");
+    let copy = "set_from_resource $i3-wm.binding.kill i3-wm.binding.kill q\n\
+                set_from_resource $i3-wm.binding.term i3-wm.binding.term Return\n\
+                bindsym $mod+$i3-wm.binding.kill kill\n\
+                bindsym $mod+$i3-wm.binding.term exec other-terminal\n";
+    t.file(&path, copy);
+    let proposals = DuplicateBinding.fixes(&context(&t)).unwrap();
+    assert_eq!(proposals.len(), 2, "{proposals:?}");
+    let kill = &proposals[0];
+    assert_eq!(kill.finding.evidence[0].line, Some(3));
+    assert_eq!(
+        kill.finding.fixes[0].summary,
+        "Remove the user binding: once variables are expanded it is the shipped binding again, so i3 keeps the same binding and stops reporting the duplicate."
+    );
+    let line = "bindsym $mod+$i3-wm.binding.kill kill\n";
+    let start = copy.find(line).unwrap();
+    assert_eq!(
+        kill.repair,
+        Repair::Edits(vec![FileEdit {
+            path: path.clone(),
+            edit: Edit::Splice {
+                range: start..start + line.len(),
+                expect: line.as_bytes().to_vec(),
+                with: Vec::new(),
+            },
+        }])
+    );
+    let term = &proposals[1];
+    assert_eq!(term.finding.evidence[0].line, Some(4));
+    assert_eq!(term.repair, Repair::None);
+    assert_eq!(
+        term.finding.fixes[0].summary,
+        "In i3 the earlier binding keeps the key: remove the user binding or bind it to another key."
+    );
 }
 
 #[test]
