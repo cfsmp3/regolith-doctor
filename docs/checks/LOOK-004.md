@@ -29,6 +29,8 @@ From each value a leading `pango:` is dropped and an X core font name (one start
 
 So `Source Code Pro Medium 13` names `Source Code Pro`, `DejaVu Sans Mono Book 10` names `DejaVu Sans Mono` and `Ubuntu Semi-Condensed 11` names `Ubuntu`. Words such as `Retina`, `Display`, `Variable`, `Term`, `Emoji` and `auto` are not Pango names and stay in the family. fontconfig cannot do this parsing: asked for `DejaVu Sans Mono 12` it looks for a family of that whole name and falls back to another font.
 
+Programs that use Xft (urxvt, st, Emacs) take a fontconfig pattern instead. The value of a resource that is not Regolith's own (its first component is none of `wm`, `i3-wm`, `gtk`, `gnome`, `i3xrocks`, `rofi`, `ilia` and `regolith`) is read as a fontconfig pattern list when it is written as one: a leading `xft:`, a `:name=value` property, or a size after a dash. Each comma-separated pattern names the text before its first `:`, without the `xft:` prefix and a trailing `-size`: `URxvt.font: xft:MesloLGS NF:size=10` names `MesloLGS NF`, `Emacs.font: JetBrains Mono-11` names `JetBrains Mono`. Any other value is read the Pango way above.
+
 The generic families `sans`, `sans-serif`, `serif`, `monospace`, `mono` and `system-ui` never produce a finding. For each other family the doctor runs `fc-match -f '%{family}\n' <family>` with the user's home, so fonts in `~/.local/share/fonts` count. The family is present when the answered font's family list contains it, compared fontconfig's way: case does not matter and blanks are ignored. A style the family lacks is irrelevant.
 
 One warning per family and session. The message names the family and the font fontconfig fell back to; the evidence is every place naming the family: the resources first, then the `font` lines.

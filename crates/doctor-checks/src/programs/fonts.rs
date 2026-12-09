@@ -99,11 +99,12 @@ fn names(cx: &Context, world: &World, home: Option<&HomeFiles>, session: Session
             continue;
         }
         let evidence = Evidence::file(definition.path.clone()).at_line(definition.line);
-        places.extend(
+        let families = if !is_regolith_key(name) && is_fontconfig_pattern(value) {
+            pattern_families(value)
+        } else {
             families_of(value)
-                .into_iter()
-                .map(|f| (f, evidence.clone())),
-        );
+        };
+        places.extend(families.into_iter().map(|f| (f, evidence.clone())));
     }
     let config = world.config(&cx.fs, session);
     for statement in config.statements.iter().filter(|s| s.keyword == "font") {
@@ -147,6 +148,66 @@ fn names(cx: &Context, world: &World, home: Option<&HomeFiles>, session: Session
 fn is_font_key(key: &str) -> bool {
     let last = key.rsplit(['.', '*']).next().unwrap_or(key);
     last == "font" || last.ends_with("font_name")
+}
+
+/// Whether a resource key belongs to Regolith or a program it configures,
+/// all of which read a Pango font description: the bar and window manager,
+/// GTK, GNOME Terminal, i3xrocks, rofi and ilia.
+fn is_regolith_key(key: &str) -> bool {
+    let first = key.split(['.', '*']).next().unwrap_or_default();
+    [
+        "wm", "i3-wm", "gtk", "gnome", "i3xrocks", "rofi", "ilia", "regolith",
+    ]
+    .contains(&first)
+}
+
+/// Whether a value is written as a fontconfig pattern, the way Xft programs
+/// (urxvt, st, Emacs) take their font: an `xft:` prefix, a `:name=`
+/// property (`Fira Code:size=10`), or a size after a dash (`Hack-11`).
+fn is_fontconfig_pattern(value: &str) -> bool {
+    let value = value.trim();
+    if value
+        .get(..4)
+        .is_some_and(|head| head.eq_ignore_ascii_case("xft:"))
+    {
+        return true;
+    }
+    let property = value.split(':').skip(1).any(|part| {
+        part.split_once('=').is_some_and(|(name, _)| {
+            !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphabetic())
+        })
+    });
+    property || dash_size(value).is_some()
+}
+
+/// The family of `Family-Size`, when the value ends in a dash and a size.
+fn dash_size(value: &str) -> Option<&str> {
+    let (family, size) = value.rsplit_once('-')?;
+    let numeric = !size.is_empty() && size.bytes().all(|b| b.is_ascii_digit() || b == b'.');
+    (numeric && !family.is_empty() && !family.ends_with(char::is_whitespace)).then_some(family)
+}
+
+/// The non-generic families of a fontconfig pattern list
+/// (`xft:Fira Code:pixelsize=13,xft:Noto Color Emoji`): each pattern's
+/// text before its first `:`, without a trailing `-size`. XLFD names
+/// (starting with `-`) name no family.
+fn pattern_families(value: &str) -> Vec<String> {
+    value
+        .split(',')
+        .filter_map(|pattern| {
+            let pattern = pattern.trim();
+            let pattern = match pattern.get(..4) {
+                Some(head) if head.eq_ignore_ascii_case("xft:") => &pattern[4..],
+                _ => pattern,
+            };
+            if pattern.starts_with('-') {
+                return None;
+            }
+            let family = pattern.split(':').next().unwrap_or_default().trim();
+            let family = dash_size(family).unwrap_or(family).trim();
+            (!family.is_empty() && !fonts::is_generic(family)).then(|| family.to_owned())
+        })
+        .collect()
 }
 
 /// The non-generic families of a font value.
@@ -389,6 +450,41 @@ mod tests {
     }
 
     #[test]
+    fn xft_programs_take_fontconfig_patterns() {
+        // Found in real resource files for urxvt and Emacs.
+        for (key, value, families) in [
+            ("URxvt.font", "xft:MesloLGS NF:size=10", vec!["MesloLGS NF"]),
+            (
+                "URxvt*font",
+                "xft:FireCode:pixelsize=13:antialias=true,xft:FiraCode:pixelsize=13",
+                vec!["FireCode", "FiraCode"],
+            ),
+            ("Emacs.font", "JetBrains Mono-11", vec!["JetBrains Mono"]),
+            (
+                "XTerm*faceName",
+                "Fira Code:style=Light:pixelsize=14",
+                vec!["Fira Code"],
+            ),
+            ("URxvt.font", "xft:monospace:size=10,-misc-fixed-*", vec![]),
+        ] {
+            assert!(!is_regolith_key(key), "{key}");
+            assert!(is_fontconfig_pattern(value), "{value}");
+            assert_eq!(pattern_families(value), families, "{value}");
+        }
+        // Pango descriptions stay Pango: Regolith's keys always, other
+        // programs' when the value is not a pattern.
+        assert!(is_regolith_key("wm.bar.font"));
+        assert!(is_regolith_key("gnome.terminal.font"));
+        assert!(!is_fontconfig_pattern("Hack 10"));
+        // A value whose fourth byte falls inside a multi-byte character
+        // is read without a panic.
+        assert!(!is_fontconfig_pattern("文泉驿等宽微米黑 12"));
+        assert!(is_fontconfig_pattern("xft:文泉驿等宽微米黑:size=12"));
+        assert!(!is_fontconfig_pattern("pango:Source Code Pro Medium 13"));
+        assert!(!is_fontconfig_pattern("Noto Sans Mono - 10"));
+    }
+
+    #[test]
     fn the_fix_names_the_package_manager_of_the_system() {
         use doctor_core::installed::PackageSystem;
         let fix = |system| {
@@ -624,8 +720,8 @@ rofi.font: FiraCode Nerd Font 10
             t
         }
 
-        /// (line, advice) of each finding, with every family but the
-        /// Bitstream Vera ones missing from fontconfig.
+        /// (line, advice) of each place of each finding, with every family
+        /// but the Bitstream Vera ones missing from fontconfig.
         fn advice(t: &TempTree) -> Vec<(u32, String)> {
             let mut cx = Context::new(RootFs::new(t.root()).unwrap());
             cx.home = Some(HOME.into());
@@ -635,10 +731,16 @@ rofi.font: FiraCode Nerd Font 10
             .unwrap();
             let mut found: Vec<(u32, String)> = found
                 .into_iter()
-                .map(|p| {
-                    let place = &p.finding.evidence[0];
-                    assert_eq!(place.path.as_deref(), Some(XRES));
-                    (place.line.unwrap(), p.finding.fixes[0].summary.clone())
+                .flat_map(|p| {
+                    let summary = p.finding.fixes[0].summary.clone();
+                    p.finding
+                        .evidence
+                        .iter()
+                        .map(|place| {
+                            assert_eq!(place.path.as_deref(), Some(XRES));
+                            (place.line.unwrap(), summary.clone())
+                        })
+                        .collect::<Vec<_>>()
                 })
                 .collect();
             found.sort();
