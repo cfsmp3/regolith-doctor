@@ -74,9 +74,27 @@ pub enum EditError {
     MovedAndEdited,
 }
 
-/// Applies splices to `bytes`. Overlapping deletions merge into one; any
-/// other overlap is an error. Insertions at one offset keep their order.
+/// Applies splices to `bytes`. Overlapping deletions merge into one; a
+/// change that lies inside a deletion goes with the deleted bytes (one fix
+/// removes a line, another rewrites words of it), while an insertion at
+/// either end of the deletion stays; any other overlap is an error.
+/// Insertions at one offset keep their order.
 pub fn apply(bytes: &[u8], mut splices: Vec<Splice>) -> Result<Vec<u8>, EditError> {
+    let deletions: Vec<Range<usize>> = splices
+        .iter()
+        .filter(|s| s.is_deletion())
+        .map(|s| s.range.clone())
+        .collect();
+    splices.retain(|s| {
+        let Range { start, end } = s.range;
+        s.is_deletion()
+            || !deletions.iter().any(|d| {
+                d.start <= start
+                    && start <= end
+                    && end <= d.end
+                    && (start < end || (d.start < start && end < d.end))
+            })
+    });
     splices.sort_by_key(|s| (s.range.start, s.range.end));
     let mut merged: Vec<Splice> = Vec::with_capacity(splices.len());
     for splice in splices {
