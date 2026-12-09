@@ -15,7 +15,7 @@ use doctor_core::program::{self, Program};
 use doctor_core::wm::bind::{BindKind, sway_only};
 use doctor_core::wm::lines::split_args;
 use doctor_core::wm::partials::Folder;
-use doctor_core::wm::{Binding, Config, Role, VarKind, Wm};
+use doctor_core::wm::{Binding, Config, Model, Role, VarKind, Wm};
 use doctor_core::xres::session::resolve;
 use doctor_core::{Context, Evidence, Finding, FixClass, Session, Severity};
 
@@ -106,7 +106,15 @@ pub(super) fn duplicates(cx: &Context, facts: &Facts) -> Vec<Proposal> {
     for config in &facts.configs {
         proposals.extend(resource_duplicates(cx, facts, config));
         let wm = Wm::of(config.session);
-        let covered = super::files::same_name_files(config);
+        // The bindings of a copy CFG-002 moves aside go with it; a user
+        // file of its own stays, and so do its duplicates.
+        let covered: Vec<usize> = super::files::same_name_files(config)
+            .into_iter()
+            .filter(|&index| {
+                config.model == Some(Model::Replacement)
+                    || super::files::is_copy(config, &config.files[index])
+            })
+            .collect();
         for (at, binding) in config.bindings.iter().enumerate() {
             let file = &config.files[binding.file];
             // A sway user binding carrying `--no-warn` is a deliberate
