@@ -17,6 +17,8 @@
 //!   judged, the one with every resource at its default. A sway overwrite
 //!   whose new command is the old one is left out when the same run printed
 //!   a sway error: it comes from sway reading the file with the error again.
+//!   An overwrite by a binding carrying `--no-warn` is left out too: sway
+//!   logs it but shows no swaynag warning for it.
 //! - i3 variable messages name no file: the file is the last one i3 said it
 //!   was including, and the n-th such message of a file is the n-th line of
 //!   that file i3's variable pass rejects.
@@ -306,6 +308,9 @@ pub fn validate(
     };
     let mut rejected: HashMap<String, usize> = HashMap::new();
     for raw in raw {
+        if silenced_overwrite(&raw, defaults) {
+            continue;
+        }
         let mut message = attribute(raw, defaults, &mut sources, &mut rejected);
         if let (Some(staging), Some(names)) = (&staging, &names) {
             staging.map_back(names, &mut message);
@@ -1200,6 +1205,19 @@ fn attribute(
         }
     }
     message
+}
+
+/// Whether a sway overwrite is by a binding carrying `--no-warn`: sway
+/// still logs the overwrite, but shows no swaynag warning for it, so it
+/// is no message.
+fn silenced_overwrite(raw: &Raw, defaults: &Config) -> bool {
+    raw.kind == Kind::Overwrite
+        && same_key_binding(defaults, &raw.detail).is_some_and(|(origin, _)| {
+            defaults
+                .bindings
+                .iter()
+                .any(|b| b.origin == origin && b.has_flag("--no-warn"))
+        })
 }
 
 /// The binding a duplicate or overwrite message is about, and the earlier
@@ -2857,6 +2875,50 @@ exit 0"#,
             .map(|m| m.resource_defaults)
             .collect();
         assert_eq!(noted, [true, false, false, false, false, false]);
+    }
+
+    #[test]
+    fn a_sway_overwrite_by_a_no_warn_binding_is_no_message() {
+        // A user partial overriding the shipped gaps keys, as seen live: the
+        // `--no-warn` binding silences the swaynag warning, yet `sway -C -d`
+        // still logs its overwrite.
+        let t = tree();
+        let user = "/home/u/.config/regolith3/sway/config.d/90_user-keybindings";
+        t.file(
+            SWAY_ROOT,
+            "set $mod Mod4\n\
+             bindsym $mod+equal gaps inner current plus 6\n\
+             bindsym $mod+minus gaps inner current minus 6\n\
+             include /home/u/.config/regolith3/sway/config.d/*\n",
+        )
+        .file(
+            user,
+            "bindsym --no-warn $mod+equal exec volumectl -u + 5\n\
+             bindsym $mod+minus exec volumectl -u - 5\n",
+        );
+        checker(
+            &t,
+            Session::Sway,
+            r#"cat >&2 <<'OUT'
+00:00:00.005 [INFO] [sway/config.c:422] Loading config from /etc/regolith/sway/config
+00:00:00.009 [INFO] [sway/config.c:422] Loading config from /home/u/.config/regolith3/sway/config.d/90_user-keybindings
+00:00:00.010 [INFO] [sway/commands/bind.c:470] Overwriting binding 'Mod4+equal' for device '*' to `exec volumectl -u + 5` from `gaps inner current plus 6`
+00:00:00.011 [INFO] [sway/commands/bind.c:470] Overwriting binding 'Mod4+minus' for device '*' to `exec volumectl -u - 5` from `gaps inner current minus 6`
+OUT
+exit 0"#,
+        );
+        let validation = validated(&t, Session::Sway);
+        assert_eq!(validation.status, Status::Checked);
+        assert_eq!(
+            seen(&validation),
+            [(
+                Kind::Overwrite,
+                Some(user.to_owned()),
+                Some(2),
+                vec![at(SWAY_ROOT, 3)],
+                "Overwriting binding 'Mod4+minus' for device '*' to `exec volumectl -u - 5` from `gaps inner current minus 6`".to_owned()
+            )]
+        );
     }
 
     #[test]
