@@ -408,7 +408,8 @@ pub fn forecast(cx: &Context, request: &Request<'_>) -> Result<Forecast, Upgrade
             Severity::Info => summary.info += 1,
         }
     }
-    let root = std::fs::canonicalize(fs.root()).unwrap_or_else(|_| fs.root().to_owned());
+    // The root was just read; it reads as given if it went away since.
+    let root = std::fs::canonicalize(fs.root()).unwrap_or(fs.root().to_owned());
     Ok(Forecast {
         schema_version: 1,
         root: root.to_string_lossy().into_owned(),

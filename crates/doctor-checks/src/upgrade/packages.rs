@@ -413,9 +413,13 @@ pub(super) fn verdicts(status: &[Package], lists: &Lists) -> Vec<Verdict> {
         {
             continue;
         }
-        if let Some(installed) = &package.version {
-            out.extend(judge(&view, index, installed));
-        }
+        // A package without a version has nothing to judge against.
+        out.extend(
+            package
+                .version
+                .iter()
+                .flat_map(|installed| judge(&view, index, installed)),
+        );
     }
     out
 }

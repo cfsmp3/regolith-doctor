@@ -347,12 +347,8 @@ mod tests {
                 "{}",
                 info.id
             );
-            let class = match info.fix_class {
-                FixClass::ReportOnly => "| Fix class | report-only |",
-                FixClass::Guided => "| Fix class | guided |",
-                FixClass::Auto => "| Fix class | auto |",
-            };
-            assert!(doc.contains(class), "{}: {class}", info.id);
+            let class = format!("| Fix class | {} |", info.fix_class);
+            assert!(doc.contains(&class), "{}: {class}", info.id);
         }
     }
 

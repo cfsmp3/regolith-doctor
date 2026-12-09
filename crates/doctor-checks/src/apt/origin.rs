@@ -224,4 +224,10 @@ mod tests {
         assert!(!is_regolith_host("regolith-desktop.com"));
         assert!(!is_regolith_host("archive.ubuntu.com"));
     }
+
+    #[test]
+    fn a_uri_without_a_host_is_no_http_uri() {
+        assert_eq!(parse_http("https:///ubuntu/stable"), None);
+        assert_eq!(parse_http("http://user@:80/x"), None);
+    }
 }

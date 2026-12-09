@@ -113,9 +113,8 @@ fn conflicting_signed_by(targets: &[Target<'_>], version: Option<(u32, u32)>) ->
                 None => "no Signed-By".to_owned(),
             })
         });
-        let Some(first) = evidence.next() else {
-            continue;
-        };
+        // `values` has two members, so `named` has two entries at least.
+        let first = evidence.next().unwrap_or_default();
         let locations: Vec<String> = named
             .iter()
             .map(|(target, _, line)| format!("{}:{line}", target.entry().path))
@@ -143,16 +142,16 @@ fn conflicting_signed_by(targets: &[Target<'_>], version: Option<(u32, u32)>) ->
 /// entry's line: apt then reads no source at all.
 fn malformed_entries(targets: &[Target<'_>]) -> Vec<Finding> {
     let mut findings = Vec::new();
-    let mut seen: Vec<&Entry> = Vec::new();
-    for target in targets {
-        let entry = target.entry();
-        let Some(problem) = &entry.options.malformed else {
-            continue;
-        };
-        if seen.iter().any(|e| std::ptr::eq(*e, entry)) {
-            continue;
-        }
-        seen.push(entry);
+    // Each malformed entry once: an entry's targets come one after another.
+    let mut malformed: Vec<(&Target<'_>, &Entry, _)> = targets
+        .iter()
+        .filter_map(|target| {
+            let entry = target.entry();
+            Some((target, entry, entry.options.malformed.as_ref()?))
+        })
+        .collect();
+    malformed.dedup_by(|a, b| std::ptr::eq(a.1, b.1));
+    for (target, entry, problem) in malformed {
         findings.push(finding(
             SeriesDrift::ID,
             SeriesDrift::FIX_CLASS,
@@ -529,5 +528,45 @@ mod tests {
                 (Some(LIST), Some(5), Some("arch= has no value")),
             ]
         );
+    }
+
+    #[test]
+    fn a_bare_major_names_no_series_and_another_component_says_nothing() {
+        let tree = Tree::new();
+        tree.file("/etc/regolith/version", "REGOLITH_VERSION=3\n");
+        assert_eq!(installed_series(&tree.context()).unwrap(), None);
+        tree.file("/etc/regolith/version", "NAME=Regolith\n");
+        assert_eq!(installed_series(&tree.context()).unwrap(), None);
+        tree.file("/etc/regolith/version", "REGOLITH_VERSION=3.5\n")
+            .file(LIST, format!("deb {ARCHIVE}/ubuntu/stable noble contrib\n"));
+        assert!(tree.run(SeriesDrift).is_empty());
+    }
+
+    #[test]
+    fn a_malformed_entry_next_to_a_good_one_and_a_stanza_naming_its_uri_twice() {
+        let tree = Tree::new();
+        tree.file(
+            LIST,
+            format!("deb [arch=] {ARCHIVE}/ubuntu/stable noble v3.5\ndeb {ARCHIVE}/ubuntu/stable noble v3.5\n"),
+        );
+        let findings = tree.run(SeriesDrift);
+        assert_eq!(
+            summary(&findings),
+            [(Severity::Error, LIST.to_owned(), Some(1))]
+        );
+        // The stanza takes part once, with its Signed-By, against the
+        // other entry's.
+        let tree = Tree::new();
+        tree.file(
+            LIST,
+            format!("deb [signed-by=/y.gpg] {ARCHIVE}/ubuntu/stable noble v3.5\n"),
+        )
+        .file(
+            "/etc/apt/sources.list.d/r.sources",
+            format!("Types: deb\nURIs: {ARCHIVE}/ubuntu/stable {ARCHIVE}/ubuntu/stable\nSuites: noble\nComponents: v3.5\nSigned-By: /x.gpg\n"),
+        );
+        let findings = tree.run(SeriesDrift);
+        assert_eq!(findings.len(), 1, "{findings:#?}");
+        assert_eq!(findings[0].evidence.len(), 2, "{findings:#?}");
     }
 }
