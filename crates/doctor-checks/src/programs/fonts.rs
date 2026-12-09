@@ -166,7 +166,10 @@ fn is_regolith_key(key: &str) -> bool {
 /// property (`Fira Code:size=10`), or a size after a dash (`Hack-11`).
 fn is_fontconfig_pattern(value: &str) -> bool {
     let value = value.trim();
-    if value.get(..4).is_some_and(|head| head.eq_ignore_ascii_case("xft:")) {
+    if value
+        .get(..4)
+        .is_some_and(|head| head.eq_ignore_ascii_case("xft:"))
+    {
         return true;
     }
     let property = value.split(':').skip(1).any(|part| {
