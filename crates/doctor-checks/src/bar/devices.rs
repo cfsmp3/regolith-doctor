@@ -91,8 +91,9 @@ pub(super) fn evaluate(desktop: &mut Desktop<'_>) -> Result<Vec<Proposal>, Check
         }
     }
     if desktop.installed(Session::Sway) {
+        let runs = desktop.sway_bar_runs()?;
         let config = desktop.sway_bar()?;
-        if let (Outcome::Loaded, Some(path)) = (config.outcome, &config.path) {
+        if let (true, Outcome::Loaded, Some(path)) = (runs, config.outcome, &config.path) {
             for block in &config.blocks {
                 let kind = match block.block.as_str() {
                     "battery" => Kind::Battery,
