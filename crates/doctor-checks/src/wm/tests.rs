@@ -1440,3 +1440,104 @@ fn parity_advice_for_settings_and_for_a_debian_default_with_nothing_installed() 
         "Remove the line, and install a program for `wm.program.terminal`: neither /usr/bin/x-terminal-emulator nor the shipped default `/usr/bin/xdg-terminal-exec` is installed."
     );
 }
+
+/// The shipped root configurations with Regolith's workspace variables,
+/// and the default look, whose workspace names carry pango markup with a
+/// quoted colour, as in Regolith 3.5.
+fn workspace_tree() -> TempTree {
+    let t = tree(BOTH_INSTALLED);
+    let names = "set_from_resource $ws1  wm.workspace.01.name \"1\"\n\
+                 set_from_resource $ws2  wm.workspace.02.name \"2\"\n";
+    t.file("/etc/regolith/i3/config", format!("{names}{ROOT_I3}"))
+        .file(
+            "/etc/regolith/sway/config",
+            format!(
+                "{names}set $ws1  \"$ws1\"\nset $ws2  \"$ws2\"\n{}",
+                ROOT_I3.replace("/i3/", "/sway/")
+            ),
+        )
+        .file(
+            "/usr/share/regolith-look/default/root",
+            "#define color_blue     #3584E4\n#include \"/usr/share/regolith-look/default/wm\"\n",
+        )
+        .file(
+            "/usr/share/regolith-look/default/wm",
+            "#define Q(x) #x\n#define QUOTE(x) Q(x)\n\
+             #define WORKSPACE_NAME(INDEX, COLOR) INDEX:<span> </span>INDEX <span foreground=COLOR>*</span>\n\
+             wm.workspace.01.name: WORKSPACE_NAME(1, QUOTE(color_blue))\n",
+        );
+    t
+}
+
+#[test]
+fn a_quoted_variable_whose_value_holds_the_quote_breaks_an_exec_line() {
+    let t = workspace_tree();
+    // The live case: the workspace name's single quotes end the single
+    // quotes around it before the shell runs i3-msg.
+    t.file(
+        &format!("{UI}/config"),
+        "assign [class=\"firefox\"] $ws1\n\
+         exec --no-startup-id firefox\n\
+         # Set to Workspace 1 on start\n\
+         exec --no-startup-id i3-msg 'workspace $ws1'\n",
+    );
+    assert_eq!(
+        shown(&UndefinedVariable, &t),
+        [format!(
+            "Warning {UI}/config:4: $ws1 is used inside single-quoted shell text, and its value holds that quote: the i3 session puts variable values into the line before the shell reads it, so the quote in the value ends the quoting and the command runs with other text than written (a workspace name: its markup reaches i3 broken, and the bar cannot show it)\n  \
+             at {UI}/config:4\n  \
+             fix ReportOnly: Refer to the workspace by its number instead, as in `workspace number 1`, or put the part with the variable in double quotes, which the value does not break.\n  \
+             repair None"
+        )]
+    );
+
+    // Lines that keep their quoting: double quotes around a value with
+    // single quotes, a workspace whose name is the plain default `"2"`
+    // (its quotes pair up), the number, and a variable outside quotes.
+    t.file(
+        &format!("{UI}/config"),
+        "exec --no-startup-id i3-msg \"workspace $ws1\"\n\
+         exec_always i3-msg 'workspace $ws2'\n\
+         exec i3-msg \"workspace $ws2\"\n\
+         exec i3-msg 'workspace number 1'\n\
+         exec notify-send \\'$ws2\n",
+    );
+    assert!(
+        shown(&UndefinedVariable, &t).is_empty(),
+        "{:#?}",
+        shown(&UndefinedVariable, &t)
+    );
+
+    // A common partial: each session reads it. sway's root sets the
+    // names again inside double quotes, so they break double quotes too.
+    t.file(&format!("{UI}/config"), "").file(
+        &format!("{UC}/90_start"),
+        "exec_always --no-startup-id i3-msg \"workspace $ws1\"\n",
+    );
+    let found = UndefinedVariable.fixes(&context(&t)).unwrap();
+    assert_eq!(found.len(), 1, "{found:#?}");
+    assert_eq!(found[0].finding.sessions, [Session::Sway]);
+    assert!(
+        found[0].finding.message.starts_with(&format!(
+            "{UC}/90_start:1: $ws1 is used inside double-quoted shell text"
+        )),
+        "{}",
+        found[0].finding.message
+    );
+    // The value holds both quotes: only the number is offered.
+    assert_eq!(
+        found[0].finding.fixes[0].summary,
+        "Refer to the workspace by its number instead, as in `workspace number 1`."
+    );
+    t.file(
+        &format!("{UC}/90_start"),
+        "exec_always --no-startup-id i3-msg 'workspace $ws1'\n",
+    );
+    let sessions: Vec<Vec<Session>> = UndefinedVariable
+        .fixes(&context(&t))
+        .unwrap()
+        .into_iter()
+        .map(|p| p.finding.sessions)
+        .collect();
+    assert_eq!(sessions, [vec![Session::I3], vec![Session::Sway]]);
+}
