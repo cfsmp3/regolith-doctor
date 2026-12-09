@@ -4,6 +4,7 @@
 
 use doctor_core::fix::{Proposal, Repair, SessionAction};
 use doctor_core::probe::view::{self, LoadedConfig};
+use doctor_core::wm::{Wm, lines};
 use doctor_core::xres::catalogue::root_config;
 use doctor_core::xres::session::HomeFiles;
 use doctor_core::{CheckError, FileKind, Finding, FixClass, Severity};
@@ -23,10 +24,18 @@ pub(crate) enum OnDisk {
     Unknown,
 }
 
-/// Compares loaded contents with a file under the root.
-pub(crate) fn on_disk(live: &Live<'_>, path: &str, loaded: &str) -> OnDisk {
+/// Compares loaded contents with a file under the root: as stored, or as
+/// `reads` turns the file's bytes into the text the window manager keeps.
+pub(crate) fn on_disk(
+    live: &Live<'_>,
+    path: &str,
+    loaded: &str,
+    reads: fn(&[u8]) -> Vec<u8>,
+) -> OnDisk {
     match live.cx.fs.read(path) {
-        Ok(Some(bytes)) if bytes == loaded.as_bytes() => OnDisk::Same,
+        Ok(Some(bytes)) if bytes == loaded.as_bytes() || reads(&bytes) == loaded.as_bytes() => {
+            OnDisk::Same
+        }
         Ok(Some(_)) => OnDisk::Changed,
         Ok(None) => match live.cx.fs.kind(path) {
             Ok(FileKind::Missing) => OnDisk::Gone,
@@ -34,6 +43,25 @@ pub(crate) fn on_disk(live: &Live<'_>, path: &str, loaded: &str) -> OnDisk {
         },
         Err(_) => OnDisk::Unknown,
     }
+}
+
+/// i3 reports a file's contents as stored.
+fn as_stored(bytes: &[u8]) -> Vec<u8> {
+    bytes.to_vec()
+}
+
+/// The text sway keeps of its root configuration and reports: the file
+/// with its continued lines joined (each backslash at the end of a line
+/// dropped with the newline after it, see [`lines::logical`]).
+fn as_sway_reads(bytes: &[u8]) -> Vec<u8> {
+    let mut text = Vec::with_capacity(bytes.len());
+    for line in lines::logical(bytes, Wm::Sway) {
+        text.extend_from_slice(line.text.as_bytes());
+        if bytes.get(line.range.end) == Some(&b'\n') {
+            text.push(b'\n');
+        }
+    }
+    text
 }
 
 pub(crate) fn stale(live: &Live<'_>) -> Result<Vec<Proposal>, CheckError> {
@@ -55,7 +83,7 @@ pub(crate) fn stale(live: &Live<'_>) -> Result<Vec<Proposal>, CheckError> {
             else {
                 return Ok(Vec::new());
             };
-            match on_disk(live, &path, &text) {
+            match on_disk(live, &path, &text, as_sway_reads) {
                 OnDisk::Changed => add(
                     &path,
                     format!(
@@ -71,7 +99,7 @@ pub(crate) fn stale(live: &Live<'_>) -> Result<Vec<Proposal>, CheckError> {
         }
         LoadedConfig::Files(files) => {
             for file in &files {
-                match on_disk(live, &file.path, &file.raw) {
+                match on_disk(live, &file.path, &file.raw, as_stored) {
                     OnDisk::Changed => add(
                         &file.path,
                         format!(
