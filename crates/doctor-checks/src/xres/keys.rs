@@ -432,7 +432,19 @@ const BOOLEANS: &[&str] = &["yes", "no", "true", "false", "on", "off"];
 struct Mismatch {
     value: String,
     kind: Type,
+    /// Values the directives take besides the type's.
+    also: Vec<String>,
     sessions: Vec<Session>,
+}
+
+impl Mismatch {
+    fn expected(&self) -> String {
+        let mut text = self.kind.describe().to_owned();
+        for value in &self.also {
+            text.push_str(&format!(", or `{value}`"));
+        }
+        text
+    }
 }
 
 fn unquote(value: &str) -> &str {
@@ -461,6 +473,20 @@ fn type_of(default: &str) -> Option<Type> {
     }
 }
 
+/// Values a directive takes besides the ones its default's type allows:
+/// (directive, the sessions whose window manager takes them, values).
+/// i3(5) and sway(5): `smart_gaps on|off|inverse_outer` in both,
+/// `focus_follows_mouse yes|no|always` in sway (i3 knows yes and no, and
+/// reads anything else as no).
+const DIRECTIVE_VALUES: &[(&str, &[Session], &[&str])] = &[
+    (
+        "smart_gaps",
+        &[Session::I3, Session::Sway],
+        &["inverse_outer"],
+    ),
+    ("focus_follows_mouse", &[Session::Sway], &["always"]),
+];
+
 pub(super) fn run_wrong_type(cx: &Context) -> Result<Vec<Finding>, CheckError> {
     let Some(facts) = Facts::gather(cx)? else {
         return Ok(Vec::new());
@@ -468,7 +494,23 @@ pub(super) fn run_wrong_type(cx: &Context) -> Result<Vec<Finding>, CheckError> {
     // key → (type when every default agrees, a default) per session.
     let mut types: BTreeMap<Session, BTreeMap<String, Option<Type>>> = BTreeMap::new();
     let mut catalogue_defaults: BTreeMap<String, String> = BTreeMap::new();
+    // key → the values the directives reading it take as well, per session.
+    let mut extras: BTreeMap<Session, BTreeMap<String, Vec<&str>>> = BTreeMap::new();
     for session in SESSIONS {
+        let directives = facts.directive_variables(cx, *session);
+        let session_extras = extras.entry(*session).or_default();
+        for reader in facts.readers(cx, *session) {
+            for directive in directives.get(&reader.variable).into_iter().flatten() {
+                for (name, sessions, values) in DIRECTIVE_VALUES {
+                    if name == directive && sessions.contains(session) {
+                        session_extras
+                            .entry(reader.key.clone())
+                            .or_default()
+                            .extend_from_slice(values);
+                    }
+                }
+            }
+        }
         let mut by_key: BTreeMap<String, Option<Type>> = BTreeMap::new();
         // A variable a binding uses in its key combination holds a key
         // name, whatever its default looks like (`wm.workspace.01.key`
@@ -530,12 +572,17 @@ pub(super) fn run_wrong_type(cx: &Context) -> Result<Vec<Finding>, CheckError> {
             let Some(kind) = kind else {
                 continue;
             };
-            if !kind.accepts(&value) {
+            let extra = extras[session]
+                .get(key)
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            if !kind.accepts(&value) && !extra.contains(&value.to_ascii_lowercase().as_str()) {
                 wrong
                     .entry((def.path.clone(), def.line, key.to_owned()))
                     .or_insert_with(|| Mismatch {
                         value: value.clone(),
                         kind,
+                        also: extra.iter().map(|v| (*v).to_owned()).collect(),
                         sessions: Vec::new(),
                     })
                     .sessions
@@ -543,23 +590,16 @@ pub(super) fn run_wrong_type(cx: &Context) -> Result<Vec<Finding>, CheckError> {
             }
         }
     }
-    for (
-        (path, line, key),
-        Mismatch {
-            value,
-            kind,
-            sessions,
-        },
-    ) in wrong
-    {
+    for ((path, line, key), mismatch) in wrong {
+        let (value, expected) = (&mismatch.value, mismatch.expected());
         findings.push(finding(
             WrongType::ID,
             Severity::Warning,
-            &sessions,
-            format!("`{key}` expects {}, not `{value}`", kind.describe()),
+            &mismatch.sessions,
+            format!("`{key}` expects {expected}, not `{value}`"),
             at(&path, line, format!("{key}: {value}")),
             FixClass::ReportOnly,
-            format!("Set `{key}` to {}.", kind.describe()),
+            format!("Set `{key}` to {expected}."),
         ));
     }
     Ok(findings)

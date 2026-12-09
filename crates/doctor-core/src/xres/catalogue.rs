@@ -14,7 +14,7 @@
 //! configuration's `include` lines name them (directories it does not
 //! name follow in the order above), files in byte order.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::session::HomeFiles;
 use crate::finding::Session;
@@ -100,6 +100,37 @@ pub fn binding_key_variables(
         }
     }
     variables
+}
+
+/// For each variable, the directives whose line takes it as an argument
+/// (`smart_gaps $wm.gaps.smart` gives `$wm.gaps.smart` → `smart_gaps`),
+/// in the files the catalogue reads. Directives are lower case; `set` and
+/// `set_from_resource` lines do not count.
+pub fn directive_variables(
+    fs: &RootFs,
+    home: Option<&HomeFiles>,
+    session: Session,
+) -> BTreeMap<String, BTreeSet<String>> {
+    let mut found: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for (_, bytes) in files(fs, home, session) {
+        let text = String::from_utf8_lossy(&bytes);
+        for line in text.split('\n') {
+            let mut words = line.split_whitespace();
+            let Some(directive) = words.next().map(str::to_ascii_lowercase) else {
+                continue;
+            };
+            if directive.starts_with('#') || directive.starts_with("set") {
+                continue;
+            }
+            for word in words.filter(|w| w.starts_with('$')) {
+                found
+                    .entry(word.to_owned())
+                    .or_default()
+                    .insert(directive.clone());
+            }
+        }
+    }
+    found
 }
 
 /// The files of the catalogue, in order, with their contents.
