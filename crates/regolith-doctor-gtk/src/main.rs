@@ -80,6 +80,12 @@ fn main() -> ExitCode {
             };
         }
     };
+    start(cli, gtk::init)
+}
+
+/// The window for the options given, after the refusals the command line
+/// makes too; `init` initializes GTK (`gtk::init`, or a stand-in in tests).
+fn start(cli: Cli, init: fn() -> Result<(), gtk::glib::BoolError>) -> ExitCode {
     if cli.user.is_some() {
         eprintln!("regolith-doctor-gtk: --user is not implemented yet");
         return ExitCode::from(NOT_IMPLEMENTED);
@@ -94,23 +100,19 @@ fn main() -> ExitCode {
     // GTK gets no command-line arguments: the options above are the
     // program's own, and it never opens files or remote instances.
     gtk::glib::set_prgname(Some("regolith-doctor-gtk"));
-    if let Err(e) = gtk::init() {
+    if let Err(e) = init() {
         eprintln!("regolith-doctor-gtk: cannot open a display: {e}");
         return ExitCode::from(USAGE);
     }
     let status = window::run(target, cli.session.session());
-    if status == 0 {
-        ExitCode::SUCCESS
-    } else {
-        ExitCode::from(USAGE)
-    }
+    ExitCode::from(if status == 0 { 0 } else { USAGE })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn parse(args: &[&str]) -> Result<Cli, clap::Error> {
+    pub(crate) fn parse(args: &[&str]) -> Result<Cli, clap::Error> {
         Cli::try_parse_from(std::iter::once("regolith-doctor-gtk").chain(args.iter().copied()))
     }
 
@@ -173,6 +175,19 @@ mod tests {
         ] {
             assert!(parse(args).unwrap_err().use_stderr(), "{args:?}");
         }
+    }
+
+    #[test]
+    fn another_user_a_bad_root_and_no_display_are_refused_before_the_window() {
+        let root = crate::fixtures::tree();
+        let root = root.root().to_str().unwrap().to_owned();
+        let user = parse(&["--root", &root, "--user", "alice"]).unwrap();
+        assert_eq!(start(user, gtk::init), ExitCode::from(NOT_IMPLEMENTED));
+        let missing = parse(&["--root", "/nonexistent/root"]).unwrap();
+        assert_eq!(start(missing, gtk::init), ExitCode::from(USAGE));
+        let no_display = || Err(gtk::glib::bool_error!("no display"));
+        let cli = parse(&["--root", &root]).unwrap();
+        assert_eq!(start(cli, no_display), ExitCode::from(USAGE));
     }
 
     #[test]
