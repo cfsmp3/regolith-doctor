@@ -441,7 +441,8 @@ fn parse_combo(session: Session, combo: &str) -> Combo {
         return Combo::Mouse;
     }
     let mut bits = 0;
-    for name in mods {
+    // Both window managers pass over an empty part: `Mod4++w` is Mod4+w.
+    for name in mods.iter().filter(|name| !name.is_empty()) {
         match modifier_bit(session, name) {
             Some(bit) => bits |= bit,
             None => {
