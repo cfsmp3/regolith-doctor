@@ -973,6 +973,8 @@ impl Walker<'_> {
                 Some(Block::Mode(mode)) if stack.len() == 1 => {
                     if keyword.starts_with("bind") {
                         self.binding(file, index, &keyword, rest, &text, &mode);
+                    } else if keyword.starts_with("unbind") {
+                        self.unbinding(file, index, &text, &mode);
                     }
                 }
                 Some(Block::Bar(bar)) => self.bar_line(bar, &keyword, rest, &text),
@@ -1078,8 +1080,49 @@ impl Walker<'_> {
                 });
             }
             k if k.starts_with("bind") => self.binding(file, index, keyword, rest, text, mode),
+            "unbindsym" | "unbindcode" | "unbindswitch" => self.unbinding(file, index, text, mode),
             _ => {}
         }
+    }
+
+    /// sway's `unbindsym`, `unbindcode` and `unbindswitch`: the binding of
+    /// that key in the mode goes away, so a later binding of the key binds
+    /// it afresh instead of overwriting it. i3 has no such command (it
+    /// reports a configuration error for the line).
+    fn unbinding(&mut self, file: usize, index: usize, text: &str, mode: &str) {
+        if self.wm != Wm::Sway {
+            return;
+        }
+        let mut args = split_args(text);
+        let Some(bind) = args
+            .first()
+            .and_then(|k| k.strip_prefix("un"))
+            .map(str::to_owned)
+        else {
+            return;
+        };
+        args[0] = bind;
+        // The parser wants a command; the key is all that counts here.
+        args.push("nop".to_owned());
+        let Some(parsed) = bind::parse_sway(&args) else {
+            return;
+        };
+        let gone = Binding {
+            mode: mode.to_owned(),
+            kind: parsed.kind,
+            flags: parsed.flags,
+            modifiers: parsed.modifiers,
+            key: parsed.key,
+            command: parsed.command,
+            origin: self.config.origin(file, index),
+            same_as: None,
+            file,
+            line: index,
+            identity: parsed.identity,
+        };
+        self.config
+            .bindings
+            .retain(|b| !b.same_key(&gone, Wm::Sway));
     }
 
     fn binding(

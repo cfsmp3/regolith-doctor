@@ -269,6 +269,44 @@ fn a_shell_condition_is_not_the_program_it_guards() {
 }
 
 #[test]
+fn sway_unbinds_and_i3_does_not() {
+    // A user who takes a shipped key back with unbindsym and binds it
+    // anew: sway forgets the earlier binding, so the new one overwrites
+    // nothing. i3 has no unbind command.
+    let text = "bindsym Mod4+1 workspace 1\nbindsym Mod4+2 workspace 2\n\
+                unbindsym Mod4+1\nbindsym Mod4+1 workspace 11\nbindsym Mod4+2 workspace 12\n\
+                mode \"m\" {\n  bindsym x nop a\n  unbindsym x\n  bindsym x nop b\n}\n\
+                unbindsym --to-code Mod4+2\n";
+    let t = tree();
+    t.file("/etc/regolith/sway/config", text)
+        .file("/etc/regolith/i3/config", text);
+    let lines = |c: &Config| -> Vec<(u32, Option<u32>)> {
+        c.bindings
+            .iter()
+            .map(|b| (b.origin.line, b.same_as.as_ref().map(|o| o.line)))
+            .collect()
+    };
+    // sway: the first Mod4+1 and the first x are gone; the second Mod4+2
+    // still overwrites the first, and the `--to-code` unbind is of another
+    // key.
+    assert_eq!(
+        lines(&config(&t, Session::Sway)),
+        [(2, None), (4, None), (5, Some(2)), (9, None)]
+    );
+    assert_eq!(
+        lines(&config(&t, Session::I3)),
+        [
+            (1, None),
+            (2, None),
+            (4, Some(1)),
+            (5, Some(2)),
+            (7, None),
+            (9, None)
+        ]
+    );
+}
+
+#[test]
 fn a_colliding_bar_id_is_shared_in_i3_and_refused_in_sway() {
     let t = tree();
     let text = "bar {\n  id mine\n}\nbar {\n}\nbar {\n  id bar-1\n}\nbar {\n  id mine\n}\n";
