@@ -487,13 +487,15 @@ pub(super) fn apps_fixes(world: &World) -> Result<Vec<Proposal>, CheckError> {
         });
     }
     for (dir, sessions, ()) in exports.into_iter() {
-        let targets: Vec<String> = sessions
-            .iter()
-            .map(|&s| fix_targets(world, s))
-            .collect::<Result<Vec<_>, _>>()?
-            .into_iter()
-            .flatten()
-            .collect();
+        // A profile file both sessions read is named once.
+        let mut targets: Vec<String> = Vec::new();
+        for &session in &sessions {
+            for target in fix_targets(world, session)? {
+                if !targets.contains(&target) {
+                    targets.push(target);
+                }
+            }
+        }
         let line = format!(
             "export XDG_DATA_DIRS=\"${{XDG_DATA_DIRS:-/usr/local/share:/usr/share}}:{dir}\""
         );
