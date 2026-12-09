@@ -153,6 +153,9 @@ pub struct WmConfig {
     pub execs: Vec<Exec>,
     /// The `bar` blocks, in reading order.
     pub bars: Vec<Bar>,
+    /// Whether the root configuration was read: without it the session
+    /// has no configuration to tell what runs.
+    pub read: bool,
     /// The variables as defined: names without `$`, values, and where.
     variables: Vec<(String, String, Place)>,
 }
@@ -180,7 +183,10 @@ impl WmConfig {
             .iter()
             .map(|s| ((s.file, s.line), s))
             .collect();
-        let mut view = WmConfig::default();
+        let mut view = WmConfig {
+            read: !config.files.is_empty(),
+            ..WmConfig::default()
+        };
         // Key bindings (not key codes) with the statement they are on.
         let bindsyms = config
             .bindings

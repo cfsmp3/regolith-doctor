@@ -2,7 +2,8 @@
 //!
 //! - error (sway): the effective i3status-rs configuration is refused or
 //!   missing, provided the shipped sway bar partial is installed or a user
-//!   `bar` block starts i3status-rs;
+//!   `bar` block starts i3status-rs, and a `bar` block of the sway
+//!   configuration starts i3status-rs;
 //! - warning: a user partial's `bar { … }` block next to the session's
 //!   installed shipped bar partial, so two bars are drawn. The manual fix
 //!   lists the `wm.bar.*` resource lines that reproduce the block's
@@ -97,7 +98,7 @@ fn refused_config(desktop: &mut Desktop<'_>, out: &mut Vec<Proposal>) -> Result<
             .is_some_and(|word| word == "i3status-rs" || word.ends_with("/i3status-rs"))
     });
     let user_launch = user_launch.map(|b| b.place.clone());
-    if !shipped && user_launch.is_none() {
+    if (!shipped && user_launch.is_none()) || !desktop.sway_bar_runs()? {
         return Ok(());
     }
     let config = desktop.sway_bar()?;

@@ -13,6 +13,13 @@
 //!   `wm.bar.status_config` resource, judged by
 //!   [`doctor_core::i3status_rs`], and the i3status-rs the bars start
 //!   ([`program`]).
+//!
+//! The checks judge a model only when a `bar {}` block of the session's
+//! configuration runs it: on i3 a status command with the same i3xrocks
+//! folders, on sway one that starts i3status-rs. A configuration without
+//! such a block (a user root configuration that leaves out the shipped bar
+//! partial, with another bar started by an `exec` line or none) never runs
+//! those blocks.
 
 mod config;
 mod devices;
@@ -33,6 +40,7 @@ pub use doctor::BarDoctor;
 use program::StatusProgram;
 
 use crate::desktop::{Desktop, at, desktop_checks};
+use crate::wm_view::split_words;
 
 /// The default of `wm.bar.status_command` in the i3 session.
 pub const I3_STATUS_COMMAND: &str =
@@ -88,13 +96,51 @@ pub fn sway_bar(
     StatusConfig::load(fs, &name, home)
 }
 
+/// Whether a bar's status command starts i3status-rs: its first word
+/// names a program called exactly `i3status-rs`.
+fn starts_i3status_rs(command: &str) -> bool {
+    split_words(command)
+        .first()
+        .is_some_and(|word| word.rsplit('/').next() == Some(program::PROGRAM))
+}
+
 impl Desktop<'_> {
-    fn i3_bar(&self) -> Result<Option<I3Bar>, CheckError> {
-        Ok(i3_bar(&self.cx.fs, &self.resources, self.home())?)
+    /// The X11 bar, when a `bar {}` block of the i3 configuration runs its
+    /// command (the same i3xrocks folders). A configuration without such a
+    /// block, such as a user root configuration that leaves out the
+    /// shipped bar partial and starts another bar, never runs these
+    /// blocks, so they are not judged. Without a root configuration
+    /// nothing tells, and the bar is judged.
+    fn i3_bar(&mut self) -> Result<Option<I3Bar>, CheckError> {
+        let Some(model) = i3_bar(&self.cx.fs, &self.resources, self.home())? else {
+            return Ok(None);
+        };
+        let home = self.home.clone();
+        let folders = i3xrocks::folders(&model.command, home.as_deref());
+        let config = self.wm(Session::I3)?;
+        let runs = !config.read
+            || config.bars.iter().any(|bar| {
+                bar.get("status_command")
+                    .is_some_and(|c| i3xrocks::folders(&c.value, home.as_deref()) == folders)
+            });
+        Ok(runs.then_some(model))
     }
 
     fn sway_bar(&self) -> Result<StatusConfig, CheckError> {
         Ok(sway_bar(&self.cx.fs, &self.resources, self.home())?)
+    }
+
+    /// Whether a `bar {}` block of the sway configuration starts
+    /// i3status-rs, so that the Wayland bar's configuration is read; as
+    /// for [`Desktop::i3_bar`], without a root configuration it counts as
+    /// read.
+    fn sway_bar_runs(&mut self) -> Result<bool, CheckError> {
+        let config = self.wm(Session::Sway)?;
+        Ok(!config.read
+            || config.bars.iter().any(|bar| {
+                bar.get("status_command")
+                    .is_some_and(|c| starts_i3status_rs(&c.value))
+            }))
     }
 }
 

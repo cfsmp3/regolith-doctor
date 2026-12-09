@@ -34,7 +34,15 @@ fn tree() -> TempTree {
     tree
 }
 
-/// The i3 session, its root configuration and the shipped bar folder.
+/// The shipped i3 bar partial: a bar running the i3xrocks of
+/// `wm.bar.status_command`.
+const I3_BAR: &str = "set_from_resource $wm.bar.status_command wm.bar.status_command i3xrocks -u ~/.config/regolith3/i3xrocks/conf.d -d /usr/share/i3xrocks/conf.d\nbar {\n  status_command $wm.bar.status_command\n}\n";
+
+/// The shipped sway bar partial: a bar starting i3status-rs.
+const SWAY_BAR: &str = "bar {\n  status_command i3status-rs\n}\n";
+
+/// The i3 session, its root configuration with the shipped bar partial
+/// and the shipped bar folder.
 fn i3(tree: &TempTree) {
     tree.file(
         "/usr/share/xsessions/regolith-x11.desktop",
@@ -44,6 +52,7 @@ fn i3(tree: &TempTree) {
         "/etc/regolith/i3/config",
         format!("include /usr/share/regolith/i3/config.d/*\ninclude {USER_I3}/*\n"),
     )
+    .file(I3_PARTIAL, I3_BAR)
     .file(
         &format!("{SHIPPED_CONF_D}/01_setup"),
         "command=/usr/share/i3xrocks/scripts/$BLOCK_NAME\n",
@@ -51,7 +60,7 @@ fn i3(tree: &TempTree) {
     .file(&format!("{SHIPPED_CONF_D}/80_time"), "[time]\ninterval=1\n");
 }
 
-/// The sway session and its root configuration.
+/// The sway session, its root configuration and the shipped bar partial.
 fn sway(tree: &TempTree) {
     tree.file(
         "/usr/share/wayland-sessions/regolith-wayland.desktop",
@@ -60,7 +69,8 @@ fn sway(tree: &TempTree) {
     .file(
         "/etc/regolith/sway/config",
         format!("include /usr/share/regolith/sway/config.d/*\ninclude {USER_SWAY}/*\n"),
-    );
+    )
+    .file(SWAY_PARTIAL, SWAY_BAR);
 }
 
 /// dpkg's database: each package with its version, `Depends` and files.
@@ -1254,5 +1264,109 @@ fn the_i3_bar_is_modelled_only_in_its_shipped_form() {
         super::i3_bar(&cx.fs, &resources, Some(HOME))
             .unwrap()
             .is_none()
+    );
+}
+
+#[test]
+fn bars_no_bar_block_runs_are_not_judged() {
+    const I3_ROOT: &str = "/home/user/.config/regolith3/i3/config";
+    const SWAY_ROOT: &str = "/home/user/.config/regolith3/sway/config";
+    let tree = tree();
+    i3(&tree);
+    sway(&tree);
+    packages(
+        &tree,
+        &[("regolith-sway-i3status-rs", "1.0", "", &[SWAY_PARTIAL])],
+    );
+    // Seen live: a user root configuration that leaves out the shipped
+    // partials, so no bar block runs i3xrocks; the bar meant is polybar,
+    // started by an exec line. Its i3xrocks blocks are never read, and the
+    // sway one has no bar starting i3status-rs either.
+    let no_bar = "include ~/.config/regolith3/i3/config.d/*\nexec_always --no-startup-id ~/.config/polybar/launch.sh\n";
+    tree.file(I3_ROOT, no_bar)
+        .file(SWAY_ROOT, no_bar.replace("/i3/", "/sway/"))
+        .file(
+            &format!("{CONF_D}/10_blocks"),
+            "[x]\ncommand=missing-i3\n[battery]\ninstance=BAT9\n[y]",
+        )
+        .file(
+            STATUS_CONFIG,
+            "[[block]]\nblock = \"custom\"\ncommand = \"missing-sway\"\n[[block]]\nblock = \"battery\"\ndevice = \"BAT9\"\n",
+        );
+    let checks: [&dyn Check; 4] = [&BarFiles, &BarPrograms, &BarDevices, &BarConfig];
+    for check in checks {
+        assert!(proposals(check, &tree).is_empty(), "{}", check.info().id);
+    }
+    // A sway configuration that is refused, or missing, is no bar's
+    // either.
+    std::fs::remove_file(tree.path(STATUS_CONFIG)).unwrap();
+    assert!(proposals(&BarConfig, &tree).is_empty());
+
+    // Bars that run other programs, or i3xrocks with other folders, do
+    // not run these blocks.
+    tree.file(
+        I3_ROOT,
+        format!("{no_bar}bar {{\n  status_command i3xrocks -u ~/other -d {SHIPPED_CONF_D}\n}}\n"),
+    )
+    .file(
+        SWAY_ROOT,
+        format!(
+            "{}bar {{\n  status_command i3blocks\n}}\n",
+            no_bar.replace("/i3/", "/sway/")
+        ),
+    );
+    for check in &checks[..3] {
+        assert!(proposals(*check, &tree).is_empty(), "{}", check.info().id);
+    }
+    let errors = |tree: &TempTree| -> Vec<String> {
+        proposals(&BarConfig, tree)
+            .into_iter()
+            .filter(|p| p.finding.severity == Severity::Error)
+            .map(|p| p.finding.message)
+            .collect()
+    };
+    assert!(errors(&tree).is_empty());
+
+    // Bars that run them: the blocks are judged again.
+    tree.file(
+        I3_ROOT,
+        format!(
+            "{no_bar}bar {{\n  status_command i3xrocks -u ~/.config/regolith3/i3xrocks/conf.d -d {SHIPPED_CONF_D}\n}}\n"
+        ),
+    )
+    .file(
+        SWAY_ROOT,
+        format!(
+            "{}bar {{\n  status_command /usr/bin/i3status-rs\n}}\n",
+            no_bar.replace("/i3/", "/sway/")
+        ),
+    );
+    assert_eq!(
+        errors(&tree),
+        [
+            "The i3status-rs configuration /etc/regolith/i3status-rust/config.toml cannot be found, so the sway bar shows one error line"
+        ]
+    );
+    tree.file(
+        STATUS_CONFIG,
+        "[[block]]\nblock = \"custom\"\ncommand = \"missing-sway\"\n[[block]]\nblock = \"battery\"\ndevice = \"BAT9\"\n",
+    );
+    let sessions = |check: &dyn Check| -> Vec<Vec<Session>> {
+        proposals(check, &tree)
+            .into_iter()
+            .map(|p| p.finding.sessions)
+            .collect()
+    };
+    assert_eq!(sessions(&BarFiles), [vec![Session::I3], vec![Session::I3]]);
+    assert_eq!(
+        messages(&proposals(&BarPrograms, &tree)),
+        [
+            "The command of the bar block x runs missing-i3, which is not installed",
+            "The command of the bar block custom runs missing-sway, which is not installed",
+        ]
+    );
+    assert_eq!(
+        sessions(&BarDevices),
+        [vec![Session::I3], vec![Session::Sway]]
     );
 }

@@ -44,6 +44,7 @@ impl Tree {
         let tree = Tree(dir);
         let root = "set_from_resource $mod wm.mod Mod4\n\
                     include /usr/share/regolith/common/config.d/*\n\
+                    include /usr/share/regolith/WM/config.d/*\n\
                     include ~/.config/regolith3/common-wm/config.d/*\n\
                     include ~/.config/regolith3/WM/config.d/*\n";
         let terminal = match system {
@@ -128,6 +129,16 @@ impl Tree {
         std::fs::create_dir_all(host.parent().unwrap()).unwrap();
         std::fs::write(host, text).unwrap();
         self
+    }
+
+    /// The shipped i3 bar partial, whose bar runs the shipped i3xrocks
+    /// command.
+    fn i3_bar(&self) -> &Self {
+        self.file(
+            "/usr/share/regolith/i3/config.d/70_bar",
+            "set_from_resource $wm.bar.status_command wm.bar.status_command i3xrocks -u ~/.config/regolith3/i3xrocks/conf.d -d /usr/share/i3xrocks/conf.d\n\
+             bar {\n  status_command $wm.bar.status_command\n}\n",
+        )
     }
 
     fn program(&self, path: &str) -> &Self {
@@ -380,7 +391,10 @@ fn missing_bar_scripts_name_their_package_on_fedora() {
     let block = "[bluetooth]\ncommand=/usr/share/i3xrocks/scripts/bluetooth\ninterval=10\n";
     let conf = "/home/user/.config/regolith3/i3xrocks/conf.d/30_bluetooth";
     let fedora = Tree::new("bar002", System::Fedora);
-    fedora.cache(&["i3xrocks-bluetooth"]).file(conf, block);
+    fedora
+        .cache(&["i3xrocks-bluetooth"])
+        .file(conf, block)
+        .i3_bar();
     let found = fedora.findings("BAR-002");
     assert_eq!(found.len(), 1);
     assert_eq!(
@@ -389,7 +403,7 @@ fn missing_bar_scripts_name_their_package_on_fedora() {
     );
 
     let ubuntu = Tree::new("bar002-ubuntu", System::Ubuntu);
-    ubuntu.file(conf, block);
+    ubuntu.file(conf, block).i3_bar();
     let found = ubuntu.findings("BAR-002");
     assert_eq!(
         found[0].2,
@@ -453,7 +467,8 @@ fn bare_i3xrocks_package_names_point_to_the_installed_script() {
         ])
         .program(script)
         .cache(&["i3xrocks-time"])
-        .file(conf, blocks);
+        .file(conf, blocks)
+        .i3_bar();
     let mut found = fedora.findings("BAR-002");
     found.sort();
     assert_eq!(
@@ -491,7 +506,7 @@ fn bare_i3xrocks_package_names_point_to_the_installed_script() {
 
     // Ubuntu: the advice as before, even with the script installed.
     let ubuntu = Tree::new("bar002-bare-ubuntu", System::Ubuntu);
-    ubuntu.program(script).file(conf, blocks);
+    ubuntu.program(script).file(conf, blocks).i3_bar();
     let mut found = ubuntu.findings("BAR-002");
     found.sort();
     let fixes: Vec<&str> = found.iter().map(|(_, _, fix)| fix.as_str()).collect();
