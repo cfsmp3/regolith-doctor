@@ -974,6 +974,57 @@ fn an_unreachable_workspace_binding_names_its_resource() {
     );
 }
 
+/// Both sessions with a second workspace on `6`, and the user's resource
+/// file.
+fn two_workspaces(xresources: &str) -> TempTree {
+    let tree = system(&[]);
+    let second = "set_from_resource $ws1_key wm.workspace.01.key 1\n\
+        set $ws2 2\nset_from_resource $ws2_key wm.workspace.02.key 6\n\
+        bindsym $mod+$ws2_key workspace $ws2\nbindsym $mod+Shift+$ws2_key move to workspace $ws2";
+    for (path, config) in [
+        ("/etc/regolith/i3/config", I3_CONFIG),
+        ("/etc/regolith/sway/config", SWAY_CONFIG),
+    ] {
+        tree.file(
+            path,
+            config.replace("set_from_resource $ws1_key wm.workspace.01.key 1", second),
+        );
+    }
+    tree.file(&format!("{HOME}/.config/regolith3/Xresources"), xresources);
+    tree
+}
+
+#[test]
+fn workspace_keys_the_user_parks_on_keys_nobody_types_are_left_out() {
+    let unreachable = |tree: &TempTree| -> Vec<String> {
+        run(tree, &UnreachableBindings)
+            .iter()
+            .filter(|f| f.message.contains("cannot be pressed"))
+            .map(|f| format!("{:?} {}", f.sessions, f.message))
+            .collect()
+    };
+    // Both workspace keys moved to keys no key of us types: off on
+    // purpose, in both sessions.
+    let tree = two_workspaces("wm.workspace.01.key: F13\nwm.workspace.02.key: F14\n");
+    assert_eq!(unreachable(&tree), Vec::<String>::new());
+    // One key alone is a mistake to report.
+    let tree = two_workspaces("wm.workspace.01.key: F13\n");
+    let one = unreachable(&tree);
+    assert_eq!(one.len(), 4, "{one:#?}");
+    assert!(
+        one[0].contains("The binding Mod4+F13 cannot be pressed in the i3 session: no key of us types F13; set wm.workspace.01.key"),
+        "{one:#?}"
+    );
+    // So is a set of keys of which one can be typed.
+    let tree = two_workspaces("wm.workspace.01.key: F13\nwm.workspace.02.key: slash\n");
+    let mixed = unreachable(&tree);
+    assert_eq!(mixed.len(), 4, "{mixed:#?}");
+    assert!(mixed.iter().all(|m| m.contains("F13")), "{mixed:#?}");
+    // And a key the window manager does not know.
+    let tree = two_workspaces("wm.workspace.01.key: F13\nwm.workspace.02.key: NoSuchKey\n");
+    assert_eq!(unreachable(&tree).len(), 8);
+}
+
 #[test]
 fn sway_bindings_lose_presses_to_earlier_kinds_of_match() {
     // In fr, AE01 types ampersand and 1: Mod4+Shift+ampersand is a raw
