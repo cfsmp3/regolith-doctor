@@ -19,7 +19,7 @@ use std::collections::BTreeSet;
 
 use doctor_core::fix::Proposal;
 use doctor_core::session::{Inputs, SessionType};
-use doctor_core::spawn::{self, Program, RunError};
+use doctor_core::spawn::{self, Output, Program, RunError};
 use doctor_core::{Context, Evidence, FileKind, Finding, FixClass, Session, Severity};
 
 use super::LoginScripts;
@@ -30,14 +30,30 @@ const BASH_SHELLS: [&str; 2] = ["/bin/bash", "/usr/bin/bash"];
 /// Login shells that are dash.
 const DASH_SHELLS: [&str; 4] = ["/bin/sh", "/usr/bin/sh", "/bin/dash", "/usr/bin/dash"];
 
+/// How a file is parsed: the shell and the file, as [`spawn::parse_shell`]
+/// takes them.
+type ParseShell<'a> = dyn Fn(Program, &str) -> Result<Output, RunError> + 'a;
+
 pub(super) fn scripts(cx: &Context) -> Result<Vec<Proposal>, RunError> {
+    scripts_with(cx, &spawn::parse_shell)
+}
+
+/// SES-005's proposals, parsing each file through `parse_shell`.
+fn scripts_with(cx: &Context, parse_shell: &ParseShell<'_>) -> Result<Vec<Proposal>, RunError> {
     let Ok(inputs) = Inputs::read(cx) else {
         return Ok(Vec::new());
     };
     let mut findings = Vec::new();
     for spec in inputs.sessions() {
         for (path, shell) in files(&inputs, spec.kind) {
-            findings.extend(judge(&inputs, spec.session, spec.kind, &path, shell)?);
+            findings.extend(judge(
+                &inputs,
+                spec.session,
+                spec.kind,
+                &path,
+                shell,
+                parse_shell,
+            )?);
         }
     }
     Ok(findings.into_iter().map(Proposal::manual).collect())
@@ -81,6 +97,7 @@ fn judge(
     kind: SessionType,
     path: &str,
     shell: Program,
+    parse_shell: &ParseShell<'_>,
 ) -> Result<Vec<Finding>, RunError> {
     if inputs.fs.kind(path).ok() != Some(FileKind::File) {
         return Ok(Vec::new());
@@ -98,7 +115,7 @@ fn judge(
         SessionType::Wayland => "the Wayland session",
     };
     let mut findings = Vec::new();
-    let output = match spawn::parse_shell(shell, path) {
+    let output = match parse_shell(shell, path) {
         Ok(output) => output,
         // Without the shell that would read it, the file draws nothing.
         Err(RunError::Spawn { .. }) => return Ok(Vec::new()),
@@ -714,6 +731,52 @@ mod tests {
     }
 
     #[test]
+    fn quoting_substitutions_and_odd_tokens_are_read_as_the_shell_reads_them() {
+        let cases: [(&str, &[(Problem, u32)]); 24] = [
+            // A backslash-newline continues the line; any other backslash
+            // escapes the next character.
+            ("echo a \\\nb\nexit\n", &[(Problem::Exit, 3)]),
+            ("echo \\$x; exit\n", &[(Problem::Exit, 1)]),
+            // `${…}` and `$(…)` are words, whatever is inside.
+            ("x=${A:-exit}; exit\n", &[(Problem::Exit, 1)]),
+            ("x=$(echo ')'); exit\n", &[(Problem::Exit, 1)]),
+            ("x=$(echo \")\" \\)); exit\n", &[(Problem::Exit, 1)]),
+            ("x=$( (exit) ); exit\n", &[(Problem::Exit, 1)]),
+            ("x=$(echo\n", &[]),
+            // Double quotes keep escapes and command substitutions.
+            ("echo \"a\\\"b\"; exit\n", &[(Problem::Exit, 1)]),
+            ("echo \"$(exit)\"; exit\n", &[(Problem::Exit, 1)]),
+            ("echo \"unterminated\nexit\n", &[]),
+            // `;;&` ends a case item too; a stray `;;` or `)` is no command.
+            (
+                "case x in\n  a) true ;;&\n  b) true ;;\nesac\nexit\n",
+                &[(Problem::Exit, 5)],
+            ),
+            (";;\nexit\n", &[(Problem::Exit, 2)]),
+            (")\nexit\n", &[(Problem::Exit, 2)]),
+            ("}\nexit\n", &[(Problem::Exit, 2)]),
+            ("esac\nexit\n", &[(Problem::Exit, 2)]),
+            // An item whose last command has no `;;` before `esac`.
+            ("case x in y) true\nesac\nexit\n", &[(Problem::Exit, 3)]),
+            // `function name ()` and its body.
+            ("function f () { exit; }\nexit\n", &[(Problem::Exit, 2)]),
+            // bash's `&>` and `&>>` redirect, with or without a space.
+            ("exec&>/tmp/log\n", &[]),
+            ("exec &>>/tmp/log\n", &[]),
+            // A redirection among `set`'s words is no flag.
+            ("set -e 2>/dev/null\n", &[(Problem::Errexit, 1)]),
+            ("set 2>/dev/null -u\n", &[]),
+            ("exec 2>/dev/null zsh\n", &[(Problem::Exec, 1)]),
+            // A redirection right after a word, and a here-string.
+            ("echo x>/dev/null; exit\n", &[(Problem::Exit, 1)]),
+            ("cat <<<exit; exit\n", &[(Problem::Exit, 1)]),
+        ];
+        for (text, expected) in cases {
+            assert_eq!(found(text), expected, "{text:?}");
+        }
+    }
+
+    #[test]
     fn case_items() {
         assert_eq!(
             found("case x in\n  y) true ;;\nesac\nexit\n"),
@@ -765,5 +828,215 @@ mod tests {
         assert_eq!(last_line(b"a\nb\n"), 2);
         assert_eq!(last_line(b"a\nb"), 2);
         assert_eq!(last_line(b""), 1);
+    }
+
+    use doctor_core::RootFs;
+    use doctor_core::testutil::TempTree;
+    use std::cell::RefCell;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
+
+    const STATUS: &str = "\
+Package: regolith-session-flashback
+Status: install ok installed
+Architecture: all
+Version: 1
+
+Package: regolith-session-sway
+Status: install ok installed
+Architecture: all
+Version: 1
+";
+
+    /// Both sessions and the user `u` with the login shell `shell`.
+    fn tree(shell: &str) -> TempTree {
+        let t = TempTree::new();
+        t.file("/var/lib/dpkg/status", STATUS).file(
+            "/etc/passwd",
+            format!("root:x:0:0::/root:/bin/bash\nu:x:1000:1000::/home/u:{shell}\n"),
+        );
+        t
+    }
+
+    fn cx(t: &TempTree) -> Context {
+        let mut cx = Context::new(RootFs::new(t.root()).unwrap());
+        cx.home = Some(PathBuf::from("/home/u"));
+        cx
+    }
+
+    /// A shell's run with exit status 0 and `stderr`.
+    fn ran(stderr: &str) -> Result<Output, RunError> {
+        Ok(Output {
+            status: Some(0),
+            timed_out: false,
+            stdout: Vec::new(),
+            stderr: stderr.as_bytes().to_vec(),
+            private: PathBuf::new(),
+        })
+    }
+
+    /// Each finding as its severity, sessions, line and message.
+    fn summary(proposals: &[Proposal]) -> Vec<(Severity, Vec<Session>, Option<u32>, String)> {
+        proposals
+            .iter()
+            .map(|p| {
+                let f = &p.finding;
+                assert_eq!(f.id, LoginScripts::ID);
+                assert_eq!(f.evidence.len(), 1);
+                assert_eq!(f.fixes[0].class, FixClass::ReportOnly);
+                (
+                    f.severity,
+                    f.sessions.clone(),
+                    f.evidence[0].line,
+                    f.message.clone(),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn each_session_parses_its_files_with_its_shell() {
+        let t = tree("/bin/sh");
+        t.file(
+            "/home/u/.profile",
+            "set -e\nexec zsh\nexit\nexit 1\nif true; then\n",
+        )
+        .file("/home/u/.xprofile", "export A=1\n")
+        .dir("/home/u/.xsessionrc");
+        // A file the doctor cannot read is not judged.
+        std::fs::set_permissions(
+            t.path("/home/u/.xprofile"),
+            std::fs::Permissions::from_mode(0o000),
+        )
+        .unwrap();
+        let parsed = RefCell::new(Vec::new());
+        let parse = |shell: Program, path: &str| {
+            parsed.borrow_mut().push((shell, path.to_owned()));
+            match shell {
+                Program::Dash => ran(
+                    "/home/u/.profile: 9: Syntax error: end of file unexpected (expecting \"fi\")\n",
+                ),
+                _ => ran("/home/u/.profile: line 6: syntax error: unexpected end of file\n"),
+            }
+        };
+        let proposals = scripts_with(&cx(&t), &parse).unwrap();
+        // The X11 session's bash reads `.profile` (`.xprofile` is
+        // unreadable and `.xsessionrc` no file), the Wayland session's dash
+        // `.profile`.
+        assert_eq!(
+            parsed.into_inner(),
+            [
+                (Program::Bash, "/home/u/.profile".to_owned()),
+                (Program::Dash, "/home/u/.profile".to_owned()),
+            ]
+        );
+        let x11 = "the X11 session";
+        let wayland = "the Wayland session";
+        let mut expected = Vec::new();
+        for (session, where_, syntax) in [
+            (
+                Session::I3,
+                x11,
+                (Severity::Warning, "/home/u/.profile does not parse with bash, which reads it in the X11 session: syntax error: unexpected end of file; the rest of the file never runs".to_owned()),
+            ),
+            (
+                Session::Sway,
+                wayland,
+                (Severity::Error, "/home/u/.profile does not parse with dash, which reads it in the Wayland session: Syntax error: end of file unexpected (expecting \"fi\"); no session comes up".to_owned()),
+            ),
+        ] {
+            // The shell's line, past the end of the file, is the last line.
+            expected.push((syntax.0, vec![session], Some(5), syntax.1));
+            expected.push((
+                Severity::Warning,
+                vec![session],
+                Some(1),
+                format!("/home/u/.profile turns on `set -e` at its top level: any later command that fails ends the login of {where_}"),
+            ));
+            expected.push((
+                Severity::Error,
+                vec![session],
+                Some(2),
+                format!("/home/u/.profile runs `exec` with a program at its top level, which replaces {where_} with that program"),
+            ));
+            // Two `exit`s are one finding, at the first.
+            expected.push((
+                Severity::Error,
+                vec![session],
+                Some(3),
+                format!("/home/u/.profile runs `exit` at its top level, which ends the login of {where_}"),
+            ));
+        }
+        assert_eq!(summary(&proposals), expected);
+    }
+
+    #[test]
+    fn a_bash_login_reads_the_first_file_there_and_other_shells_none() {
+        let t = tree("/usr/bin/bash");
+        t.file("/home/u/.bash_login", "exit\n")
+            .file("/home/u/.profile", "exit\n");
+        let parsed = RefCell::new(Vec::new());
+        let parse = |shell: Program, path: &str| {
+            parsed.borrow_mut().push((shell, path.to_owned()));
+            ran("")
+        };
+        scripts_with(&cx(&t), &parse).unwrap();
+        assert!(
+            parsed
+                .borrow()
+                .contains(&(Program::Bash, "/home/u/.bash_login".to_owned())),
+            "{parsed:?}"
+        );
+        assert_eq!(
+            parsed
+                .borrow()
+                .iter()
+                .filter(|(_, p)| p == "/home/u/.profile")
+                .count(),
+            1,
+            "only the X11 session reads .profile"
+        );
+        let t = tree("/usr/bin/zsh");
+        t.file("/home/u/.profile", "exit\n");
+        let proposals = scripts_with(&cx(&t), &parse).unwrap();
+        // zsh reads none of them for the Wayland session.
+        assert_eq!(
+            summary(&proposals)
+                .iter()
+                .map(|(_, sessions, _, _)| sessions.clone())
+                .collect::<Vec<_>>(),
+            [vec![Session::I3]]
+        );
+    }
+
+    #[test]
+    fn a_shell_that_cannot_start_draws_nothing_and_no_private_directory_is_an_error() {
+        let t = tree("/bin/dash");
+        t.file("/home/u/.profile", "exit\n");
+        let missing = |_: Program, _: &str| {
+            Err(RunError::Spawn {
+                program: "/usr/bin/dash".to_owned(),
+                error: std::io::Error::other("not found"),
+            })
+        };
+        assert!(scripts_with(&cx(&t), &missing).unwrap().is_empty());
+        let no_tmp = |_: Program, _: &str| Err(RunError::NoTmp(std::io::Error::other("full")));
+        assert!(matches!(
+            scripts_with(&cx(&t), &no_tmp),
+            Err(RunError::NoTmp(_))
+        ));
+        // A passwd that cannot be read leaves the check without inputs, and
+        // a tree without sessions asks nothing.
+        std::fs::set_permissions(
+            t.path("/etc/passwd"),
+            std::fs::Permissions::from_mode(0o000),
+        )
+        .unwrap();
+        assert!(scripts_with(&cx(&t), &no_tmp).unwrap().is_empty());
+        assert!(
+            scripts(&Context::new(RootFs::new(TempTree::new().root()).unwrap()))
+                .unwrap()
+                .is_empty()
+        );
     }
 }

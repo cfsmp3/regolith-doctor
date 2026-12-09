@@ -13,7 +13,7 @@ use std::path::Path;
 use doctor_core::fix::{Command, Proposal, Repair};
 use doctor_core::fonts;
 use doctor_core::installed::PackageSystem;
-use doctor_core::spawn::{self, RunError};
+use doctor_core::spawn::{self, Output, RunError};
 use doctor_core::wm::World;
 use doctor_core::xres::session::{self, HomeFiles};
 use doctor_core::{Context, Evidence, Finding, FixClass, Session, Severity};
@@ -33,9 +33,18 @@ struct Named {
 /// fell back to (empty when it named none).
 type Answer = Option<String>;
 
+/// How fontconfig is asked: `fc-match`'s pattern, format and home, as
+/// [`spawn::fc_match`] takes them.
+type FcMatch<'a> = dyn Fn(&str, Option<&str>, Option<&str>) -> Result<Output, RunError> + 'a;
+
 pub(super) fn missing(cx: &Context) -> Result<Vec<Proposal>, RunError> {
+    missing_asking(cx, &spawn::fc_match)
+}
+
+/// [`missing`], with `fc_match` running fontconfig.
+fn missing_asking(cx: &Context, fc_match: &FcMatch<'_>) -> Result<Vec<Proposal>, RunError> {
     let home = cx.home.as_deref().and_then(Path::to_str);
-    missing_with(cx, |family| ask(family, home))
+    missing_with(cx, |family| ask(family, home, fc_match))
 }
 
 /// [`missing`], with `ask` answering for fontconfig.
@@ -152,8 +161,8 @@ fn families_of(value: &str) -> Vec<String> {
 
 /// Asks fontconfig for a family. A missing `fc-match`, a timeout or a
 /// failing run gives no answer, and so no finding.
-fn ask(family: &str, home: Option<&str>) -> Result<Answer, RunError> {
-    let output = match spawn::fc_match(&fonts::pattern(family), Some(fonts::FAMILY_FORMAT), home) {
+fn ask(family: &str, home: Option<&str>, fc_match: &FcMatch<'_>) -> Result<Answer, RunError> {
+    let output = match fc_match(&fonts::pattern(family), Some(fonts::FAMILY_FORMAT), home) {
         Ok(output) => output,
         Err(RunError::Spawn { .. }) => return Ok(None),
         Err(e) => return Err(e),
@@ -361,6 +370,13 @@ mod tests {
                 && text.contains("`sudo dnf install fira-code-fonts fonts-nerd-font-symbols`"),
             "{text}"
         );
+        // A family Fedora does not know.
+        let (command, text) = fix(PackageSystem::Rpm, "No Such Family");
+        assert_eq!(command, None);
+        assert_eq!(
+            text,
+            "Install a package that provides the family, or name a font that is installed."
+        );
         // dpkg: as before.
         let (command, text) = fix(PackageSystem::Dpkg, "Ubuntu Mono");
         assert_eq!(command, None);
@@ -375,24 +391,29 @@ mod tests {
     #[test]
     fn the_fix_names_the_package_manager_of_the_system() {
         use doctor_core::installed::PackageSystem;
-        let command = |system| {
+        let fix = |system| {
             let named = Named {
                 family: "MesloLGS Nerd Font".to_owned(),
                 places: vec![],
             };
-            match proposal(Session::Sway, named, "Hack", Packager(system), &|_| false).repair {
-                Repair::Command(command) => command.command,
-                other => panic!("{other:?}"),
-            }
+            proposal(Session::Sway, named, "Hack", Packager(system), &|_| false)
         };
         assert_eq!(
-            command(PackageSystem::Dpkg),
-            "sudo apt install fonts-nerd-font-meslo"
+            command(&fix(PackageSystem::Dpkg)),
+            Some("sudo apt install fonts-nerd-font-meslo")
         );
         assert_eq!(
-            command(PackageSystem::Rpm),
-            "sudo dnf install fonts-nerd-font-meslo"
+            command(&fix(PackageSystem::Rpm)),
+            Some("sudo dnf install fonts-nerd-font-meslo")
         );
+    }
+
+    /// The command of a proposal's repair, when it is one.
+    fn command(proposal: &Proposal) -> Option<&str> {
+        match &proposal.repair {
+            Repair::Command(command) => Some(&command.command),
+            _ => None,
+        }
     }
 
     /// (guided command, advice) for `family` on Fedora with `installed`.
@@ -663,5 +684,173 @@ rofi.font: FiraCode Nerd Font 10
             assert_eq!(found.len(), 6);
             assert!(found.iter().all(|(_, a)| a == generic), "{found:?}");
         }
+    }
+
+    use doctor_core::RootFs;
+    use doctor_core::testutil::TempTree;
+    use std::cell::RefCell;
+    use std::path::PathBuf;
+
+    const STATUS: &str = "\
+Package: regolith-session-flashback
+Status: install ok installed
+Architecture: all
+Version: 1
+
+Package: regolith-session-sway
+Status: install ok installed
+Architecture: all
+Version: 1
+";
+
+    /// Both sessions, i3 naming Hack, sway naming Hack and a family no
+    /// package provides, and the
+    /// home's resources naming Source Code Pro.
+    fn tree() -> TempTree {
+        let t = TempTree::new();
+        t.file("/var/lib/dpkg/status", STATUS)
+            .file("/etc/regolith/i3/config", "font pango:Hack 10\n")
+            .file(
+                "/etc/regolith/sway/config",
+                "font pango:hack 10\nfont pango:Unpackaged Sans, monospace 12\n",
+            )
+            .file(
+                "/home/u/.Xresources",
+                b"gtk.font_name: Source Code Pro 11\nwm.bar.font:\nwm.mono.font: monospace 9\nwm.bad\xff.font: Hack 9\n".as_slice(),
+            );
+        t
+    }
+
+    fn cx(t: &TempTree) -> Context {
+        let mut cx = Context::new(RootFs::new(t.root()).unwrap());
+        cx.home = Some(PathBuf::from("/home/u"));
+        cx
+    }
+
+    /// What `fc-match` printed with exit status 0.
+    fn printed(stdout: &str) -> Result<Output, RunError> {
+        Ok(Output {
+            status: Some(0),
+            timed_out: false,
+            stdout: stdout.as_bytes().to_vec(),
+            stderr: Vec::new(),
+            private: PathBuf::new(),
+        })
+    }
+
+    #[test]
+    fn each_family_fontconfig_lacks_is_a_finding_per_session_asked_once() {
+        let t = tree();
+        let asked = RefCell::new(Vec::new());
+        let fc_match = |pattern: &str, format: Option<&str>, home: Option<&str>| {
+            assert_eq!(format, Some(fonts::FAMILY_FORMAT));
+            assert_eq!(home, Some("/home/u"));
+            asked.borrow_mut().push(pattern.to_owned());
+            match pattern {
+                "Hack" => printed("DejaVu Sans Mono,DejaVu Sans Mono Book\n"),
+                "Source Code Pro" => printed("Source Code Pro\n"),
+                _ => printed("\n"),
+            }
+        };
+        let proposals = missing_asking(&cx(&t), &fc_match).unwrap();
+        // Hack and the other family once each, whichever sessions name them;
+        // Source Code Pro is installed; generic families are not asked.
+        let mut asked = asked.into_inner();
+        asked.sort();
+        assert_eq!(asked, ["Hack", "Source Code Pro", "Unpackaged Sans"]);
+        let summary: Vec<(&str, Vec<Session>)> = proposals
+            .iter()
+            .map(|p| (p.finding.message.as_str(), p.finding.sessions.clone()))
+            .collect();
+        assert_eq!(
+            summary,
+            [
+                (
+                    "The font family Hack is not installed; fontconfig falls back to DejaVu Sans Mono",
+                    vec![Session::I3]
+                ),
+                (
+                    "The font family hack is not installed; fontconfig falls back to DejaVu Sans Mono",
+                    vec![Session::Sway]
+                ),
+                (
+                    "The font family Unpackaged Sans is not installed; fontconfig names no font in its place",
+                    vec![Session::Sway]
+                ),
+            ]
+        );
+        let first = &proposals[0].finding;
+        assert_eq!(first.id, MissingFont::ID);
+        assert_eq!(first.severity, Severity::Warning);
+        assert_eq!(
+            first.evidence,
+            [Evidence::file("/etc/regolith/i3/config").at_line(1)]
+        );
+        // Hack's package is known; the other family's is not: install one
+        // or name an installed font.
+        assert_eq!(command(&proposals[0]), Some("sudo apt install fonts-hack"));
+        assert_eq!(first.fixes[0].class, MissingFont::FIX_CLASS);
+        assert_eq!(command(&proposals[2]), None);
+        assert_eq!(proposals[2].finding.fixes[0].class, FixClass::ReportOnly);
+    }
+
+    #[test]
+    fn a_resource_names_a_family_in_every_place_it_is_set() {
+        let t = tree();
+        t.file(
+            "/home/u/.Xresources",
+            "gtk.font_name: Fira Code, Fira Code 11\ngtk.monospace_font_name: fira  code 10\n",
+        );
+        let fc_match = |_: &str, _: Option<&str>, _: Option<&str>| printed("Hack\n");
+        let proposals = missing_asking(&cx(&t), &fc_match).unwrap();
+        let fira: Vec<&Finding> = proposals
+            .iter()
+            .map(|p| &p.finding)
+            .filter(|f| f.message.contains("Fira Code"))
+            .collect();
+        assert!(!fira.is_empty(), "{proposals:?}");
+        // The two spellings are one family, and a line naming it twice is
+        // one place.
+        assert_eq!(
+            fira[0].evidence,
+            [
+                Evidence::file("/home/u/.Xresources").at_line(1),
+                Evidence::file("/home/u/.Xresources").at_line(2),
+            ]
+        );
+    }
+
+    #[test]
+    fn no_usable_answer_is_no_finding_and_no_private_directory_is_an_error() {
+        let t = tree();
+        let run = |answer: fn() -> Result<Output, RunError>| {
+            let fc_match = move |_: &str, _: Option<&str>, _: Option<&str>| answer();
+            missing_asking(&cx(&t), &fc_match)
+        };
+        let no_fc_match = || {
+            Err(RunError::Spawn {
+                program: "/usr/bin/fc-match".to_owned(),
+                error: std::io::Error::other("not found"),
+            })
+        };
+        assert!(run(no_fc_match).unwrap().is_empty());
+        let failed = || {
+            let mut output = printed("DejaVu Sans\n")?;
+            output.status = Some(1);
+            Ok(output)
+        };
+        assert!(run(failed).unwrap().is_empty());
+        let timed_out = || {
+            let mut output = printed("DejaVu Sans\n")?;
+            output.timed_out = true;
+            Ok(output)
+        };
+        assert!(run(timed_out).unwrap().is_empty());
+        let no_tmp = || Err(RunError::NoTmp(std::io::Error::other("full")));
+        assert!(matches!(run(no_tmp), Err(RunError::NoTmp(_))));
+        // A session that is not installed names nothing.
+        std::fs::remove_file(t.path("/var/lib/dpkg/status")).unwrap();
+        assert!(run(failed).unwrap().is_empty());
+        assert!(missing(&cx(&t)).unwrap().is_empty());
     }
 }
