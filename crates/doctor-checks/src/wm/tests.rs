@@ -304,6 +304,50 @@ fn leftovers_and_directories() {
 }
 
 #[test]
+fn classic_partial_folders_are_never_read() {
+    // Partials in the classic folders: nothing includes them. A hidden
+    // file alone is not a partial, and a folder a user root configuration
+    // includes is read.
+    let t = tree(BOTH_INSTALLED);
+    t.file(
+        "/home/user/.config/i3/config.d/10_keys",
+        "bindsym Mod4+F1 nop\n",
+    )
+    .file("/home/user/.config/i3/config.d/20_gaps", "gaps inner 4\n")
+    .file("/home/user/.config/sway/config.d/.keep", "");
+    assert_eq!(
+        summary(&findings(&NeverRead, &t)),
+        [(
+            Severity::Warning,
+            vec![Session::I3],
+            "/home/user/.config/i3/config.d".into(),
+            None
+        )]
+    );
+    assert!(
+        findings(&NeverRead, &t)[0]
+            .message
+            .starts_with("the 2 file(s) in")
+    );
+    t.file(
+        "/home/user/.config/sway/config.d/10_out",
+        "output * bg #000000 solid_color\n",
+    )
+    .file(
+        "/home/user/.config/regolith3/sway/config",
+        format!(
+            "{}include ~/.config/sway/config.d/*\n",
+            ROOT_I3.replace("/i3/", "/sway/")
+        ),
+    );
+    let paths: Vec<String> = findings(&NeverRead, &t)
+        .iter()
+        .map(|f| f.evidence[0].path.clone().unwrap_or_default())
+        .collect();
+    assert_eq!(paths, ["/home/user/.config/i3/config.d"]);
+}
+
+#[test]
 fn execs_regolith_2_names_and_parity() {
     let t = tree(BOTH_INSTALLED);
     t.file(

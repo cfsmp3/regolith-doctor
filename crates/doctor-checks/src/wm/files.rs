@@ -4,9 +4,9 @@
 //!   additive model of Regolith 3.5 both load; under the replacement model
 //!   the user file takes the shipped one's place, or switches it off.
 //! - CFG-004: configuration in places nothing reads: the classic window
-//!   manager files, a user root configuration that leaves shipped partials
-//!   out, partials of a session that is not installed, and directories in
-//!   a `config.d` folder.
+//!   manager files and their `config.d` folders, a user root configuration
+//!   that leaves shipped partials out, partials of a session that is not
+//!   installed, and directories in a `config.d` folder.
 //! - CFG-014: leftovers of editors and package managers that the 3.5 glob
 //!   loads like any partial.
 
@@ -226,6 +226,14 @@ const CLASSIC: [(&str, Session); 3] = [
     (".config/sway/config", Session::Sway),
 ];
 
+/// The partial folders next to the classic files: only a classic root
+/// configuration includes them, so the sessions never read them unless a
+/// Regolith configuration does.
+const CLASSIC_FOLDERS: [(&str, Session); 2] = [
+    (".config/i3/config.d", Session::I3),
+    (".config/sway/config.d", Session::Sway),
+];
+
 /// The packaged root configuration of a session.
 fn packaged_root(wm: Wm) -> String {
     format!("/etc/regolith/{}/config", wm.name())
@@ -256,6 +264,47 @@ pub(super) fn never_read(cx: &Context, facts: &Facts) -> Vec<Proposal> {
                     ),
                 );
             }
+        }
+        for (rel, session) in CLASSIC_FOLDERS {
+            let folder = format!("{base}/{rel}");
+            if !world.is_installed(session) {
+                continue;
+            }
+            let partials = cx
+                .fs
+                .read_dir(&folder)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|name| !name.starts_with('.'))
+                .count();
+            let inside = format!("{folder}/");
+            let read = facts
+                .configs
+                .iter()
+                .filter(|c| c.session == session)
+                .any(|c| c.files.iter().any(|f| f.path.starts_with(&inside)));
+            if partials == 0 || read {
+                continue;
+            }
+            let wm = Wm::of(session).name();
+            findings.push(
+                Finding::new(
+                    NeverRead::ID,
+                    Severity::Warning,
+                    format!(
+                        "the {partials} file(s) in {folder} never take effect: the {} session starts its window manager with Regolith's own configuration, which does not include this folder",
+                        session_name(session)
+                    ),
+                )
+                .with_sessions(&[session])
+                .with_evidence(Evidence::file(folder))
+                .with_fix(
+                    FixClass::ReportOnly,
+                    format!(
+                        "Move the partials you still need to ~/.config/regolith3/{wm}/config.d (or common-wm/config.d for both sessions), then remove the folder."
+                    ),
+                ),
+            );
         }
     }
     for config in &facts.configs {
