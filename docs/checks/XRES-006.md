@@ -1,4 +1,4 @@
-# XRES-006: Selected look or wallpaper cannot load
+# XRES-006: Selected look or a file a look setting names cannot load
 
 | | |
 |---|---|
@@ -11,7 +11,7 @@
 
 ## What it detects
 
-`regolith.look.path` selects a look that cannot load, so the session silently uses another look or none; or no look is installed at all. Older i3xrocks versions crashed with exit code 139 then. Also a wallpaper setting in the home, `regolith.wallpaper.file` or `regolith.lockscreen.wallpaper.file`, that names a path where nothing exists: the session logs `Path to wallpaper file (…) is invalid` (and, in sway, `regolith-set-swaybg: regolith.wallpaper.file: no such file`) and shows no picture from it.
+`regolith.look.path` selects a look that cannot load, so the session silently uses another look or none; or no look is installed at all. Older i3xrocks versions crashed with exit code 139 then. Also a wallpaper setting in the home, `regolith.wallpaper.file` or `regolith.lockscreen.wallpaper.file`, that names a path where nothing exists: the session logs `Path to wallpaper file (…) is invalid` (and, in sway, `regolith-set-swaybg: regolith.wallpaper.file: no such file`) and shows no picture from it. And a setting in the home that names a file inside another user's home, where nothing exists for this user, as happens with resource files copied from someone else's dotfiles: `ilia.stylesheet`, `rofi.theme`, `regolith.compositor.picom.config`, `regolith.compositor.compton.config` or `regolith.look.loader`.
 
 ## How it is detected
 
@@ -25,11 +25,13 @@ No look folder at all, neither under `/usr/share/regolith-look` nor under `~/.co
 
 `regolith.wallpaper.file` and `regolith.lockscreen.wallpaper.file` are judged when the setting each session ends up with comes from a file in the home (a look's own wallpaper is not the user's to fix). Each session reads the value as its loader does: i3 as `xrescat` prints it, sway exactly as stored. A leading `~`, alone or before `/`, stands for the home, as the loader expands it. When nothing exists at the path, a warning at the line of the setting names the path (and the expanded path, for `~`) and the sessions it affects. A relative path, which depends on the directory the session starts in, and an empty value are not judged; a folder counts as existing, since the sway session and the i3 wallpaper-folder helper show its pictures in turn.
 
+The other settings that name a file are judged the same way, when the setting comes from a file in the home, in the sessions that read it: `ilia.stylesheet` and `regolith.look.loader` in both (the launcher bindings, `regolith-ftue`, the session scripts and `regolith-look`), `rofi.theme` in the sessions whose window manager configuration reads it with `set_from_resource` (`20_rofi` of regolith-i3-rofi), and the two compositor settings in i3, while the compositor's own file in the home (`~/.config/regolith3/picom/config`, `~/.config/regolith3/compton/config`), which the compositor reads first, does not exist. A warning names the path and the other home when the path is absolute, lies in a folder next to the home (`/home/<name>/…` for the home `/home/user`, `<name>` not being `user`; a home directly under `/` has none), and nothing exists there. Paths in the user's own home, `~` paths, relative paths and other missing paths are not judged here.
+
 A fallback to the default look is a warning because the session still starts with a complete look: the session scripts merge the default look's `root` when `regolith.look.path` names no directory. A folder without `root`, or no look at all, leaves the window manager and the bar on their built-in defaults, which is an error.
 
 ## Fix
 
-The advice is `regolith-look set <name>`; for a folder of `/usr/share/regolith-look`, the finding also names the package that installs it, `regolith-look-<name>`, when the enabled Regolith repositories offer it. On an apt system that is when one of apt's downloaded lists (`/var/lib/apt/lists/*_Packages`) holds the package, or when there is no list at all; on an rpm system see BAR-002 for how the doctor reads what the repositories offer. When they are known not to offer it (a look installed by hand, such as a catppuccin flavour, has no package), the advice is to choose an installed look or to put the look's files into `~/.config/regolith3/looks/<name>`, and when the doctor cannot tell, it says how to check (`dnf list 'regolith-look-*'`). For a wallpaper path where nothing exists, the advice is to correct the path in the file that sets it, or to remove the line. Report-only: the doctor changes nothing (`manual` in a fix plan).
+The advice is `regolith-look set <name>`; for a folder of `/usr/share/regolith-look`, the finding also names the package that installs it, `regolith-look-<name>`, when the enabled Regolith repositories offer it. On an apt system that is when one of apt's downloaded lists (`/var/lib/apt/lists/*_Packages`) holds the package, or when there is no list at all; on an rpm system see BAR-002 for how the doctor reads what the repositories offer. When they are known not to offer it (a look installed by hand, such as a catppuccin flavour, has no package), the advice is to choose an installed look or to put the look's files into `~/.config/regolith3/looks/<name>`, and when the doctor cannot tell, it says how to check (`dnf list 'regolith-look-*'`). For a wallpaper path where nothing exists, the advice is to correct the path in the file that sets it, or to remove the line; for a path inside another user's home, to replace it with a path in the user's home, or to remove the line. Report-only: the doctor changes nothing (`manual` in a fix plan).
 
 ## Sources
 

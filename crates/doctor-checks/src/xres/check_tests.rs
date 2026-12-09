@@ -661,3 +661,127 @@ fn wallpaper_files_that_do_not_exist() {
         assert!(found(&LookProblem, &t).is_empty(), "{value}");
     }
 }
+
+#[test]
+fn file_settings_that_point_into_another_home() {
+    const OTHER: &str = "/home/someone";
+    let t = tree();
+    t.file(
+        "/usr/share/regolith-look/default/root",
+        "ilia.stylesheet: /usr/share/regolith-look/default/ilia.css\n",
+    )
+    .file(
+        USER,
+        format!(
+            "ilia.stylesheet: {OTHER}/.config/regolith3/ilia.css\n\
+             regolith.look.loader: {OTHER}/.config/regolith3/loader.sh\n\
+             regolith.compositor.picom.config: {OTHER}/.config/picom/config\n\
+             regolith.compositor.compton.config: {OTHER}/.config/compton/config\n\
+             rofi.theme: {OTHER}/.config/rofi/theme.rasi\n"
+        ),
+    );
+    // Seen live with copied dotfiles: the stylesheet sits in the home of
+    // the user the files came from. Each key counts for the sessions that
+    // read it; rofi.theme for none, as no configuration reads it.
+    let fix = "fix ReportOnly: Replace the path in ~/.config/regolith3/Xresources with one in your home, or remove the line.";
+    let warning = |key: &str, path: &str, line: u32, effect: &str| {
+        format!(
+            "Warning `{key}` names {OTHER}/{path}, inside another user's home ({OTHER}), where nothing exists for this user, so {effect}\n  at {USER}:{line} {key}: {OTHER}/{path}\n  {fix}"
+        )
+    };
+    let stylesheet = warning(
+        "ilia.stylesheet",
+        ".config/regolith3/ilia.css",
+        1,
+        "ilia, the launcher, cannot load that stylesheet",
+    );
+    let picom = warning(
+        "regolith.compositor.picom.config",
+        ".config/picom/config",
+        3,
+        "picom cannot read that configuration",
+    );
+    let compton = warning(
+        "regolith.compositor.compton.config",
+        ".config/compton/config",
+        4,
+        "compton cannot read that configuration",
+    );
+    let loader = warning(
+        "regolith.look.loader",
+        ".config/regolith3/loader.sh",
+        2,
+        "the session and `regolith-look` cannot run that look loader",
+    );
+    assert_eq!(
+        found(&LookProblem, &t),
+        [stylesheet.clone(), picom, compton, loader.clone()]
+    );
+    let sessions = |t: &TempTree| -> Vec<Vec<Session>> {
+        LookProblem
+            .run(&context(t))
+            .unwrap()
+            .into_iter()
+            .map(|f| f.sessions)
+            .collect()
+    };
+    assert_eq!(
+        sessions(&t),
+        [
+            SESSIONS.to_vec(),
+            vec![Session::I3],
+            vec![Session::I3],
+            SESSIONS.to_vec()
+        ]
+    );
+
+    // Without a home there is no other home either.
+    let mut homeless = context(&t);
+    homeless.home = None;
+    assert!(LookProblem.run(&homeless).unwrap().is_empty());
+
+    // An i3 configuration that reads rofi.theme: i3 only. The compositors
+    // read their own file in the home first, when it exists.
+    t.file(
+        "/etc/regolith/i3/config",
+        "set_from_resource $rofiTheme rofi.theme /usr/share/regolith-look/minimal/rofi.rasi\n",
+    )
+    .file("/home/user/.config/regolith3/picom/config", "")
+    .file("/home/user/.config/regolith3/compton/config", "");
+    let rofi = warning(
+        "rofi.theme",
+        ".config/rofi/theme.rasi",
+        5,
+        "rofi cannot load that theme",
+    );
+    assert_eq!(found(&LookProblem, &t), [stylesheet, rofi, loader]);
+    assert_eq!(
+        sessions(&t),
+        [SESSIONS.to_vec(), vec![Session::I3], SESSIONS.to_vec()]
+    );
+
+    // Something exists at the path: it resolves.
+    t.file(&format!("{OTHER}/.config/rofi/theme.rasi"), "");
+    assert_eq!(found(&LookProblem, &t).len(), 2);
+
+    // Paths in this home, `~` paths, relative paths, missing system paths,
+    // and a bare home folder are not this case.
+    for value in [
+        "/home/user/missing.css",
+        "~/missing.css",
+        "missing.css",
+        "/usr/share/missing.css",
+        OTHER,
+        "",
+    ] {
+        t.file(USER, format!("ilia.stylesheet: {value}\n"));
+        assert!(found(&LookProblem, &t).is_empty(), "{value}");
+    }
+
+    // A value a look sets outside the home is not the user's to fix.
+    t.file(USER, "").file(
+        "/usr/share/regolith-look/default/root",
+        format!("ilia.stylesheet: {OTHER}/ilia.css\n"),
+    );
+    assert!(found(&LookProblem, &t).is_empty());
+}
