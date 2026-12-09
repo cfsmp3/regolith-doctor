@@ -269,6 +269,72 @@ fn with_readers(t: &TempTree) {
 }
 
 #[test]
+fn values_that_break_their_lines_are_reset_to_the_default() {
+    let t = tree();
+    for root in ["/etc/regolith/i3/config", "/etc/regolith/sway/config"] {
+        let old = std::fs::read_to_string(t.path(root)).unwrap();
+        t.file(
+            root,
+            format!(
+                "{old}set_from_resource $border wm.client.focused.color.border #002b36\nclient.focused $border $border\n"
+            ),
+        );
+    }
+    let text = "wm.alt:\nwm.gaps: wide\nwm.client.focused.color.border: orange_color";
+    t.file(USER, text);
+    let proposals = WrongType.fixes(&context(&t)).unwrap();
+    let shown: Vec<String> = proposals
+        .iter()
+        .map(|p| crate::shown::finding(&p.finding))
+        .collect();
+    assert_eq!(
+        shown,
+        [
+            format!(
+                "Warning `wm.alt` is set to an empty value: i3 uses it empty, so each line that reads it gets no value there (a directive left without its argument is a configuration error that brings up i3's error bar), while sway falls back to the default `Mod1`\n  at {USER}:1 wm.alt\n  fix Guided: Remove the line, so that i3 uses the default `Mod1` as sway does; or give the key a value."
+            ),
+            format!(
+                "Warning `wm.gaps` expects a whole number, not `wide`\n  at {USER}:2 wm.gaps: wide\n  fix ReportOnly: Set `wm.gaps` to a whole number."
+            ),
+            format!(
+                "Warning `wm.client.focused.color.border` expects a colour (`#` and 6 or 8 hexadecimal digits), not `orange_color`: the window manager rejects the colour in the line that reads it\n  at {USER}:3 wm.client.focused.color.border: orange_color\n  fix Guided: Remove the line, so that the default colour applies; or set `wm.client.focused.color.border` to a colour (`#` and 6 or 8 hexadecimal digits)."
+            ),
+        ]
+    );
+    assert_eq!(proposals[0].finding.sessions, [Session::I3]);
+    assert_eq!(proposals[2].finding.sessions, [Session::I3, Session::Sway]);
+    assert_eq!(
+        proposals[0].repair,
+        splices(&[(USER, 0..8, b"wm.alt:\n", b"")])
+    );
+    assert_eq!(proposals[1].repair, doctor_core::fix::Repair::None);
+    // The last line has no newline: the one before it goes with it.
+    let last = text.find("\nwm.client").unwrap();
+    assert_eq!(
+        proposals[2].repair,
+        splices(&[(USER, last..text.len(), &text.as_bytes()[last..], b"")])
+    );
+
+    // Another line of the home sets the key too: removing this one would
+    // let that one apply, not the default. A line continued with a
+    // backslash is not removed either.
+    t.file(XRESOURCES, "wm.alt: Mod4\n").file(
+        USER,
+        "wm.alt:\nwm.client.focused.color.border: orange\\\n_color\n",
+    );
+    let proposals = WrongType.fixes(&context(&t)).unwrap();
+    assert_eq!(proposals.len(), 2, "{proposals:#?}");
+    for proposal in &proposals {
+        assert_eq!(proposal.repair, doctor_core::fix::Repair::None);
+        assert_eq!(proposal.finding.fixes[0].class, FixClass::ReportOnly);
+    }
+    assert_eq!(
+        proposals[0].finding.fixes[0].summary,
+        "Give the key a value, or remove the line to use the default."
+    );
+}
+
+#[test]
 fn suggestions_renames_types_workspaces_and_the_look() {
     let t = tree();
     with_readers(&t);
@@ -326,7 +392,7 @@ fn suggestions_renames_types_workspaces_and_the_look() {
         found(&WrongType, &t),
         [
             format!(
-                "Warning `wm.alt` is set to an empty value: i3 uses it empty, while sway falls back to the default `Mod1`\n  at {USER}:6 wm.alt\n  fix ReportOnly: Give the key a value, or remove the line to use the default."
+                "Warning `wm.alt` is set to an empty value: i3 uses it empty, so each line that reads it gets no value there (a directive left without its argument is a configuration error that brings up i3's error bar), while sway falls back to the default `Mod1`\n  at {USER}:6 wm.alt\n  fix Guided: Remove the line, so that i3 uses the default `Mod1` as sway does; or give the key a value."
             ),
             format!(
                 "Warning `wm.bool.thing` expects one of yes, no, true, false, on, off, not `maybe`\n  at {USER}:4 wm.bool.thing: maybe\n  fix ReportOnly: Set `wm.bool.thing` to one of yes, no, true, false, on, off."

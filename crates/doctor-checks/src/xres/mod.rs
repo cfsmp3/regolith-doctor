@@ -104,7 +104,7 @@ xres_checks! {
     /// what was meant. See `docs/checks/XRES-004.md`.
     Mangled = 4, Auto, "Resource file the preprocessor or parser mangles", mangled::run, fixes: mangled::fixes;
     /// XRES-005: values of the wrong type. See `docs/checks/XRES-005.md`.
-    WrongType = 5, ReportOnly, "Resource value has the wrong type", keys::run_wrong_type;
+    WrongType = 5, Guided, "Resource value has the wrong type", keys::run_wrong_type, fixes: keys::wrong_type;
     /// XRES-006: the look or a wallpaper file cannot load. See
     /// `docs/checks/XRES-006.md`.
     LookProblem = 6, ReportOnly, "Selected look or wallpaper cannot load", look::run;

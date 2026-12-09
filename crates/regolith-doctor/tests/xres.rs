@@ -369,12 +369,14 @@ fn findings_name_only_the_installed_sessions() {
     assert!(sway_patch.contains("+wm.bar.font: a   b"), "{sway_patch}");
 
     // Without sway, nobody reads the continued line wrongly: no finding
-    // and no fix for it.
+    // and no fix for it. The empty value i3 uses is removed.
     let (i3, i3_patch) = found("i3", &[X11_SESSION]);
     assert!(has(&i3, "XRES-006", r#"["i3"]"#, 1), "{i3:?}");
     assert!(has(&i3, "XRES-005", r#"["i3"]"#, 4), "{i3:?}");
     assert!(i3.iter().all(|f| f.2 == r#"["i3"]"#), "{i3:?}");
-    assert!(!i3_patch.contains("wm.bar.font"), "{i3_patch}");
+    assert!(!i3_patch.contains("+wm.bar.font"), "{i3_patch}");
+    assert!(!i3_patch.contains("-wm.bar.font"), "{i3_patch}");
+    assert!(i3_patch.contains("-wm.gaps.inner.size:\n"), "{i3_patch}");
 }
 
 #[test]
@@ -653,6 +655,26 @@ fn values_of_the_wrong_type_are_reported_for_the_sessions_that_read_them() {
     assert_eq!((found[0].0, found[0].1.as_str()), (1, r#"["i3"]"#));
     assert!(found[0].2.contains("expects"), "{found:?}");
     assert_eq!((found[1].0, found[1].1.as_str()), (2, r#"["i3"]"#));
+    // The colour breaks the line that reads it: the fix removes it, so
+    // that the default applies; the number is left to the user.
+    assert_eq!(
+        of_check(&tree, "XRES-005"),
+        [
+            graded_line("warning", 1, "report-only"),
+            graded_line("warning", 2, "guided")
+        ]
+    );
+    let out = tree.doctor(&["fix", "--id", "XRES-005"], "y\n");
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        tree.read(USER_FILE),
+        b"wm.gaps.inner.size: 10px\nwm.bar.font: anything\n"
+    );
 
     tree.file(
         USER_FILE,
