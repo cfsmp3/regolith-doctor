@@ -2018,3 +2018,585 @@ fn a_line_alone_in_its_file_moves_whole_and_one_that_expands_stays_for_the_user(
     assert_eq!(tree.read(env).unwrap(), "QT_QPA_PLATFORM=wayland\n");
     assert_eq!(tree.read(gdk).unwrap(), "GDK_BACKEND=way${EMPTY}land\n");
 }
+
+#[test]
+fn missing_session_files_and_programs_each_stop_their_session() {
+    let tree = Tree::new("ses-files");
+    tree.remove("/usr/bin/gnome-session")
+        .remove("/usr/lib/systemd/user/regolith-x11.service")
+        .remove("/usr/lib/systemd/user/regolith-wayland.target")
+        .remove("/usr/bin/sway")
+        .remove("/usr/share/gnome-session/sessions/regolith-wayland.session")
+        .remove("/etc/regolith/i3/config")
+        .file(
+            "/usr/share/wayland-sessions/regolith-wayland.desktop",
+            "[Desktop Entry]\nName=Regolith / Wayland\nExec=\nTryExec=regolith-missing-launch\nType=Application\n",
+        )
+        .file(
+            "/usr/lib/systemd/user/regolith-wayland.service",
+            "[Service]\nExecStart=-/usr/bin/regolith-missing-script --flag\n",
+        );
+    install(
+        &tree,
+        &[("regolith-i3-config", &["/etc/regolith/i3/config"])],
+    );
+    let flashback =
+        "Install regolith-session-flashback: `sudo apt install regolith-session-flashback`.";
+    let sway = "Install regolith-session-sway: `sudo apt install regolith-session-sway`.";
+    assert_eq!(
+        summary(&tree, "SES-001"),
+        [
+            row(
+                "error",
+                "i3",
+                "The window manager configuration /etc/regolith/i3/config is missing, so the i3 session cannot start",
+                "/etc/regolith/i3/config",
+                None,
+                "Reinstall regolith-i3-config, which ships it: `sudo apt install --reinstall regolith-i3-config`.",
+            ),
+            row(
+                "error",
+                "sway",
+                "The window manager `sway` cannot be found, so the sway session cannot start",
+                "/usr/bin/regolith-session-wayland",
+                None,
+                sway,
+            ),
+            row(
+                "error",
+                "i3,sway",
+                "The session manager `gnome-session` cannot be found, so the i3 and sway sessions cannot start",
+                "/usr/bin/regolith-session-x11-launch",
+                None,
+                flashback,
+            ),
+            row(
+                "error",
+                "sway",
+                "The session script the user unit runs, `/usr/bin/regolith-missing-script` cannot be found, so the sway session cannot start",
+                "/usr/lib/systemd/user/regolith-wayland.service",
+                Some(2),
+                sway,
+            ),
+            row(
+                "error",
+                "sway",
+                "The user unit /usr/lib/systemd/user/regolith-wayland.target is missing, so the sway session cannot start",
+                "/usr/lib/systemd/user/regolith-wayland.target",
+                None,
+                sway,
+            ),
+            row(
+                "error",
+                "i3",
+                "The user unit /usr/lib/systemd/user/regolith-x11.service is missing, so the i3 session cannot start",
+                "/usr/lib/systemd/user/regolith-x11.service",
+                None,
+                flashback,
+            ),
+            row(
+                "error",
+                "sway",
+                "gnome-session's session file /usr/share/gnome-session/sessions/regolith-wayland.session is missing, so the sway session cannot start",
+                "/usr/share/gnome-session/sessions/regolith-wayland.session",
+                None,
+                sway,
+            ),
+            row(
+                "error",
+                "sway",
+                "The launcher the session file's TryExec names, `regolith-missing-launch` cannot be found, so the sway session cannot start",
+                "/usr/share/wayland-sessions/regolith-wayland.desktop",
+                Some(4),
+                sway,
+            ),
+        ]
+    );
+}
+
+#[test]
+fn a_missing_session_file_stops_its_session() {
+    let tree = Tree::new("ses-file");
+    tree.remove("/usr/share/xsessions/regolith-x11.desktop")
+        .file(
+            "/usr/lib/systemd/user/regolith-wayland.service",
+            "[Service]\nType=simple\n",
+        );
+    assert_eq!(
+        summary(&tree, "SES-001"),
+        [row(
+            "error",
+            "i3",
+            "The session file /usr/share/xsessions/regolith-x11.desktop is missing, so the i3 session cannot start",
+            "/usr/share/xsessions/regolith-x11.desktop",
+            None,
+            "Install regolith-session-flashback: `sudo apt install regolith-session-flashback`.",
+        )]
+    );
+}
+
+#[test]
+fn the_nvidia_driver_needs_the_unsupported_gpu_resource_for_sway() {
+    let tree = Tree::new("nvidia");
+    let xresources = "/home/user/.config/regolith3/Xresources";
+    let fix = format!("Add the line `regolith.sway.unsupported_gpu: true` to {xresources}.");
+    let message = "The proprietary NVIDIA driver is loaded, and sway refuses to start on it without --unsupported-gpu";
+    // No driver loaded: nothing to say.
+    tree.file(xresources, "regolith.sway.unsupported_gpu: false\n")
+        .file("/proc/modules", "snd 1 0 - Live\n");
+    assert_eq!(summary(&tree, "SES-003"), []);
+    tree.file("/proc/modules", "snd 1 0 - Live\nnvidia 123 0 - Live\n");
+    assert_eq!(
+        summary(&tree, "SES-003"),
+        [row(
+            "warning",
+            "sway",
+            message,
+            "/proc/modules",
+            Some(2),
+            &fix
+        )]
+    );
+    tree.dir("/sys/module/nvidia");
+    assert_eq!(
+        summary(&tree, "SES-003"),
+        [row(
+            "warning",
+            "sway",
+            message,
+            "/sys/module/nvidia",
+            None,
+            &fix
+        )]
+    );
+    tree.file(xresources, "regolith.sway.unsupported_gpu:  TRUE\n");
+    assert_eq!(summary(&tree, "SES-003"), []);
+    // Without a home there is no resource file to judge.
+    tree.file(xresources, "");
+    assert_eq!(tree.homeless("SES-003"), []);
+    // Nor without the sway session.
+    tree.file(
+        "/var/lib/dpkg/status",
+        "Package: regolith-session-flashback\nStatus: install ok installed\nArchitecture: amd64\nVersion: 1.0-1regolith-resolute\n\n",
+    )
+    .remove("/usr/share/wayland-sessions/regolith-wayland.desktop");
+    assert_eq!(summary(&tree, "SES-003"), []);
+}
+
+#[test]
+fn sessions_without_a_polkit_agent() {
+    let tree = Tree::new("polkit");
+    let unit = "/usr/lib/systemd/user/gnome-flashback-polkit.service";
+    let gnome = "Install gnome-flashback: `sudo apt install gnome-flashback`.";
+    let i3 = "The i3 session has no polkit agent: gnome-flashback-polkit.service or the program it runs is missing, so administrative actions never ask for a password";
+    let sway = "The sway session has no polkit agent: no installed polkit partial starts a program that exists, and no autostart entry starts one, so administrative actions never ask for a password";
+    let sway_fix = "Install regolith-sway-polkit and the agent it starts: `sudo apt install regolith-sway-polkit mate-polkit-bin`.";
+    let partial = "/usr/share/regolith/sway/config.d/85_polkit";
+    tree.remove(unit).remove("/usr/bin/mate-polkit");
+    assert_eq!(
+        summary(&tree, "SES-004"),
+        [
+            row("error", "i3", i3, unit, None, gnome),
+            row("error", "sway", sway, partial, Some(1), sway_fix),
+        ]
+    );
+    // A unit without ExecStart, or whose program is gone; a sway session
+    // without the partial at all.
+    tree.file(unit, "[Service]\nType=simple\n").remove(partial);
+    assert_eq!(
+        summary(&tree, "SES-004"),
+        [
+            row("error", "i3", i3, unit, None, gnome),
+            row("error", "sway", sway, partial, None, sway_fix),
+        ]
+    );
+    tree.file(
+        unit,
+        "[Unit]\n[Service]\nExecStart=/usr/libexec/no-such-agent\n",
+    );
+    assert_eq!(
+        summary(&tree, "SES-004")[0],
+        row("error", "i3", i3, unit, Some(3), gnome)
+    );
+    // An agent started from autostart serves the sway session.
+    tree.file(
+        unit,
+        "[Service]\nExecStart=/usr/libexec/gnome-flashback-polkit\n",
+    )
+    .file(
+        "/etc/xdg/autostart/lxpolkit.desktop",
+        "[Desktop Entry]\nType=Application\nName=LXPolkit\nExec=/usr/bin/lxpolkit\n",
+    )
+    .program("/usr/bin/lxpolkit");
+    assert_eq!(summary(&tree, "SES-004"), []);
+}
+
+#[test]
+fn accounts_service_remembers_another_session_or_one_that_is_gone() {
+    let tree = Tree::new("accounts");
+    let path = "/var/lib/AccountsService/users/user";
+    let pick = "Pick a Regolith session in the display manager's session menu at the next login.";
+    tree.file(
+        path,
+        "[User]\nSession=\nXSession=ubuntu\nIcon=/x\n[Other]\nSession=regolith-gone\n",
+    );
+    assert_eq!(
+        summary(&tree, "SES-006"),
+        [row(
+            "info",
+            "i3,sway",
+            "AccountsService's XSession=ubuntu makes the display manager start ubuntu, not a Regolith session, by default",
+            path,
+            Some(3),
+            pick,
+        )]
+    );
+    // A Regolith session that is there is fine; one whose file is gone is
+    // not.
+    tree.file(
+        path,
+        "[User]\nSession=regolith-x11\nXSession=regolith-wayland\n",
+    )
+    .remove("/usr/share/wayland-sessions/regolith-wayland.desktop");
+    assert_eq!(
+        summary(&tree, "SES-006"),
+        // The sway session is no longer installed, so only i3 is named.
+        [row(
+            "info",
+            "i3",
+            "AccountsService's XSession=regolith-wayland names a session whose session file is gone, so the display manager falls back to another session",
+            path,
+            Some(3),
+            pick,
+        )]
+    );
+}
+
+#[test]
+fn systemd_oomd_set_to_kill_the_session() {
+    let tree = Tree::new("oomd");
+    tree.file(
+        "/etc/systemd/system/user@.service.d/10-oomd.conf",
+        "[Service]\nManagedOOMMemoryPressure=kill\nManagedOOMSwap=auto\n",
+    )
+    // The file of the same name in /etc hides this one.
+    .file(
+        "/usr/lib/systemd/system/user@.service.d/10-oomd.conf",
+        "[Service]\nManagedOOMSwap=kill\n",
+    )
+    .file(
+        "/usr/lib/systemd/system/-.slice.d/10-oomd.conf",
+        "[Slice]\nManagedOOMSwap=kill\n",
+    )
+    .file(
+        "/usr/lib/systemd/system/-.slice.d/README",
+        "ManagedOOMSwap=kill\n",
+    );
+    // Without systemd-oomd enabled nothing kills anything.
+    assert_eq!(summary(&tree, "SES-010"), []);
+    tree.link(
+        "/etc/systemd/system/multi-user.target.wants/systemd-oomd.service",
+        "/usr/lib/systemd/system/systemd-oomd.service",
+    );
+    assert_eq!(
+        summary(&tree, "SES-010"),
+        [
+            row(
+                "info",
+                "i3,sway",
+                "systemd-oomd is enabled and ManagedOOMMemoryPressure=kill covers user@.service, so under memory pressure it kills the whole session, not one program",
+                "/etc/systemd/system/user@.service.d/10-oomd.conf",
+                Some(2),
+                "To keep the session alive, override it in /etc/systemd/system/user@.service.d/ with `ManagedOOMMemoryPressure=auto`, or disable systemd-oomd.",
+            ),
+            row(
+                "info",
+                "i3,sway",
+                "systemd-oomd is enabled and ManagedOOMSwap=kill covers -.slice, so under memory pressure it kills the whole session, not one program",
+                "/usr/lib/systemd/system/-.slice.d/10-oomd.conf",
+                Some(2),
+                "To keep the session alive, override it in /etc/systemd/system/-.slice.d/ with `ManagedOOMSwap=auto`, or disable systemd-oomd.",
+            ),
+        ]
+    );
+}
+
+#[test]
+fn crash_reports_by_package_with_dates_uploads_and_ones_that_are_not_regoliths() {
+    let tree = Tree::new("crash-kinds");
+    let ilia = "/var/crash/ilia.1000.crash";
+    let trawld = "/var/crash/_usr_bin_trawld.1000.crash";
+    install(&tree, &[("trawld", &["/usr/bin/trawld"])]);
+    tree.file(
+        ilia,
+        "ProblemType: Hang\nDate: Tue Dec  1 10:38:19 2026\nPackage: ilia 0.15.0-1\n",
+    )
+    .file("/var/crash/ilia.1000.uploaded", "")
+    .file(
+        trawld,
+        "ProblemType: Crash\nExecutablePath: /usr/bin/trawld\nPackage: trawld 0.2.0-1\n",
+    )
+    .file("/var/crash/_usr_bin_trawld.1000.upload", "")
+    // Another program's crash, and a report that names no program at all.
+    .file(
+        "/var/crash/_usr_bin_foot.1000.crash",
+        "ProblemType: Crash\nExecutablePath: /usr/bin/foot\nPackage: foot 1.20-1\n",
+    )
+    .file("/var/crash/empty.1000.crash", "ProblemType: Crash\n");
+    assert_eq!(
+        summary(&tree, "SES-009"),
+        [
+            row(
+                "warning",
+                "i3,sway",
+                "/usr/bin/trawld (trawld) left a Crash report; the report records version 0.2.0-1, installed is 1.0-1; it is queued for upload",
+                trawld,
+                None,
+                &format!(
+                    "Read the report with `apport-cli {trawld}` and report the crash upstream if it recurs on the installed version; remove the report once handled."
+                ),
+            ),
+            row(
+                "warning",
+                "i3,sway",
+                "ilia (ilia) left a Hang report on Tue Dec  1 10:38:19 2026; the report records version 0.15.0-1, installed is not installed; it was uploaded",
+                ilia,
+                None,
+                &format!(
+                    "Read the report with `apport-cli {ilia}` and report the crash upstream if it recurs on the installed version; remove the report once handled."
+                ),
+            ),
+        ]
+    );
+}
+
+#[test]
+fn ilias_schema_not_compiled_or_compiled_before_it_changed() {
+    let tree = Tree::new("ilia-schema");
+    let xml = "/usr/share/glib-2.0/schemas/org.regolith-linux.ilia.gschema.xml";
+    let compiled = "/usr/share/glib-2.0/schemas/gschemas.compiled";
+    let fix = "Compile the schemas: `sudo glib-compile-schemas /usr/share/glib-2.0/schemas`.";
+    tree.file(xml, "<schemalist/>\n");
+    // Without ilia installed its schema is not judged.
+    assert_eq!(summary(&tree, "LNCH-003"), []);
+    install(&tree, &[("ilia", &[xml])]);
+    assert_eq!(
+        summary(&tree, "LNCH-003"),
+        [row(
+            "warning",
+            "i3,sway",
+            "gschemas.compiled is missing, so ilia's settings schema is not available and ilia does not start",
+            compiled,
+            None,
+            fix,
+        )]
+    );
+    let file = std::fs::File::create(tree.host(compiled)).unwrap();
+    let schema_time = std::fs::metadata(tree.host(xml))
+        .unwrap()
+        .modified()
+        .unwrap();
+    file.set_modified(schema_time - std::time::Duration::from_secs(60))
+        .unwrap();
+    let found = found(&tree, "LNCH-003");
+    assert_eq!(
+        found[0]["message"],
+        "gschemas.compiled is older than ilia's schema, so ilia runs with settings that do not match it"
+    );
+    assert_eq!(found[0]["evidence"][1]["path"], xml);
+    file.set_modified(schema_time + std::time::Duration::from_secs(60))
+        .unwrap();
+    assert_eq!(summary(&tree, "LNCH-003"), []);
+    tree.remove(xml);
+    assert_eq!(summary(&tree, "LNCH-003"), []);
+}
+
+#[test]
+fn a_path_from_environment_d_and_the_login_file_each_shell_reads() {
+    let tree = Tree::new("path-shells");
+    let conf = "/home/user/.config/environment.d/30-path.conf";
+    tree.file(conf, "PATH=/home/user/bin:$PATH\n")
+        .program("/home/user/bin/mytool")
+        .file("/home/user/.bash_login", "# login\n")
+        .file(
+            "/home/user/.local/share/applications/mytool.desktop",
+            "[Desktop Entry]\nType=Application\nName=My tool\nExec=mytool --flag\n",
+        );
+    let message = format!(
+        "`mytool`, named by the application /home/user/.local/share/applications/mytool.desktop, is not on the i3 and sway sessions' PATH; it is in /home/user/bin, which only {conf} adds, and the session does not read that file"
+    );
+    let fix = |shell: &str| {
+        tree.file(
+            "/etc/passwd",
+            &format!("user:x:1000:1000:U:/home/user:{shell}\n"),
+        );
+        let rows = summary(&tree, "LNCH-001");
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(
+            (&rows[0].1, &rows[0].2, &rows[0].3, rows[0].4),
+            (&"i3,sway".to_owned(), &message, &conf.to_owned(), Some(1))
+        );
+        rows[0].5.clone()
+    };
+    // bash reads the first of its login files that exists; zsh its own;
+    // sh .profile; a shell that is no login shell, none on Wayland.
+    assert_eq!(
+        fix("/bin/bash"),
+        "Append `export PATH=\"$HOME/bin:$PATH\"` to /home/user/.profile and /home/user/.bash_login."
+    );
+    assert_eq!(
+        fix("/usr/bin/zsh"),
+        "Append `export PATH=\"$HOME/bin:$PATH\"` to /home/user/.profile and /home/user/.zprofile."
+    );
+    assert_eq!(
+        fix("/bin/sh"),
+        "Append `export PATH=\"$HOME/bin:$PATH\"` to /home/user/.profile."
+    );
+    assert_eq!(
+        fix("/usr/sbin/nologin"),
+        "Add /home/user/bin to PATH in a file the session reads."
+    );
+}
+
+#[test]
+fn applications_missing_from_the_launcher_for_each_reason() {
+    let tree = Tree::new("apps-kinds");
+    tree.file(
+        "/home/user/.bashrc",
+        "if [ -d \"$HOME/bin\" ] ; then\n    PATH=\"$HOME/bin:$PATH\"\nfi\n",
+    )
+    .program("/home/user/bin/mytool")
+    .file(
+        "/usr/share/applications/foo.desktop",
+        "[Desktop Entry]\nType=Application\nName=Foo\nExec=foo\n",
+    )
+    .program("/usr/bin/foo")
+    .file(
+        "/home/user/.local/share/applications/foo.desktop",
+        "[Desktop Entry]\nType=Application\nName=Foo\nExec=foo\nHidden=true\n",
+    )
+    .file(
+        "/home/user/.local/share/applications/kdeonly.desktop",
+        "[Desktop Entry]\nType=Application\nName=K\nExec=foo\nOnlyShowIn=KDE;\n",
+    )
+    .file(
+        "/usr/share/applications/hidden.desktop",
+        "[Desktop Entry]\nType=Application\nName=H\nExec=foo\nHidden=true\n",
+    )
+    .file(
+        "/usr/share/applications/tool.desktop",
+        "[Desktop Entry]\nType=Application\nName=T\nExec=mytool\nTryExec=mytool\n",
+    )
+    .file(
+        "/usr/share/applications/absent.desktop",
+        "[Desktop Entry]\nType=Application\nName=A\nExec=absent-tool\nTryExec=absent-tool\n",
+    )
+    .file(
+        "/home/user/.config/autostart/tool.desktop",
+        "[Desktop Entry]\nType=Application\nName=T\nExec=mytool --start\n",
+    );
+    let user = "/home/user/.local/share/applications";
+    let apps = "/usr/share/applications";
+    let missing = |id: &str, why: &str| {
+        format!("{id} is missing from the i3 and sway sessions' applications: {why}")
+    };
+    let path_fix = "Append `export PATH=\"$HOME/bin:$PATH\"` to /home/user/.profile.";
+    assert_eq!(
+        summary(&tree, "LNCH-002"),
+        [
+            row(
+                "warning",
+                "i3,sway",
+                &missing(
+                    "foo.desktop",
+                    &format!("{user}/foo.desktop shadows {apps}/foo.desktop and hides it")
+                ),
+                &format!("{user}/foo.desktop"),
+                None,
+                &format!("Remove or correct {user}/foo.desktop, which hides the other entry."),
+            ),
+            row(
+                "warning",
+                "i3,sway",
+                &missing(
+                    "kdeonly.desktop",
+                    "its OnlyShowIn/NotShowIn keys exclude the session"
+                ),
+                &format!("{user}/kdeonly.desktop"),
+                None,
+                &format!("Adjust the OnlyShowIn/NotShowIn keys of {user}/kdeonly.desktop."),
+            ),
+            row(
+                "warning",
+                "i3,sway",
+                &missing(
+                    "absent.desktop",
+                    "its TryExec program is not on the session's PATH"
+                ),
+                &format!("{apps}/absent.desktop"),
+                None,
+                &format!(
+                    "Install the program {apps}/absent.desktop names in TryExec, or add its directory to PATH in a file the session reads."
+                ),
+            ),
+            row(
+                "warning",
+                "i3,sway",
+                &missing("hidden.desktop", "it is marked Hidden=true"),
+                &format!("{apps}/hidden.desktop"),
+                None,
+                &format!(
+                    "Remove the Hidden=true line from {apps}/hidden.desktop, or the file itself if it is your own."
+                ),
+            ),
+            row(
+                "warning",
+                "i3,sway",
+                &missing(
+                    "tool.desktop",
+                    "its TryExec program is not on the session's PATH"
+                ),
+                &format!("{apps}/tool.desktop"),
+                None,
+                path_fix,
+            ),
+        ]
+    );
+    let notes: Vec<serde_json::Value> = found(&tree, "LNCH-002")
+        .iter()
+        .map(|f| f["evidence"][0]["note"].clone())
+        .collect();
+    assert_eq!(
+        notes,
+        serde_json::json!(["shadowed", "not-shown", "try-exec", "hidden", "try-exec"])
+            .as_array()
+            .unwrap()
+            .clone()
+    );
+    // The program the autostart entry runs is in the folder only .bashrc
+    // adds, with the `if [ -d … ]` idiom.
+    assert_eq!(
+        summary(&tree, "LNCH-001"),
+        [row(
+            "warning",
+            "i3,sway",
+            "`mytool`, named by the autostart entry /home/user/.config/autostart/tool.desktop, is not on the i3 and sway sessions' PATH; it is in /home/user/bin, which only /home/user/.bashrc adds, and the session does not read that file",
+            "/home/user/.bashrc",
+            Some(2),
+            path_fix,
+        )]
+    );
+    // One fix adds the folder for both checks.
+    let out = tree.doctor(&["fix", "--yes"]);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        tree.read("/home/user/.profile").unwrap(),
+        "export PATH=\"$HOME/bin:$PATH\"\n"
+    );
+    assert!(summary(&tree, "LNCH-001").is_empty());
+}
