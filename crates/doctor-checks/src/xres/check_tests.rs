@@ -491,3 +491,65 @@ fn without_a_home_only_the_systems_look_is_judged() {
         assert!(check.run(&cx).unwrap().is_empty(), "{}", check.info().id);
     }
 }
+
+#[test]
+fn wallpaper_files_that_do_not_exist() {
+    const PICTURE: &str =
+        "/usr/share/backgrounds/codioful-formerly-gradienta-G084bO4wGDA-unsplash.jpg";
+    let t = tree();
+    t.file(
+        "/usr/share/regolith-look/default/root",
+        "regolith.wallpaper.file: /usr/share/backgrounds/regolith-default.png\n",
+    )
+    .file(
+        USER,
+        format!(
+            "regolith.wallpaper.file: {PICTURE}\n\
+             regolith.lockscreen.wallpaper.file: {PICTURE}\n\
+             !regolith.wallpaper.file: /usr/share/desktop-base/futureprototype-theme/wallpaper/gnome-background.xml\n"
+        ),
+    );
+    // Seen live: both sessions log that the path is invalid. The look's
+    // own wallpaper, outside the home, is not the user's to fix.
+    let fix = "fix ReportOnly: Correct the path in ~/.config/regolith3/Xresources to a picture that exists, or remove the line.";
+    assert_eq!(
+        found(&LookProblem, &t),
+        [
+            format!(
+                "Warning `regolith.wallpaper.file` names {PICTURE}, where nothing exists, so the session cannot show the wallpaper: it logs that the path is invalid\n  at {USER}:1 regolith.wallpaper.file: {PICTURE}\n  {fix}"
+            ),
+            format!(
+                "Warning `regolith.lockscreen.wallpaper.file` names {PICTURE}, where nothing exists, so the session cannot show the lock screen picture: it logs that the path is invalid\n  at {USER}:2 regolith.lockscreen.wallpaper.file: {PICTURE}\n  {fix}"
+            ),
+        ]
+    );
+    let sessions: Vec<Vec<Session>> = LookProblem
+        .run(&context(&t))
+        .unwrap()
+        .into_iter()
+        .map(|f| f.sessions)
+        .collect();
+    assert_eq!(sessions, [SESSIONS, SESSIONS]);
+
+    // The picture exists: nothing to say.
+    t.file(PICTURE, "jpeg");
+    assert!(found(&LookProblem, &t).is_empty());
+
+    // `~` stands for the home, as the session's loader expands it.
+    t.file(USER, "regolith.wallpaper.file: ~/Pictures/wall.png\n");
+    assert_eq!(
+        found(&LookProblem, &t),
+        [format!(
+            "Warning `regolith.wallpaper.file` names ~/Pictures/wall.png (/home/user/Pictures/wall.png), where nothing exists, so the session cannot show the wallpaper: it logs that the path is invalid\n  at {USER}:1 regolith.wallpaper.file: ~/Pictures/wall.png\n  {fix}"
+        )]
+    );
+    t.file("/home/user/Pictures/wall.png", "png");
+    assert!(found(&LookProblem, &t).is_empty());
+
+    // A folder of pictures, a relative path (it depends on where the
+    // session starts) and an empty value are not judged.
+    for value in ["~/Pictures", "Pictures/missing.png", ""] {
+        t.file(USER, format!("regolith.wallpaper.file: {value}\n"));
+        assert!(found(&LookProblem, &t).is_empty(), "{value}");
+    }
+}
