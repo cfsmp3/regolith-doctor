@@ -97,7 +97,7 @@ wm_checks! {
     DoubleExec = Cfg 6, Guided, BOTH, true, "The same daemon is started twice", bars::double_exec;
     /// CFG-007: Regolith 2 names and variables nothing defines. See
     /// `docs/checks/CFG-007.md`.
-    UndefinedVariable = Cfg 7, Guided, BOTH, true, "Regolith 2 names in user partials, or variables that are never defined", names::undefined;
+    UndefinedVariable = Cfg 7, Guided, BOTH, true, "Regolith 2 names in user partials, or variables that are never defined or break a command's quoting", names::undefined;
     /// CFG-012: a change that reaches one session only. See
     /// `docs/checks/CFG-012.md`.
     OneSession = Cfg 12, ReportOnly, BOTH, false, "Session parity: a change made for one session only", keys::one_session;

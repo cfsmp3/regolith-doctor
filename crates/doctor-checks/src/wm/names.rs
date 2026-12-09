@@ -3,12 +3,14 @@
 //! A user line that still holds a `$name` once the session's variables
 //! are replaced passes the name on as literal text; so does every line
 //! using a variable read from a resource Regolith 3 renamed (`i3-wm.*`
-//! became `wm.*`), whose value is then the line's default.
+//! became `wm.*`), whose value is then the line's default. An `exec`
+//! line that uses, inside shell quotes, a variable whose value holds that
+//! quote has its quoting broken before the shell reads it.
 
 use doctor_core::fix::{Edit, FileEdit, Proposal};
 use doctor_core::wm::lines::split_args;
 use doctor_core::wm::vars::leftovers;
-use doctor_core::wm::{File, Role};
+use doctor_core::wm::{File, Role, Variable};
 use doctor_core::{Context, Finding, FixClass, Severity};
 
 use super::{Facts, UndefinedVariable, is_home, line_evidence, proposal, session_name};
@@ -167,6 +169,231 @@ pub(super) fn undefined(_cx: &Context, facts: &Facts) -> Vec<Proposal> {
             proposals.push(proposal(finding, edits));
         }
         proposals.extend(shipped_left_behind(config));
+        proposals.extend(quoted_values(config));
+    }
+    proposals
+}
+
+/// The `$` signs of a command that sit inside shell quotes, each with
+/// the quote around it, as `/bin/sh` reads the text: a backslash outside
+/// quotes keeps the next character, single quotes keep everything up to
+/// the next single quote, and inside double quotes a backslash keeps a
+/// `"`, `\`, `$` or backquote after it.
+fn quoted_dollars(text: &str) -> Vec<(usize, char)> {
+    let mut out = Vec::new();
+    let mut quote: Option<char> = None;
+    let mut chars = text.char_indices().peekable();
+    while let Some((at, c)) = chars.next() {
+        match (quote, c) {
+            (None, '\\') => {
+                chars.next();
+            }
+            (None, '\'' | '"') => quote = Some(c),
+            (Some('"'), '\\') => {
+                if chars
+                    .peek()
+                    .is_some_and(|(_, n)| matches!(n, '"' | '\\' | '$' | '`'))
+                {
+                    chars.next();
+                }
+            }
+            (Some(q), c) if c == q => quote = None,
+            (Some(q), '$') => out.push((at, q)),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Whether a value put inside `quote`-quoted shell text breaks it, read
+/// the way `/bin/sh` reads it from inside that quote: the quoting breaks
+/// when a quote of the value that has other text on both sides is taken
+/// by the shell (it ends or opens quoting there and is dropped, as the
+/// quotes of `foreground='#3584E4'` in single quotes), when text the value
+/// takes out of the quotes holds a blank or a character the shell gives a
+/// meaning to, or when the value leaves the quoting changed for the rest
+/// of the line. Quotes at the edges that pair up, as in `"1"` (the default
+/// of Regolith's workspace names) put into double quotes, are harmless.
+fn breaks_quoting(value: &str, quote: char) -> bool {
+    let is_quote = |c: char| c == '\'' || c == '"';
+    let chars: Vec<char> = value.chars().collect();
+    let first = chars.iter().position(|&c| !is_quote(c));
+    let last = chars.iter().rposition(|&c| !is_quote(c));
+    let mut state = Some(quote);
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        match state {
+            None => match c {
+                '\\' => i += 1,
+                '\'' | '"' => {
+                    state = Some(c);
+                    if first.is_some_and(|f| f < i) && last.is_some_and(|l| l > i) {
+                        return true;
+                    }
+                }
+                c if c.is_whitespace()
+                    || matches!(
+                        c,
+                        '<' | '>' | '|' | '&' | ';' | '(' | ')' | '$' | '`' | '*' | '?' | '['
+                    ) =>
+                {
+                    return true;
+                }
+                _ => {}
+            },
+            Some('"') if c == '\\' => i += 1,
+            Some(q) if c == q => {
+                state = None;
+                if first.is_some_and(|f| f < i) && last.is_some_and(|l| l > i) {
+                    return true;
+                }
+            }
+            Some(_) => {}
+        }
+        i += 1;
+    }
+    state != Some(quote)
+}
+
+/// The workspace number of a variable when a definition of its name reads
+/// a Regolith workspace name (`wm.workspace.<NN>.name`): sway's root
+/// configuration sets the names again with `set $ws1 "$ws1"`.
+fn workspace_number(config: &doctor_core::wm::Config, variable: &Variable) -> Option<u32> {
+    config
+        .variables
+        .iter()
+        .filter(|v| v.name == variable.name)
+        .find_map(|v| {
+            v.resource
+                .as_ref()?
+                .key
+                .strip_prefix("wm.workspace.")?
+                .strip_suffix(".name")?
+                .parse()
+                .ok()
+        })
+}
+
+/// User `exec` and `exec_always` lines that use, inside shell quotes, a
+/// variable whose value holds that quote character. The window managers
+/// replace variables in the line before the shell reads it, so the quote
+/// in the value ends the quoting the line opened: Regolith's workspace
+/// names carry pango markup with single quotes
+/// (`<span foreground='#3584E4'>`), and `i3-msg 'workspace $ws1'` hands
+/// i3 a name with broken markup, which the bar then cannot show. One
+/// finding per line and session.
+fn quoted_values(config: &doctor_core::wm::Config) -> Vec<Proposal> {
+    let i3 = config.session != doctor_core::Session::Sway;
+    let mut proposals = Vec::new();
+    for exec in &config.execs {
+        let file = &config.files[exec.file];
+        if !is_home(config, file) {
+            continue;
+        }
+        let raw = config.raw(exec.file, exec.line);
+        // (name as written, quote, variable)
+        let mut broken: Vec<(String, char, &Variable)> = Vec::new();
+        for (at, quote) in quoted_dollars(raw) {
+            let after = &raw[at + 1..];
+            let starts = |name: &str| {
+                after.get(..name.len()).is_some_and(|head| {
+                    if i3 {
+                        head.eq_ignore_ascii_case(name)
+                    } else {
+                        head == name
+                    }
+                })
+            };
+            // The longest name that matches here is the one replaced.
+            let Some(len) = config
+                .variables
+                .iter()
+                .filter(|v| !v.name.is_empty() && starts(&v.name))
+                .map(|v| v.name.len())
+                .max()
+            else {
+                continue;
+            };
+            let written = &after[..len];
+            let variable = config.variables.iter().rev().find(|v| {
+                v.name.len() == len
+                    && starts(&v.name)
+                    && breaks_quoting(&v.value, quote)
+                    && exec.command.contains(v.value.as_str())
+            });
+            if let Some(variable) = variable {
+                if !broken.iter().any(|(n, q, _)| n == written && *q == quote) {
+                    broken.push((written.to_owned(), quote, variable));
+                }
+            }
+        }
+        if broken.is_empty() {
+            continue;
+        }
+        let quote_name = |q: char| if q == '\'' { "single" } else { "double" };
+        let names: Vec<String> = broken.iter().map(|(n, _, _)| format!("${n}")).collect();
+        let (_, quote, _) = broken[0];
+        let workspace = broken
+            .iter()
+            .find_map(|(_, _, v)| workspace_number(config, v));
+        let origin = config.origin(exec.file, exec.line);
+        let mut message = format!(
+            "{}:{}: {} {} inside {}-quoted shell text, and {} value holds that quote: the {} session puts variable values into the line before the shell reads it, so the quote in the value ends the quoting and the command runs with other text than written",
+            origin.path,
+            origin.line,
+            names.join(", "),
+            if names.len() == 1 {
+                "is used"
+            } else {
+                "are used"
+            },
+            quote_name(quote),
+            if names.len() == 1 { "its" } else { "each" },
+            session_name(config.session),
+        );
+        if workspace.is_some() {
+            message.push_str(&format!(
+                " (a workspace name: its markup reaches {} broken, and the bar cannot show it)",
+                session_name(config.session)
+            ));
+        }
+        let other = if quote == '\'' { '"' } else { '\'' };
+        let other_fits = broken
+            .iter()
+            .all(|(_, _, v)| !breaks_quoting(&v.value, other));
+        let mut fix = String::new();
+        if let Some(number) = workspace {
+            fix.push_str(&format!(
+                "Refer to the workspace by its number instead, as in `workspace number {number}`"
+            ));
+        }
+        if other_fits {
+            let alternative = format!(
+                "put the part with the variable in {} quotes, which the value does not break",
+                quote_name(other)
+            );
+            if fix.is_empty() {
+                let mut chars = alternative.chars();
+                let first = chars.next().map(|c| c.to_ascii_uppercase());
+                fix.extend(first);
+                fix.push_str(chars.as_str());
+            } else {
+                fix.push_str(", or ");
+                fix.push_str(&alternative);
+            }
+        }
+        if fix.is_empty() {
+            fix.push_str(
+                "Write the text out on the line instead of the variable, with its quotes escaped for the shell",
+            );
+        }
+        fix.push('.');
+        let finding = Finding::new(UndefinedVariable::ID, Severity::Warning, message)
+            .with_sessions(&[config.session])
+            .with_evidence(line_evidence(config, exec.file, exec.line))
+            .with_fix(FixClass::ReportOnly, fix);
+        proposals.push(proposal(finding, None));
     }
     proposals
 }
