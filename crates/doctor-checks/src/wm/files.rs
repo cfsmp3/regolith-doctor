@@ -16,6 +16,7 @@ use doctor_core::wm::partials::leftover_name;
 use doctor_core::wm::{Config, File, Model, Role, SHIPPED_ROOT, SkipReason, Wm};
 use doctor_core::{Context, Evidence, Finding, FixClass, Session, Severity};
 
+use super::names::{NEW_PREFIX, OLD_PREFIX};
 use super::{
     BOTH, Facts, Leftovers, NeverRead, SameName, file_evidence, is_home, is_user_partial, proposal,
     session_name,
@@ -88,6 +89,41 @@ fn shipped_named<'a>(config: &'a Config, name: &str) -> Vec<&'a File> {
         .iter()
         .filter(|f| f.kind == Role::Shipped && f.name() == name)
         .collect()
+}
+
+/// The lines a file gives its window manager, for comparing copies: no
+/// comments or blank lines, blanks collapsed, and the Regolith 2 resource
+/// names under their current ones.
+fn read_lines(bytes: &[u8], wm: Wm) -> Vec<String> {
+    logical(bytes, wm)
+        .into_iter()
+        .filter(|line| !line.comment && !line.is_blank())
+        .map(|line| {
+            line.text
+                .split_ascii_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .replace(OLD_PREFIX, NEW_PREFIX)
+        })
+        .collect()
+}
+
+/// Whether a user partial is a copy of the shipped partials of its name:
+/// at least a quarter of the lines it gives the window manager are theirs
+/// (blanks aside, Regolith 2 resource names read as the current ones),
+/// which covers a copy taken from an older release, where the shipped
+/// partial has changed many lines since. A file of comments only gives
+/// nothing, so moving it loses nothing. Any other file holds the user's
+/// own lines, which a move would stop loading.
+pub(super) fn is_copy(config: &Config, file: &File) -> bool {
+    let wm = Wm::of(config.session);
+    let mine = read_lines(&file.bytes, wm);
+    let shipped: Vec<String> = shipped_named(config, file.name())
+        .iter()
+        .flat_map(|f| read_lines(&f.bytes, wm))
+        .collect();
+    let theirs = mine.iter().filter(|line| shipped.contains(line)).count();
+    4 * theirs >= mine.len()
 }
 
 /// The user partials of `config` that CFG-002 reports, as indices into its
@@ -163,7 +199,10 @@ pub(super) fn same_name(cx: &Context, facts: &Facts) -> Vec<Proposal> {
             for shipped in &shipped {
                 finding = finding.with_evidence(file_evidence(shipped));
             }
-            let edit = facts.move_aside(file, wm);
+            // Only a copy goes aside: the user's own lines would stop
+            // loading.
+            let copy = is_copy(config, file);
+            let edit = copy.then(|| facts.move_aside(file, wm)).flatten();
             let finding = match (&edit, facts.disabled(file, wm)) {
                 (Some(_), Some(to)) => finding.with_fix(
                     FixClass::Guided,
@@ -171,6 +210,10 @@ pub(super) fn same_name(cx: &Context, facts: &Facts) -> Vec<Proposal> {
                         "Move {} to {to}, which nothing loads, and keep only the lines that differ from the shipped partial under another name.",
                         file.entry
                     ),
+                ),
+                _ if !copy => finding.with_fix(
+                    FixClass::ReportOnly,
+                    "Rename the user file: its lines are its own, not a copy of the shipped partial, and Regolith 3.5 loads it on top of the shipped one either way.",
                 ),
                 _ => finding.with_fix(
                     FixClass::ReportOnly,

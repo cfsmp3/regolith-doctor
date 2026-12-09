@@ -16,10 +16,10 @@ use doctor_core::{Context, Finding, FixClass, Severity};
 use super::{Facts, UndefinedVariable, is_home, line_evidence, proposal, session_name};
 
 /// The prefix of the resource names Regolith 2 used.
-const OLD_PREFIX: &str = "i3-wm.";
+pub(super) const OLD_PREFIX: &str = "i3-wm.";
 
 /// The prefix Regolith 3 uses instead.
-const NEW_PREFIX: &str = "wm.";
+pub(super) const NEW_PREFIX: &str = "wm.";
 
 /// Whether a line is a `set_from_resource` line reading a Regolith 2 key.
 fn reads_old_key(text: &str) -> Option<String> {
