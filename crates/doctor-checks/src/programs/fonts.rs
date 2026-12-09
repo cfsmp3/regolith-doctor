@@ -162,11 +162,11 @@ fn is_regolith_key(key: &str) -> bool {
 }
 
 /// Whether a value is written as a fontconfig pattern, the way Xft programs
-/// (urxvt, xterm, Emacs) take their font: an `xft:` prefix, a `:name=`
+/// (urxvt, st, Emacs) take their font: an `xft:` prefix, a `:name=`
 /// property (`Fira Code:size=10`), or a size after a dash (`Hack-11`).
 fn is_fontconfig_pattern(value: &str) -> bool {
     let value = value.trim();
-    if value.len() >= 4 && value[..4].eq_ignore_ascii_case("xft:") {
+    if value.get(..4).is_some_and(|head| head.eq_ignore_ascii_case("xft:")) {
         return true;
     }
     let property = value.split(':').skip(1).any(|part| {
@@ -473,6 +473,10 @@ mod tests {
         assert!(is_regolith_key("wm.bar.font"));
         assert!(is_regolith_key("gnome.terminal.font"));
         assert!(!is_fontconfig_pattern("Hack 10"));
+        // A value whose fourth byte falls inside a multi-byte character
+        // is read without a panic.
+        assert!(!is_fontconfig_pattern("文泉驿等宽微米黑 12"));
+        assert!(is_fontconfig_pattern("xft:文泉驿等宽微米黑:size=12"));
         assert!(!is_fontconfig_pattern("pango:Source Code Pro Medium 13"));
         assert!(!is_fontconfig_pattern("Noto Sans Mono - 10"));
     }
