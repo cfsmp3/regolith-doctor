@@ -27,7 +27,7 @@ When exactly one key that something reads is at the smallest edit distance (Leve
 
 With a suggestion, `regolith-doctor fix` asks whether to rename the key on its line to the suggested one; only the key's bytes change. Guided: applied only after confirmation. The rename is offered only when the file does not set the suggested key already and the line reads `key: value` literally (not through a macro or a continued line); otherwise, and without a suggestion, the finding is left to the user (`manual`).
 
-On an rpm system, `wm.program.1` to `wm.program.3` are read by the partial of regolith-wm-user-programs. While that package is not installed, the advice for those keys is to install it (`sudo dnf install regolith-wm-user-programs`) instead of removing the line, unless the enabled Regolith repositories are known not to offer it (see BAR-002 for how the doctor reads what they offer).
+On an rpm system, `wm.program.1` to `wm.program.3` are read by the partial of regolith-wm-user-programs. While that package is not installed, the advice for those keys is to install it (`sudo dnf install regolith-wm-user-programs`) instead of removing the line, unless the enabled Regolith repositories are known not to offer it (see BAR-002 for how the doctor reads what they offer). When the value names a Debian-only program that CFG-016 recognises and that does not resolve on the system, such as `/usr/lib/policykit-1-gnome/polkit-gnome-authentication-agent-1` or `x-terminal-emulator`, the advice also asks to replace it with its Fedora equivalent, in the words of CFG-016's advice. On Debian and Ubuntu the advice is unchanged.
 
 ## Sources
 

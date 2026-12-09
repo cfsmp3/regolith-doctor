@@ -214,22 +214,35 @@ fn install(package: &str) -> String {
     format!("sudo dnf install {package}")
 }
 
-/// What a word is, for the finding's message.
-fn what(word: &str, kind: &Debian) -> String {
+/// What a word is, as a noun phrase: it follows "is" in a line's message
+/// and stands in apposition to the word in a resource's message.
+fn describe(kind: &Debian) -> String {
     match kind {
-        Debian::Command(c) => format!("`{word}` is {}, which Fedora does not have", c.what),
-        Debian::Helper(_) => format!("`{word}` is a Debian path, which Fedora does not have"),
-        Debian::Snap(_) => format!("`{word}` is a Snap application that is not installed"),
+        Debian::Command(c) => format!("{}, which Fedora does not have", c.what),
+        Debian::Helper(_) => "a Debian path that Fedora does not have".to_owned(),
+        Debian::Snap(_) => "a Snap application that is not installed".to_owned(),
     }
 }
 
-/// What a word is, as an apposition after it in a sentence.
-fn apposition(word: &str, kind: &Debian) -> String {
-    match kind {
-        Debian::Command(c) => format!("`{word}`, {}, which Fedora does not have", c.what),
-        Debian::Helper(_) => format!("`{word}`, a Debian path, which Fedora does not have"),
-        Debian::Snap(_) => format!("`{word}`, a Snap application that is not installed"),
+/// For another check that reports a resource whose value names programs:
+/// on an rpm system, what CFG-016 would say about each Debian-only program
+/// of `value` that does not resolve, as sentences that ask for the Fedora
+/// equivalent; `None` on other systems or when there is none.
+pub(crate) fn replacement_advice(fs: &RootFs, home: Option<&str>, value: &str) -> Option<String> {
+    if !matches!(PackageSystem::of(fs), Ok(PackageSystem::Rpm)) {
+        return None;
     }
+    let sentences: Vec<String> = missing_words(fs, home, value)
+        .into_iter()
+        .map(|(word, kind)| {
+            format!(
+                "Then replace the program with its Fedora equivalent, since `{word}` is {}. {}",
+                describe(&kind),
+                advice(fs, home, &word, &kind)
+            )
+        })
+        .collect();
+    (!sentences.is_empty()).then(|| sentences.join(" "))
 }
 
 /// The Fedora advice for a word.
@@ -371,11 +384,13 @@ pub(super) fn debian_commands(cx: &Context, facts: &Facts) -> Vec<Proposal> {
             };
             let raw = config.raw(statement.file, statement.line);
             for (word, kind) in missing_words(&cx.fs, home, raw) {
-                let what = what(&word, &kind);
+                let what = describe(&kind);
                 report(
                     config.session,
                     line_evidence(config, statement.file, statement.line),
-                    &|path, line| format!("{what} at {path}:{line}, so the command fails"),
+                    &|path, line| {
+                        format!("`{word}` at {path}:{line} is {what}, so the command fails")
+                    },
                     &word,
                     &kind,
                     key,
@@ -400,13 +415,15 @@ pub(super) fn debian_commands(cx: &Context, facts: &Facts) -> Vec<Proposal> {
             }
             for (word, kind) in missing_words(&cx.fs, home, &var.value) {
                 let evidence = Evidence::file(definition.path.clone()).at_line(definition.line);
-                let what = apposition(&word, &kind);
+                let what = describe(&kind);
                 let key = &resource.key;
                 report(
                     config.session,
                     evidence,
                     &|path, line| {
-                        format!("`{key}` at {path}:{line} runs {what}, so the command fails")
+                        format!(
+                            "`{key}` at {path}:{line} runs `{word}`, {what}, so the command fails"
+                        )
                     },
                     &word,
                     &kind,

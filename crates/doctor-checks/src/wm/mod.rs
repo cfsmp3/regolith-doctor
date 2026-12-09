@@ -14,7 +14,7 @@
 //! nothing loads, and lines are changed by edits.
 
 mod bars;
-mod debian;
+pub(crate) mod debian;
 mod files;
 mod keys;
 mod lid;
