@@ -806,6 +806,48 @@ fn export_folders_are_judged_only_when_the_data_dirs_are_known() {
 }
 
 #[test]
+fn an_export_folder_fix_names_each_profile_once() {
+    let tree = Tree::new("exports-once");
+    let exports = "/var/lib/flatpak/exports/share";
+    tree.file(
+        &format!("{exports}/applications/org.example.App.desktop"),
+        "[Desktop Entry]\nType=Application\nName=App\nExec=/usr/bin/flatpak run org.example.App\n",
+    );
+    let message = format!(
+        "{exports} holds exported applications but is not in the i3 and sway sessions' XDG_DATA_DIRS, so the launcher does not list them"
+    );
+    let line = format!(
+        "export XDG_DATA_DIRS=\"${{XDG_DATA_DIRS:-/usr/local/share:/usr/share}}:{exports}\""
+    );
+    // Both sessions read ~/.profile: the fix names it once.
+    assert_eq!(
+        summary(&tree, "LNCH-002"),
+        [row(
+            "warning",
+            "i3,sway",
+            &message,
+            exports,
+            None,
+            &format!("Add `{line}` to /home/user/.profile."),
+        )]
+    );
+    // With ~/.bash_profile, sway's bash login reads it instead: each file
+    // is named, in the order of the sessions.
+    tree.file("/home/user/.bash_profile", "");
+    assert_eq!(
+        summary(&tree, "LNCH-002"),
+        [row(
+            "warning",
+            "i3,sway",
+            &message,
+            exports,
+            None,
+            &format!("Add `{line}` to /home/user/.profile and /home/user/.bash_profile."),
+        )]
+    );
+}
+
+#[test]
 fn a_path_only_bashrc_adds_reaches_the_session_through_profile() {
     let tree = Tree::new("path");
     tree.file("/home/user/.bashrc", "export PATH=\"$HOME/tools:$PATH\"\n")
