@@ -17,6 +17,8 @@
 //!   judged, the one with every resource at its default. A sway overwrite
 //!   whose new command is the old one is left out when the same run printed
 //!   a sway error: it comes from sway reading the file with the error again.
+//!   An overwrite by a binding carrying `--no-warn` is left out too: sway
+//!   logs it but shows no swaynag warning for it.
 //! - i3 variable messages name no file: the file is the last one i3 said it
 //!   was including, and the n-th such message of a file is the n-th line of
 //!   that file i3's variable pass rejects.
@@ -306,6 +308,9 @@ pub fn validate(
     };
     let mut rejected: HashMap<String, usize> = HashMap::new();
     for raw in raw {
+        if silenced_overwrite(&raw, defaults) {
+            continue;
+        }
         let mut message = attribute(raw, defaults, &mut sources, &mut rejected);
         if let (Some(staging), Some(names)) = (&staging, &names) {
             staging.map_back(names, &mut message);
@@ -1200,6 +1205,19 @@ fn attribute(
         }
     }
     message
+}
+
+/// Whether a sway overwrite is by a binding carrying `--no-warn`: sway
+/// still logs the overwrite, but shows no swaynag warning for it, so it
+/// is no message.
+fn silenced_overwrite(raw: &Raw, defaults: &Config) -> bool {
+    raw.kind == Kind::Overwrite
+        && same_key_binding(defaults, &raw.detail).is_some_and(|(origin, _)| {
+            defaults
+                .bindings
+                .iter()
+                .any(|b| b.origin == origin && b.has_flag("--no-warn"))
+        })
 }
 
 /// The binding a duplicate or overwrite message is about, and the earlier

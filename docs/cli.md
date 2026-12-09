@@ -652,6 +652,8 @@ A message printed again collapses into the first: i3 prints a duplicate binding 
 
 sway leaves a file with an error out of its list of files already included, so a later include of the same file reads it again. After an error in the partials, the root configuration's own `include $XDG_RUNTIME_DIR/regolith3/wm-partials/sway` line binds every key of them a second time, and sway prints an `Overwriting binding` for each, from a command to the same command. So when a sway run prints any other message (each is a sway error: a parse error, a bar id collision, a directory or an unreadable file), its overwrites whose old and new commands are the same are dropped. Every other overwrite stays, a user binding that replaces a shipped one with another command included, and without an error every overwrite stays. i3 is not affected.
 
+Whether or not the run printed an error, an overwrite by a binding that carries `--no-warn` is dropped: sway logs the overwrite with or without the flag, but shows no swaynag warning for it. The binding is the one attribution finds (see below); an overwrite matched to no single binding stays.
+
 ### Attribution
 
 Every message gets a `path` and a `line`, the file and the first physical line of the construct it concerns, or `null` where the doctor cannot tell; `wm_line` is the number the program printed.
