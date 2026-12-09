@@ -377,6 +377,59 @@ fn values_that_break_their_lines_are_reset_to_the_default() {
 }
 
 #[test]
+fn a_key_name_written_in_quotes_loses_its_quotes() {
+    // Seen live: `wm.binding.ws_next: "x"` keeps its quotes in the value,
+    // sway refuses the shipped binding line (`Unknown key or button
+    // '"x"'`) and shows its swaynag at every login, and i3 cannot press
+    // the key; the doctor only said that the key cannot be pressed.
+    let t = tree();
+    for root in ["/etc/regolith/i3/config", "/etc/regolith/sway/config"] {
+        let old = std::fs::read_to_string(t.path(root)).unwrap();
+        t.file(
+            root,
+            format!(
+                "{old}set_from_resource $ws_next wm.binding.ws_next n\nbindsym $mod+$ws_next workspace next\n"
+            ),
+        );
+    }
+    let text = "wm.binding.ws_next: \"x\"\n";
+    t.file(USER, text);
+    let proposals = WrongType.fixes(&context(&t)).unwrap();
+    let shown: Vec<String> = proposals
+        .iter()
+        .map(|p| crate::shown::finding(&p.finding))
+        .collect();
+    assert_eq!(
+        shown,
+        [format!(
+            "Warning `wm.binding.ws_next` names a key, but its value `\"x\"` keeps the quotes: the window manager takes `\"x\"` for the name of the key, which names no key, so sway rejects the line that binds it and i3 cannot press the key\n  at {USER}:1 wm.binding.ws_next: \"x\"\n  fix Guided: Remove the quotes, so that the key is `x`."
+        )]
+    );
+    assert_eq!(proposals[0].finding.sessions, [Session::I3, Session::Sway]);
+    assert_eq!(
+        proposals[0].repair,
+        splices(&[(USER, 20..23, b"\"x\"", b"x")])
+    );
+
+    // A value continued with a backslash is left to the user, and a key
+    // name without quotes, or a quoted value of a key no binding presses,
+    // is no key name in quotes.
+    t.file(USER, "wm.binding.ws_next: \"\\\nx\"\n");
+    let proposals = WrongType.fixes(&context(&t)).unwrap();
+    assert_eq!(proposals.len(), 1, "{proposals:#?}");
+    assert_eq!(proposals[0].repair, doctor_core::fix::Repair::None);
+    assert_eq!(
+        proposals[0].finding.fixes[0].summary,
+        "Write the value without quotes: `wm.binding.ws_next: x`."
+    );
+    t.file(
+        USER,
+        "wm.binding.ws_next: x\nwm.program.lock_i3: \"i3lock\"\n",
+    );
+    assert!(WrongType.fixes(&context(&t)).unwrap().is_empty());
+}
+
+#[test]
 fn suggestions_renames_types_workspaces_and_the_look() {
     let t = tree();
     with_readers(&t);
