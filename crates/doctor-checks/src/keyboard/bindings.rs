@@ -177,12 +177,56 @@ fn workspace_hint(binding: &Binding) -> Option<String> {
     })
 }
 
-fn evidence(binding: &Binding) -> doctor_core::Evidence {
+/// A binding as evidence: its place and its `bindsym` line, variables
+/// replaced.
+pub(super) fn evidence(binding: &Binding) -> doctor_core::Evidence {
     at(
         &binding.place.path,
         Some(binding.place.line),
-        format!("bindsym {} {}", binding.written, binding.command),
+        format!(
+            "bindsym {} {}",
+            binding.written,
+            shown_command(&binding.command)
+        ),
     )
+}
+
+/// A binding's command as the evidence shows it. sway's `set` keeps the
+/// quotes of its value, so a quoted value used inside quotes
+/// (`set $ws1 "1"`, then `workspace number "$ws1"`) comes out doubled,
+/// `""1""`; it is shown once, `"1"`. Only the display changes, not what is
+/// matched.
+fn shown_command(command: &str) -> String {
+    let mut out = String::with_capacity(command.len());
+    let mut rest = command;
+    while let Some(at) = rest.find(['"', '\'']) {
+        let quote = char::from(rest.as_bytes()[at]);
+        out.push_str(&rest[..at]);
+        rest = &rest[at..];
+        out.push(quote);
+        match doubled(rest, quote) {
+            Some((value, after)) => {
+                out.push_str(value);
+                out.push(quote);
+                rest = after;
+            }
+            None => rest = &rest[1..],
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// The value of a doubled quote at the start of `text` (`""1""` gives `1`)
+/// and the text after it. An empty value, or one with blanks at its ends,
+/// is two quoted strings side by side (`"" ""`), not a doubled one.
+fn doubled(text: &str, quote: char) -> Option<(&str, &str)> {
+    let pair = if quote == '"' { "\"\"" } else { "''" };
+    let inner = text.strip_prefix(pair)?;
+    let end = inner.find(pair)?;
+    let value = &inner[..end];
+    let plain = !value.is_empty() && value.trim() == value && !value.contains(quote);
+    plain.then_some((value, &inner[end + pair.len()..]))
 }
 
 /// The level-1 keysym of the keypad key whose NumLock level (level 2) is

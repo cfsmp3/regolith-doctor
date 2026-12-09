@@ -12,7 +12,7 @@ use doctor_core::program::{self, Program};
 use doctor_core::xkb::keysym;
 use doctor_core::{CheckError, Evidence, FixClass, Session, Severity};
 
-use super::{LockSafety, SESSIONS};
+use super::{LockSafety, SESSIONS, bindings};
 use crate::desktop::{Desktop, at, finding};
 use crate::packager::Packager;
 use crate::wm_view::{WmConfig, split_words};
@@ -58,16 +58,7 @@ fn unlocked_media_keys(config: &WmConfig, out: &mut Vec<Proposal>) {
         if bound.is_empty() || bound.iter().any(|b| b.locked) {
             continue;
         }
-        let evidence = bound
-            .iter()
-            .map(|b| {
-                at(
-                    &b.place.path,
-                    Some(b.place.line),
-                    format!("bindsym {} {}", b.written, b.command),
-                )
-            })
-            .collect();
+        let evidence = bound.iter().copied().map(bindings::evidence).collect();
         out.push(Proposal::manual(finding(
             LockSafety::ID,
             Severity::Warning,
