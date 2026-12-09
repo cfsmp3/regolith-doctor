@@ -204,7 +204,7 @@ fn a_user_folder_without_blocks_leaves_the_bar_empty() {
     let tree = tree();
     i3(&tree);
     tree.dir(CONF_D);
-    let hidden = "The i3xrocks folder /home/user/.config/regolith3/i3xrocks/conf.d loads completely, so the 1 shipped blocks of /usr/share/i3xrocks/conf.d are not shown";
+    let hidden = "The i3xrocks folder /home/user/.config/regolith3/i3xrocks/conf.d loads completely, so the shipped block of /usr/share/i3xrocks/conf.d is not shown";
     let found = proposals(&BarFiles, &tree);
     assert_eq!(
         messages(&found),
@@ -244,6 +244,14 @@ fn a_user_folder_without_blocks_leaves_the_bar_empty() {
             ev(SHIPPED_CONF_D, None, "the shipped folder, not read"),
         ]
     );
+    // Two shipped blocks are counted.
+    let second = format!("{SHIPPED_CONF_D}/90_date");
+    tree.file(&second, "[date]\ninterval=60\n");
+    assert_eq!(
+        messages(&proposals(&BarFiles, &tree))[1],
+        "The i3xrocks folder /home/user/.config/regolith3/i3xrocks/conf.d loads completely, so the 2 shipped blocks of /usr/share/i3xrocks/conf.d are not shown"
+    );
+    std::fs::remove_file(tree.path(&second)).unwrap();
     // Files that define no block say so; with no shipped block nothing is
     // hidden.
     tree.file(&format!("{CONF_D}/10_globals"), "interval=5\n")
