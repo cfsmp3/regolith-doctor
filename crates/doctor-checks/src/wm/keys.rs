@@ -43,7 +43,7 @@ fn shipped_twin(config: &Config, at: usize, wm: Wm) -> Option<usize> {
 
 /// The edit that inserts ` --no-warn` right after the `bindsym` or
 /// `bindcode` keyword of a binding's line.
-fn no_warn(config: &Config, binding: &Binding) -> Option<FileEdit> {
+pub(super) fn no_warn(config: &Config, binding: &Binding) -> Option<FileEdit> {
     let file = &config.files[binding.file];
     let line = &file.lines[binding.line];
     let bytes = &file.bytes[line.range.clone()];

@@ -176,16 +176,14 @@ fn a_sway_only_duplicate_gets_no_warn() {
     t.file(&format!("{UC}/50_keys"), "  bindsym Mod4+q exec mine\n");
     let proposals = DuplicateBinding.fixes(&context(&t)).unwrap();
     assert_eq!(proposals.len(), 1);
-    let Repair::Edits(edits) = &proposals[0].repair else {
-        panic!("{:?}", proposals[0].repair);
-    };
-    assert_eq!(
-        edits[0].edit,
-        Edit::Splice {
+    assert!(
+        matches!(&proposals[0].repair, Repair::Edits(edits) if edits[0].edit == Edit::Splice {
             range: 9..9,
             expect: Vec::new(),
             with: b" --no-warn".to_vec()
-        }
+        }),
+        "{:?}",
+        proposals[0].repair
     );
 }
 
@@ -313,15 +311,13 @@ fn execs_regolith_2_names_and_parity() {
     );
     let execs = DoubleExec.fixes(&context(&t)).unwrap();
     assert_eq!(execs.len(), 2);
-    let Repair::Edits(edits) = &execs[0].repair else {
-        panic!("{:?}", execs[0].repair);
-    };
-    let Edit::Splice { with, .. } = &edits[0].edit else {
-        panic!();
-    };
-    assert_eq!(
-        with,
-        b"# exec --no-startup-id rofication-daemon \\\n#   --x"
+    assert!(
+        matches!(&execs[0].repair, Repair::Edits(edits) if matches!(
+            &edits[0].edit,
+            Edit::Splice { with, .. } if with == b"# exec --no-startup-id rofication-daemon \\\n#   --x"
+        )),
+        "{:?}",
+        execs[0].repair
     );
 
     let names = UndefinedVariable.fixes(&context(&t)).unwrap();
@@ -780,5 +776,382 @@ fn parity_advice_never_proposes_a_missing_program() {
     assert_eq!(
         found[0].fixes[0].summary,
         "Put `wm.program.terminal: /usr/bin/foot` into ~/.config/regolith3/Xresources instead."
+    );
+}
+
+fn shown(check: &dyn Check, t: &TempTree) -> Vec<String> {
+    crate::shown::proposals(&check.fixes(&context(t)).unwrap())
+}
+
+const KEEP_ONE: &str = "fix ReportOnly: Keep one bar block: remove or turn off the partials holding the others.\n  repair None";
+
+#[test]
+fn bars_without_a_user_partial_to_move() {
+    // Two shipped bars in sway; in i3 a bar in the packaged root next to
+    // the shipped one: nothing the doctor may move.
+    let t = tree(BOTH_INSTALLED);
+    t.file(
+        "/usr/share/regolith/sway/config.d/71_bar2",
+        "bar {\n  id second\n}\n",
+    )
+    .file("/etc/regolith/i3/config", format!("{ROOT_I3}bar {{\n}}\n"));
+    assert_eq!(
+        shown(&SecondBar, &t),
+        [
+            format!(
+                "Warning the i3 session draws 2 bars: the shipped bar-0 (/usr/share/regolith/i3/config.d/70_bar:2) and the other bar-1 (/etc/regolith/i3/config:7)\n  at /usr/share/regolith/i3/config.d/70_bar:2\n  at /etc/regolith/i3/config:7\n  {KEEP_ONE}"
+            ),
+            format!(
+                "Warning the sway session draws 2 bars: the shipped bar-0 (/usr/share/regolith/sway/config.d/70_bar:1), second (/usr/share/regolith/sway/config.d/71_bar2:1)\n  at /usr/share/regolith/sway/config.d/70_bar:1\n  at /usr/share/regolith/sway/config.d/71_bar2:1\n  {KEEP_ONE}"
+            ),
+        ]
+    );
+}
+
+#[test]
+fn a_user_root_configuration_with_its_own_bars_hides_the_shipped_partials() {
+    let t = tree(BOTH_INSTALLED);
+    t.file(
+        "/home/user/.config/regolith3/i3/config",
+        "include ~/.config/regolith3/i3/config.d/*\n",
+    )
+    .file(&format!("{UI}/10_a"), "bar {\n}\n")
+    .file(&format!("{UI}/20_b"), "bar {\n}\n");
+    assert_eq!(
+        shown(&SecondBar, &t),
+        [format!(
+            "Warning the i3 session draws 2 bars: the user's bar-0 ({UI}/10_a:1), bar-1 ({UI}/20_b:1)\n  at {UI}/10_a:1\n  at {UI}/20_b:1\n  {KEEP_ONE}"
+        )]
+    );
+    // Nothing defines $mod or $alt: no modifier is judged.
+    assert!(shown(&LiteralModifiers, &t).is_empty());
+    assert_eq!(
+        shown(&NeverRead, &t),
+        [
+            "Warning the i3 session reads the user root configuration /home/user/.config/regolith3/i3/config, which leaves out 3 shipped partial(s) that /etc/regolith/i3/config would load\n  at /home/user/.config/regolith3/i3/config\n  at /usr/share/regolith/common/config.d/15_base\n  at /usr/share/regolith/common/config.d/82_daemon\n  at /usr/share/regolith/i3/config.d/70_bar\n  fix ReportOnly: Remove the user root configuration and put your changes into partials under ~/.config/regolith3, or include the shipped folders from it.\n  repair None"
+        ]
+    );
+}
+
+#[test]
+fn partials_of_a_session_that_is_not_installed() {
+    // Only i3: the sway folder and the classic sway file are nobody's.
+    let t = tree(&["regolith-session-flashback", "regolith-wm-config"]);
+    t.file(&format!("{US}/50_x"), "bindsym Mod4+x nop\n")
+        .file(&format!("{US}/.hidden"), "")
+        .file("/home/user/.config/sway/config", "");
+    assert_eq!(
+        shown(&NeverRead, &t),
+        [format!(
+            "Info {US} holds partials, but the sway session is not installed, so nothing reads them\n  at {US}\n  fix ReportOnly: Move partials meant for both sessions to ~/.config/regolith3/common-wm/config.d.\n  repair None"
+        )]
+    );
+    // A folder with hidden files only holds no partial.
+    std::fs::remove_file(t.path(&format!("{US}/50_x"))).unwrap();
+    assert!(shown(&NeverRead, &t).is_empty());
+}
+
+#[test]
+fn with_the_partial_helper_a_user_partial_replaces_or_switches_off() {
+    let t = tree(BOTH_INSTALLED);
+    t.file(
+        "/etc/regolith/i3/config",
+        "include $(/usr/bin/regolith-wm-partials i3)\n",
+    )
+    .file(&format!("{UI}/70_bar"), "bar {\n}\n")
+    .file(&format!("{UC}/15_base"), "");
+    let both = format!(
+        "at {UC}/15_base\n  at /usr/share/regolith/common/config.d/15_base [regolith-wm-config]"
+    );
+    assert_eq!(
+        shown(&SameName, &t),
+        [
+            format!(
+                "Info {UI}/70_bar takes the place of the shipped partial /usr/share/regolith/i3/config.d/70_bar in the i3 session; the shipped partial defines $bar_font, which the user file does not\n  at {UI}/70_bar\n  at /usr/share/regolith/i3/config.d/70_bar\n  fix ReportOnly: Nothing to do: with the partial helper a user partial replaces the shipped one of its name.\n  repair None"
+            ),
+            format!(
+                "Info {UC}/15_base switches the shipped partial /usr/share/regolith/common/config.d/15_base off in the i3 session; the shipped partial defines $term, which the user file does not\n  {both}\n  fix ReportOnly: Nothing to do: an empty user file or a link to /dev/null turns the shipped partial of its name off.\n  repair None"
+            ),
+            // sway still loads both.
+            format!(
+                "Warning {UC}/15_base bears the name of the shipped partial /usr/share/regolith/common/config.d/15_base, but Regolith 3.5 loads both: the user file is read on top of the shipped one instead of replacing it; the shipped partial defines $term, which the user file does not\n  {both}\n  fix Guided: Move {UC}/15_base to /home/user/.config/regolith3/common-wm/disabled/15_base, which nothing loads, and keep only the lines that differ from the shipped partial under another name.\n  repair Edits([FileEdit {{ path: \"{UC}/15_base\", edit: Move {{ to: \"/home/user/.config/regolith3/common-wm/disabled/15_base\" }} }}])"
+            ),
+        ]
+    );
+    // The directory and leftover rules are the additive model's.
+    t.dir(&format!("{UI}/snippets"))
+        .file(&format!("{UI}/30_nav~"), "bindsym Mod4+F1 nop\n");
+    assert!(shown(&NeverRead, &t).is_empty());
+    assert!(shown(&Leftovers, &t).is_empty());
+}
+
+#[test]
+fn a_shipped_leftover_is_reported_but_not_moved() {
+    let t = tree(BOTH_INSTALLED);
+    t.file(
+        "/usr/share/regolith/common/config.d/15_base~",
+        "bindsym Mod4+F1 nop\n",
+    );
+    let one = "Warning /usr/share/regolith/common/config.d/15_base~ is a leftover by its name, yet the include loads it like any other partial, doubling what it holds\n  at /usr/share/regolith/common/config.d/15_base~\n  fix ReportOnly: Remove the leftover, or move it out of the partial folder.\n  repair None";
+    assert_eq!(shown(&Leftovers, &t), [one, one]);
+}
+
+#[test]
+fn mode_bindings_and_common_lines_only_sway_reads() {
+    let t = tree(BOTH_INSTALLED);
+    t.file(
+        "/usr/share/regolith/common/config.d/20_mode",
+        "mode \"resize\" {\n  bindsym Escape mode default\n}\n",
+    )
+    .file(
+        &format!("{UC}/50_mode"),
+        "mode \"resize\" {\n  bindsym Escape mode default\n}\ninput * xkb_layout us\nbindswitch lid:on nop\nbindsym --locked Mod4+F7 nop\n",
+    )
+    .file(
+        &format!("{UI}/50_only"),
+        "bindsym Mod4+F8 nop\nset $v $nothing\n",
+    );
+    assert_eq!(
+        shown(&DuplicateBinding, &t),
+        [format!(
+            "Warning bindsym Escape in mode \"resize\" at {UC}/50_mode:2 overwrites the shipped binding at /usr/share/regolith/common/config.d/20_mode:2, and sway shows a swaynag warning about it at every login\n  at {UC}/50_mode:2\n  at /usr/share/regolith/common/config.d/20_mode:2\n  fix ReportOnly: In i3, which reads this file too, the earlier binding keeps the key: remove the user binding or bind it to another key.\n  repair None"
+        )]
+    );
+    let sway_line = |line: u32, why: &str| {
+        format!(
+            "Warning {UC}/50_mode:{line} is read by both sessions, but {why}\n  at {UC}/50_mode:{line}\n  fix ReportOnly: Move the line to ~/.config/regolith3/sway/config.d.\n  repair None"
+        )
+    };
+    let input = sway_line(
+        4,
+        "`input` is a sway directive, and i3 reports a configuration error for it",
+    );
+    let switch = sway_line(
+        5,
+        "i3 reads `bindswitch` as a `bind` line whose key it cannot parse, so the binding never takes effect",
+    );
+    let locked = sway_line(
+        6,
+        "--locked only sway understands; i3 merges unknown words into the keysym, so the binding never fires there",
+    );
+    assert_eq!(
+        shown(&OneSession, &t),
+        [
+            format!(
+                "Warning bindsym Mod4+F8 at {UI}/50_only:1 sits in the i3 folder, and nothing binds that key in the sway session\n  at {UI}/50_only:1\n  fix ReportOnly: Move the binding to ~/.config/regolith3/common-wm/config.d if it is meant for both sessions.\n  repair None"
+            ),
+            input.clone(),
+            input,
+            switch.clone(),
+            switch,
+            locked.clone(),
+            locked,
+        ]
+    );
+    // A variable used in a `set` line is left to the line that uses it.
+    assert!(shown(&UndefinedVariable, &t).is_empty());
+}
+
+#[test]
+fn a_literal_modifier_against_the_default_of_a_resource() {
+    let t = tree(BOTH_INSTALLED);
+    t.file(
+        "/usr/share/regolith/common/config.d/15_base",
+        "set_from_resource $mod wm.mod Mod1\nset_from_resource $alt wm.alt Mod1\nbindsym $mod+Return exec x\n",
+    )
+    .file(&format!("{UI}/50_keys"), "bindsym Mod4+Mod1+F3 nop\n");
+    assert_eq!(
+        shown(&LiteralModifiers, &t),
+        [format!(
+            "Warning bindsym Mod1+Mod4+F3 at {UI}/50_keys:1 spells out Mod4 and Mod1 while wm.mod is Mod1, so it lands on another key than the bindings written with $mod and $alt\n  at {UI}/50_keys:1\n  at - wm.mod is Mod1, the default of /usr/share/regolith/common/config.d/15_base:1\n  fix ReportOnly: Write $mod or $alt instead of the literal modifier.\n  repair None"
+        )]
+    );
+}
+
+#[test]
+fn a_user_partial_the_doctor_cannot_move_is_only_reported() {
+    // A same-name partial whose include entry lies outside the home (a
+    // state the model does not produce) is reported without a move.
+    let t = tree(BOTH_INSTALLED);
+    t.file(&format!("{UI}/70_bar"), "bar {\n}\n");
+    let cx = context(&t);
+    let mut facts = Facts::gather(&cx);
+    let file = facts.configs[0]
+        .files
+        .iter_mut()
+        .find(|f| f.path == format!("{UI}/70_bar"))
+        .unwrap();
+    file.entry = "/srv/70_bar".into();
+    let found = files::same_name(&cx, &facts);
+    assert_eq!(found.len(), 1);
+    assert_eq!(
+        crate::shown::proposal(&found[0]).lines().last(),
+        Some("  repair None")
+    );
+    assert!(
+        crate::shown::proposal(&found[0]).contains(
+            "fix ReportOnly: Rename the user file, keeping only the lines that differ from the shipped partial."
+        )
+    );
+}
+
+#[test]
+fn sway_variables_are_compared_by_case() {
+    let t = tree(BOTH_INSTALLED);
+    t.file(
+        "/usr/share/regolith/sway/config.d/70_bar",
+        "set $font mono\nset $Font Mono\nbar {\n}\n",
+    )
+    .file(&format!("{US}/70_bar"), "set $font sans\nbar {\n}\n");
+    let found = shown(&SameName, &t);
+    assert_eq!(found.len(), 1);
+    assert!(
+        found[0].contains("; the shipped partial defines $Font, which the user file does not"),
+        "{}",
+        found[0]
+    );
+}
+
+#[test]
+fn a_user_root_that_includes_every_shipped_folder_and_no_home() {
+    let t = tree(BOTH_INSTALLED);
+    t.file("/home/user/.config/regolith3/i3/config", ROOT_I3)
+        .file(
+            "/etc/regolith/i3/config",
+            format!("{ROOT_I3}include /nowhere/*\n"),
+        );
+    assert!(shown(&NeverRead, &t).is_empty());
+    // Without a home there is no user folder to look into.
+    let t = tree(&["regolith-session-flashback", "regolith-wm-config"]);
+    let cx = Context::new(RootFs::new(t.root()).unwrap());
+    assert!(NeverRead.fixes(&cx).unwrap().is_empty());
+}
+
+#[test]
+fn duplicates_the_doctor_cannot_add_no_warn_to() {
+    // A binding in a user root configuration (no partial folder) is
+    // reported without an edit.
+    let t = tree(BOTH_INSTALLED);
+    t.file(
+        "/home/user/.config/regolith3/sway/config",
+        format!(
+            "{}bindsym Mod4+q exec mine\n",
+            ROOT_I3.replace("/i3/", "/sway/")
+        ),
+    )
+    .file(
+        &format!("{US}/97_lid"),
+        "bindswitch --locked --reload lid:on exec swaylock\n",
+    );
+    let found = shown(&DuplicateBinding, &t);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(
+        found[0].starts_with("Warning bindsym Mod4+q at /home/user/.config/regolith3/sway/config:7 overwrites the shipped binding at /usr/share/regolith/common/config.d/15_base:3"),
+        "{}",
+        found[0]
+    );
+    assert!(found[0].ends_with("repair None"), "{}", found[0]);
+    // `--no-warn` goes only after a `bindsym` or `bindcode` keyword.
+    let facts = Facts::gather(&context(&t));
+    let sway = facts.config(Session::Sway).unwrap();
+    let binding = sway.bindings.iter().find(|b| b.key == "lid:on").unwrap();
+    assert_eq!(keys::no_warn(sway, binding), None);
+    let binding = sway.bindings.iter().find(|b| b.key == "q").unwrap();
+    assert!(keys::no_warn(sway, binding).is_some());
+    // The lid binding replaces the clamshell partial's, naming no panel.
+    let lid = shown(&LidSwitch, &t);
+    assert_eq!(lid.len(), 1);
+    assert!(
+        lid[0].contains("and Regolith's clamshell handling of the lid stops\n"),
+        "{}",
+        lid[0]
+    );
+}
+
+#[test]
+fn keys_both_sessions_bind_and_lines_only_i3_reads() {
+    // i3 alone: a sway directive in common-wm is read by i3 only.
+    let t = tree(&["regolith-session-flashback", "regolith-wm-config"]);
+    t.file(&format!("{UC}/50_x"), "output * bg #000000 solid_color\n");
+    let found = shown(&OneSession, &t);
+    assert_eq!(found.len(), 1);
+    assert!(
+        found[0].contains("`output` is a sway directive"),
+        "{}",
+        found[0]
+    );
+    // A key in the i3 folder that sway binds too is no parity problem; an
+    // exec without a program is no daemon.
+    // A missing include and a directory outside a partial folder are no
+    // directory finding.
+    let t = tree(BOTH_INSTALLED);
+    t.file(
+        &format!("{UI}/50_q"),
+        "bindsym Mod4+q exec mine\nexec\nexec --no-startup-id /usr/bin/mine-daemon\n",
+    )
+    .file(
+        "/etc/regolith/i3/config",
+        format!("{ROOT_I3}include /nowhere/x\ninclude /etc/regolith/i3/*\n"),
+    )
+    .dir("/etc/regolith/i3/snippets");
+    assert!(shown(&OneSession, &t).is_empty());
+    assert!(shown(&DoubleExec, &t).is_empty());
+    assert!(shown(&NeverRead, &t).is_empty());
+}
+
+#[test]
+fn a_sway_duplicate_in_the_sway_folder_gets_no_warn() {
+    let t = tree(BOTH_INSTALLED);
+    t.file(&format!("{US}/50_q"), "bindsym Mod4+q exec mine\n");
+    let found = shown(&DuplicateBinding, &t);
+    assert_eq!(found.len(), 1);
+    assert!(
+        found[0].ends_with(&format!(
+            "fix Guided: Add --no-warn to the user binding: it wins under sway anyway, and the flag silences the swaynag warning.\n  repair Edits([FileEdit {{ path: \"{US}/50_q\", edit: Splice {{ range: 7..7, expect: [], with: [32, 45, 45, 110, 111, 45, 119, 97, 114, 110] }} }}])"
+        )),
+        "{}",
+        found[0]
+    );
+}
+
+#[test]
+fn parity_advice_for_settings_and_for_a_debian_default_with_nothing_installed() {
+    // A setting that is no program: the Xresources line serves both
+    // sessions.
+    let t = tree(BOTH_INSTALLED);
+    t.file(
+        "/usr/share/regolith/common/config.d/40_gaps",
+        "set_from_resource $gaps wm.gaps.inner.size 5\n",
+    )
+    .file(
+        &format!("{UI}/40_gaps"),
+        "set_from_resource $gaps wm.gaps.inner.size 10\n",
+    );
+    let found = findings(&OneSession, &t);
+    assert_eq!(found.len(), 1);
+    assert_eq!(
+        found[0].fixes[0].summary,
+        "Put `wm.gaps.inner.size: 10` into ~/.config/regolith3/Xresources instead."
+    );
+    assert!(
+        found[0].message.contains(
+            "whereas the Xresources line `wm.gaps.inner.size: 10` would serve both sessions"
+        ),
+        "{}",
+        found[0].message
+    );
+    // Fedora: the user's copy of the Debian terminal, and the shipped
+    // default is not installed either.
+    let t = fedora_tree(vec![]);
+    std::fs::remove_file(t.path("/usr/bin/xdg-terminal-exec")).unwrap();
+    t.file(
+        &format!("{UI}/15_base_launchers"),
+        "set_from_resource $term wm.program.terminal /usr/bin/x-terminal-emulator\n",
+    );
+    let found = findings(&OneSession, &t);
+    assert_eq!(found.len(), 1);
+    assert_eq!(
+        found[0].fixes[0].summary,
+        "Remove the line, and install a program for `wm.program.terminal`: neither /usr/bin/x-terminal-emulator nor the shipped default `/usr/bin/xdg-terminal-exec` is installed."
     );
 }
