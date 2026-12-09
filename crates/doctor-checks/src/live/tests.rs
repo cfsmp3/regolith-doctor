@@ -1006,6 +1006,52 @@ fn running_config_deleted_unreadable_or_not_a_file() {
 }
 
 #[test]
+fn loaded_resources_judge_the_last_line_of_a_name() {
+    let tree = tree();
+    tree.file(
+        "/home/u/.config/regolith3/Xresources",
+        "gtk.font_name: JetBrains Mono 20\nother: x\ngtk.font_name: Tahoma 12\nc.d: 1\nc.d: 2\nc.d: 3\n",
+    );
+    let cx = context(
+        &tree,
+        Some(Session::I3),
+        &[(
+            probe::X11_RESOURCES,
+            json!("gtk.font_name:\tTahoma 12\nother:\tx\nc.d:\t4"),
+        )],
+    );
+    // xrdb keeps the last line of a name: the earlier ones are not loaded,
+    // so they are not compared.
+    let proposals = LoadedResources.fixes(&cx).unwrap();
+    assert_eq!(proposals.len(), 1);
+    let finding = &proposals[0].finding;
+    assert_eq!(
+        finding.message,
+        "c.d is \"3\" in /home/u/.config/regolith3/Xresources but \"4\" in the running session"
+    );
+    assert_eq!(finding.evidence[0].line, Some(6));
+    assert_eq!(finding.evidence[1].note.as_deref(), Some("loaded: 4"));
+    // The lines the last one replaces are named.
+    let earlier: Vec<(Option<u32>, Option<&str>)> = finding.evidence[2..]
+        .iter()
+        .map(|e| (e.line, e.note.as_deref()))
+        .collect();
+    assert_eq!(
+        earlier,
+        [
+            (
+                Some(4),
+                Some("c.d is set again on line 6, which replaces this line")
+            ),
+            (
+                Some(5),
+                Some("c.d is set again on line 6, which replaces this line")
+            ),
+        ]
+    );
+}
+
+#[test]
 fn loaded_resources_without_a_home_a_file_or_an_answer() {
     let tree = tree();
     let answer = [(probe::TRAWL_RESOURCES, json!("a.b :\t2"))];
