@@ -13,6 +13,7 @@ mod origin;
 mod repair;
 mod series;
 mod system;
+mod universe;
 mod upgrade;
 
 use doctor_core::fix::Proposal;
@@ -122,6 +123,9 @@ apt_checks! {
     /// APT-010: insecure source options or apt settings. See
     /// `docs/checks/APT-010.md`.
     InsecureOverride = 10, Guided, "Leftover insecure apt overrides for the Regolith host", insecure::run, fixes: insecure::fixes;
+    /// APT-011: Ubuntu's universe component is not enabled, while Regolith
+    /// needs packages from it. See `docs/checks/APT-011.md`.
+    Universe = 11, Guided, "Ubuntu's universe component is not enabled", universe::run;
 }
 
 /// The findings of a list of proposals.
@@ -392,12 +396,12 @@ mod tests {
     }
 
     #[test]
-    fn ten_checks_with_the_documented_classes() {
+    fn eleven_checks_with_the_documented_classes() {
         let ids: Vec<(String, FixClass)> = checks()
             .iter()
             .map(|c| (c.info().id.to_string(), c.info().fix_class))
             .collect();
-        assert_eq!(ids.len(), 10);
+        assert_eq!(ids.len(), 11);
         for (id, class) in ids {
             let report_only = id == "APT-004" || id == "APT-008";
             assert_eq!(class == FixClass::ReportOnly, report_only, "{id}");

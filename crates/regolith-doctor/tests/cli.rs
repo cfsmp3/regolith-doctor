@@ -41,6 +41,7 @@ fn clean_system_exits_zero_with_an_empty_report() {
             "APT-008",
             "APT-009",
             "APT-010",
+            "APT-011",
             "BAR-001",
             "BAR-002",
             "BAR-003",
@@ -191,7 +192,7 @@ fn text_output_names_the_check_and_the_file() {
     assert!(text.contains("ENV-001 error [i3, sway]:"), "{text}");
     assert!(text.contains("at /proc/sys/kernel/arch"), "{text}");
     assert!(
-        text.contains("89 checks run: 1 error, 0 warnings, 0 info"),
+        text.contains("90 checks run: 1 error, 0 warnings, 0 info"),
         "{text}"
     );
 }
@@ -204,7 +205,7 @@ fn area_filter_runs_only_that_area() {
     assert!(
         String::from_utf8(out.stdout)
             .unwrap()
-            .contains("10 checks run: 0 errors, 0 warnings, 0 info")
+            .contains("11 checks run: 0 errors, 0 warnings, 0 info")
     );
     let out = doctor(&["check", "--root", root.to_str().unwrap(), "--area", "env"]);
     assert_eq!(out.status.code(), Some(2));
@@ -231,7 +232,7 @@ fn apt_checks_can_be_selected_by_id_and_session() {
     assert_eq!(json["checks"], serde_json::json!(["APT-001", "APT-010"]));
     // Nine checks concern one session only: SES-003, PWR-001, DISP-001,
     // BAR-006 and BAR-007 sway, COMP-003, COMP-004, INPUT-001 and BAR-001 i3.
-    for (session, count) in [("i3", 84), ("sway", 85)] {
+    for (session, count) in [("i3", 85), ("sway", 86)] {
         let out = doctor(&["--json", "check", "--root", root, "--session", session]);
         let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
         assert_eq!(json["checks"].as_array().unwrap().len(), count, "{session}");
@@ -266,7 +267,7 @@ fn explain_json_has_title_and_status() {
 
 #[test]
 fn explain_covers_every_apt_check() {
-    for n in 1..=10 {
+    for n in 1..=11 {
         let id = format!("APT-{n:03}");
         let out = doctor(&["explain", &id.to_lowercase()]);
         assert_eq!(out.status.code(), Some(0), "{id}");
@@ -460,6 +461,7 @@ fn link_loops_fail_only_the_checks_that_need_the_file() {
             "APT-003",
             "APT-005",
             "APT-009",
+            "APT-011",
             "COMP-002",
             "COMP-003",
             "INPUT-001",
@@ -488,7 +490,7 @@ fn link_loops_fail_only_the_checks_that_need_the_file() {
             "SES-010"
         ]
     );
-    assert_eq!(json["checks"].as_array().unwrap().len(), 89);
+    assert_eq!(json["checks"].as_array().unwrap().len(), 90);
     assert_eq!(json["findings"][0]["id"], "APT-002");
 }
 
