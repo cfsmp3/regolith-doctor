@@ -88,8 +88,15 @@ pub(crate) fn differ(live: &Live<'_>) -> Result<Vec<Proposal>, CheckError> {
     };
     let probe_name = view::resources_probe(live.session);
     let mut proposals = Vec::new();
-    for literal in literals(&text) {
-        if !is_plain_name(&literal.name) {
+    let literals: Vec<Literal> = literals(&text)
+        .into_iter()
+        .filter(|l| is_plain_name(&l.name))
+        .collect();
+    for (index, literal) in literals.iter().enumerate() {
+        // The loaded database keeps the last line of a name; the earlier
+        // ones were replaced and are not compared.
+        let (before, after) = (&literals[..index], &literals[index + 1..]);
+        if after.iter().any(|l| l.name == literal.name) {
             continue;
         }
         let loaded = database
@@ -112,14 +119,20 @@ pub(crate) fn differ(live: &Live<'_>) -> Result<Vec<Proposal>, CheckError> {
                 "not loaded".to_owned(),
             ),
         };
-        let finding = live
+        let mut finding = live
             .finding(LoadedResources::ID, Severity::Warning, message)
             .with_evidence(at(&path, Some(literal.line)))
-            .with_evidence(probe(probe_name, note))
-            .with_fix(
-                LoadedResources::FIX_CLASS,
-                format!("Run `{REFRESH}` in the session to load the file again."),
-            );
+            .with_evidence(probe(probe_name, note));
+        for replaced in before.iter().filter(|l| l.name == literal.name) {
+            finding = finding.with_evidence(at(&path, Some(replaced.line)).with_note(format!(
+                "{} is set again on line {}, which replaces this line",
+                literal.name, literal.line
+            )));
+        }
+        let finding = finding.with_fix(
+            LoadedResources::FIX_CLASS,
+            format!("Run `{REFRESH}` in the session to load the file again."),
+        );
         proposals.push(Proposal {
             finding,
             repair: Repair::Command(Command {

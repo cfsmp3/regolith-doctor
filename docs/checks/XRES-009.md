@@ -19,7 +19,7 @@ The only file compared is `~/.config/regolith3/Xresources`, and only its literal
 
 The loaded database is, on **i3**, the `RESOURCE_MANAGER` property of the X11 root window, one `name:\tvalue` per line; on **sway**, the trawl daemon's `Query("")` on the session bus, one `name :\tvalue` per line, sorted by name. In both, a line's value starts after the first colon and the blanks that follow it.
 
-One warning per literal line whose name the loaded database does not have, or whose value there differs; values are compared with surrounding blanks trimmed. A name set on two lines is judged on each. The evidence is the file and the line, then the resource probe (`x11.resources` or `trawl.resources`) with the loaded value (`loaded: …`) or `not loaded`.
+One warning per literal line whose name the loaded database does not have, or whose value there differs; values are compared with surrounding blanks trimmed. A name set on more than one line is judged on its last line only: the session's database keeps the last value, as `xrdb` does, so the earlier lines are replaced, not unloaded. The evidence is the file and the line, then the resource probe (`x11.resources` or `trawl.resources`) with the loaded value (`loaded: …`) or `not loaded`, then each earlier line of the same name, noting that the last line replaces it.
 
 ## Fix
 
