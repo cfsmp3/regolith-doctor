@@ -1131,7 +1131,9 @@ fn mode_bindings_and_common_lines_only_sway_reads() {
     .file(
         &format!("{UI}/50_only"),
         "bindsym Mod4+F8 nop\nset $v $nothing\n",
-    );
+    )
+    // The home configures both sessions, so they are compared.
+    .file(&format!("{US}/90_mine"), "# sway only\n");
     assert_eq!(
         shown(&DuplicateBinding, &t),
         [format!(
@@ -1347,7 +1349,9 @@ fn parity_advice_for_settings_and_for_a_debian_default_with_nothing_installed() 
     .file(
         &format!("{UI}/40_gaps"),
         "set_from_resource $gaps wm.gaps.inner.size 10\n",
-    );
+    )
+    // The home configures both sessions, so they are compared.
+    .file(&format!("{US}/90_mine"), "# sway only\n");
     let found = findings(&OneSession, &t);
     assert_eq!(found.len(), 1);
     assert_eq!(
@@ -1368,7 +1372,8 @@ fn parity_advice_for_settings_and_for_a_debian_default_with_nothing_installed() 
     t.file(
         &format!("{UI}/15_base_launchers"),
         "set_from_resource $term wm.program.terminal /usr/bin/x-terminal-emulator\n",
-    );
+    )
+    .file(&format!("{US}/90_mine"), "# sway only\n");
     let found = findings(&OneSession, &t);
     assert_eq!(found.len(), 1);
     assert_eq!(
