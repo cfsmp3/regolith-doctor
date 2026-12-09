@@ -12,7 +12,11 @@
 //! - no look folder at all (an error);
 //! - `regolith.wallpaper.file` or `regolith.lockscreen.wallpaper.file`
 //!   set in the home to a path where nothing exists: the session logs
-//!   that the path is invalid and shows no picture from it (a warning).
+//!   that the path is invalid and shows no picture from it (a warning);
+//! - another resource that names a file (a stylesheet, a theme, a
+//!   compositor configuration, the look loader) set in the home to a path
+//!   inside another user's home where nothing exists, as copied from
+//!   someone else's files: what reads it cannot load it (a warning).
 //!
 //! The session scripts fall back to the default look when the setting
 //! names no directory, so the session still looks like Regolith: the user
@@ -267,6 +271,7 @@ pub(super) fn run(cx: &Context) -> Result<Vec<Finding>, CheckError> {
         }
     }
     findings.extend(missing_wallpapers(cx, &facts));
+    findings.extend(paths_in_other_homes(cx, &facts));
     Ok(findings)
 }
 
@@ -362,9 +367,190 @@ fn missing_wallpapers(cx: &Context, facts: &Facts) -> Vec<Finding> {
         .collect()
 }
 
+/// Which sessions read a resource that names a file.
+#[derive(Debug, Clone, Copy)]
+enum ReadBy {
+    /// The sessions whose window manager configuration reads it with
+    /// `set_from_resource` (the catalogue).
+    Catalogue,
+    /// Programs of these sessions, which read it with `xrescat` or
+    /// `trawlcat`.
+    Programs(&'static [Session]),
+}
+
+/// A resource whose value is the path of a file, besides the look and the
+/// wallpapers judged above.
+struct PathKey {
+    key: &'static str,
+    /// What goes wrong when nothing is at the path.
+    effect: &'static str,
+    read_by: ReadBy,
+    /// A file in the home that, when it exists, is read instead of the
+    /// resource.
+    own_file: Option<&'static str>,
+}
+
+/// The resources Regolith 3.5 reads as the path of a file:
+/// `ilia.stylesheet` (20_ilia of both sessions and regolith-ftue),
+/// `rofi.theme` (20_rofi of regolith-i3-rofi), the compositor
+/// configurations (the `init` scripts of regolith-compositor-picom-glx and
+/// regolith-compositor-compton-glx, which read their own file in the home
+/// first) and `regolith.look.loader` (the session scripts and
+/// `regolith-look`).
+const PATH_KEYS: &[PathKey] = &[
+    PathKey {
+        key: "ilia.stylesheet",
+        effect: "ilia, the launcher, cannot load that stylesheet",
+        read_by: ReadBy::Programs(&[Session::I3, Session::Sway]),
+        own_file: None,
+    },
+    PathKey {
+        key: "rofi.theme",
+        effect: "rofi cannot load that theme",
+        read_by: ReadBy::Catalogue,
+        own_file: None,
+    },
+    PathKey {
+        key: "regolith.compositor.picom.config",
+        effect: "picom cannot read that configuration",
+        read_by: ReadBy::Programs(&[Session::I3]),
+        own_file: Some(".config/regolith3/picom/config"),
+    },
+    PathKey {
+        key: "regolith.compositor.compton.config",
+        effect: "compton cannot read that configuration",
+        read_by: ReadBy::Programs(&[Session::I3]),
+        own_file: Some(".config/regolith3/compton/config"),
+    },
+    PathKey {
+        key: "regolith.look.loader",
+        effect: "the session and `regolith-look` cannot run that look loader",
+        read_by: ReadBy::Programs(&[Session::I3, Session::Sway]),
+        own_file: None,
+    },
+];
+
+/// The other user's home `path` lies in: with the home `/home/user`, a
+/// path `/home/<name>/...` whose `<name>` is not `user` lies in
+/// `/home/<name>`. `None` for a home directly under `/`, whose siblings
+/// are system folders, not homes.
+fn other_home(home: &str, path: &str) -> Option<String> {
+    let (parent, _) = home.rsplit_once('/')?;
+    if parent.is_empty() {
+        return None;
+    }
+    let (name, _) = path
+        .strip_prefix(parent)?
+        .strip_prefix('/')?
+        .split_once('/')?;
+    let other = format!("{parent}/{name}");
+    (!name.is_empty() && other != home).then_some(other)
+}
+
+/// Resources of [`PATH_KEYS`] set in the home to a path inside another
+/// user's home where nothing exists. Such a value comes from someone
+/// else's files, and it cannot resolve for this user.
+///
+/// A key counts in the sessions that read it ([`ReadBy`]), and not while
+/// its own file in the home exists. Each session reads the value as with
+/// the wallpapers: i3 as `xrescat` prints it, sway exactly as stored.
+fn paths_in_other_homes(cx: &Context, facts: &Facts) -> Vec<Finding> {
+    let Some(home) = &facts.home else {
+        return Vec::new();
+    };
+    // (setting, key, path, other home) → sessions.
+    let mut found: Vec<(Definition, &PathKey, String, String, Vec<Session>)> = Vec::new();
+    for path_key in PATH_KEYS {
+        if let Some(own) = path_key.own_file {
+            let own = format!("{}/{own}", home.home.trim_end_matches('/'));
+            if cx.fs.kind(&own).ok() == Some(FileKind::File) {
+                continue;
+            }
+        }
+        for session in [Session::I3, Session::Sway] {
+            let reads = match path_key.read_by {
+                ReadBy::Catalogue => facts
+                    .readers(cx, session)
+                    .iter()
+                    .any(|r| r.key == path_key.key),
+                ReadBy::Programs(sessions) => sessions.contains(&session),
+            };
+            if !reads {
+                continue;
+            }
+            let Some(entry) = facts.session(session).lookup(path_key.key.as_bytes()) else {
+                continue;
+            };
+            let def = &entry.definition;
+            if !facts.in_home(&def.path) {
+                continue;
+            }
+            let path = match session {
+                Session::Sway => text(&def.value),
+                _ => text(&xrm::xlib_value(&def.value)),
+            };
+            let Some(other) = other_home(&home.home, &path) else {
+                continue;
+            };
+            if cx.fs.kind(&path).ok() != Some(FileKind::Missing) {
+                continue;
+            }
+            match found.iter_mut().find(|(d, k, ..)| {
+                d.path == def.path && d.line == def.line && k.key == path_key.key
+            }) {
+                Some((.., sessions)) => sessions.push(session),
+                None => found.push((def.clone(), path_key, path, other, vec![session])),
+            }
+        }
+    }
+    found
+        .into_iter()
+        .map(|(def, path_key, path, other, sessions)| {
+            finding(
+                LookProblem::ID,
+                Severity::Warning,
+                &sessions,
+                format!(
+                    "`{}` names {path}, inside another user's home ({other}), where nothing exists for this user, so {}",
+                    path_key.key, path_key.effect
+                ),
+                Evidence::file(&def.path)
+                    .at_line(def.line)
+                    .with_note(format!("{}: {}", text(&def.name), text(&def.value))),
+                FixClass::ReportOnly,
+                format!(
+                    "Replace the path in {} with one in your home, or remove the line.",
+                    home.tilde(&def.path)
+                ),
+            )
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn other_homes_are_the_siblings_of_the_home() {
+        let other = |home: &str, path: &str| other_home(home, path);
+        assert_eq!(
+            other("/home/user", "/home/someone/.config/ilia.css").as_deref(),
+            Some("/home/someone")
+        );
+        assert_eq!(
+            other("/var/home/user", "/var/home/x/a").as_deref(),
+            Some("/var/home/x")
+        );
+        // The home itself, a path outside the parent, an empty name and
+        // the bare folder of a home are not paths into another home.
+        for path in ["/home/user/a", "/usr/share/a", "/home//a", "/home/someone"] {
+            assert_eq!(other("/home/user", path), None, "{path}");
+        }
+        // A home directly under `/` has system folders as siblings.
+        assert_eq!(other("/root", "/usr/share/a"), None);
+        assert_eq!(other("/", "/usr/share/a"), None);
+    }
 
     #[test]
     fn the_look_advice_names_only_offered_packages_on_rpm() {
