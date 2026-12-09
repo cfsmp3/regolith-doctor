@@ -338,6 +338,60 @@ fn an_undefined_variable_is_not_the_layouts_fault() {
 }
 
 #[test]
+fn the_evidence_shows_a_quoted_value_once() {
+    // sway's `set` keeps the quotes of its value, so `"$ws9"` reads
+    // `""9""` once replaced: the evidence shows the value once, quoted.
+    // Two empty strings side by side stay as written.
+    let tree = system(&[]);
+    tree.file(
+        &format!("{HOME}/.config/regolith3/sway/config.d/50_mine"),
+        "set $ws9 \"9\"\nbindsym $mod+odiaeresis workspace number \"$ws9\"\n\
+         bindsym $mod+adiaeresis workspace number $ws9\n\
+         bindsym $mod+udiaeresis exec notify-send \"\" \"\"\n",
+    );
+    let found = run(&tree, &UnreachableBindings);
+    let notes: Vec<Option<&str>> = found
+        .iter()
+        .flat_map(|f| f.evidence.iter().map(|e| e.note.as_deref()))
+        .collect();
+    assert_eq!(
+        notes,
+        [
+            Some("bindsym $mod+odiaeresis workspace number \"9\""),
+            Some("bindsym $mod+adiaeresis workspace number \"9\""),
+            Some("bindsym $mod+udiaeresis exec notify-send \"\" \"\""),
+        ],
+        "{:#?}",
+        messages(&found)
+    );
+}
+
+#[test]
+fn the_lock_evidence_shows_a_quoted_value_once() {
+    // A media key without --locked whose command uses a quoted value
+    // inside quotes: the evidence shows the value once, quoted.
+    let tree = system(&[]);
+    tree.file(
+        &format!("{HOME}/.config/regolith3/sway/config.d/70_media"),
+        "set $sink \"@DEFAULT_SINK@\"\nbindsym XF86AudioMute exec pactl set-sink-mute \"$sink\" toggle\n",
+    );
+    let found = run(&tree, &LockSafety);
+    let notes: Vec<Option<&str>> = found
+        .iter()
+        .filter(|f| f.severity == Severity::Warning)
+        .flat_map(|f| f.evidence.iter().map(|e| e.note.as_deref()))
+        .collect();
+    assert_eq!(
+        notes,
+        [Some(
+            "bindsym XF86AudioMute exec pactl set-sink-mute \"@DEFAULT_SINK@\" toggle"
+        )],
+        "{:#?}",
+        messages(&found)
+    );
+}
+
+#[test]
 fn a_binding_whose_press_sway_matches_raw_for_another_is_reported() {
     let tree = system(&[(SOURCES, sources(&[("xkb", "fr")]))]);
     tree.file(
