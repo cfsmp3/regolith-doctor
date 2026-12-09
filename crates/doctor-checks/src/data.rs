@@ -863,11 +863,16 @@ mod tests {
     #[test]
     fn fedora_table_parses_and_answers_lookups() {
         let f = fedora();
-        assert_eq!(f.commands.len(), 8);
+        assert_eq!(f.commands.len(), 9);
         let apt = f.command("apt").unwrap();
         assert_eq!(
             (apt.fedora.as_str(), apt.position),
             ("dnf", Position::Command)
+        );
+        let query = f.command("dpkg-query").unwrap();
+        assert_eq!(
+            (query.fedora.as_str(), query.position),
+            ("rpm", Position::Any)
         );
         assert_eq!(
             f.command("x-terminal-emulator").unwrap().position,

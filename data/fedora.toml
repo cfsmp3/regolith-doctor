@@ -65,6 +65,14 @@ package = ""
 what = "Debian's package tool"
 position = "command"
 
+# Scripts ask it whether a package is installed (`dpkg-query -W`), often
+# after `if`; unlike the words above it is never an ordinary word.
+[[commands]]
+debian = "dpkg-query"
+fedora = "rpm"
+package = ""
+what = "Debian's package query tool"
+
 # Helpers Debian keeps under /usr/lib/<multiarch>/ or a package folder of
 # /usr/lib, by file name, with where Fedora has them. `instead` is set when
 # Fedora lacks the program and another one stands in.

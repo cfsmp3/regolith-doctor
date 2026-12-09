@@ -497,6 +497,16 @@ mod tests {
         assert_eq!(command("apt", true), Some("dnf"));
         assert_eq!(command("apt", false), None);
         assert_eq!(command("dpkg", true), Some("rpm"));
+        // dpkg-query is no ordinary word: it counts after `if` too.
+        assert_eq!(command("dpkg-query", true), Some("rpm"));
+        assert_eq!(command("dpkg-query", false), Some("rpm"));
+        assert_eq!(command("/usr/bin/dpkg-query", false), Some("rpm"));
+        let found: Vec<&str> = words("if dpkg-query -W regolith-desktop; then")
+            .into_iter()
+            .filter(|w| classify(w.text, w.command).is_some())
+            .map(|w| w.text)
+            .collect();
+        assert_eq!(found, ["dpkg-query"]);
         assert_eq!(command("/opt/x/x-terminal-emulator", false), None);
         assert_eq!(command("gnome-terminal", true), None);
         assert_eq!(
