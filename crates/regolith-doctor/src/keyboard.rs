@@ -156,13 +156,14 @@ pub fn keyboard(
         }
     }
     if global.json {
-        crate::print_json(&Document {
+        let doc = Document {
             schema_version: SCHEMA_VERSION,
             sessions: entries
                 .iter()
                 .map(|(name, origin, keymap)| (*name, EntryDoc::new(origin.as_ref(), keymap)))
                 .collect(),
-        })?;
+        };
+        crate::print_json(&doc)?;
     } else {
         for (name, origin, keymap) in &entries {
             print_text(name, origin.as_ref(), keymap);

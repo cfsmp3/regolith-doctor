@@ -199,12 +199,17 @@ fn flag(value: Option<bool>) -> &'static str {
     }
 }
 
-fn print_text(doc: &LiveDoc) {
-    let source = match doc.source {
+/// Where the session data came from, as the text says it.
+fn source_text(source: Option<Source>) -> &'static str {
+    match source {
         Some(Source::Live) => "the running session",
         Some(Source::Snapshot) => "a snapshot",
         None => "nothing",
-    };
+    }
+}
+
+fn print_text(doc: &LiveDoc) {
+    let source = source_text(doc.source);
     match doc.session {
         Some(session) => println!("session: {session} (from {source})"),
         None => println!("session: none found"),
@@ -295,5 +300,17 @@ fn print_text(doc: &LiveDoc) {
     match &doc.journal {
         Some(entries) => println!("journal: {} entries", entries.len()),
         None => println!("journal: unknown"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_source_is_named_in_words() {
+        assert_eq!(source_text(Some(Source::Live)), "the running session");
+        assert_eq!(source_text(Some(Source::Snapshot)), "a snapshot");
+        assert_eq!(source_text(None), "nothing");
     }
 }

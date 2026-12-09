@@ -136,3 +136,70 @@ fn without_a_layout_each_session_gets_the_default() {
     );
     assert_eq!(doc["sessions"]["sway"]["rmlvo"]["layout"], "us");
 }
+
+fn text(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+#[test]
+fn text_lists_each_layout_and_the_error_of_one_it_cannot_compile() {
+    let tree = Tree::new("text-explicit");
+    let out = tree.doctor(&["keyboard", "--layout", "fr,xx", "--variant", "azerty"]);
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(
+        text(&out),
+        "explicit:\n  rules evdev, model pc105, layout fr,xx, variant azerty, options \n  keycodes evdev, types complete, compat complete, symbols pc+fr(azerty)+xx:2+inet(evdev)\n  fr(azerty):\n    9: Escape\n    10: ampersand 1\n    15: minus 6\n  xx: error: no symbols xx\n"
+    );
+}
+
+#[test]
+fn text_names_where_each_session_got_its_layout() {
+    let tree = Tree::new("text-sessions");
+    let out = tree.doctor(&["keyboard"]);
+    assert_eq!(out.status.code(), Some(0));
+    let session = |name: &str| {
+        format!(
+            "{name}: from default\n  rules evdev, model pc105, layout us, variant , options \n  keycodes evdev, types complete, compat complete, symbols pc+us+inet(evdev)\n  us:\n    9: Escape\n    10: 1 exclam\n    15: 6 asciicircum\n"
+        )
+    };
+    assert_eq!(text(&out), session("i3") + &session("sway"));
+}
+
+#[test]
+fn a_missing_or_unreadable_rules_file_is_an_error() {
+    let tree = Tree::new("no-rules");
+    std::fs::remove_file(tree.0.join("usr/share/X11/xkb/rules/evdev")).unwrap();
+    let out = tree.doctor(&["keyboard", "--layout", "us"]);
+    assert_eq!(out.status.code(), Some(3));
+    assert!(out.stdout.is_empty());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        "regolith-doctor: cannot compile the keymap: there is no rules file evdev\n"
+    );
+    let tree = Tree::new("unreadable-rules");
+    let rules = tree.0.join("usr/share/X11/xkb/rules/evdev");
+    std::fs::set_permissions(&rules, std::os::unix::fs::PermissionsExt::from_mode(0o000)).unwrap();
+    let tree2 = Tree::new("unreadable-session");
+    tree2.file(
+        "/usr/share/xsessions/regolith-x11.desktop",
+        "[Desktop Entry]\n",
+    );
+    std::fs::set_permissions(
+        tree2.0.join("usr/share/xsessions/regolith-x11.desktop"),
+        std::os::unix::fs::PermissionsExt::from_mode(0o000),
+    )
+    .unwrap();
+    let out = tree2.doctor(&["keyboard"]);
+    assert_eq!(out.status.code(), Some(3));
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        "regolith-doctor: cannot read `/usr/share/xsessions/regolith-x11.desktop`: Permission denied (os error 13)\n"
+    );
+    // The tests run as an unprivileged user, who may not read it.
+    let out = tree.doctor(&["keyboard", "--session", "i3"]);
+    assert_eq!(out.status.code(), Some(3));
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        "regolith-doctor: cannot read `/usr/share/X11/xkb/rules/evdev`: Permission denied (os error 13)\n"
+    );
+}

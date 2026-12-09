@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use doctor_core::session::env::{Origin, Scope, Value, Var};
 use doctor_core::session::envfile::is_valid_name;
 use doctor_core::session::{Inputs, SessionModel, autostart, notify, portal};
-use doctor_core::{Context, ExitStatus, RootFs, Session};
+use doctor_core::{Context, ExitStatus, RootFs};
 use serde::Serialize;
 
 use crate::Failure;
@@ -200,12 +200,10 @@ pub fn session(global: &Global, which: SessionArg, vars: &[String]) -> Result<Ex
             continue;
         }
         let model = SessionModel::build(&inputs, spec).map_err(error)?;
-        let key = match spec.session {
-            Session::I3 => "i3",
-            Session::Sway => "sway",
-            Session::Gnome => "gnome",
-        };
-        sessions.insert(key.to_owned(), session_doc(&inputs, &model, vars)?);
+        sessions.insert(
+            spec.session.to_string(),
+            session_doc(&inputs, &model, vars)?,
+        );
     }
     let doc = Doc {
         schema_version: SCHEMA_VERSION,

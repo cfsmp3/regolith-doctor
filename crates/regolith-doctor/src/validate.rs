@@ -85,6 +85,12 @@ fn exit_status(results: &[Validation]) -> ExitStatus {
 }
 
 fn print_text(result: &Validation) {
+    print!("{}", text(result));
+}
+
+/// The text form of one session's validation: a head line, then a line
+/// per message.
+fn text(result: &Validation) -> String {
     let installed = if result.installed {
         ""
     } else {
@@ -104,10 +110,12 @@ fn print_text(result: &Validation) {
             None => head.push_str(&format!(" ({program})")),
         }
     }
-    println!("{head}");
+    let mut text = format!("{head}\n");
     for message in &result.messages {
-        println!("{}", message_line(message));
+        text.push_str(&message_line(message));
+        text.push('\n');
     }
+    text
 }
 
 /// `path:line: severity: text`, leaving out what the message lacks.
@@ -118,4 +126,114 @@ fn message_line(message: &Message) -> String {
         (None, _) => String::new(),
     };
     format!("{place}{}: {}", message.severity, message.text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use doctor_core::wm::Origin;
+    use doctor_core::wm::validate::{Kind, Reason};
+
+    fn validation(session: Session, installed: bool, status: Status) -> Validation {
+        Validation {
+            session,
+            installed,
+            root: None,
+            program: "/usr/bin/i3",
+            status,
+            reason: None,
+            exit_status: None,
+            files: Vec::new(),
+            messages: Vec::new(),
+        }
+    }
+
+    fn message(kind: Kind, path: Option<&str>, line: Option<u32>, text: &str) -> Message {
+        Message {
+            kind,
+            severity: kind.severity(),
+            text: text.to_owned(),
+            path: path.map(str::to_owned),
+            line,
+            wm_line: None,
+            related: vec![Origin {
+                path: "/etc/regolith/i3/config".to_owned(),
+                line: 1,
+            }],
+            reported_by: None,
+            resource_defaults: false,
+        }
+    }
+
+    #[test]
+    fn a_checked_session_lists_its_messages_at_their_places() {
+        let mut checked = validation(Session::I3, true, Status::Checked);
+        checked.exit_status = Some(1);
+        checked.messages = vec![
+            message(
+                Kind::ParseError,
+                Some("/etc/regolith/i3/config"),
+                Some(3),
+                "Expected one of these tokens",
+            ),
+            message(
+                Kind::Directory,
+                Some("/home/u/.config/regolith3/i3/config.d"),
+                None,
+                "is a directory",
+            ),
+            message(Kind::Variable, None, None, "Malformed variable"),
+        ];
+        assert_eq!(
+            text(&checked),
+            "i3: checked (/usr/bin/i3 exited 1)\n\
+             /etc/regolith/i3/config:3: error: Expected one of these tokens\n\
+             /home/u/.config/regolith3/i3/config.d: warning: is a directory\n\
+             warning: Malformed variable\n"
+        );
+    }
+
+    #[test]
+    fn the_head_says_why_a_checker_did_not_run_or_ran_too_long() {
+        let mut refused = validation(Session::Sway, true, Status::NotRun);
+        refused.program = "/usr/bin/sway";
+        refused.reason = Some(Reason {
+            kind: "runs-commands",
+            path: "/home/u/.config/regolith3/sway/config".to_owned(),
+            line: 4,
+        });
+        assert_eq!(
+            text(&refused),
+            "sway: not-run, the include at /home/u/.config/regolith3/sway/config:4 would run a command (runs-commands)\n"
+        );
+        let mut slow = validation(Session::I3, true, Status::Timeout);
+        slow.program = "/usr/bin/i3";
+        assert_eq!(text(&slow), "i3: timeout (/usr/bin/i3)\n");
+        let missing = validation(Session::Sway, false, Status::NotRun);
+        assert_eq!(text(&missing), "sway (not installed): not-run\n");
+    }
+
+    #[test]
+    fn the_exit_status_follows_the_worst_message_and_unchecked_sessions() {
+        let clean = validation(Session::I3, true, Status::Checked);
+        let absent = validation(Session::Sway, false, Status::NotRun);
+        assert_eq!(
+            exit_status(&[clean.clone(), absent.clone()]),
+            ExitStatus::Clean
+        );
+        let unchecked = validation(Session::Sway, true, Status::Unavailable);
+        assert_eq!(
+            exit_status(&[clean.clone(), unchecked]),
+            ExitStatus::Warnings
+        );
+        let mut warned = clean.clone();
+        warned.messages = vec![message(Kind::Overwrite, None, None, "Overwriting binding")];
+        assert_eq!(
+            exit_status(&[warned.clone(), absent.clone()]),
+            ExitStatus::Warnings
+        );
+        let mut failed = clean;
+        failed.messages = vec![message(Kind::Duplicate, None, None, "Duplicate keybinding")];
+        assert_eq!(exit_status(&[warned, failed]), ExitStatus::Errors);
+    }
 }

@@ -320,3 +320,17 @@ fn print_text(rows: &[Row<'_>]) {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sessions_are_named_as_in_the_document() {
+        let words: Vec<&str> = [Session::I3, Session::Sway, Session::Gnome]
+            .into_iter()
+            .map(session_word)
+            .collect();
+        assert_eq!(words, ["i3", "sway", "gnome"]);
+    }
+}

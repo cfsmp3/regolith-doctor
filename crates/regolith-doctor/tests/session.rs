@@ -316,6 +316,130 @@ fn session_json_reports_the_model() {
 }
 
 #[test]
+fn session_text_reports_the_model() {
+    let text = |tree: &Tree, args: &[&str]| {
+        let out = tree.doctor(args);
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let portals = "    AppChooser: gtk
+    FileChooser: gtk
+    Inhibit: gtk
+    Notification: gtk
+    Print: gtk
+    ScreenCast: none
+    Screenshot: none
+    Secret: none
+    Settings: gtk
+  notifications:
+    partial rofication-daemon (/usr/share/regolith/common/config.d/82_rofication-ilia)
+";
+    let picom =
+        "    picom.desktop: not started (hidden), /etc/xdg/xdg-regolith-x11/autostart/picom.desktop
+      shadows /etc/xdg/autostart/picom.desktop
+";
+    let tree = Tree::new("text");
+    tree.file(
+        "/home/user/.config/environment.d/50-mess.conf",
+        "QT_QPA_PLATFORM=wayland\n",
+    );
+    assert_eq!(
+        text(
+            &tree,
+            &[
+                "session",
+                "--session",
+                "i3",
+                "PATH",
+                "QT_QPA_PLATFORM",
+                "NOPE"
+            ]
+        ),
+        format!(
+            "i3
+  desktops: Regolith:GNOME-Flashback:GNOME (from /usr/share/xsessions/regolith-x11.desktop:6)
+  environment:
+    NOPE
+      session: unset
+      window manager: unset
+    PATH
+      session: \"/usr/local/bin:/usr/bin:/bin\" from pam
+      window manager: \"/usr/local/bin:/usr/bin:/bin\" from pam
+    QT_QPA_PLATFORM
+      session: \"wayland\" from environment.d /home/user/.config/environment.d/50-mess.conf:1
+      window manager: \"wayland\" from environment.d /home/user/.config/environment.d/50-mess.conf:1
+  autostart:
+{picom}  portals: configuration /usr/share/xdg-desktop-portal/regolith-portals.conf
+{portals}"
+        )
+    );
+    // An entry that starts, one no file of which counts, a value the doctor
+    // cannot work out, no portal configuration, and the desktops from the
+    // launcher's default when the session file names none.
+    let more = Tree::new("text-more");
+    more.file(
+        "/etc/xdg/autostart/tool.desktop",
+        "[Desktop Entry]\nType=Application\nName=tool\nExec=/usr/bin/picom\n",
+    )
+    .file(
+        "/etc/xdg/autostart/gone.desktop",
+        "[Desktop Entry]\nType=Application\nName=gone\nTryExec=/usr/bin/nothing\nExec=nothing\n",
+    )
+    .file("/home/user/.profile", "export FOO=\"$(uname)\"\n")
+    .file(
+        "/usr/share/xsessions/regolith-x11.desktop",
+        "[Desktop Entry]\nName=Regolith / X11\nExec=/usr/bin/regolith-session-x11-launch\nType=Application\n",
+    )
+    .remove("/usr/share/xdg-desktop-portal/regolith-portals.conf");
+    assert_eq!(
+        text(&more, &["session", "--session", "i3", "FOO", "XDG_DATA_DIRS"]),
+        format!(
+            "i3
+  desktops: Regolith:GNOME-Flashback:GNOME (from the launcher's default)
+  environment:
+    FOO
+      session: (unknown) from profile /home/user/.profile:1
+      window manager: (unknown) from profile /home/user/.profile:1
+    XDG_DATA_DIRS
+      session: \"/usr/share/regolith-x11:/usr/local/share/:/usr/share/\" from xsession /etc/X11/Xsession.d/60x11-common_xdg_path
+      window manager: \"/usr/share/regolith-x11:/usr/local/share/:/usr/share/\" from xsession /etc/X11/Xsession.d/60x11-common_xdg_path
+  autostart:
+    gone.desktop: not started (ignored), no file counts
+      shadows /etc/xdg/autostart/gone.desktop
+{picom}    tool.desktop: started, /etc/xdg/autostart/tool.desktop
+  portals: no configuration file, UseIn fallback
+{portals}"
+        )
+    );
+    let none = Tree::new("text-none");
+    none.file("/var/lib/dpkg/status", "");
+    assert_eq!(
+        text(&none, &["session"]),
+        "No Regolith session is installed.\n"
+    );
+    // A file the model must read and may not (the tests do not run as
+    // root) fails the command: the environment, then an autostart entry.
+    let locked = Tree::new("text-locked");
+    let mode = |path: &str, mode: u32| {
+        std::fs::set_permissions(locked.host(path), std::fs::Permissions::from_mode(mode)).unwrap()
+    };
+    mode("/etc/environment", 0o000);
+    let refused = |path: &str| {
+        let out = locked.doctor(&["session"]);
+        assert_eq!(out.status.code(), Some(3));
+        assert!(out.stdout.is_empty());
+        assert_eq!(
+            String::from_utf8_lossy(&out.stderr),
+            format!("regolith-doctor: cannot read `{path}`: Permission denied (os error 13)\n")
+        );
+    };
+    refused("/etc/environment");
+    mode("/etc/environment", 0o644);
+    mode("/etc/xdg/xdg-regolith-x11/autostart/picom.desktop", 0o000);
+    refused("/etc/xdg/xdg-regolith-x11/autostart/picom.desktop");
+}
+
+#[test]
 fn the_i3_only_rofication_partial_starts_regolith_daemon_in_i3() {
     // regolith-i3-rofication (rofi viewer) instead of regolith-wm-rofication-ilia:
     // its partial is i3-only and starts the same daemon.
