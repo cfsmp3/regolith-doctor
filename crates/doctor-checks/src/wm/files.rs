@@ -188,7 +188,7 @@ pub(super) fn same_name(cx: &Context, facts: &Facts) -> Vec<Proposal> {
                 SameName::ID,
                 Severity::Warning,
                 format!(
-                    "{} bears the name of the shipped partial {}, but Regolith 3.5 loads both: the user file is read on top of the shipped one instead of replacing it{}",
+                    "{} bears the name of the shipped partial {}, but without the partial helper both are read: the user file is loaded on top of the shipped one instead of replacing it{}",
                     file.path,
                     paths.join(" and "),
                     variables_note(&missing)
