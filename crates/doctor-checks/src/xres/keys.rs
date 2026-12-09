@@ -18,7 +18,7 @@ use doctor_core::{CheckError, Context, Finding, FixClass, Session, Severity};
 
 use super::{
     Facts, RenamedKey, SESSIONS, UnknownKey, WrongType, XresourcesKeys, at, finding,
-    first_component, key_range, proposal, splice, text,
+    first_component, key_range, proposal, splice, text, value_start,
 };
 use crate::data::{self, ProgramType, Rename};
 use crate::offer::{Offer, Offered};
@@ -464,6 +464,15 @@ impl Mismatch {
     }
 }
 
+/// The key name inside a value written in double quotes (`"x"`), which X
+/// resources keep as part of the value.
+fn quoted_key(value: &str) -> Option<&str> {
+    value
+        .strip_prefix('"')?
+        .strip_suffix('"')
+        .filter(|inner| !inner.is_empty() && !inner.contains('"'))
+}
+
 fn unquote(value: &str) -> &str {
     value
         .strip_prefix('"')
@@ -549,7 +558,8 @@ pub(super) fn run_wrong_type(cx: &Context) -> Result<Vec<Finding>, CheckError> {
 /// a value that is not a colour where a colour is expected break the
 /// lines that read them (a directive left without its argument, a colour
 /// the window manager rejects), so for these the fix removes the line and
-/// the default applies.
+/// the default applies. A key name written in quotes keeps them, so the
+/// binding names no key: the fix removes the quotes.
 pub(super) fn wrong_type(cx: &Context) -> Result<Vec<Proposal>, CheckError> {
     let Some(facts) = Facts::gather(cx)? else {
         return Ok(Vec::new());
@@ -566,6 +576,8 @@ pub(super) fn wrong_type(cx: &Context) -> Result<Vec<Proposal>, CheckError> {
     let mut catalogue_defaults: BTreeMap<String, String> = BTreeMap::new();
     // key → the values the directives reading it take as well, per session.
     let mut extras: BTreeMap<Session, BTreeMap<String, Vec<&str>>> = BTreeMap::new();
+    // The keys that hold the name of a key a binding presses, per session.
+    let mut key_names: BTreeMap<Session, BTreeSet<String>> = BTreeMap::new();
     for session in SESSIONS {
         let directives = facts.directive_variables(cx, *session);
         let session_extras = extras.entry(*session).or_default();
@@ -591,6 +603,10 @@ pub(super) fn wrong_type(cx: &Context) -> Result<Vec<Proposal>, CheckError> {
                 .entry(reader.key.clone())
                 .or_insert_with(|| reader.default.clone());
             let kind = if key_variables.contains(&reader.variable) {
+                key_names
+                    .entry(*session)
+                    .or_default()
+                    .insert(reader.key.clone());
                 None
             } else {
                 type_of(&reader.default)
@@ -608,6 +624,9 @@ pub(super) fn wrong_type(cx: &Context) -> Result<Vec<Proposal>, CheckError> {
     }
     // (path, line, key) → the value and the sessions that expect another type.
     let mut wrong: BTreeMap<(String, u32, String), Mismatch> = BTreeMap::new();
+    // (path, line, key) → a key name written in quotes and the sessions
+    // whose bindings press it.
+    let mut quoted: BTreeMap<(String, u32, String), (Definition, Vec<Session>)> = BTreeMap::new();
     let mut findings = Vec::new();
     for session in SESSIONS {
         for def in facts.home_definitions(*session) {
@@ -648,6 +667,16 @@ pub(super) fn wrong_type(cx: &Context) -> Result<Vec<Proposal>, CheckError> {
                         ));
                     }
                 }
+                continue;
+            }
+            if key_names.get(session).is_some_and(|k| k.contains(key))
+                && quoted_key(&value).is_some()
+            {
+                quoted
+                    .entry((def.path.clone(), def.line, key.to_owned()))
+                    .or_insert_with(|| ((*def).clone(), Vec::new()))
+                    .1
+                    .push(*session);
                 continue;
             }
             // A key the configuration reads takes its readers' type; a key
@@ -707,6 +736,41 @@ pub(super) fn wrong_type(cx: &Context) -> Result<Vec<Proposal>, CheckError> {
                 Severity::Warning,
                 &mismatch.sessions,
                 message,
+                at(&path, line, format!("{key}: {value}")),
+                class,
+                fix,
+            ),
+            edits,
+        ));
+    }
+    for ((path, line, key), (def, sessions)) in quoted {
+        let value = text(&def.value);
+        let name = quoted_key(&value).unwrap_or_default();
+        // The value as it stands on the line, not continued.
+        let edits = sources.get(&path).and_then(|source| {
+            let start = value_start(source, line, &def.name)?;
+            let range = start..start + def.value.len();
+            (source.bytes.get(range.clone()) == Some(def.value.as_slice()))
+                .then(|| vec![splice(&path, source, range, name.as_bytes().to_vec())])
+        });
+        let (class, fix) = match edits {
+            Some(_) => (
+                FixClass::Guided,
+                format!("Remove the quotes, so that the key is `{name}`."),
+            ),
+            None => (
+                FixClass::ReportOnly,
+                format!("Write the value without quotes: `{key}: {name}`."),
+            ),
+        };
+        findings.push(proposal(
+            finding(
+                WrongType::ID,
+                Severity::Warning,
+                &sessions,
+                format!(
+                    "`{key}` names a key, but its value `{value}` keeps the quotes: the window manager takes `{value}` for the name of the key, which names no key, so sway rejects the line that binds it and i3 cannot press the key"
+                ),
                 at(&path, line, format!("{key}: {value}")),
                 class,
                 fix,
