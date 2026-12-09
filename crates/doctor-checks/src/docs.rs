@@ -205,6 +205,6 @@ mod tests {
         sorted.sort_unstable();
         sorted.dedup();
         assert_eq!(ids, sorted);
-        assert_eq!(ids.len(), 102);
+        assert_eq!(ids.len(), 103);
     }
 }
