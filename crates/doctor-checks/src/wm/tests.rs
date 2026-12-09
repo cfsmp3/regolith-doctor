@@ -1288,7 +1288,7 @@ fn with_the_partial_helper_a_user_partial_replaces_or_switches_off() {
             ),
             // sway still loads both.
             format!(
-                "Warning {UC}/15_base bears the name of the shipped partial /usr/share/regolith/common/config.d/15_base, but Regolith 3.5 loads both: the user file is read on top of the shipped one instead of replacing it; the shipped partial defines $term, which the user file does not\n  {both}\n  fix Guided: Move {UC}/15_base to /home/user/.config/regolith3/common-wm/disabled/15_base, which nothing loads, and keep only the lines that differ from the shipped partial under another name.\n  repair Edits([FileEdit {{ path: \"{UC}/15_base\", edit: Move {{ to: \"/home/user/.config/regolith3/common-wm/disabled/15_base\" }} }}])"
+                "Warning {UC}/15_base bears the name of the shipped partial /usr/share/regolith/common/config.d/15_base, but without the partial helper both are read: the user file is loaded on top of the shipped one instead of replacing it; the shipped partial defines $term, which the user file does not\n  {both}\n  fix Guided: Move {UC}/15_base to /home/user/.config/regolith3/common-wm/disabled/15_base, which nothing loads, and keep only the lines that differ from the shipped partial under another name.\n  repair Edits([FileEdit {{ path: \"{UC}/15_base\", edit: Move {{ to: \"/home/user/.config/regolith3/common-wm/disabled/15_base\" }} }}])"
             ),
         ]
     );
