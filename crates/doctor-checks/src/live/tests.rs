@@ -248,6 +248,39 @@ fn running_config_on_sway_compares_the_root_only() {
 }
 
 #[test]
+fn running_config_on_sway_is_the_root_with_its_continued_lines_joined() {
+    // Seen live: sway reports its root configuration with each backslash
+    // at the end of a line dropped with its newline, so a root that
+    // continues a line differed from the files even after a reload and a
+    // new login, and the reload was reported as failed.
+    let tree = tree();
+    let root = "# a comment \\\nexec [ -z \"$X\" ] \\\n  && a \\\n  || b\nbar {\n}\n";
+    tree.file("/etc/sway/config", root);
+    let version = json!({"variant": "sway", "loaded_config_file_name": "/etc/sway/config"});
+    let running = |config: &str| {
+        context(
+            &tree,
+            Some(Session::Sway),
+            &[
+                (probe::WM_VERSION, version.clone()),
+                (probe::WM_CONFIG, json!({ "config": config })),
+            ],
+        )
+    };
+    // A comment starting at the first byte is never continued.
+    let joined = "# a comment \\\nexec [ -z \"$X\" ]   && a   || b\nbar {\n}\n";
+    assert!(messages(&RunningConfig, &running(joined)).is_empty());
+    // The file as stored still counts as the same.
+    assert!(messages(&RunningConfig, &running(root)).is_empty());
+    // Another text is still a change.
+    let other = "# a comment \\\nexec [ -z \"$X\" ]   && a   || c\nbar {\n}\n";
+    assert_eq!(
+        messages(&RunningConfig, &running(other)),
+        ["/etc/sway/config changed after sway loaded it; sway still runs the old configuration"]
+    );
+}
+
+#[test]
 fn running_config_started_from_another_root_than_the_files_select() {
     // The user staged their own root configuration after the session
     // started: the window manager still runs the shipped one.
