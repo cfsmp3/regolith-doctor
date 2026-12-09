@@ -215,6 +215,125 @@ fn a_duplicate_in_the_users_own_sway_config_says_nothing_of_i3() {
     );
 }
 
+/// Shipped launcher bindings that read binding resources, and a user
+/// binding on the default key of one of them.
+fn launcher_tree(xresources: &str) -> TempTree {
+    let t = tree(BOTH_INSTALLED);
+    t.file(
+        "/usr/share/regolith/common/config.d/20_launch",
+        "set_from_resource $wm.binding.launcher.app wm.binding.launcher.app space\n\
+         set_from_resource $wm.binding.launcher.cmd wm.binding.launcher.cmd Shift+space\n\
+         set_from_resource $wm.binding.bluetooth wm.binding.bluetooth b\n\
+         bindsym $mod+$wm.binding.launcher.app exec app\n\
+         bindsym $mod+$wm.binding.launcher.cmd exec cmd\n\
+         bindsym $mod+$wm.binding.bluetooth exec bluetooth\n",
+    )
+    .file("/home/user/.config/regolith3/Xresources", xresources)
+    .file(&format!("{UI}/50_keys"), "bindsym $mod+b bar mode toggle\n");
+    t
+}
+
+#[test]
+fn shipped_bindings_the_users_resources_put_on_one_key() {
+    let launch = "/usr/share/regolith/common/config.d/20_launch";
+    let xres = "/home/user/.config/regolith3/Xresources";
+    // At the defaults the shipped bluetooth binding takes the user's
+    // Mod4+b; the session's resources move it away, onto the key they
+    // give both launchers.
+    let t = launcher_tree(
+        "wm.binding.launcher.app: Shift+F12\n\
+         wm.binding.launcher.cmd: Shift+F12\n\
+         wm.binding.bluetooth: Shift+F12\n",
+    );
+    let found = findings(&DuplicateBinding, &t);
+    assert_eq!(
+        summary(&found),
+        [
+            (
+                Severity::Error,
+                vec![Session::I3],
+                launch.to_owned(),
+                Some(5)
+            ),
+            (
+                Severity::Error,
+                vec![Session::I3],
+                launch.to_owned(),
+                Some(6)
+            ),
+            (
+                Severity::Warning,
+                vec![Session::Sway],
+                launch.to_owned(),
+                Some(5)
+            ),
+            (
+                Severity::Warning,
+                vec![Session::Sway],
+                launch.to_owned(),
+                Some(6)
+            ),
+        ]
+    );
+    assert_eq!(
+        found[0].message,
+        format!(
+            "bindsym Mod4+Shift+F12 at the shipped {launch}:5 is bound again by the shipped {launch}:4 because the user's resources (wm.binding.launcher.cmd and wm.binding.launcher.app) put both bindings on the same key: i3 reports a configuration error (Duplicate keybinding) and shows its nagbar at every login, and the binding read first ({launch}:4) keeps the key"
+        )
+    );
+    // sway's second overwrite is of the binding just before it.
+    assert_eq!(found[3].evidence[1].line, Some(5));
+    let places: Vec<_> = found[1]
+        .evidence
+        .iter()
+        .map(|e| (e.path.clone().unwrap_or_default(), e.line, e.note.clone()))
+        .collect();
+    assert_eq!(
+        places,
+        [
+            (launch.to_owned(), Some(6), None),
+            (launch.to_owned(), Some(4), None),
+            (
+                xres.to_owned(),
+                Some(3),
+                Some("wm.binding.bluetooth: Shift+F12".to_owned())
+            ),
+            (
+                xres.to_owned(),
+                Some(1),
+                Some("wm.binding.launcher.app: Shift+F12".to_owned())
+            ),
+        ]
+    );
+    assert_eq!(found[0].evidence[0].package, None);
+    let proposals = DuplicateBinding.fixes(&context(&t)).unwrap();
+    assert!(proposals.iter().all(|p| p.repair == Repair::None));
+    assert_eq!(
+        proposals[0].finding.fixes[0].summary,
+        "Give each of these resources a key of its own in the resource file, or remove its line so that the shipped default applies."
+    );
+
+    // Keys of their own: nothing, and the user's Mod4+b is free.
+    let t = launcher_tree(
+        "wm.binding.launcher.app: Shift+F10\n\
+         wm.binding.launcher.cmd: Shift+F11\n\
+         wm.binding.bluetooth: Shift+F12\n",
+    );
+    assert!(findings(&DuplicateBinding, &t).is_empty());
+    // Without resources the user's Mod4+b doubles the shipped binding,
+    // which is the user binding's finding alone.
+    let t = launcher_tree("");
+    assert_eq!(
+        summary(&findings(&DuplicateBinding, &t)),
+        [(
+            Severity::Error,
+            vec![Session::I3],
+            format!("{UI}/50_keys"),
+            Some(1)
+        ),]
+    );
+}
+
 #[test]
 fn same_names_load_on_top_and_move_aside() {
     let t = tree(BOTH_INSTALLED);

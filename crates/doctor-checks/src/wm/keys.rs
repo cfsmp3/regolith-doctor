@@ -2,6 +2,7 @@
 //!
 //! - CFG-001: a user binding on a key a loaded shipped partial binds, by
 //!   the session's rule (`same_as` in `config`).
+//!   Also two shipped bindings the user's resources put on one key.
 //! - CFG-012: a change that reaches one session only: a resource default
 //!   that disagrees with the shipped one, a key bound in one session's
 //!   folder only, and `common-wm` lines i3 misreads. A program default the
@@ -107,9 +108,10 @@ fn remove_line(config: &Config, binding: &Binding) -> FileEdit {
     }
 }
 
-pub(super) fn duplicates(_cx: &Context, facts: &Facts) -> Vec<Proposal> {
+pub(super) fn duplicates(cx: &Context, facts: &Facts) -> Vec<Proposal> {
     let mut proposals = Vec::new();
     for config in &facts.configs {
+        proposals.extend(resource_duplicates(cx, facts, config));
         let wm = Wm::of(config.session);
         let covered = super::files::same_name_files(config);
         for (at, binding) in config.bindings.iter().enumerate() {
@@ -200,6 +202,135 @@ pub(super) fn duplicates(_cx: &Context, facts: &Facts) -> Vec<Proposal> {
             };
             proposals.push(proposal(finding, edit.map(|e| vec![e])));
         }
+    }
+    proposals
+}
+
+/// The resource keys a line reads through variables whose value for the
+/// session differs from their default, each once, in the line's order.
+/// At each `$` the longest variable name wins, as the window managers
+/// replace.
+fn changed_resources(config: &Config, file: usize, line: usize) -> Vec<String> {
+    let wm = Wm::of(config.session);
+    let same = |a: &str, b: &str| match wm {
+        Wm::I3 => a.eq_ignore_ascii_case(b),
+        Wm::Sway => a == b,
+    };
+    let text = config.raw(file, line);
+    let mut keys = Vec::new();
+    for (at, _) in text.match_indices('$') {
+        let after = &text[at + 1..];
+        let named = config
+            .variables
+            .iter()
+            .filter(|v| after.get(..v.name.len()).is_some_and(|h| same(h, &v.name)))
+            .max_by_key(|v| v.name.len());
+        let Some(name) = named.map(|v| v.name.as_str()) else {
+            continue;
+        };
+        // The last definition of the name is the one in force.
+        let var = config.variables.iter().rev().find(|v| same(&v.name, name));
+        let Some((var, resource)) = var.and_then(|v| v.resource.as_ref().map(|r| (v, r))) else {
+            continue;
+        };
+        let changed = var.kind == VarKind::SetFromResource
+            && !resource.uses_default
+            && var.default.as_deref() != Some(var.value.as_str());
+        if changed && !keys.contains(&resource.key) {
+            keys.push(resource.key.clone());
+        }
+    }
+    keys
+}
+
+/// CFG-001 for two shipped bindings that hit the same key only because of
+/// the user's resources: with every resource at its default they do not
+/// (the pair is not linked in the model the window manager's own checker
+/// sees), and one of the two reads a resource the user changed. i3
+/// reports the duplicate and shows its nagbar; sway warns about the
+/// overwrite. One finding per later binding.
+fn resource_duplicates(cx: &Context, facts: &Facts, config: &Config) -> Vec<Proposal> {
+    let wm = Wm::of(config.session);
+    let shipped = |b: &Binding| config.files[b.file].kind == Role::Shipped;
+    let place = |o: &doctor_core::wm::Origin| (o.path.clone(), o.line);
+    let candidates: Vec<(usize, usize)> = config
+        .bindings
+        .iter()
+        .enumerate()
+        .filter(|(_, b)| shipped(b) && b.kind != BindKind::Bindswitch)
+        .filter_map(|(at, b)| {
+            let earlier = b.same_as.as_ref()?;
+            let twin = config.bindings[..at]
+                .iter()
+                .rposition(|a| a.origin == *earlier)?;
+            shipped(&config.bindings[twin]).then_some((at, twin))
+        })
+        .collect();
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+    let defaults = facts.world.config_at_defaults(&cx.fs, config.session);
+    let linked: std::collections::HashSet<_> = defaults
+        .bindings
+        .iter()
+        .filter_map(|b| Some((place(&b.origin), place(b.same_as.as_ref()?))))
+        .collect();
+    let resolved = resolve(&cx.fs, facts.world.home(), config.session);
+    let mut proposals = Vec::new();
+    for (at, twin_at) in candidates {
+        let binding = &config.bindings[at];
+        let twin = &config.bindings[twin_at];
+        if linked.contains(&(place(&binding.origin), place(&twin.origin))) {
+            continue;
+        }
+        let mut keys = changed_resources(config, binding.file, binding.line);
+        for key in changed_resources(config, twin.file, twin.line) {
+            if !keys.contains(&key) {
+                keys.push(key);
+            }
+        }
+        if keys.is_empty() {
+            continue;
+        }
+        let combo = combo(binding);
+        let here = format!("{}:{}", binding.origin.path, binding.origin.line);
+        let there = format!("{}:{}", twin.origin.path, twin.origin.line);
+        let named = keys.join(" and ");
+        let (severity, message) = match wm {
+            Wm::I3 => (
+                Severity::Error,
+                format!(
+                    "{combo} at the shipped {here} is bound again by the shipped {there} because the user's resources ({named}) put both bindings on the same key: i3 reports a configuration error (Duplicate keybinding) and shows its nagbar at every login, and the binding read first ({there}) keeps the key"
+                ),
+            ),
+            Wm::Sway => (
+                Severity::Warning,
+                format!(
+                    "{combo} at the shipped {here} overwrites the shipped binding at {there} because the user's resources ({named}) put both bindings on the same key, and sway shows a swaynag warning about it at every login"
+                ),
+            ),
+        };
+        let mut finding = Finding::new(DuplicateBinding::ID, severity, message)
+            .with_sessions(&[config.session])
+            .with_evidence(shipped_line(config, binding.file, binding.line))
+            .with_evidence(shipped_line(config, twin.file, twin.line));
+        for key in &keys {
+            if let Some(entry) = resolved.lookup(key.as_bytes()) {
+                finding = finding.with_evidence(
+                    Evidence::file(entry.definition.path.clone())
+                        .at_line(entry.definition.line)
+                        .with_note(format!(
+                            "{key}: {}",
+                            String::from_utf8_lossy(&entry.definition.value)
+                        )),
+                );
+            }
+        }
+        let finding = finding.with_fix(
+            FixClass::ReportOnly,
+            "Give each of these resources a key of its own in the resource file, or remove its line so that the shipped default applies.",
+        );
+        proposals.push(proposal(finding, None));
     }
     proposals
 }
