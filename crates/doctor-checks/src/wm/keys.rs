@@ -67,6 +67,46 @@ pub(super) fn no_warn(config: &Config, binding: &Binding) -> Option<FileEdit> {
     })
 }
 
+/// Whether a binding repeats another word for word: the same line as
+/// written (blanks aside) and the same binding once variables are
+/// expanded.
+fn repeats(config: &Config, binding: &Binding, other: &Binding) -> bool {
+    let words = |b: &Binding| {
+        config
+            .raw(b.file, b.line)
+            .split_ascii_whitespace()
+            .collect::<Vec<_>>()
+    };
+    binding.kind == other.kind
+        && binding.flags == other.flags
+        && binding.modifiers == other.modifiers
+        && binding.key == other.key
+        && binding.command == other.command
+        && words(binding) == words(other)
+}
+
+/// The edit that removes a binding's line, with its newline (the newline
+/// before it for a last line without one).
+fn remove_line(config: &Config, binding: &Binding) -> FileEdit {
+    let file = &config.files[binding.file];
+    let line = &file.lines[binding.line].range;
+    let range = if file.bytes.get(line.end) == Some(&b'\n') {
+        line.start..line.end + 1
+    } else if line.start > 0 {
+        line.start - 1..line.end
+    } else {
+        line.clone()
+    };
+    FileEdit {
+        path: file.path.clone(),
+        edit: Edit::Splice {
+            expect: file.bytes[range.clone()].to_vec(),
+            range,
+            with: Vec::new(),
+        },
+    }
+}
+
 pub(super) fn duplicates(_cx: &Context, facts: &Facts) -> Vec<Proposal> {
     let mut proposals = Vec::new();
     for config in &facts.configs {
@@ -119,12 +159,28 @@ pub(super) fn duplicates(_cx: &Context, facts: &Facts) -> Vec<Proposal> {
                 Some(Folder::UserCommon) => !facts.world.is_installed(Session::I3),
                 _ => false,
             };
-            let edit = (wm == Wm::Sway && sway_only_file)
-                .then(|| no_warn(config, binding))
-                .flatten();
+            // A user line that repeats the shipped one word for word only
+            // doubles it in i3: removing it changes nothing, and the error
+            // goes. Only from a file sway does not read.
+            let i3_only_file = match file.folder {
+                Some(Folder::UserSession) => true,
+                Some(Folder::UserCommon) => !facts.world.is_installed(Session::Sway),
+                _ => file.kind == Role::Root,
+            };
+            let edit = match wm {
+                Wm::Sway if sway_only_file => no_warn(config, binding),
+                Wm::I3 if i3_only_file && repeats(config, binding, twin) => {
+                    Some(remove_line(config, binding))
+                }
+                _ => None,
+            };
             // Nor does i3 read the user's own sway configuration.
             let i3_reads = !sway_only_file && file.kind != Role::Root;
             let finding = match (&edit, wm) {
+                (Some(_), Wm::I3) => finding.with_fix(
+                    FixClass::Guided,
+                    "Remove the user binding: it repeats the shipped binding word for word, so i3 keeps the same binding and stops reporting the duplicate.",
+                ),
                 (Some(_), _) => finding.with_fix(
                     FixClass::Guided,
                     "Add --no-warn to the user binding: it wins under sway anyway, and the flag silences the swaynag warning.",

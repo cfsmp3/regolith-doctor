@@ -1,6 +1,6 @@
 //! The window manager configuration checks against a small 3.5-like tree.
 
-use doctor_core::fix::{Edit, Repair};
+use doctor_core::fix::{Edit, FileEdit, Repair};
 use doctor_core::testutil::TempTree;
 use doctor_core::{Check, Context, RootFs, Session, Severity};
 
@@ -1335,6 +1335,65 @@ fn a_sway_duplicate_in_the_sway_folder_gets_no_warn() {
         "{}",
         found[0]
     );
+}
+
+#[test]
+fn an_i3_duplicate_that_repeats_the_shipped_line_is_removed() {
+    // A renamed copy of a shipped partial, as seen live: a line that repeats
+    // the shipped binding word for word (blanks aside) is removed, one with
+    // another command, or the same binding written another way, is left to
+    // the user.
+    let t = tree(BOTH_INSTALLED);
+    let path = format!("{UI}/15_my-base");
+    let copy = "bindsym $mod+Return exec mine\nbindsym  $mod+q   kill\n";
+    t.file(&path, copy);
+    let proposals = DuplicateBinding.fixes(&context(&t)).unwrap();
+    assert_eq!(proposals.len(), 2, "{proposals:?}");
+    assert_eq!(proposals[0].finding.evidence[0].line, Some(1));
+    assert_eq!(proposals[0].repair, Repair::None);
+    assert_eq!(
+        proposals[0].finding.fixes[0].summary,
+        "In i3 the earlier binding keeps the key: remove the user binding or bind it to another key."
+    );
+    assert_eq!(proposals[1].finding.evidence[0].line, Some(2));
+    assert_eq!(
+        proposals[1].finding.fixes[0].summary,
+        "Remove the user binding: it repeats the shipped binding word for word, so i3 keeps the same binding and stops reporting the duplicate."
+    );
+    let removal = |range: std::ops::Range<usize>, expect: &[u8]| {
+        Repair::Edits(vec![FileEdit {
+            path: path.clone(),
+            edit: Edit::Splice {
+                range,
+                expect: expect.to_vec(),
+                with: Vec::new(),
+            },
+        }])
+    };
+    let start = copy.find("bindsym  ").unwrap();
+    assert_eq!(
+        proposals[1].repair,
+        removal(start..copy.len(), b"bindsym  $mod+q   kill\n")
+    );
+    // The last line of a file without a final newline goes with the
+    // newline before it.
+    t.file(&path, "# copy\nbindsym $mod+q kill");
+    let proposals = DuplicateBinding.fixes(&context(&t)).unwrap();
+    assert_eq!(
+        proposals[0].repair,
+        removal(6..26, b"\nbindsym $mod+q kill")
+    );
+    // The same binding with the modifier spelled out is no repeat.
+    t.file(&path, "bindsym Mod4+q kill\n");
+    let proposals = DuplicateBinding.fixes(&context(&t)).unwrap();
+    assert_eq!(proposals.len(), 1);
+    assert_eq!(proposals[0].repair, Repair::None);
+    // Nor is a repeat removed from a file sway reads too.
+    std::fs::remove_file(t.path(&path)).unwrap();
+    t.file(&format!("{UC}/15_my-base"), "bindsym $mod+q kill\n");
+    let proposals = DuplicateBinding.fixes(&context(&t)).unwrap();
+    assert!(!proposals.is_empty());
+    assert!(proposals.iter().all(|p| p.repair == Repair::None));
 }
 
 #[test]
