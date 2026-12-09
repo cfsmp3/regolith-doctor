@@ -103,9 +103,9 @@ fn lines_the_preprocessor_and_the_parsers_read_differently() {
             format!(
                 "Warning `nocolonline` has no `:`, so it sets nothing\n  at {USER}:7 nocolonline\n  fix ReportOnly: Write the line as `key: value`, or make it a comment starting with `!`."
             ),
-            format!(
-                "Warning sway ignores `wm*gaps`: its keys hold only letters, digits, `.`, `_` and `-`, so only i3 reads this line\n  at {USER}:8 wm*gaps\n  fix ReportOnly: Write the key out in full as a plain dotted name."
-            ),
+            // `wm*gaps` never takes effect: the file sets `wm.gaps` itself,
+            // which i3 prefers, so sway ignoring the pattern changes
+            // nothing.
             format!(
                 "Warning the text after this comment spanning lines is a line of its own for sway, while i3 keeps it in the value\n  at {USER}:3 wm.alt: Mod1 /* spans\n  fix ReportOnly: Remove the comment from the value."
             ),
@@ -117,8 +117,50 @@ fn lines_the_preprocessor_and_the_parsers_read_differently() {
     // The automatic repairs: `#` to `!`, and the continuation joined.
     assert_eq!(fixes[0].repair, splices(&[(USER, 0..1, b"#", b"!")]));
     assert_eq!(
-        fixes[8].repair,
+        fixes[7].repair,
         splices(&[(USER, 233..234, b"\\", b""), (USER, 234..235, b"\n", b"")])
+    );
+}
+
+#[test]
+fn lines_of_keys_regolith_never_reads_draw_no_mangling_warning() {
+    // Seen in real configurations: a terminal colour scheme of macros and
+    // app-wide `*.foo` keys, and an XTerm line continued with `\`, drew a
+    // warning per line although Regolith reads none of those keys. Only
+    // lines Regolith reads are judged: a key of a Regolith namespace or one
+    // something installed reads, and a pattern that is the entry in effect
+    // for such a key.
+    let t = tree();
+    t.file(
+        USER,
+        "#define nord4 #D8DEE9\n\
+         *.foreground: nord4\n\
+         *.color0: nord4\n\
+         *.gaps: nord4\n\
+         wm.gaps: 8\n\
+         URxvt.foreground: nord4\n\
+         wm.alt: nord4\n\
+         XTerm.vt100.translations: a \\\n  b\n\
+         wm.mod: Mod4 \\\n  x\n",
+    );
+    assert_eq!(
+        found(&Mangled, &t),
+        [
+            // GNOME Terminal's profile script reads `gnome.terminal.color0`,
+            // which nothing sets more closely than `*.color0`.
+            format!(
+                "Warning the preprocessor turns this line into `*.color0: #D8DEE9` (macro `nord4`)\n  at {USER}:3 *.color0: #D8DEE9\n  fix ReportOnly: Rename the macro or the word it replaces, or `#undef` it before the line."
+            ),
+            format!(
+                "Warning the preprocessor turns this line into `wm.alt: #D8DEE9` (macro `nord4`)\n  at {USER}:7 wm.alt: #D8DEE9\n  fix ReportOnly: Rename the macro or the word it replaces, or `#undef` it before the line."
+            ),
+            format!(
+                "Warning sway ignores `*.color0`: its keys hold only letters, digits, `.`, `_` and `-`, so only i3 reads this line\n  at {USER}:3 *.color0\n  fix ReportOnly: Write the key out in full as a plain dotted name."
+            ),
+            format!(
+                "Warning the line is continued with `\\`; sway reads the continued text as a line of its own, while i3 joins it\n  at {USER}:10 wm.mod: Mod4 \\\n  fix Auto: Join the lines: remove the backslash and the line break."
+            ),
+        ]
     );
 }
 

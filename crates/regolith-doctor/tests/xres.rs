@@ -282,8 +282,11 @@ fn fixes_repair_home_files_with_a_home_transaction() {
 #[test]
 fn sway_drops_patterns_for_any_known_judged_key() {
     let tree = Tree::new("patterns");
-    // `regolith.look` is known only from the look, `wm.program.lock` only
-    // as an old name of the rename table; nothing known matches the last.
+    // `wm.program.lock` is known only as an old name of the rename table,
+    // and nothing sets it more closely than the pattern; nothing known
+    // matches the last. `regolith.look` is known only from the look, which
+    // sets it under exactly that name, so i3 never uses the pattern for it
+    // either and sway dropping it changes nothing.
     tree.file(
         USER_FILE,
         "regolith*look: mine\nwm*program.lock: x\nwm*nothing.here: 1\n",
@@ -295,7 +298,7 @@ fn sway_drops_patterns_for_any_known_judged_key() {
         .map(|f| f.2)
         .collect();
     sway_only.sort_unstable();
-    assert_eq!(sway_only, [1, 2]);
+    assert_eq!(sway_only, [2]);
 }
 
 #[test]
