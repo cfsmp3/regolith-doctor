@@ -621,4 +621,51 @@ mod tests {
         let doc = document(&[CompareArea::System], Vec::new(), Vec::new());
         assert_eq!(summary_line(&doc), "0 changes");
     }
+
+    #[test]
+    fn every_area_reason_is_explained_and_no_other() {
+        let area = |area, reason| explain(&Skipped::area(area, reason));
+        assert_eq!(
+            area(Some(CompareArea::Keys), "needs-root"),
+            Some("a snapshot side has no files")
+        );
+        assert_eq!(
+            area(Some(CompareArea::Live), "needs-session"),
+            Some("a side has no session data")
+        );
+        // A reason that only means something for another area, or for
+        // none, gets no explanation.
+        assert_eq!(area(Some(CompareArea::Packages), NEEDS_FEDORA), None);
+        assert_eq!(area(None, "needs-root"), None);
+        let probe = Skipped {
+            area: Some(CompareArea::Live),
+            check: None,
+            probe: Some("wm.bars".into()),
+            reason: "probe-not-ok".into(),
+        };
+        assert_eq!(explain(&probe), None);
+    }
+
+    #[test]
+    fn a_side_is_described_by_what_it_is_made_of() {
+        let side = |root: Option<&str>, snapshot: Option<&str>, home: Option<&str>| SideDoc {
+            root: root.map(str::to_owned),
+            snapshot: snapshot.map(str::to_owned),
+            home: home.map(str::to_owned),
+            session: root.and(snapshot).map(|_| Session::Sway),
+        };
+        assert_eq!(
+            describe(
+                "from",
+                &side(Some("/srv/a"), Some("/srv/s"), Some("/home/u"))
+            ),
+            "from: root /srv/a with snapshot /srv/s, home /home/u, session sway"
+        );
+        assert_eq!(describe("to", &side(Some("/"), None, None)), "to: root /");
+        assert_eq!(
+            describe("to", &side(None, Some("/srv/s"), None)),
+            "to: snapshot /srv/s"
+        );
+        assert_eq!(describe("to", &side(None, None, None)), "to: nothing");
+    }
 }

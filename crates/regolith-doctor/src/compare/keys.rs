@@ -156,9 +156,11 @@ pub fn diff(before: &Keys, after: &Keys, sessions: &[Session]) -> Vec<Change> {
                 Change::new(CompareArea::Keys, kind, name.as_str(), before, after)
                     .in_session(*session)
             };
+            // The origin counts only for a value that stayed.
             if a.value != b.value {
                 changes.push(change("value", text(&a.value), text(&b.value)));
-            } else if a.origin != b.origin {
+            }
+            if a.value == b.value && a.origin != b.origin {
                 changes.push(change("origin", origin(&a), origin(&b)));
             }
             if a.readers != b.readers {

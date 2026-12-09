@@ -233,7 +233,9 @@ pub fn diff(before: &Sources, after: &Sources, all: bool) -> Vec<Change> {
         };
         match (a, b) {
             (Some(a), None) => changes.push(change("removed", state_and_value(a), Value::Null)),
-            (None, Some(b)) => changes.push(change("added", Value::Null, state_and_value(b))),
+            (None, b) => {
+                changes.extend(b.map(|b| change("added", Value::Null, state_and_value(b))))
+            }
             (Some(a), Some(b)) => {
                 if a.enabled != b.enabled {
                     let kind = if b.enabled { "enabled" } else { "disabled" };
@@ -257,7 +259,6 @@ pub fn diff(before: &Sources, after: &Sources, all: bool) -> Vec<Change> {
                     changes.push(change("options", Value::Object(old), Value::Object(new)));
                 }
             }
-            (None, None) => {}
         }
     }
     changes

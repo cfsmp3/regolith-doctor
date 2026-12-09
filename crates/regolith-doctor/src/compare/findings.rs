@@ -119,11 +119,9 @@ pub fn diff(before: &Report, after: &Report) -> Comparison {
                     out.changes
                         .push(change("resolved", full(x), Value::Null, x.sessions.clone()));
                 }
-                (None, Some(y)) => {
-                    out.changes
-                        .push(change("new", Value::Null, full(y), y.sessions.clone()));
-                }
-                (None, None) => {}
+                (None, y) => out
+                    .changes
+                    .extend(y.map(|y| change("new", Value::Null, full(y), y.sessions.clone()))),
             }
         }
     }
@@ -192,6 +190,21 @@ mod tests {
             out.changes[0].after,
             json!({ "severity": "error", "sessions": ["i3", "sway"] })
         );
+    }
+
+    #[test]
+    fn duplicates_before_pair_in_line_order_too() {
+        let a = report(vec![
+            finding(4, 9, "at line 9", Severity::Warning),
+            finding(4, 3, "at line 3", Severity::Warning),
+        ]);
+        let b = report(vec![finding(4, 5, "at line 5", Severity::Warning)]);
+        let out = diff(&a, &b);
+        // Line 3 pairs with line 5 and persists; line 9 is resolved.
+        assert_eq!(out.persisting.len(), 1);
+        assert_eq!(out.changes.len(), 1);
+        assert_eq!(out.changes[0].kind, "resolved");
+        assert_eq!(out.changes[0].before["message"], "at line 9");
     }
 
     #[test]

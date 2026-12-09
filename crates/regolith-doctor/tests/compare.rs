@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::process::{Command, Output};
 
-use doctor_core::testutil::{Rpm, TempTree, Value, json, rpm_database};
+use doctor_core::testutil::{Rpm, TempTree, Value, gvdb, json, rpm_database, variant};
 
 fn doctor(args: &[&str]) -> Output {
     // No session: none of the variables a live probe reads.
@@ -877,4 +877,839 @@ fn a_dpkg_side_against_an_rpm_side_skips_packages_and_sources() {
         stdout.contains("skipped packages: package-systems-differ (one side keeps its packages with dpkg, the other with rpm)"),
         "{stdout}"
     );
+}
+
+/// Makes `path` an executable file in `tree`.
+fn program(tree: &TempTree, path: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    tree.file(path, "");
+    std::fs::set_permissions(tree.path(path), std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+/// Both Regolith sessions installed by their packages, as `session` reads
+/// them: the session files and units, the portal preferences, the
+/// rofication partial and a hidden picom autostart entry, and a user.
+fn sessions_tree() -> TempTree {
+    let tree = TempTree::new();
+    let status: String = [
+        "regolith-session-flashback",
+        "regolith-session-sway",
+        "regolith-compositor-picom-glx",
+    ]
+    .iter()
+    .map(|p| stanza(p, "amd64", "1.0-1regolith-resolute", ""))
+    .collect::<Vec<_>>()
+    .join("\n");
+    tree.file("/var/lib/dpkg/status", status)
+        .file("/etc/os-release", "ID=ubuntu\nVERSION_CODENAME=resolute\n")
+        .file("/etc/passwd", "user:x:1000:1000:U:/home/user:/bin/bash\n")
+        .file("/etc/environment", "PATH=\"/usr/local/bin:/usr/bin:/bin\"\n")
+        .link("/usr/lib/environment.d/99-environment.conf", "/etc/environment")
+        .file(
+            "/usr/share/xsessions/regolith-x11.desktop",
+            "[Desktop Entry]\nName=Regolith / X11\nExec=/usr/bin/regolith-session-x11-launch\nType=Application\nDesktopNames=Regolith;GNOME-Flashback;GNOME\n",
+        )
+        .file(
+            "/usr/share/wayland-sessions/regolith-wayland.desktop",
+            "[Desktop Entry]\nName=Regolith / Wayland\nExec=/usr/bin/regolith-session-wayland-launch\nType=Application\nDesktopNames=Regolith-Wayland;GNOME;sway\n",
+        )
+        .file(
+            "/usr/lib/systemd/user/regolith-x11.service",
+            "[Service]\nExecStart=regolith-session-x11\n",
+        )
+        .file(
+            "/usr/lib/systemd/user/regolith-wayland.service",
+            "[Service]\nExecStart=regolith-session-wayland\n",
+        )
+        .file("/usr/share/gnome-session/sessions/regolith-x11.session", "")
+        .file("/usr/share/gnome-session/sessions/regolith-wayland.session", "")
+        .file("/etc/regolith/i3/config", "")
+        .file("/etc/regolith/sway/config", "")
+        .file(
+            "/usr/share/regolith/common/config.d/82_rofication-ilia",
+            "set_from_resource $wm.program.notifications wm.program.notifications /usr/bin/rofication-daemon\nexec --no-startup-id $wm.program.notifications\n",
+        )
+        .file(
+            "/usr/share/xdg-desktop-portal/regolith-portals.conf",
+            "[preferred]\ndefault=gtk\norg.freedesktop.impl.portal.Settings=gtk;gnome\n",
+        )
+        .file(
+            "/usr/share/xdg-desktop-portal/portals/gtk.portal",
+            "[portal]\nDBusName=org.freedesktop.impl.portal.desktop.gtk\nInterfaces=org.freedesktop.impl.portal.FileChooser;org.freedesktop.impl.portal.Settings;\nUseIn=gnome\n",
+        )
+        .file(
+            "/usr/share/dbus-1/services/org.freedesktop.impl.portal.desktop.gtk.service",
+            "[D-BUS Service]\nName=org.freedesktop.impl.portal.desktop.gtk\nExec=/usr/libexec/xdg-desktop-portal-gtk\n",
+        )
+        .file(
+            "/etc/xdg/autostart/picom.desktop",
+            "[Desktop Entry]\nType=Application\nName=picom\nExec=picom\n",
+        )
+        .file(
+            "/etc/xdg/autostart/nm-applet.desktop",
+            "[Desktop Entry]\nType=Application\nName=nm-applet\nExec=nm-applet\n",
+        )
+        .file(
+            "/etc/xdg/autostart/blueman.desktop",
+            "[Desktop Entry]\nType=Application\nName=blueman\nExec=blueman-applet\n",
+        )
+        .dir("/home/user");
+    for path in [
+        "/usr/bin/regolith-session-x11-launch",
+        "/usr/bin/regolith-session-wayland-launch",
+        "/usr/bin/regolith-session-x11",
+        "/usr/bin/regolith-session-wayland",
+        "/usr/bin/gnome-session",
+        "/usr/bin/i3",
+        "/usr/bin/sway",
+        "/usr/bin/picom",
+        "/usr/bin/nm-applet",
+        "/usr/bin/blueman-applet",
+        "/usr/bin/rofication-daemon",
+        "/usr/bin/dunst",
+        "/usr/bin/mako",
+    ] {
+        program(&tree, path);
+    }
+    tree
+}
+
+#[test]
+fn sessions_compare_environment_autostart_portals_notifications_and_desktops() {
+    let (from, to) = (sessions_tree(), sessions_tree());
+    // An editor set by the user before, by the system after: the same
+    // value from another place. A path with one more folder.
+    from.file(
+        "/home/user/.config/environment.d/50-editor.conf",
+        "EDITOR=vim\n",
+    );
+    to.file("/usr/lib/environment.d/50-editor.conf", "EDITOR=vim\n")
+        .file(
+            "/etc/environment",
+            "PATH=\"/usr/local/bin:/usr/bin:/bin:/opt/bin\"\n",
+        );
+    // One entry only before, one only after, one hidden after, one
+    // overridden by the user with the same entry after.
+    from.file(
+        "/etc/xdg/autostart/dunst.desktop",
+        "[Desktop Entry]\nType=Application\nName=dunst\nExec=dunst\n",
+    );
+    to.file(
+        "/etc/xdg/autostart/mako.desktop",
+        "[Desktop Entry]\nType=Application\nName=mako\nExec=mako\n",
+    )
+    .file(
+        "/etc/xdg/autostart/nm-applet.desktop",
+        "[Desktop Entry]\nType=Application\nName=nm-applet\nExec=nm-applet\nHidden=true\n",
+    )
+    .file(
+        "/home/user/.config/autostart/blueman.desktop",
+        "[Desktop Entry]\nType=Application\nName=blueman\nExec=blueman-applet\n",
+    );
+    // No portal for the settings after; one more desktop name for i3.
+    to.file(
+        "/usr/share/xdg-desktop-portal/regolith-portals.conf",
+        "[preferred]\ndefault=gtk\norg.freedesktop.impl.portal.Settings=none\n",
+    )
+    .file(
+        "/usr/share/xsessions/regolith-x11.desktop",
+        "[Desktop Entry]\nName=Regolith / X11\nExec=/usr/bin/regolith-session-x11-launch\nType=Application\nDesktopNames=Regolith;GNOME-Flashback;GNOME;Extra\n",
+    );
+    // A variable a profile sets from a command: its value is unknown.
+    to.file(
+        "/home/user/.profile",
+        "REGOLITH_STAMP=$(date)\nexport REGOLITH_STAMP\n",
+    );
+    let (code, doc) = compare(&from, &to, &["--home", "/home/user", "--area", "session"]);
+    assert_eq!(code, 1, "{doc}");
+    let both = |kind: &str, key: &str, before: Value, after: Value| {
+        ["i3", "sway"].map(|s| {
+            change(
+                "session",
+                kind,
+                key,
+                json!(s),
+                before.clone(),
+                after.clone(),
+            )
+        })
+    };
+    let i3 = |kind: &str, key: &str, before: Value, after: Value| {
+        [change("session", kind, key, json!("i3"), before, after)]
+    };
+    let editor = |path: &str| json!([{ "layer": "environment.d", "path": path }]);
+    let (user, system) = (
+        editor("/home/user/.config/environment.d/50-editor.conf"),
+        editor("/usr/lib/environment.d/50-editor.conf"),
+    );
+    let (path, more) = (
+        json!("/usr/local/bin:/usr/bin:/bin"),
+        json!("/usr/local/bin:/usr/bin:/bin:/opt/bin"),
+    );
+    let (desktop, extra) = (
+        json!("Regolith:GNOME-Flashback:GNOME"),
+        json!("Regolith:GNOME-Flashback:GNOME:Extra"),
+    );
+    let mut expected = Vec::new();
+    expected.extend(both(
+        "origin",
+        "autostart.blueman.desktop",
+        json!("/etc/xdg/autostart/blueman.desktop"),
+        json!("/home/user/.config/autostart/blueman.desktop"),
+    ));
+    expected.extend(both(
+        "removed",
+        "autostart.dunst.desktop",
+        json!("started"),
+        Value::Null,
+    ));
+    expected.extend(both(
+        "added",
+        "autostart.mako.desktop",
+        Value::Null,
+        json!("started"),
+    ));
+    expected.extend(both(
+        "started",
+        "autostart.nm-applet.desktop",
+        json!("started"),
+        json!("hidden"),
+    ));
+    expected.extend(i3(
+        "value",
+        "desktops",
+        json!(["Regolith", "GNOME-Flashback", "GNOME"]),
+        json!(["Regolith", "GNOME-Flashback", "GNOME", "Extra"]),
+    ));
+    expected.extend(both(
+        "origin",
+        "env.session.EDITOR",
+        user.clone(),
+        system.clone(),
+    ));
+    expected.extend(both(
+        "value",
+        "env.session.PATH",
+        path.clone(),
+        more.clone(),
+    ));
+    expected.extend(both(
+        "value",
+        "env.session.REGOLITH_STAMP",
+        Value::Null,
+        json!(true),
+    ));
+    expected.extend(i3(
+        "value",
+        "env.session.XDG_CURRENT_DESKTOP",
+        desktop.clone(),
+        extra.clone(),
+    ));
+    expected.extend(both("origin", "env.window_manager.EDITOR", user, system));
+    expected.extend(both("value", "env.window_manager.PATH", path, more));
+    expected.extend(both(
+        "value",
+        "env.window_manager.REGOLITH_STAMP",
+        Value::Null,
+        json!(true),
+    ));
+    expected.extend(i3(
+        "value",
+        "env.window_manager.XDG_CURRENT_DESKTOP",
+        desktop,
+        extra,
+    ));
+    expected.extend(both(
+        "removed",
+        "notifications.dunst",
+        json!("dunst"),
+        Value::Null,
+    ));
+    expected.extend(both(
+        "added",
+        "notifications.mako",
+        Value::Null,
+        json!("mako"),
+    ));
+    expected.extend(i3("value", "portal.Settings", json!("gtk"), Value::Null));
+    assert_eq!(changes(&doc), expected);
+    // A Regolith series known on one side only; os-release without a
+    // version names the distribution alone, the same on both sides.
+    to.file("/etc/regolith/version", "REGOLITH_VERSION=3.5\n");
+    let (_, doc) = compare(&from, &to, &["--area", "system"]);
+    assert_eq!(
+        changes(&doc),
+        [change(
+            "system",
+            "added",
+            "regolith",
+            Value::Null,
+            Value::Null,
+            json!("3.5")
+        )]
+    );
+}
+
+const SCHEMA_DIR: &str = "/usr/share/glib-2.0/schemas";
+
+/// The X11 session with a few schemas: one with a fixed path, one of
+/// Regolith's own, one nobody sets and one relocatable.
+fn settings_tree(regolith_schema: &str) -> TempTree {
+    let tree = TempTree::new();
+    let schemas = format!(
+        "<schemalist>
+  <schema id='org.gnome.gnome-flashback' path='/org/gnome/gnome-flashback/'>
+    <key name='desktop' type='b'><default>true</default></key>
+    <key name='root-background' type='b'><default>false</default></key>
+  </schema>
+  <schema id='org.regolith.{regolith_schema}' path='/org/regolith/{regolith_schema}/'>
+    <key name='look' type='s'><default>'lascaille'</default></key>
+  </schema>
+  <schema id='org.regolith.kept' path='/org/regolith/kept/'>
+    <key name='gaps' type='i'><default>4</default></key>
+  </schema>
+  <schema id='org.example.quiet' path='/org/example/quiet/'>
+    <key name='level' type='i'><default>3</default></key>
+  </schema>
+  <schema id='org.example.reloc'>
+    <key name='name' type='s'><default>''</default></key>
+  </schema>
+</schemalist>
+"
+    );
+    tree.file(&format!("{SCHEMA_DIR}/gschemas.compiled"), "")
+        .file(&format!("{SCHEMA_DIR}/test.gschema.xml"), schemas)
+        .file(
+            "/usr/share/xsessions/regolith-x11.desktop",
+            "[Desktop Entry]\nName=Regolith / X11\nDesktopNames=Regolith;GNOME-Flashback;GNOME\n",
+        )
+        .file(
+            "/usr/share/gnome-session/sessions/regolith-x11.session",
+            "[GNOME Session]\nRequiredComponents=gnome-flashback;regolith-x11;\n",
+        )
+        .file("/etc/dconf/profile/user", "user-db:user\nsystem-db:local\n")
+        .file("/etc/dconf/db/local", gvdb(&[], &[]))
+        .dir("/home/user");
+    tree
+}
+
+#[test]
+fn settings_compare_values_and_origins_of_keys_that_concern_regolith() {
+    let (from, to) = (settings_tree("removed"), settings_tree("added"));
+    // The user turns the desktop off; an override sets the background to
+    // what the schema already gives; the system database sets the look.
+    let off = gvdb(
+        &[(
+            "/org/gnome/gnome-flashback/desktop",
+            variant(&doctor_core::gvariant::Value::Bool(false)),
+        )],
+        &[],
+    );
+    to.file("/home/user/.config/dconf/user", off)
+        .file(
+            &format!("{SCHEMA_DIR}/20_test.gschema.override"),
+            "[org.gnome.gnome-flashback]\nroot-background=false\n",
+        )
+        .file(
+            "/etc/dconf/db/local",
+            gvdb(
+                &[(
+                    "/org/regolith/added/look",
+                    variant(&doctor_core::gvariant::Value::String("ayu".into())),
+                )],
+                &["/org/regolith/added/look"],
+            ),
+        );
+    let (code, doc) = compare(&from, &to, &["--home", "/home/user", "--area", "settings"]);
+    assert_eq!(code, 1, "{doc}");
+    // Neither side installs the sway session, so both sessions are
+    // compared. Regolith's key that stays and the key nobody sets in a
+    // schema that is not Regolith's make no change, and the relocatable
+    // schema has no rows.
+    let both = |kind: &str, key: &str, before: Value, after: Value| {
+        ["i3", "sway"].map(|s| {
+            change(
+                "settings",
+                kind,
+                key,
+                json!(s),
+                before.clone(),
+                after.clone(),
+            )
+        })
+    };
+    let flashback = "org.gnome.gnome-flashback:/org/gnome/gnome-flashback/";
+    let mut expected = Vec::new();
+    expected.extend(both(
+        "value",
+        &format!("{flashback}:desktop"),
+        json!("true"),
+        json!("false"),
+    ));
+    expected.extend(both(
+        "origin",
+        &format!("{flashback}:root-background"),
+        json!({ "kind": "default", "path": format!("{SCHEMA_DIR}/test.gschema.xml") }),
+        json!({
+            "kind": "override",
+            "path": format!("{SCHEMA_DIR}/20_test.gschema.override"),
+            "desktop": null,
+        }),
+    ));
+    expected.extend(both(
+        "added",
+        "org.regolith.added:/org/regolith/added/:look",
+        Value::Null,
+        json!("'ayu'"),
+    ));
+    expected.extend(both(
+        "removed",
+        "org.regolith.removed:/org/regolith/removed/:look",
+        json!("'lascaille'"),
+        Value::Null,
+    ));
+    assert_eq!(changes(&doc), expected);
+}
+
+#[test]
+fn keys_compare_where_a_value_comes_from_who_reads_it_and_the_look() {
+    let (from, to) = (noble(), noble());
+    // The same gaps from another file; i3 reads them after; the look is
+    // chosen by its setting after.
+    from.file("/home/user/.Xresources", "wm.gaps.inner: 4\n");
+    to.file(
+        "/home/user/.config/regolith3/Xresources",
+        "wm.gaps.inner: 4\nregolith.look.path: /usr/share/regolith-look/ayu\n",
+    )
+    .file("/usr/share/regolith-look/ayu/root", "")
+    .file(
+        "/etc/regolith/i3/config",
+        "set_from_resource $gaps wm.gaps.inner 8\ngaps inner $gaps\n",
+    );
+    let (code, doc) = compare(&from, &to, &["--home", "/home/user", "--area", "keys"]);
+    assert_eq!(code, 1, "{doc}");
+    let both = |kind: &str, key: &str, before: Value, after: Value| {
+        ["i3", "sway"].map(|s| change("keys", kind, key, json!(s), before.clone(), after.clone()))
+    };
+    let origin = |path: &str| json!({ "entry": "wm.gaps.inner", "path": path });
+    let mut expected = Vec::new();
+    expected.extend(both(
+        "look",
+        "look",
+        json!({ "folder": null, "source": "default" }),
+        json!({ "folder": "/usr/share/regolith-look/ayu", "source": "setting" }),
+    ));
+    expected.extend(both(
+        "value",
+        "regolith.look.path",
+        Value::Null,
+        json!("/usr/share/regolith-look/ayu"),
+    ));
+    let [i3, sway] = both(
+        "origin",
+        "wm.gaps.inner",
+        origin("/home/user/.Xresources"),
+        origin("/home/user/.config/regolith3/Xresources"),
+    );
+    expected.push(i3);
+    // A key whose value stays can still change its readers.
+    expected.push(change(
+        "keys",
+        "readers",
+        "wm.gaps.inner",
+        json!("i3"),
+        json!([]),
+        json!([{ "path": "/etc/regolith/i3/config", "variable": "$gaps", "default": "8" }]),
+    ));
+    expected.push(sway);
+    assert_eq!(changes(&doc), expected);
+}
+
+/// A recording of sway 1.11 with two outputs and no resources.
+fn sway_recording() -> TempTree {
+    let ok = |data: Value| json!({"status": "ok", "error": null, "data": data});
+    let doc = json!({
+        "schema_version": 1,
+        "session": "sway",
+        "socket": "/run/user/1000/sway-ipc.1000.1.sock",
+        "probes": {
+            "wm.version": ok(json!({"major": 1, "minor": 11, "patch": 0, "variant": "sway",
+                "human_readable": "1.11", "loaded_config_file_name": "/etc/regolith/sway/config"})),
+            "wm.outputs": ok(json!([output("HDMI-1", true, 1920), output("eDP-1", true, 2560)])),
+            "systemd.environment": ok(json!(["LANG=C.UTF-8", "XDG_SESSION_TYPE=wayland"])),
+        },
+    });
+    let tree = TempTree::new();
+    tree.file("/snapshot.json", serde_json::to_vec(&doc).unwrap());
+    tree
+}
+
+#[test]
+fn another_window_manager_is_one_change_and_items_one_side_lacks_are_unknown() {
+    let from = recording(
+        "4.23",
+        json!([output("HDMI-1", true, 1920)]),
+        "Xft.dpi:\t96\n",
+        None,
+    );
+    let to = sway_recording();
+    let (code, doc) = compare(&from, &to, &[]);
+    assert_eq!(code, 1, "{doc}");
+    // The window managers differ: their versions are not compared, and
+    // only the session is a change. An output sway reports and i3 did not
+    // is added; resources, bars and units that one side does not have
+    // are unknown and skipped, not removed.
+    let added = json!({
+        "name": "eDP-1", "active": true, "primary": false, "current_workspace": null,
+        "make": null, "model": null, "serial": null,
+        "rect": { "x": 0, "y": 0, "width": 2560, "height": 1080 },
+    });
+    assert_eq!(
+        changes(&doc),
+        [
+            change(
+                "live",
+                "value",
+                "environment.XDG_SESSION_TYPE",
+                Value::Null,
+                json!("x11"),
+                json!("wayland"),
+            ),
+            change(
+                "live",
+                "changed",
+                "output.HDMI-1",
+                Value::Null,
+                json!({ "primary": true }),
+                json!({ "primary": false }),
+            ),
+            change(
+                "live",
+                "added",
+                "output.eDP-1",
+                Value::Null,
+                Value::Null,
+                added
+            ),
+            change(
+                "live",
+                "value",
+                "wm.session",
+                Value::Null,
+                json!("i3"),
+                json!("sway")
+            ),
+        ]
+    );
+    let probes: Vec<&str> = doc["skipped"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|s| s["probe"].as_str())
+        .collect();
+    assert_eq!(
+        probes,
+        ["systemd.units", "trawl.resources", "wm.bar_ids", "wm.bars"]
+    );
+}
+
+#[test]
+fn the_text_form_names_each_side_every_change_and_why_areas_were_skipped() {
+    let (from, to) = (noble(), noble());
+    from.file("/home/user/.Xresources", "wm.bar.trayoutput: primary\n");
+    to.file("/home/user/.Xresources", "wm.bar.trayoutput: none\n")
+        .file("/etc/regolith/version", "REGOLITH_VERSION=3.5\n");
+    let out = doctor(&[
+        "compare",
+        "--from",
+        path(&from),
+        "--to",
+        path(&to),
+        "--home",
+        "/home/user",
+        "--area",
+        "system",
+        "--area",
+        "keys",
+        "--area",
+        "live",
+    ]);
+    assert_eq!(out.status.code(), Some(1));
+    let (a, b) = (path(&from), path(&to));
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        format!(
+            "from: root {a}, home /home/user\nto: root {b}, home /home/user\nsystem\n  changed regolith: \"3.4\" -> \"3.5\"\nkeys\n  value wm.bar.trayoutput [i3]: \"primary\" -> \"none\"\n  value wm.bar.trayoutput [sway]: \"primary\" -> \"none\"\nskipped live: needs-session (a side has no session data)\n3 changes (system: changed 1; keys: value 2); skipped: live\n"
+        )
+    );
+    // A root with a recording against a snapshot: the areas that read
+    // files are skipped, the session is named, and a probe the snapshot
+    // did not record is skipped without an explanation.
+    let snapshot = recording("4.23", json!([]), "", None);
+    let s = path(&snapshot);
+    let out = doctor(&["compare", "--from", a, "--to", s, "--from-snapshot", s]);
+    assert_eq!(out.status.code(), Some(0));
+    let mut text = format!(
+        "from: root {a} with snapshot {s}, session i3\nto: snapshot {s}, session i3\nlive\n"
+    );
+    for area in [
+        "system", "packages", "sources", "keys", "settings", "session", "findings",
+    ] {
+        text.push_str(&format!(
+            "skipped {area}: needs-root (a snapshot side has no files)\n"
+        ));
+    }
+    text.push_str("skipped live systemd.units: probe-not-ok\n0 changes; skipped: system, packages, sources, keys, settings, session, findings\n");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), text);
+}
+
+#[test]
+fn package_versions_and_source_options_compare_as_apt_reads_them() {
+    let (from, to) = (noble(), noble());
+    let status = |look: &str, gaps: &str| {
+        [
+            stanza("dpkg", "amd64", "1.22.6ubuntu6", ""),
+            stanza(
+                "regolith-desktop",
+                "all",
+                "3.4.0-1regolith-noble",
+                "Depends: x-terminal-emulator",
+            ),
+            // A package that provides what Regolith depends on concerns it.
+            stanza("alacritty", "amd64", look, "Provides: x-terminal-emulator"),
+            // A version dpkg's syntax rejects compares byte by byte.
+            stanza("regolith-look-ayu", "all", look, ""),
+            // A version missing on one side makes no change.
+            format!("Package: regolith-i3-gaps\nStatus: install ok installed\nArchitecture: amd64\n{gaps}\n"),
+        ]
+        .join("\n")
+    };
+    from.file("/var/lib/dpkg/status", status("1.0 beta", ""));
+    to.file(
+        "/var/lib/dpkg/status",
+        status("1.0 gamma", "Version: 4.22-1\n"),
+    );
+    // deb822 sources: a second stanza for the same suite is passed over;
+    // trusted spelled `no` and `maybe`; an inline key.
+    let regolith = "Types: deb\nURIs: https://archive.regolith-desktop.com/ubuntu/stable\nSuites: noble\nComponents: v3.4\n";
+    for tree in [&from, &to] {
+        std::fs::remove_file(tree.path("/etc/apt/sources.list.d/regolith.list")).unwrap();
+    }
+    from.file(
+        "/etc/apt/sources.list.d/regolith.sources",
+        format!("{regolith}Trusted: no\n\n{regolith}Trusted: yes\n"),
+    );
+    to.file(
+        "/etc/apt/sources.list.d/regolith.sources",
+        format!("{regolith}Trusted: maybe\nSigned-By:\n -----BEGIN PGP PUBLIC KEY BLOCK-----\n .\n   abc  \n -----END PGP PUBLIC KEY BLOCK-----\n"),
+    );
+    let upgraded = change(
+        "packages",
+        "upgraded",
+        "alacritty",
+        Value::Null,
+        json!("1.0 beta"),
+        json!("1.0 gamma"),
+    );
+    let (code, doc) = compare(&from, &to, &["--area", "packages"]);
+    assert_eq!(code, 1, "{doc}");
+    assert_eq!(changes(&doc), std::slice::from_ref(&upgraded));
+    let (code, doc) = compare(
+        &from,
+        &to,
+        &["--area", "packages", "--area", "sources", "--all"],
+    );
+    assert_eq!(code, 1, "{doc}");
+    assert_eq!(
+        changes(&doc),
+        [
+            upgraded,
+            change(
+                "packages",
+                "upgraded",
+                "regolith-look-ayu",
+                Value::Null,
+                json!("1.0 beta"),
+                json!("1.0 gamma"),
+            ),
+            change(
+                "sources",
+                "options",
+                "deb https://archive.regolith-desktop.com/ubuntu/stable/ noble",
+                Value::Null,
+                json!({ "signed_by": [], "trusted": false }),
+                json!({
+                    "signed_by": "-----BEGIN PGP PUBLIC KEY BLOCK-----\n\nabc\n-----END PGP PUBLIC KEY BLOCK-----",
+                    "trusted": "maybe",
+                }),
+            ),
+        ]
+    );
+}
+
+#[test]
+fn a_side_that_cannot_be_read_is_named() {
+    use std::os::unix::fs::PermissionsExt;
+    let read = |file: &str, area: &str| {
+        let (from, to) = (sessions_tree(), sessions_tree());
+        if !to.path(file).exists() {
+            to.file(file, "");
+        }
+        std::fs::set_permissions(to.path(file), std::fs::Permissions::from_mode(0o000)).unwrap();
+        let out = doctor(&[
+            "compare",
+            "--from",
+            path(&from),
+            "--to",
+            path(&to),
+            "--home",
+            "/home/user",
+            "--area",
+            area,
+        ]);
+        std::fs::set_permissions(to.path(file), std::fs::Permissions::from_mode(0o755)).unwrap();
+        (
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    // As an unprivileged user, as CI runs the tests: a file of mode 000
+    // cannot be read.
+    for (file, area) in [
+        ("/etc/os-release", "system"),
+        ("/etc/os-release", "packages"),
+        ("/etc/regolith/version", "system"),
+        ("/var/lib/dpkg/status", "packages"),
+        ("/var/lib/apt/extended_states", "packages"),
+        ("/etc/apt/sources.list", "sources"),
+        ("/etc/environment", "session"),
+        ("/usr/share/xsessions/regolith-x11.desktop", "settings"),
+    ] {
+        assert_eq!(
+            read(file, area),
+            (
+                Some(3),
+                format!(
+                    "regolith-doctor: cannot read the --to side: cannot read `{file}`: Permission denied (os error 13)\n"
+                )
+            ),
+            "{area}"
+        );
+    }
+    // The schema folder itself, too.
+    let (from, to) = (sessions_tree(), sessions_tree());
+    let schemas = to.path(SCHEMA_DIR);
+    to.dir(SCHEMA_DIR);
+    std::fs::set_permissions(&schemas, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let out = doctor(&[
+        "compare",
+        "--from",
+        path(&from),
+        "--to",
+        path(&to),
+        "--area",
+        "settings",
+    ]);
+    std::fs::set_permissions(&schemas, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(out.status.code(), Some(3));
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        format!(
+            "regolith-doctor: cannot read the --to side: cannot read `{SCHEMA_DIR}/gschemas.compiled`: Permission denied (os error 13)\n"
+        )
+    );
+}
+
+#[test]
+fn the_same_window_manager_compares_its_version_outputs_and_units() {
+    let unit = |result: &str| {
+        Some(
+            json!([{"unit": "regolith-compositor-picom.service", "active_state": "active",
+            "sub_state": "running", "result": result, "n_restarts": 0}]),
+        )
+    };
+    let from = recording(
+        "4.24",
+        json!([output("HDMI-1", true, 1920), output("DP-2", false, 1280)]),
+        "Xft.dpi:\t96\n",
+        unit("success"),
+    );
+    let to = recording(
+        "4.24",
+        json!([output("HDMI-1", true, 1920)]),
+        "Xft.dpi:\t96\n",
+        unit("exit-code"),
+    );
+    let (code, doc) = compare(&from, &to, &["--session", "i3"]);
+    assert_eq!(code, 1, "{doc}");
+    // The version is the same: no change for it. An output gone and a
+    // unit whose result changed are.
+    let gone = json!({
+        "name": "DP-2", "active": false, "primary": false, "current_workspace": null,
+        "make": null, "model": null, "serial": null,
+        "rect": { "x": 0, "y": 0, "width": 1280, "height": 1080 },
+    });
+    assert_eq!(
+        changes(&doc),
+        [
+            change(
+                "live",
+                "removed",
+                "output.DP-2",
+                Value::Null,
+                gone,
+                Value::Null
+            ),
+            change(
+                "live",
+                "changed",
+                "unit.regolith-compositor-picom.service",
+                Value::Null,
+                json!({ "result": "success" }),
+                json!({ "result": "exit-code" }),
+            ),
+        ]
+    );
+    // A recording without the version: the versions are not compared,
+    // and the probe is named as skipped.
+    let mut doc: Value =
+        serde_json::from_slice(&std::fs::read(to.path("/snapshot.json")).unwrap()).unwrap();
+    doc["probes"].as_object_mut().unwrap().remove("wm.version");
+    to.file("/snapshot.json", serde_json::to_vec(&doc).unwrap());
+    let (_, doc) = compare(&from, &to, &["--area", "live"]);
+    assert!(changes(&doc).iter().all(|c| c.2 != "wm.version"), "{doc}");
+    assert!(
+        doc["skipped"]
+            .as_array()
+            .unwrap()
+            .contains(&json!({ "area": "live", "probe": "wm.version", "reason": "probe-not-ok" })),
+        "{doc}"
+    );
+}
+
+#[test]
+fn the_running_system_as_a_side_asks_its_session() {
+    // No session runs here: the root `/` asked live has no session data,
+    // and a snapshot has no files, so nothing is compared.
+    let snapshot = recording("4.24", json!([]), "", None);
+    let out = doctor(&["--json", "compare", "--from", "/", "--to", path(&snapshot)]);
+    assert_eq!(out.status.code(), Some(3));
+    let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(doc["from"]["root"], "/");
+    assert_eq!(doc["from"]["session"], Value::Null);
+    assert_eq!(doc["areas"], json!([]));
+    assert_eq!(
+        doc["skipped"].as_array().unwrap().last().unwrap(),
+        &json!({ "area": "live", "reason": "needs-session" })
+    );
+}
+
+#[test]
+fn persisting_findings_follow_the_session_asked_for() {
+    let (from, to) = (noble(), noble());
+    let (_, all) = compare(&from, &to, &["--area", "findings"]);
+    let (code, i3) = compare(&from, &to, &["--area", "findings", "--session", "i3"]);
+    assert_eq!(code, 0, "{i3}");
+    let count = |doc: &Value| doc["summary"]["findings"]["persisting"].as_u64().unwrap();
+    assert!(count(&i3) <= count(&all), "{i3} {all}");
 }
