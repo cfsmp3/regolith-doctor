@@ -6,7 +6,7 @@
 | Sessions | i3 (X11) and sway (Wayland) |
 | Releases | Regolith 3.4, 3.5 |
 | Needs | files only |
-| Fix class | report-only |
+| Fix class | guided |
 | Status | implemented |
 
 ## What it detects
@@ -35,7 +35,7 @@ A value of the wrong type is a warning for each session whose readers expect the
 
 ## Fix
 
-Reports the value and the expected form. Report-only: the doctor changes nothing.
+Reports the value and the expected form. Two kinds of value break the lines that read them, and neither `i3 -C` nor `sway -C` sees it, since both read every resource at its default (see [CFG-011](CFG-011.md)): an empty value i3 uses as it is, which leaves a directive such as the bar's `separator_symbol` or an `exec` without its argument, a configuration error that brings up i3's error bar at every login; and a value that is not a colour where a colour is expected, which makes sway reject the line that reads it (its swaynag shows at every login) and i3 drop the colour. For these, `regolith-doctor fix` offers to remove the line, so that the default applies: the empty value's default as sway already uses it, or the default colour. It does so only when the line is a plain `key: value` line on its own (not continued with a backslash) and no other line of the home's resource files sets the key, since removing the line would then let that one apply instead. Guided: applied only after confirmation. Other values, and those lines, are left to you (`manual`).
 
 ## Sources
 

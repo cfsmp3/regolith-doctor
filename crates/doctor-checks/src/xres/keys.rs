@@ -450,6 +450,8 @@ struct Mismatch {
     /// Values the directives take besides the type's.
     also: Vec<String>,
     sessions: Vec<Session>,
+    /// The definition, for the fix.
+    def: Definition,
 }
 
 impl Mismatch {
@@ -502,10 +504,63 @@ const DIRECTIVE_VALUES: &[(&str, &[Session], &[&str])] = &[
     ("focus_follows_mouse", &[Session::Sway], &["always"]),
 ];
 
+/// The edit that removes a definition's line, with its newline (the
+/// newline before it for a last line without one), so that the key falls
+/// back to its default. `None` when the line is not a plain `key: value`
+/// line on its own (continued with a backslash, or produced another way), or when
+/// another line of the home's files sets the key too: removing this one
+/// would let that one apply, not the default.
+fn reset_to_default(
+    sources: &BTreeMap<String, std::rc::Rc<Source>>,
+    defs: &[&Definition],
+    def: &Definition,
+    key: &str,
+) -> Option<Vec<FileEdit>> {
+    let others = defs
+        .iter()
+        .any(|d| plain_key(d) == Some(key) && (d.path != def.path || d.line != def.line));
+    if others {
+        return None;
+    }
+    let source = sources.get(&def.path)?;
+    key_range(source, def.line, &def.name)?;
+    let line = source.line_range(def.line);
+    if source.bytes[line.clone()].ends_with(b"\\") {
+        return None;
+    }
+    let rest = &source.bytes[line.end..];
+    let range = if rest.starts_with(b"\r\n") {
+        line.start..line.end + 2
+    } else if rest.starts_with(b"\n") {
+        line.start..line.end + 1
+    } else if line.start > 0 {
+        line.start - 1..line.end
+    } else {
+        line
+    };
+    Some(vec![splice(&def.path, source, range, Vec::new())])
+}
+
 pub(super) fn run_wrong_type(cx: &Context) -> Result<Vec<Finding>, CheckError> {
+    Ok(wrong_type(cx)?.into_iter().map(|p| p.finding).collect())
+}
+
+/// XRES-005: values of the wrong type. An empty value i3 uses as it is and
+/// a value that is not a colour where a colour is expected break the
+/// lines that read them (a directive left without its argument, a colour
+/// the window manager rejects), so for these the fix removes the line and
+/// the default applies.
+pub(super) fn wrong_type(cx: &Context) -> Result<Vec<Proposal>, CheckError> {
     let Some(facts) = Facts::gather(cx)? else {
         return Ok(Vec::new());
     };
+    let sources = facts.home_sources();
+    let mut all_defs = facts.home_definitions(Session::I3);
+    for def in facts.home_definitions(Session::Sway) {
+        if !all_defs.contains(&def) {
+            all_defs.push(def);
+        }
+    }
     // key → (type when every default agrees, a default) per session.
     let mut types: BTreeMap<Session, BTreeMap<String, Option<Type>>> = BTreeMap::new();
     let mut catalogue_defaults: BTreeMap<String, String> = BTreeMap::new();
@@ -563,16 +618,33 @@ pub(super) fn run_wrong_type(cx: &Context) -> Result<Vec<Finding>, CheckError> {
             if value.is_empty() {
                 if *session == Session::I3 {
                     if let Some(default) = catalogue_defaults.get(key) {
-                        findings.push(finding(
-                            WrongType::ID,
-                            Severity::Warning,
-                            &[Session::I3],
-                            format!(
-                                "`{key}` is set to an empty value: i3 uses it empty, while sway falls back to the default `{default}`"
+                        let edits = reset_to_default(&sources, &all_defs, def, key);
+                        let (class, fix) = match edits {
+                            Some(_) => (
+                                FixClass::Guided,
+                                format!(
+                                    "Remove the line, so that i3 uses the default `{default}` as sway does; or give the key a value."
+                                ),
                             ),
-                            at(&def.path, def.line, key),
-                            FixClass::ReportOnly,
-                            "Give the key a value, or remove the line to use the default.",
+                            None => (
+                                FixClass::ReportOnly,
+                                "Give the key a value, or remove the line to use the default."
+                                    .to_owned(),
+                            ),
+                        };
+                        findings.push(proposal(
+                            finding(
+                                WrongType::ID,
+                                Severity::Warning,
+                                &[Session::I3],
+                                format!(
+                                    "`{key}` is set to an empty value: i3 uses it empty, so each line that reads it gets no value there (a directive left without its argument is a configuration error that brings up i3's error bar), while sway falls back to the default `{default}`"
+                                ),
+                                at(&def.path, def.line, key),
+                                class,
+                                fix,
+                            ),
+                            edits,
                         ));
                     }
                 }
@@ -599,6 +671,7 @@ pub(super) fn run_wrong_type(cx: &Context) -> Result<Vec<Finding>, CheckError> {
                         kind,
                         also: extra.iter().map(|v| (*v).to_owned()).collect(),
                         sessions: Vec::new(),
+                        def: (*def).clone(),
                     })
                     .sessions
                     .push(*session);
@@ -607,14 +680,38 @@ pub(super) fn run_wrong_type(cx: &Context) -> Result<Vec<Finding>, CheckError> {
     }
     for ((path, line, key), mismatch) in wrong {
         let (value, expected) = (&mismatch.value, mismatch.expected());
-        findings.push(finding(
-            WrongType::ID,
-            Severity::Warning,
-            &mismatch.sessions,
-            format!("`{key}` expects {expected}, not `{value}`"),
-            at(&path, line, format!("{key}: {value}")),
-            FixClass::ReportOnly,
-            format!("Set `{key}` to {expected}."),
+        // A colour the window manager cannot parse breaks the line that
+        // reads it: sway rejects the line, i3 drops the colour.
+        let edits = (mismatch.kind == Type::Colour)
+            .then(|| reset_to_default(&sources, &all_defs, &mismatch.def, &key))
+            .flatten();
+        let (message, class, fix) = match edits {
+            Some(_) => (
+                format!(
+                    "`{key}` expects {expected}, not `{value}`: the window manager rejects the colour in the line that reads it"
+                ),
+                FixClass::Guided,
+                format!(
+                    "Remove the line, so that the default colour applies; or set `{key}` to {expected}."
+                ),
+            ),
+            None => (
+                format!("`{key}` expects {expected}, not `{value}`"),
+                FixClass::ReportOnly,
+                format!("Set `{key}` to {expected}."),
+            ),
+        };
+        findings.push(proposal(
+            finding(
+                WrongType::ID,
+                Severity::Warning,
+                &mismatch.sessions,
+                message,
+                at(&path, line, format!("{key}: {value}")),
+                class,
+                fix,
+            ),
+            edits,
         ));
     }
     Ok(findings)
