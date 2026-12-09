@@ -375,3 +375,342 @@ fn draw_keys(frame: &mut Frame<'_>, look: Look, body: Rect) {
         .title(Line::from("Keys"));
     frame.render_widget(Paragraph::new(lines).block(block), area);
 }
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use doctor_core::fix::{Transaction, TxState};
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use ratatui::buffer::Buffer;
+
+    use super::super::app::Question;
+    use super::super::fixtures;
+    use super::super::keys::Key;
+    use super::*;
+
+    const UTF8: Look = Look {
+        charset: Charset { utf8: true },
+        color: true,
+    };
+    const PLAIN: Look = Look {
+        charset: Charset { utf8: false },
+        color: false,
+    };
+
+    /// Draws `app` on a terminal of `width` x `height`; the buffer drawn.
+    fn draw_on(app: &mut App, look: Look, width: u16, height: u16) -> Buffer {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal.draw(|frame| draw(frame, app, look)).unwrap();
+        terminal.backend().buffer().clone()
+    }
+
+    /// The text of each line of a buffer, without trailing blanks.
+    fn lines(buffer: &Buffer) -> Vec<String> {
+        let area = buffer.area;
+        (0..area.height)
+            .map(|y| {
+                let line: String = (0..area.width)
+                    .map(|x| buffer[(x, y)].symbol().to_owned())
+                    .collect();
+                line.trim_end().to_owned()
+            })
+            .collect()
+    }
+
+    fn screen(app: &mut App, look: Look) -> Vec<String> {
+        lines(&draw_on(app, look, 100, 30))
+    }
+
+    #[test]
+    fn a_terminal_below_80x24_gets_one_line_saying_so() {
+        let mut app = App::new(None);
+        let shown = lines(&draw_on(&mut app, UTF8, 79, 24));
+        assert_eq!(shown[0], "Too small: 79x24; 80x24 required");
+        assert!(shown[1..].iter().all(String::is_empty));
+        let shown = lines(&draw_on(&mut app, UTF8, 80, 23));
+        assert_eq!(shown[0], "Too small: 80x23; 80x24 required");
+    }
+
+    #[test]
+    fn while_scanning_the_header_says_so_and_the_panes_are_empty() {
+        let mut app = App::new(None);
+        let shown = screen(&mut app, UTF8);
+        assert_eq!(shown[0], "Regolith Doctor | Scanning...");
+        assert!(shown[1].starts_with("┌Findings"), "{}", shown[1]);
+        assert!(shown[1].contains("┐┌Detail"), "{}", shown[1]);
+        assert_eq!(
+            shown[29],
+            "q quit  ? keys  1 2 3 screens  j/k move  Enter fold  g group  i info  s session  r rescan  PgUp/PgDn"
+        );
+    }
+
+    #[test]
+    fn the_findings_screen_shows_the_list_and_the_selected_detail() {
+        let tree = fixtures::tree();
+        let mut app = fixtures::app(&tree);
+        app.key(Key::Down);
+        let (errors, warnings, info) = app.counts();
+        let shown = screen(&mut app, UTF8);
+        assert_eq!(
+            shown[0],
+            format!(
+                "Regolith Doctor | Findings | session: both | grouped by area | {errors} errors, {warnings} warnings, {info} info"
+            )
+        );
+        let selected = model::row_label(&app.shown, app.finding_row().unwrap());
+        let row = shown.iter().find(|line| line.contains("│> ")).unwrap();
+        assert!(
+            row.starts_with(&format!("│> {}", &selected[..20])),
+            "{row} / {selected}"
+        );
+        let heading = app.detail().lines().next().unwrap().to_owned();
+        assert!(
+            shown[2].contains(&format!("│{}", &heading[..20])),
+            "{}",
+            shown[2]
+        );
+        // An info row is cyan.
+        app.shown.findings.push(doctor_core::Finding::new(
+            doctor_core::CheckId::new(doctor_core::Area::Bar, 1),
+            Severity::Info,
+            "a note",
+        ));
+        app.rows = model::finding_rows(&app.shown, app.grouping, &BTreeSet::new());
+        let buffer = draw_on(&mut app, UTF8, 100, 30);
+        let y = (2..29)
+            .find(|&y| lines(&buffer)[usize::from(y)].contains("BAR-001 info: a note"))
+            .unwrap();
+        assert_eq!(buffer[(3, y)].fg, Color::Cyan);
+        // An error row is red when colour is allowed, plain otherwise.
+        let buffer = draw_on(&mut app, UTF8, 100, 30);
+        let y = (2..29)
+            .find(|&y| lines(&buffer)[usize::from(y)].contains(" error: "))
+            .unwrap();
+        assert_eq!(buffer[(3, y)].fg, Color::Red);
+        let buffer = draw_on(&mut app, PLAIN, 100, 30);
+        assert_eq!(buffer[(3, y)].fg, Color::Reset);
+    }
+
+    #[test]
+    fn without_utf8_the_frames_are_ascii() {
+        let tree = fixtures::tree();
+        let mut app = fixtures::app(&tree);
+        let shown = screen(&mut app, PLAIN);
+        assert!(shown[1].starts_with("+Findings---"), "{}", shown[1]);
+        assert!(shown[28].starts_with("+---"), "{}", shown[28]);
+        assert!(shown[2].starts_with("|> - "), "{}", shown[2]);
+        assert!(shown.iter().all(|line| line.is_ascii()));
+    }
+
+    #[test]
+    fn the_fixes_screen_shows_rows_patches_and_results() {
+        let tree = fixtures::tree();
+        let mut app = fixtures::app(&tree);
+        app.key(Key::Char('2'));
+        app.chosen = BTreeSet::from([1]);
+        let shown = screen(&mut app, UTF8);
+        assert!(shown[0].contains("| Fixes |"), "{}", shown[0]);
+        assert!(shown[1].starts_with("┌Plan"), "{}", shown[1]);
+        assert!(shown[1].contains("┌Patch"), "{}", shown[1]);
+        assert!(
+            shown[2].starts_with("│> edit /etc/apt/sources.list.d/extra.list"),
+            "{}",
+            shown[2]
+        );
+        assert!(shown[3].starts_with("│    [x] APT-010 "), "{}", shown[3]);
+        assert!(
+            shown[2].contains("│--- a/etc/apt/sources.list.d/extra.list"),
+            "{}",
+            shown[2]
+        );
+        assert!(shown[5].contains("│-deb [trusted=yes] "), "{}", shown[5]);
+        assert!(shown[6].contains("│+deb https://"), "{}", shown[6]);
+        assert_eq!(
+            shown[29],
+            "q quit  ? keys  1 2 3 screens  j/k move  Space choose  a apply  s session  r rescan  PgUp/PgDn patch"
+        );
+        // Patch lines are coloured by kind.
+        let buffer = draw_on(&mut app, UTF8, 100, 30);
+        let x = 46;
+        assert!(buffer[(x, 2)].modifier.contains(Modifier::BOLD));
+        assert_eq!(buffer[(x, 4)].fg, Color::Cyan);
+        assert_eq!(buffer[(x, 5)].fg, Color::Red);
+        assert_eq!(buffer[(x, 6)].fg, Color::Green);
+        // A result replaces the patch until the selection moves.
+        app.set_result(
+            Screen::Fixes,
+            vec!["changed /etc/apt/sources.list.d/extra.list (APT-010)".into()],
+        );
+        app.question = Some(Question::Apply);
+        let shown = screen(&mut app, UTF8);
+        assert!(shown[1].contains("┌Result"), "{}", shown[1]);
+        assert!(
+            shown[2].contains("│changed /etc/apt/sources.list.d/extra.list (APT-010)"),
+            "{}",
+            shown[2]
+        );
+        assert_eq!(shown[29], "Apply the chosen fixes? [y/N]");
+        app.question = None;
+        app.status = Some("Applied nothing".into());
+        assert_eq!(screen(&mut app, UTF8)[29], "Applied nothing");
+    }
+
+    #[test]
+    fn a_plan_that_failed_or_a_fix_without_patch_shows_why() {
+        let tree = fixtures::tree();
+        let mut app = fixtures::app(&tree);
+        app.key(Key::Char('2'));
+        app.key(Key::Down);
+        let view = app.plan.as_mut().unwrap().as_mut().unwrap();
+        view.item_patches.insert(1, Err("the file changed".into()));
+        let shown = screen(&mut app, UTF8);
+        assert!(shown[2].contains("│the file changed"), "{}", shown[2]);
+        // Context lines are plain; a last line without newline is shown.
+        let view = app.plan.as_mut().unwrap().as_mut().unwrap();
+        view.item_patches.insert(1, Ok(b" kept\n+added".to_vec()));
+        let buffer = draw_on(&mut app, UTF8, 100, 30);
+        let shown = lines(&buffer);
+        assert!(shown[2].contains("│ kept"), "{}", shown[2]);
+        assert!(shown[3].contains("│+added"), "{}", shown[3]);
+        assert_eq!(buffer[(46, 2)].fg, Color::Reset);
+        app.selected[1] = 99;
+        let shown = screen(&mut app, PLAIN);
+        // No row of that number: the right pane is empty.
+        assert!(
+            shown[2].ends_with(&format!("||{}|", " ".repeat(53))),
+            "{}",
+            shown[2]
+        );
+        app.plan = Some(Err("cannot read /etc/apt".into()));
+        app.plan_rows.clear();
+        let shown = screen(&mut app, UTF8);
+        assert!(
+            shown[2].contains("│The plan could not be made: cannot read /etc/apt"),
+            "{}",
+            shown[2]
+        );
+        app.plan = None;
+        let shown = screen(&mut app, UTF8);
+        assert_eq!(
+            shown[2],
+            format!("│{}││{}│", " ".repeat(43), " ".repeat(53))
+        );
+    }
+
+    #[test]
+    fn the_history_screen_lists_transactions_and_their_files() {
+        let tree = fixtures::tree();
+        let mut app = fixtures::app(&tree);
+        app.key(Key::Char('3'));
+        app.history = Ok(vec![Transaction {
+            txid: "20261207T000000.000000000Z".into(),
+            state: TxState::Applied,
+            ids: vec![doctor_core::CheckId::new(doctor_core::Area::Apt, 1)],
+            paths: vec!["/etc/apt/sources.list.d/regolith.list".into()],
+        }]);
+        let shown = screen(&mut app, UTF8);
+        assert!(
+            shown[1].starts_with("┌Transactions") && shown[1].contains("┌Files"),
+            "{}",
+            shown[1]
+        );
+        assert!(
+            shown[2].starts_with("│> 20261207T000000.000000000Z applied APT-00│"),
+            "{}",
+            shown[2]
+        );
+        assert!(
+            shown[2].contains("│/etc/apt/sources.list.d/regolith.list"),
+            "{}",
+            shown[2]
+        );
+        assert_eq!(
+            shown[29],
+            "q quit  ? keys  1 2 3 screens  j/k move  u undo  s session  r rescan  PgUp/PgDn files"
+        );
+        app.set_result(Screen::History, vec!["undone".into()]);
+        assert!(screen(&mut app, UTF8)[1].contains("┌Result"));
+        app.result[2] = None;
+        app.selected[2] = 5;
+        app.history = Err("cannot read the store".into());
+        let shown = screen(&mut app, UTF8);
+        assert!(
+            shown[2].starts_with(&format!("│{}│", " ".repeat(43))),
+            "{}",
+            shown[2]
+        );
+        assert!(
+            shown[2].contains("│The transactions could not be read: cannot read the  │"),
+            "{}",
+            shown[2]
+        );
+        assert!(shown[3].contains("│store"), "{}", shown[3]);
+        app.history = Ok(Vec::new());
+        assert_eq!(
+            screen(&mut app, UTF8)[2],
+            format!("│{}││{}│", " ".repeat(43), " ".repeat(53))
+        );
+    }
+
+    #[test]
+    fn the_list_scrolls_to_keep_the_selected_row_in_view() {
+        let tree = fixtures::tree();
+        let mut app = fixtures::app(&tree);
+        // 30 skipped checks: more rows than the 20 lines inside the frames
+        // of a 24-line terminal.
+        app.shown.skipped = (1..=30)
+            .map(|n| doctor_core::report::Skipped {
+                id: doctor_core::CheckId::new(doctor_core::Area::Cfg, n),
+                reason: "needs-session".into(),
+            })
+            .collect();
+        app.rows = model::finding_rows(&app.shown, app.grouping, &BTreeSet::new());
+        let rows = app.rows.len();
+        app.key(Key::End);
+        let shown = lines(&draw_on(&mut app, UTF8, 80, 24));
+        assert_eq!(*app.offset_mut(Screen::Findings), rows - 20);
+        assert!(
+            shown[21].starts_with("│> CFG-030 needs-session"),
+            "{}",
+            shown[21]
+        );
+        app.key(Key::Home);
+        let shown = lines(&draw_on(&mut app, UTF8, 80, 24));
+        assert_eq!(*app.offset_mut(Screen::Findings), 0);
+        assert!(shown[2].starts_with("│> - "), "{}", shown[2]);
+        // The right pane cannot be scrolled past its last page.
+        app.key(Key::Down);
+        app.set_scroll(Screen::Findings, 10_000);
+        draw_on(&mut app, UTF8, 80, 24);
+        let detail = Charset { utf8: true }.wrap(&app.detail(), 42).len();
+        assert!(detail > 20, "{detail}");
+        assert_eq!(app.scroll(Screen::Findings), detail - 20);
+        assert_eq!(app.page, 20);
+    }
+
+    #[test]
+    fn the_key_table_is_drawn_over_the_panes() {
+        let tree = fixtures::tree();
+        let mut app = fixtures::app(&tree);
+        app.overlay = true;
+        let shown = screen(&mut app, UTF8);
+        let top = shown
+            .iter()
+            .position(|line| line.contains("┌Keys"))
+            .unwrap();
+        assert!(
+            shown[top + 1].contains("│Up/Down, k/j  move the selection"),
+            "{}",
+            shown[top + 1]
+        );
+        assert!(
+            shown[top + KEYS.len()].contains("│q             quit"),
+            "{}",
+            shown[top + KEYS.len()]
+        );
+        let plain = screen(&mut app, PLAIN);
+        assert!(plain[top].contains("+Keys"), "{}", plain[top]);
+    }
+}

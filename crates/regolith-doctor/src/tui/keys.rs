@@ -235,4 +235,41 @@ mod tests {
         assert_eq!(keys("é".as_bytes()), [Key::Char('é')]);
         assert_eq!(keys(b"\x1b[99z\x01"), [Key::Other, Key::Other]);
     }
+
+    #[test]
+    fn the_other_cursor_keys_and_unknown_sequences() {
+        assert_eq!(
+            keys(b"\x1bOC\x1bOD\x1bOM\x1bOx\x1b[C\x1b[D\x1b[9~"),
+            [
+                Key::Right,
+                Key::Left,
+                Key::Enter,
+                Key::Other,
+                Key::Right,
+                Key::Left,
+                Key::Other
+            ]
+        );
+        // A byte that cannot be part of a sequence ends it.
+        assert_eq!(
+            keys(b"\x1b[1\x01q"),
+            [Key::Other, Key::Other, Key::Char('q')]
+        );
+    }
+
+    #[test]
+    fn characters_of_three_and_four_bytes_and_broken_utf8() {
+        assert_eq!(keys("€😀".as_bytes()), [Key::Char('€'), Key::Char('😀')]);
+        // A byte that starts no character, an overlong form, and a
+        // character cut by a byte that cannot continue it.
+        assert_eq!(keys(b"\xff"), [Key::Other]);
+        assert_eq!(keys(b"\xe0\x80\x80"), [Key::Other, Key::Other, Key::Other]);
+        assert_eq!(keys(b"\xe2\x41"), [Key::Other, Key::Char('A')]);
+        // The start of a character waits for the rest; flushed alone, it is
+        // nothing useful.
+        let mut decoder = Decoder::default();
+        assert!(decoder.feed(b"\xe2\x82").is_empty());
+        assert_eq!(decoder.flush(), [Key::Other]);
+        assert_eq!(decoder.flush(), []);
+    }
 }

@@ -480,4 +480,191 @@ mod tests {
         app.key(Key::Char('1'));
         assert_eq!(app.screen, Screen::Findings);
     }
+
+    use super::super::fixtures;
+
+    #[test]
+    fn screens_and_questions_have_names() {
+        let names: Vec<&str> = [Screen::Findings, Screen::Fixes, Screen::History]
+            .into_iter()
+            .map(Screen::name)
+            .collect();
+        assert_eq!(names, ["Findings", "Fixes", "History"]);
+        assert_eq!(Question::Apply.text(), "Apply the chosen fixes? [y/N]");
+        assert_eq!(Question::Undo("t1".into()).text(), "Undo t1? [y/N]");
+    }
+
+    #[test]
+    fn keys_during_a_scan_do_nothing_but_q() {
+        let mut app = App::new(None);
+        assert_eq!(app.key(Key::Char('2')), Command::Nothing);
+        assert_eq!(app.screen, Screen::Findings);
+        assert_eq!(app.key(Key::Char('q')), Command::Quit(0));
+    }
+
+    #[test]
+    fn moving_paging_rescanning_and_the_session_filter() {
+        let tree = fixtures::tree();
+        let mut app = fixtures::app(&tree);
+        let count = app.row_count(Screen::Findings);
+        assert!(count > 3, "{count}");
+        app.key(Key::End);
+        assert_eq!(app.selected(Screen::Findings), count - 1);
+        app.key(Key::Char('j'));
+        assert_eq!(app.selected(Screen::Findings), count - 1);
+        app.key(Key::Char('k'));
+        assert_eq!(app.selected(Screen::Findings), count - 2);
+        app.page = 5;
+        app.key(Key::PageDown);
+        app.key(Key::PageDown);
+        assert_eq!(app.scroll(Screen::Findings), 10);
+        app.key(Key::PageUp);
+        assert_eq!(app.scroll(Screen::Findings), 5);
+        app.key(Key::Char('s'));
+        assert_eq!(app.session, Some(Session::I3));
+        // A key with no meaning on this screen changes nothing.
+        assert_eq!(app.key(Key::Char('u')), Command::Nothing);
+        assert_eq!(app.key(Key::Char('r')), Command::Rescan);
+        assert!(app.scanning);
+        // Moving in an empty list does nothing.
+        let mut empty = App::new(None);
+        empty.scanning = false;
+        empty.key(Key::Down);
+        assert_eq!(empty.selected(Screen::Findings), 0);
+    }
+
+    #[test]
+    fn grouping_hiding_info_and_folding_keep_the_selected_row() {
+        let tree = fixtures::tree();
+        let mut app = fixtures::app(&tree);
+        // The second row is a finding; it stays selected through a regroup.
+        app.key(Key::Down);
+        let finding = app.finding_row().cloned().unwrap();
+        assert!(matches!(finding, Row::Finding(_)));
+        let before = app.detail();
+        assert!(!before.is_empty());
+        app.key(Key::Char('g'));
+        assert_eq!(app.grouping, Grouping::Severity);
+        assert_eq!(app.detail(), before);
+        app.key(Key::Char('g'));
+        // Folding the first group hides its rows; unfolding brings them back.
+        app.key(Key::Home);
+        let rows = app.rows.len();
+        app.key(Key::Enter);
+        assert!(app.rows.len() < rows);
+        assert!(matches!(&app.rows[0], Row::Group { folded: true, .. }));
+        app.key(Key::Char(' '));
+        assert_eq!(app.rows.len(), rows);
+        // Enter on a finding row folds nothing.
+        app.key(Key::Down);
+        app.key(Key::Enter);
+        assert_eq!(app.rows.len(), rows);
+        let (_, _, info) = app.counts();
+        app.key(Key::Char('i'));
+        assert!(app.hide_info);
+        assert_eq!(app.counts().2, 0);
+        app.key(Key::Char('i'));
+        assert_eq!(app.counts().2, info);
+    }
+
+    #[test]
+    fn guided_fixes_are_chosen_and_taken_back_and_kept_across_scans() {
+        let tree = fixtures::tree();
+        let mut app = fixtures::app(&tree);
+        app.key(Key::Char('2'));
+        // The first row is a change: Space chooses nothing.
+        app.key(Key::Char(' '));
+        assert!(app.chosen.is_empty());
+        assert!(app.status.is_none());
+        app.key(Key::Down);
+        app.key(Key::Char(' '));
+        assert_eq!(app.chosen, BTreeSet::from([1]));
+        assert_eq!(app.status.as_deref(), Some("APT-010 chosen"));
+        app.key(Key::Char(' '));
+        assert!(app.chosen.is_empty());
+        assert_eq!(app.status.as_deref(), Some("APT-010 taken back"));
+        app.key(Key::Char(' '));
+        // An automatic fix cannot be chosen.
+        app.key(Key::End);
+        app.key(Key::Char(' '));
+        assert_eq!(app.chosen, BTreeSet::from([1]));
+        app.key(Key::Home);
+        app.key(Key::Down);
+        // A selection beyond the rows keeps nothing and selects the first.
+        app.selected[1] = 99;
+        app.scanned(fixtures::scan(&tree));
+        assert_eq!(app.selected(Screen::Fixes), 0);
+        app.key(Key::Down);
+        // A new scan keeps the choice and the selected row.
+        app.scanned(fixtures::scan(&tree));
+        assert_eq!(app.chosen, BTreeSet::from([1]));
+        assert_eq!(app.selected(Screen::Fixes), 1);
+        assert_eq!(app.key(Key::Char('a')), Command::Nothing);
+        assert_eq!(app.question, Some(Question::Apply));
+        assert_eq!(app.key(Key::Char('y')), Command::Apply);
+    }
+
+    #[test]
+    fn a_plan_that_failed_or_is_missing_is_not_applied() {
+        let mut app = App::new(None);
+        app.scanning = false;
+        app.screen = Screen::Fixes;
+        assert_eq!(app.key(Key::Char('a')), Command::Nothing);
+        assert!(app.question.is_none() && app.status.is_none());
+        app.key(Key::Char(' '));
+        app.plan = Some(Err("the root is gone".into()));
+        app.key(Key::Char(' '));
+        app.key(Key::Char('a'));
+        assert_eq!(
+            app.status.as_deref(),
+            Some("No plan to apply: the root is gone")
+        );
+        // A scan whose checks and plan failed shows that.
+        app.scanned(Scan {
+            report: Err("cannot read the root".into()),
+            plan: Err("cannot read the root".into()),
+            history: Err("cannot read the root".into()),
+        });
+        assert_eq!(
+            app.status.as_deref(),
+            Some("The checks could not run: cannot read the root")
+        );
+        assert!(app.rows.is_empty() && app.plan_rows.is_empty());
+        assert_eq!(app.row_count(Screen::History), 0);
+        assert_eq!(app.detail(), "");
+        // With no plan rows, Space chooses nothing.
+        app.plan = Some(Ok(fixtures::scan(&fixtures::tree()).plan.unwrap()));
+        app.key(Key::Char(' '));
+        assert!(app.chosen.is_empty());
+    }
+
+    #[test]
+    fn undo_asks_about_the_selected_transaction_kept_across_scans() {
+        let tree = fixtures::tree();
+        let mut app = fixtures::app(&tree);
+        app.key(Key::Char('3'));
+        app.key(Key::Char('u'));
+        assert_eq!(app.status.as_deref(), Some("No transaction to undo"));
+        let tx = |txid: &str| Transaction {
+            txid: txid.into(),
+            state: doctor_core::fix::TxState::Applied,
+            ids: Vec::new(),
+            paths: Vec::new(),
+        };
+        let scan = |txids: &[&str]| {
+            let mut scan = fixtures::scan(&tree);
+            scan.history = Ok(txids.iter().map(|t| tx(t)).collect());
+            scan
+        };
+        app.scanned(scan(&["t1", "t2"]));
+        app.key(Key::Down);
+        app.scanned(scan(&["t0", "t1", "t2"]));
+        assert_eq!(app.selected(Screen::History), 2);
+        app.key(Key::Char('u'));
+        assert_eq!(app.question, Some(Question::Undo("t2".into())));
+        assert_eq!(app.key(Key::Char('y')), Command::Undo("t2".into()));
+        // A transaction gone from the list leaves the first one selected.
+        app.scanned(scan(&["t0"]));
+        assert_eq!(app.selected(Screen::History), 0);
+    }
 }

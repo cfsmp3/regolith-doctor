@@ -612,4 +612,242 @@ mod tests {
         assert_eq!(next_session(Some(Session::I3)), Some(Session::Sway));
         assert_eq!(next_session(Some(Session::Sway)), None);
     }
+
+    use super::super::fixtures;
+    use doctor_core::fix::{Reason, TxState};
+    use doctor_core::{FixClass, FixProposal};
+
+    #[test]
+    fn grouping_words_and_session_names() {
+        assert_eq!(Grouping::Area.word(), "area");
+        assert_eq!(Grouping::Severity.word(), "severity");
+        assert_eq!(Grouping::Area.toggled(), Grouping::Severity);
+        assert_eq!(Grouping::Severity.toggled(), Grouping::Area);
+        assert_eq!(session_word(None), "both");
+        assert_eq!(session_word(Some(Session::Sway)), "sway");
+    }
+
+    fn report() -> Report {
+        Report {
+            schema_version: 1,
+            checks: Vec::new(),
+            findings: vec![
+                finding(Area::Apt, 1, Severity::Info, "info"),
+                finding(Area::Apt, 2, Severity::Error, "error"),
+            ],
+            failures: vec![CheckFailure {
+                id: CheckId::new(Area::Apt, 3),
+                message: "cannot read".into(),
+            }],
+            skipped: vec![Skipped {
+                id: CheckId::new(Area::Apt, 4),
+                reason: "other".into(),
+            }],
+        }
+    }
+
+    #[test]
+    fn the_info_switch_hides_info_findings_only() {
+        let registry = doctor_checks::registry();
+        let shown = Shown::new(&report(), &registry, None, true);
+        let messages: Vec<&str> = shown.findings.iter().map(|f| f.message.as_str()).collect();
+        assert_eq!(messages, ["error"]);
+        assert_eq!((shown.skipped.len(), shown.failures.len()), (1, 1));
+        assert_eq!(shown.count(Severity::Error), 1);
+        let all = Shown::new(&report(), &registry, None, false);
+        assert_eq!(all.count(Severity::Info), 1);
+    }
+
+    #[test]
+    fn checks_that_could_not_run_close_the_list_with_their_keys_and_labels() {
+        let shown = Shown::new(&report(), &doctor_checks::registry(), None, false);
+        let rows = finding_rows(&shown, Grouping::Area, &BTreeSet::new());
+        assert_eq!(
+            labels(&shown, &rows),
+            [
+                "- APT (2)",
+                "APT-002 error: error",
+                "APT-001 info: info",
+                "- Skipped (1)",
+                "APT-004 other",
+                "- Could not run (1)",
+                "APT-003 failed to run: cannot read",
+            ]
+        );
+        let keys: Vec<RowKey> = rows.iter().map(|row| row_key(&shown, row)).collect();
+        assert_eq!(keys[0], RowKey::Group("APT".into()));
+        assert_eq!(
+            keys[1],
+            RowKey::Finding(CheckId::new(Area::Apt, 2), "error".into(), None)
+        );
+        assert_eq!(keys[4], RowKey::Skipped(CheckId::new(Area::Apt, 4)));
+        assert_eq!(keys[6], RowKey::Failure(CheckId::new(Area::Apt, 3)));
+        let failure = detail(&shown, &rows[6]);
+        assert!(
+            failure.starts_with("APT-003 ") && failure.contains("\nCould not run: cannot read\n\n"),
+            "{failure}"
+        );
+        let skipped = detail(&shown, &rows[4]);
+        assert!(
+            skipped.contains("\nSkipped (other): the check was not run.\n"),
+            "{skipped}"
+        );
+        assert_eq!(detail(&shown, &rows[0]), "");
+    }
+
+    #[test]
+    fn a_findings_detail_gives_sessions_evidence_fixes_and_the_page() {
+        let mut f = finding(Area::Apt, 1, Severity::Warning, "the suite is old");
+        f.sessions = vec![Session::I3, Session::Sway];
+        f.evidence = vec![Evidence {
+            path: Some("/etc/apt/sources.list".into()),
+            ..Evidence::default()
+        }];
+        f.fixes = vec![FixProposal {
+            class: FixClass::Auto,
+            summary: "change the suite".into(),
+        }];
+        let shown = Shown {
+            findings: vec![f.clone(), finding(Area::Apt, 2, Severity::Info, "plain")],
+            ..Shown::default()
+        };
+        let text = detail(&shown, &Row::Finding(0));
+        let page = doctor_checks::docs::doc(CheckId::new(Area::Apt, 1)).unwrap();
+        assert_eq!(
+            text,
+            format!(
+                "{}\nSeverity: warning; sessions: i3, sway\nthe suite is old\n\n/etc/apt/sources.list\n\nauto: change the suite\n\n{page}",
+                check_doc(f.id).heading
+            )
+        );
+        let plain = detail(&shown, &Row::Finding(1));
+        assert!(
+            plain.contains("\nSeverity: info; sessions: none\nplain\n\n"),
+            "{plain}"
+        );
+    }
+
+    /// The plan view of the fixture tree's scan.
+    fn view() -> PlanView {
+        let tree = fixtures::tree();
+        fixtures::scan(&tree).plan.unwrap()
+    }
+
+    #[test]
+    fn plan_rows_list_each_change_with_its_fixes() {
+        let view = view();
+        let rows = view.rows();
+        let chosen = BTreeSet::from([0]);
+        let labels: Vec<String> = rows.iter().map(|row| view.label(row, &chosen)).collect();
+        assert_eq!(
+            labels,
+            [
+                "edit /etc/apt/sources.list.d/extra.list (APT-010)",
+                "  [ ] APT-010 Remove this override; the Regolith archive is served over verified HTTPS and signed.",
+                "edit /etc/apt/sources.list.d/regolith.list (APT-001)",
+                "  [x] APT-001 Change the suite of this entry to `resolute`, then run `apt update`.",
+                "edit /home/user/.config/regolith3/Xresources (XRES-002)",
+                "  [auto] XRES-002 Rename the key to `wm.gaps.inner.size`.",
+            ]
+        );
+        assert_eq!(view.guided(&rows[1]), Some(1));
+        assert_eq!(view.guided(&rows[5]), None);
+        assert_eq!(view.guided(&rows[0]), None);
+        let patch = String::from_utf8(view.patch(&rows[2]).unwrap()).unwrap();
+        assert!(
+            patch.starts_with("--- a/etc/apt/sources.list.d/regolith.list\n"),
+            "{patch}"
+        );
+        assert_eq!(view.patch(&rows[3]), view.patch(&rows[2]));
+        assert_eq!(
+            view.item_key(0),
+            RowKey::Finding(
+                view.plan.items()[0].finding.id,
+                view.plan.items()[0].finding.message.clone(),
+                view.plan.items()[0].finding.evidence.first().cloned()
+            )
+        );
+    }
+
+    #[test]
+    fn other_actions_and_manual_items_read_as_rows() {
+        let mut view = view();
+        let edit = view.changes[0].clone();
+        let action = |action: Action, destination: Option<&str>| {
+            let mut change = edit.clone();
+            change.action = action;
+            change.destination = destination.map(Into::into);
+            change
+        };
+        view.changes = vec![
+            action(Action::Create, None),
+            action(Action::Remove, None),
+            action(
+                Action::Move,
+                Some("/etc/apt/sources.list.d/extra.list.disabled"),
+            ),
+        ];
+        view.sections = vec![Vec::new(); 3];
+        let manual = |command: Option<&str>, undo: Option<&str>| ManualDoc {
+            id: CheckId::new(Area::Comp, 1),
+            path: None,
+            line: None,
+            reason: Reason::NeedsSession,
+            message: "restart the compositor".into(),
+            command: command.map(Into::into),
+            undo_command: undo.map(Into::into),
+            resources: None,
+        };
+        view.manual = vec![
+            manual(None, None),
+            manual(Some("systemctl --user restart picom"), None),
+            manual(
+                Some("systemctl --user start picom"),
+                Some("systemctl --user stop picom"),
+            ),
+        ];
+        // No patch was made for the fix: it shows none.
+        view.item_patches.clear();
+        let rows = view.rows();
+        let labels: Vec<String> = rows
+            .iter()
+            .filter(|row| !matches!(row, PlanRow::Fix { .. }))
+            .map(|row| view.label(row, &BTreeSet::new()))
+            .collect();
+        let reason = Reason::NeedsSession;
+        assert_eq!(
+            labels,
+            [
+                "create /etc/apt/sources.list.d/extra.list (APT-010)".to_owned(),
+                "remove /etc/apt/sources.list.d/extra.list (APT-010)".to_owned(),
+                "move /etc/apt/sources.list.d/extra.list to /etc/apt/sources.list.d/extra.list.disabled (APT-010)".to_owned(),
+                format!("COMP-001 {reason}: restart the compositor"),
+                format!("COMP-001 {reason}: restart the compositor"),
+                "$ systemctl --user restart picom".to_owned(),
+                format!("COMP-001 {reason}: restart the compositor"),
+                "$ systemctl --user start picom".to_owned(),
+                "undo: $ systemctl --user stop picom".to_owned(),
+            ]
+        );
+        let fix = rows
+            .iter()
+            .find(|row| matches!(row, PlanRow::Fix { .. }))
+            .unwrap();
+        assert_eq!(view.patch(fix), Ok(Vec::new()));
+        assert_eq!(view.patch(&PlanRow::Command(1)), Ok(Vec::new()));
+    }
+
+    #[test]
+    fn a_transaction_row_gives_its_id_state_and_checks() {
+        let tx = Transaction {
+            txid: "20261207T000000.000000000Z".into(),
+            state: TxState::Undone,
+            ids: vec![CheckId::new(Area::Apt, 1), CheckId::new(Area::Xres, 2)],
+            paths: Vec::new(),
+        };
+        assert_eq!(
+            transaction_label(&tx),
+            "20261207T000000.000000000Z undone APT-001,XRES-002"
+        );
+    }
 }
