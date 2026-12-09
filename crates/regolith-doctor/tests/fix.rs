@@ -57,7 +57,7 @@ impl Tree {
             & 0o7777
     }
 
-    fn doctor(&self, args: &[&str], answers: &str) -> Output {
+    fn doctor(&self, args: &[&str], answers: impl AsRef<[u8]>) -> Output {
         let mut child = Command::new(env!("CARGO_BIN_EXE_regolith-doctor"))
             .arg("--root")
             .arg(&self.0)
@@ -74,7 +74,7 @@ impl Tree {
             .stdin
             .take()
             .unwrap()
-            .write_all(answers.as_bytes())
+            .write_all(answers.as_ref())
             .unwrap();
         child.wait_with_output().unwrap()
     }
@@ -385,4 +385,272 @@ fn the_undo_hint_names_the_root() {
         )),
         "{text}"
     );
+}
+
+fn stderr(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
+fn stdout(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+#[test]
+fn a_plan_that_cannot_be_read_is_refused_before_anything_is_done() {
+    let tree = Tree::ubuntu("bad-plan");
+    tree.file(LIST, entry("plucky"));
+    let missing = tree.host("/missing.json");
+    let out = tree.doctor(&["fix", "--plan", missing.to_str().unwrap()], "");
+    assert_eq!(out.status.code(), Some(3));
+    assert_eq!(
+        stderr(&out),
+        format!(
+            "regolith-doctor: cannot read {}: No such file or directory (os error 2)\n",
+            missing.display()
+        )
+    );
+    let garbage = tree.host("/garbage.json");
+    std::fs::write(&garbage, "garbage\n").unwrap();
+    let out = tree.doctor(&["fix", "--plan", garbage.to_str().unwrap()], "");
+    assert_eq!(
+        stderr(&out),
+        format!(
+            "regolith-doctor: {} is not a plan: expected value at line 1 column 1\n",
+            garbage.display()
+        )
+    );
+    let mut plan: serde_json::Value =
+        serde_json::from_slice(&tree.doctor(&["--json", "fix", "--dry-run"], "").stdout).unwrap();
+    plan["schema_version"] = 99.into();
+    let newer = tree.host("/newer.json");
+    std::fs::write(&newer, plan.to_string()).unwrap();
+    let out = tree.doctor(&["fix", "--plan", newer.to_str().unwrap()], "");
+    assert_eq!(out.status.code(), Some(3));
+    assert_eq!(
+        stderr(&out),
+        format!(
+            "regolith-doctor: {} is a plan of schema version 99, not 1\n",
+            newer.display()
+        )
+    );
+    assert!(tree.read(LIST).contains("plucky"));
+    assert!(!tree.has_state());
+}
+
+#[test]
+fn an_action_a_stored_plan_names_is_left_to_the_user_without_its_session() {
+    let tree = Tree::ubuntu("stale-action");
+    tree.file(LIST, entry("plucky"));
+    let mut plan: serde_json::Value =
+        serde_json::from_slice(&tree.doctor(&["--json", "fix", "--dry-run"], "").stdout).unwrap();
+    plan["actions"] = serde_json::json!([{
+        "id": "CFG-015",
+        "session": "sway",
+        "kind": "reload",
+        "target": "/run/user/1000/sway-ipc.sock",
+        "message": "reload the running sway configuration through /run/user/1000/sway-ipc.sock",
+        "socket": "/run/user/1000/sway-ipc.sock",
+    }]);
+    let stored = tree.host("/plan.json");
+    std::fs::write(&stored, plan.to_string()).unwrap();
+    let (code, applied) = tree.json(&["fix", "--yes", "--plan", stored.to_str().unwrap()]);
+    // The file fix is made; the reload, planned for a session this run
+    // does not probe, is left to the user.
+    assert_eq!(code, 1, "{applied}");
+    assert!(tree.read(LIST).contains("resolute"));
+    assert_eq!(applied["actions"], serde_json::json!([]));
+    assert_eq!(applied["manual"][0]["id"], "CFG-015");
+    assert_eq!(applied["manual"][0]["reason"], "needs-session");
+}
+
+#[test]
+fn output_that_cannot_be_written_and_a_check_that_cannot_run_are_errors() {
+    let tree = Tree::ubuntu("errors");
+    tree.file(LIST, entry("plucky"));
+    let full = std::fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/full")
+        .unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_regolith-doctor"))
+        .arg("--root")
+        .arg(&tree.0)
+        .args(["fix", "--dry-run"])
+        .env_clear()
+        // Under a coverage run, the profile file of the instrumented binary.
+        .envs(std::env::var_os("LLVM_PROFILE_FILE").map(|v| ("LLVM_PROFILE_FILE", v)))
+        .stdout(full)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(3));
+    assert_eq!(
+        stderr(&out),
+        "regolith-doctor: cannot write output: No space left on device (os error 28)\n"
+    );
+    // The tests do not run as root: an unreadable file stops the check
+    // that reads it, and the plan with it.
+    std::fs::set_permissions(
+        tree.host("/etc/os-release"),
+        std::fs::Permissions::from_mode(0o000),
+    )
+    .unwrap();
+    let out = tree.doctor(&["fix", "--dry-run", "--id", "ENV-001"], "");
+    assert_eq!(out.status.code(), Some(3));
+    assert_eq!(
+        stderr(&out),
+        "regolith-doctor: ENV-001 failed to run: cannot read `/etc/os-release`: Permission denied (os error 13)\n"
+    );
+}
+
+#[test]
+fn a_dry_run_lists_what_is_left_to_the_user() {
+    let tree = Tree::ubuntu("dry-manual");
+    tree.file(LIST, entry("resolute"));
+    let out = tree.doctor(&["fix", "--dry-run", "--id", "APT-003"], "");
+    assert_eq!((out.status.code(), stdout(&out).as_str()), (Some(1), ""));
+    let (_, plan) = tree.json(&["fix", "--dry-run", "--id", "APT-003"]);
+    let item = &plan["manual"][0];
+    let place = match (item["path"].as_str(), item["line"].as_u64()) {
+        (Some(path), Some(line)) => format!(" {path}:{line}"),
+        _ => String::new(),
+    };
+    assert_eq!(
+        stderr(&out),
+        format!(
+            "manual APT-003{place} (manual): {}\n",
+            item["message"].as_str().unwrap()
+        )
+    );
+}
+
+#[test]
+fn files_the_user_may_not_write_and_removed_files_are_reported() {
+    let tree = Tree::ubuntu("rights");
+    tree.file(LIST, entry("plucky"));
+    let dir = tree.host("/etc/apt/sources.list.d");
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let out = tree.doctor(&["fix", "--yes"], "");
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(
+        stdout(&out),
+        format!(
+            "skipped APT-001 {LIST} (not-permitted): run `sudo regolith-doctor --root {} fix --id APT-001`\n",
+            tree.0.display()
+        )
+    );
+    assert!(tree.read(LIST).contains("plucky"));
+    let conf = "/etc/apt/apt.conf.d/99outage";
+    tree.file(
+        conf,
+        "Acquire::https::archive.regolith-desktop.com::Verify-Peer \"false\";\n",
+    );
+    let out = tree.doctor(&["fix", "--yes"], "");
+    assert_eq!(out.status.code(), Some(0));
+    let text = stdout(&out);
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(
+        lines[..2],
+        [
+            format!("removed {conf} (APT-010)"),
+            format!("changed {LIST} (APT-001)"),
+        ]
+    );
+    assert!(lines[2].starts_with("transaction "), "{text}");
+}
+
+#[test]
+fn history_lists_transactions_and_the_journals_that_do_not_verify() {
+    let tree = Tree::ubuntu("history");
+    tree.file(LIST, entry("plucky"));
+    let (_, applied) = tree.json(&["fix", "--yes"]);
+    let txid = applied["transaction"].as_str().unwrap().to_owned();
+    let out = tree.doctor(&["history"], "");
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(stdout(&out), format!("{txid} applied APT-001 {LIST}\n"));
+    let journal = tree.host(&format!("/{STATE}/{txid}/journal"));
+    let mut text = std::fs::read(&journal).unwrap();
+    text.extend_from_slice(b"damaged\n");
+    std::fs::write(&journal, text).unwrap();
+    let out = tree.doctor(&["history"], "");
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(
+        (stdout(&out).as_str(), stderr(&out)),
+        (
+            "",
+            format!("regolith-doctor: the journal of transaction {txid} does not verify\n")
+        )
+    );
+    let broken = Tree::ubuntu("history-file");
+    broken.file(&format!("/{STATE}"), "not a directory");
+    let out = broken.doctor(&["history"], "");
+    assert_eq!(out.status.code(), Some(3));
+    assert_eq!(
+        stderr(&out),
+        "regolith-doctor: cannot use the state directory /var/lib/regolith-doctor: /var/lib/regolith-doctor exists and is not a directory (state-not-writable)\n"
+    );
+}
+
+/// Rewrites a transaction's journal as if its run had died while
+/// applying it, with a valid digest.
+fn interrupt(tree: &Tree, txid: &str) {
+    let journal = tree.host(&format!("/{STATE}/{txid}/journal"));
+    let text = std::fs::read_to_string(&journal).unwrap();
+    let body = text
+        .split_once('\n')
+        .unwrap()
+        .1
+        .replace("\"state\": \"applied\"", "\"state\": \"applying\"");
+    let digest = doctor_core::sha256::hex(body.as_bytes());
+    std::fs::write(&journal, format!("{digest}\n{body}")).unwrap();
+}
+
+#[test]
+fn an_interrupted_transaction_is_rolled_back_first_or_stops_the_command() {
+    let tree = Tree::ubuntu("interrupted");
+    tree.file(LIST, entry("plucky"));
+    let (_, applied) = tree.json(&["fix", "--yes"]);
+    let txid = applied["transaction"].as_str().unwrap().to_owned();
+    interrupt(&tree, &txid);
+    let out = tree.doctor(&["history"], "");
+    assert_eq!(
+        stderr(&out),
+        format!("regolith-doctor: rolled back the interrupted transaction {txid}\n")
+    );
+    assert_eq!(stdout(&out), format!("{txid} rolled-back APT-001 {LIST}\n"));
+    assert!(tree.read(LIST).contains("plucky"));
+    // Again, with the backup gone: nothing can be rolled back, and the
+    // command stops there.
+    let (_, applied) = tree.json(&["fix", "--yes"]);
+    let txid = applied["transaction"].as_str().unwrap().to_owned();
+    interrupt(&tree, &txid);
+    std::fs::remove_dir_all(tree.host(&format!("/{STATE}/{txid}/backup"))).unwrap();
+    let out = tree.doctor(&["--json", "fix", "--yes"], "");
+    assert_eq!(out.status.code(), Some(3));
+    let refused: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(refused["error"]["reason"], "rollback-failed");
+    assert_eq!(refused["transaction"], txid.as_str());
+    assert!(
+        stderr(&out).starts_with(&format!(
+            "regolith-doctor: cannot roll back the interrupted transaction {txid}: "
+        )),
+        "{}",
+        stderr(&out)
+    );
+}
+
+#[test]
+fn an_answer_that_is_no_text_stops_the_questions() {
+    let tree = Tree::ubuntu("bad-answer");
+    let line = format!("deb [trusted=yes] {ARCHIVE}/ubuntu/stable plucky v3.5\n");
+    tree.file(LIST, &line);
+    let out = tree.doctor(&["fix"], b"\xff\n");
+    assert_eq!(out.status.code(), Some(3));
+    assert!(
+        stderr(&out).ends_with(
+            "regolith-doctor: cannot read the answer: stream did not contain valid UTF-8\n"
+        ),
+        "{}",
+        stderr(&out)
+    );
+    assert_eq!(tree.read(LIST), line);
 }
