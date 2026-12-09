@@ -1,4 +1,4 @@
-//! XRES-006: the look cannot load.
+//! XRES-006: the look or a wallpaper file cannot load.
 //!
 //! Reported for the sessions concerned:
 //!
@@ -9,7 +9,10 @@
 //!   uses the default look (a warning);
 //! - `regolith.look.path` set to a folder without a `root` file: the
 //!   session loads no look at all (an error);
-//! - no look folder at all (an error).
+//! - no look folder at all (an error);
+//! - `regolith.wallpaper.file` or `regolith.lockscreen.wallpaper.file`
+//!   set in the home to a path where nothing exists: the session logs
+//!   that the path is invalid and shows no picture from it (a warning).
 //!
 //! The session scripts fall back to the default look when the setting
 //! names no directory, so the session still looks like Regolith: the user
@@ -263,7 +266,100 @@ pub(super) fn run(cx: &Context) -> Result<Vec<Finding>, CheckError> {
             ));
         }
     }
+    findings.extend(missing_wallpapers(cx, &facts));
     Ok(findings)
+}
+
+/// The resources the look loader (`default_loader.sh`) and the sway
+/// background and lock screen scripts read as a picture file, with what
+/// the picture is for.
+const WALLPAPER_KEYS: &[(&str, &str)] = &[
+    ("regolith.wallpaper.file", "the wallpaper"),
+    (
+        "regolith.lockscreen.wallpaper.file",
+        "the lock screen picture",
+    ),
+];
+
+/// Wallpaper settings in the home that name a path where nothing exists.
+///
+/// Each session reads the value as its loader does: i3 as `xrescat`
+/// prints it ([`xrm::xlib_value`]), sway exactly as stored. A leading `~`
+/// (alone or before `/`) stands for the home, as the loader expands it. A
+/// relative path depends on the directory the session starts in and is
+/// not judged, nor is an empty value. A folder exists: the sway session
+/// and the i3 wallpaper-folder helper show its pictures in turn.
+fn missing_wallpapers(cx: &Context, facts: &Facts) -> Vec<Finding> {
+    let Some(home) = &facts.home else {
+        return Vec::new();
+    };
+    // (setting, key, path as written, path in the root) → sessions.
+    let mut missing: Vec<(Definition, &str, String, String, Vec<Session>)> = Vec::new();
+    for (key, _) in WALLPAPER_KEYS {
+        for session in [Session::I3, Session::Sway] {
+            let Some(entry) = facts.session(session).lookup(key.as_bytes()) else {
+                continue;
+            };
+            let def = &entry.definition;
+            if !facts.in_home(&def.path) {
+                continue;
+            }
+            let value = match session {
+                Session::Sway => text(&def.value),
+                _ => text(&xrm::xlib_value(&def.value)),
+            };
+            let path = match value.strip_prefix('~') {
+                Some(rest) if rest.is_empty() || rest.starts_with('/') => {
+                    format!("{}{rest}", home.home.trim_end_matches('/'))
+                }
+                Some(_) => continue,
+                None => value.clone(),
+            };
+            if !path.starts_with('/') {
+                continue;
+            }
+            if cx.fs.kind(&path).ok() != Some(FileKind::Missing) {
+                continue;
+            }
+            match missing
+                .iter_mut()
+                .find(|(d, k, ..)| d.path == def.path && d.line == def.line && k == key)
+            {
+                Some((.., sessions)) => sessions.push(session),
+                None => missing.push((def.clone(), key, value, path, vec![session])),
+            }
+        }
+    }
+    missing
+        .into_iter()
+        .map(|(def, key, value, path, sessions)| {
+            let what = WALLPAPER_KEYS
+                .iter()
+                .find(|(k, _)| *k == key)
+                .map_or("the picture", |(_, what)| what);
+            let shown = if value == path {
+                path.clone()
+            } else {
+                format!("{value} ({path})")
+            };
+            finding(
+                LookProblem::ID,
+                Severity::Warning,
+                &sessions,
+                format!(
+                    "`{key}` names {shown}, where nothing exists, so the session cannot show {what}: it logs that the path is invalid"
+                ),
+                Evidence::file(&def.path)
+                    .at_line(def.line)
+                    .with_note(format!("{}: {}", text(&def.name), text(&def.value))),
+                FixClass::ReportOnly,
+                format!(
+                    "Correct the path in {} to a picture that exists, or remove the line.",
+                    home.tilde(&def.path)
+                ),
+            )
+        })
+        .collect()
 }
 
 #[cfg(test)]
