@@ -364,6 +364,76 @@ fn same_names_load_on_top_and_move_aside() {
 }
 
 #[test]
+fn a_same_named_user_file_moves_aside_only_when_it_copies_the_shipped_one() {
+    // Seen in real configurations: a user file that only bears the shipped
+    // partial's name (one autostart line, or the user's own bindings) was
+    // moved aside like a copy, and its lines stopped loading.
+    let t = tree(BOTH_INSTALLED);
+    let path = format!("{UC}/15_base");
+    let moved = Repair::Edits(vec![FileEdit {
+        path: path.clone(),
+        edit: Edit::Move {
+            to: "/home/user/.config/regolith3/common-wm/disabled/15_base".into(),
+        },
+    }]);
+    let own = "Rename the user file: its lines are its own, not a copy of the shipped partial, and Regolith 3.5 loads it on top of the shipped one either way.";
+    t.file(&path, "exec google-chrome\n");
+    let proposals = SameName.fixes(&context(&t)).unwrap();
+    assert_eq!(proposals.len(), 2, "{proposals:?}");
+    for p in &proposals {
+        assert_eq!(p.finding.severity, Severity::Warning);
+        assert_eq!(p.repair, Repair::None);
+        assert_eq!(p.finding.fixes[0].class, FixClass::ReportOnly);
+        assert_eq!(p.finding.fixes[0].summary, own);
+    }
+    // A copy of an older release, blanks aside and with the Regolith 2
+    // resource names, is a copy when at least a quarter of its lines are
+    // the shipped partial's.
+    t.file(
+        &path,
+        "# my copy\n\
+         set_from_resource $term i3-wm.program.terminal /usr/bin/x-terminal-emulator\n\
+         bindsym   $mod+Return exec $term\n\
+         exec mine\n",
+    );
+    let proposals = SameName.fixes(&context(&t)).unwrap();
+    assert_eq!(proposals.len(), 2);
+    assert!(proposals.iter().all(|p| p.repair == moved));
+    t.file(
+        &path,
+        "bindsym $mod+q kill\nexec mine\nexec other\nexec third\n",
+    );
+    let proposals = SameName.fixes(&context(&t)).unwrap();
+    assert!(proposals.iter().all(|p| p.repair == moved));
+    // Less than a quarter is the user's own file.
+    t.file(
+        &path,
+        "bindsym $mod+q kill\nexec mine\nexec other\nexec third\nexec fourth\n",
+    );
+    let proposals = SameName.fixes(&context(&t)).unwrap();
+    assert!(proposals.iter().all(|p| p.repair == Repair::None));
+    // A file of comments only loads nothing: moving it loses nothing.
+    t.file(&path, "# bindsym $mod+q exec mine\n");
+    let proposals = SameName.fixes(&context(&t)).unwrap();
+    assert!(proposals.iter().all(|p| p.repair == moved));
+    // The user's own file stays where it is, so its duplicate binding is
+    // reported, while one in a copy is left to the move.
+    std::fs::remove_file(t.path(&path)).unwrap();
+    let mine = format!("{UI}/15_base");
+    t.file(&mine, "bindsym $mod+q exec mine\nexec a\n");
+    let found = findings(&DuplicateBinding, &t);
+    assert_eq!(
+        summary(&found),
+        [(Severity::Error, vec![Session::I3], mine.clone(), Some(1))]
+    );
+    t.file(
+        &mine,
+        "bindsym $mod+q exec mine\nbindsym $mod+Return exec $term\n",
+    );
+    assert!(findings(&DuplicateBinding, &t).is_empty());
+}
+
+#[test]
 fn leftovers_and_directories() {
     let t = tree(BOTH_INSTALLED);
     t.file(&format!("{UC}/30_nav~"), "bindsym Mod4+F1 nop\n")
