@@ -1299,6 +1299,50 @@ fn mode_bindings_and_common_lines_only_sway_reads() {
 }
 
 #[test]
+fn sway_words_in_an_i3_binding_are_named_as_such() {
+    // A binding copied from a sway configuration into the i3 folder, as
+    // seen live: i3 takes the flag for the key and the binding never
+    // fires. That, not a key sway lacks, is what the finding says.
+    let t = tree(BOTH_INSTALLED);
+    let custom = format!("{UI}/99_custom");
+    t.file(
+        &custom,
+        "bindsym --no-warn $mod+Shift+Return exec firefox\nbindsym --to-code Super+F9 nop\nbindsym Mod4+F8 nop\n",
+    )
+    .file(&format!("{US}/90_mine"), "# sway only\n");
+    let fix_tail = "; if the binding is meant for sway, move it to ~/.config/regolith3/sway/config.d.\n  repair None";
+    assert_eq!(
+        shown(&OneSession, &t),
+        [
+            format!(
+                "Warning bindsym Mod4+F8 at {custom}:3 sits in the i3 folder, and nothing binds that key in the sway session\n  at {custom}:3\n  fix ReportOnly: Move the binding to ~/.config/regolith3/common-wm/config.d if it is meant for both sessions.\n  repair None"
+            ),
+            format!(
+                "Warning {custom}:1 is an i3 binding with --no-warn, which only sway understands: i3 takes it for part of the key, reports that it cannot translate the key, and the binding never fires\n  at {custom}:1\n  fix ReportOnly: Take --no-warn out of the line (i3 has no such flag){fix_tail}"
+            ),
+            format!(
+                "Warning {custom}:2 is an i3 binding with --to-code, Super, which only sway understands: i3 takes them for part of the key, reports that it cannot translate the key, and the binding never fires\n  at {custom}:2\n  fix ReportOnly: Take --to-code out of the line (i3 has no such flag) and write Super as i3 names the modifiers (Mod4 for Super, Mod1 for Alt){fix_tail}"
+            ),
+        ]
+    );
+    // The user's own i3 root configuration too, on a system with i3 alone.
+    let t = tree(&["regolith-session-flashback", "regolith-wm-config"]);
+    t.file(
+        "/home/user/.config/regolith3/i3/config",
+        format!("{ROOT_I3}bindsym --locked Mod4+F10 nop\n"),
+    );
+    let found = shown(&OneSession, &t);
+    assert_eq!(found.len(), 1, "{found:#?}");
+    assert!(
+        found[0].starts_with(
+            "Warning /home/user/.config/regolith3/i3/config:7 is an i3 binding with --locked,"
+        ),
+        "{}",
+        found[0]
+    );
+}
+
+#[test]
 fn a_literal_modifier_against_the_default_of_a_resource() {
     let t = tree(BOTH_INSTALLED);
     t.file(

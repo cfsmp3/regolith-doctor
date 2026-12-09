@@ -463,6 +463,13 @@ pub(super) fn one_session(cx: &Context, facts: &Facts) -> Vec<Proposal> {
                 {
                     continue;
                 }
+                // An i3 line with words only sway understands has its own
+                // finding below: its key is not what sway would bind.
+                if config.session == Session::I3
+                    && !sway_only(config.raw(binding.file, binding.line)).is_empty()
+                {
+                    continue;
+                }
                 if other.bindings.iter().any(|b| binds_same(b, binding)) {
                     continue;
                 }
@@ -491,6 +498,7 @@ pub(super) fn one_session(cx: &Context, facts: &Facts) -> Vec<Proposal> {
     }
     // `common-wm` lines that i3 misreads.
     if let Some(i3) = facts.config(Session::I3) {
+        findings.extend(sway_words_for_i3(i3));
         for statement in &i3.statements {
             let file = &i3.files[statement.file];
             if file.folder != Some(Folder::UserCommon) || !is_home(i3, file) {
@@ -550,6 +558,71 @@ pub(super) fn one_session(cx: &Context, facts: &Facts) -> Vec<Proposal> {
         }
     }
     findings.into_iter().map(Proposal::manual).collect()
+}
+
+/// CFG-012 for binding lines of the user's i3 folder or own i3 root
+/// configuration that hold flags or modifier names only sway understands
+/// (`bindsym --no-warn ...`, copied from a sway configuration): i3 takes
+/// the unknown word for part of the key, reports that it cannot translate
+/// it, and the binding never fires.
+fn sway_words_for_i3(i3: &Config) -> Vec<Finding> {
+    let mut findings = Vec::new();
+    for statement in &i3.statements {
+        let file = &i3.files[statement.file];
+        let mine = file.folder == Some(Folder::UserSession) || file.kind == Role::Root;
+        let binds = matches!(statement.keyword.as_str(), "bindsym" | "bindcode");
+        if !mine || !binds || !is_home(i3, file) {
+            continue;
+        }
+        let only = sway_only(i3.raw(statement.file, statement.line));
+        if only.is_empty() {
+            continue;
+        }
+        let words = only.join(", ");
+        let (flags, modifiers): (Vec<&String>, Vec<&String>) =
+            only.iter().partition(|w| w.starts_with("--"));
+        let join = |list: &[&String]| {
+            list.iter()
+                .map(|w| w.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let mut steps = Vec::new();
+        if !flags.is_empty() {
+            steps.push(format!(
+                "take {} out of the line (i3 has no such flag)",
+                join(&flags)
+            ));
+        }
+        if !modifiers.is_empty() {
+            steps.push(format!(
+                "write {} as i3 names the modifiers (Mod4 for Super, Mod1 for Alt)",
+                join(&modifiers)
+            ));
+        }
+        let steps = steps.join(" and ");
+        let fix = format!(
+            "{}{}; if the binding is meant for sway, move it to ~/.config/regolith3/sway/config.d.",
+            steps[..1].to_uppercase(),
+            &steps[1..]
+        );
+        let it = if only.len() == 1 { "it" } else { "them" };
+        let origin = i3.origin(statement.file, statement.line);
+        findings.push(
+            Finding::new(
+                OneSession::ID,
+                Severity::Warning,
+                format!(
+                    "{}:{} is an i3 binding with {words}, which only sway understands: i3 takes {it} for part of the key, reports that it cannot translate the key, and the binding never fires",
+                    origin.path, origin.line
+                ),
+            )
+            .with_sessions(&[Session::I3])
+            .with_evidence(line_evidence(i3, statement.file, statement.line))
+            .with_fix(FixClass::ReportOnly, fix),
+        );
+    }
+    findings
 }
 
 /// The modifiers a binding line spells out, before variables are
