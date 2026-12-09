@@ -8,7 +8,8 @@
 //! continued with `\` or text after a comment spanning lines (the rest
 //! becomes a line of its own), a file whose preprocessed text is not valid
 //! UTF-8 (dropped whole), and an entry whose name trawl rejects while i3
-//! uses it for a judged key.
+//! uses it for a judged key. A macro, a continued line and a rejected
+//! name count only on lines of keys Regolith reads.
 //!
 //! Three repairs are automatic: `#` becomes `!`, the `~` or `$HOME` of an
 //! include becomes the home directory, and a continuation's backslash and
@@ -39,6 +40,33 @@ const JUDGED: &[&[u8]] = &[
     b"rofi",
     b"gtklock",
 ];
+
+/// Whether Regolith reads the entry `name` in some session: a plain name
+/// of a judged namespace or one something installed reads, or a pattern
+/// that is the entry in effect, under i3 (sway takes no patterns), for a
+/// known key of a judged namespace. A pattern every such key overrides
+/// with a closer entry is never read.
+fn regolith_reads(facts: &Facts, known: &Known, name: &[u8]) -> bool {
+    if !xrm::is_pattern(name) {
+        return JUDGED.contains(&first_component(name))
+            || known.keys().any(|k| k.as_bytes() == name);
+    }
+    known.keys().any(|k| {
+        JUDGED.contains(&first_component(k.as_bytes()))
+            && xrm::matches(name, k.as_bytes())
+            && facts
+                .i3
+                .lookup(k.as_bytes())
+                .is_some_and(|entry| entry.definition.name == name)
+    })
+}
+
+/// The key of a resource line, the text before its first `:` without the
+/// blanks around it; `None` without a `:`.
+fn line_key(line: &[u8]) -> Option<&[u8]> {
+    let colon = line.iter().position(|&b| b == b':')?;
+    Some(line[..colon].trim_ascii())
+}
 
 pub(super) fn run(cx: &Context) -> Result<Vec<Finding>, CheckError> {
     Ok(fixes(cx)?.into_iter().map(|p| p.finding).collect())
@@ -229,10 +257,13 @@ pub(super) fn fixes(cx: &Context) -> Result<Vec<Proposal>, CheckError> {
                 );
             }
         }
+        // A line of a key Regolith never reads changes nothing Regolith
+        // does, macro or not (a colour scheme for terminals).
+        let read = |key: &[u8]| regolith_reads(&facts, &known, key);
         for line in &output.lines {
             if line.macros.is_empty()
-                || !line.text.contains(&b':')
                 || line.text.first() == Some(&b'!')
+                || !line_key(&line.text).is_some_and(read)
             {
                 continue;
             }
@@ -285,15 +316,7 @@ pub(super) fn fixes(cx: &Context) -> Result<Vec<Proposal>, CheckError> {
             if db::is_trawl_key(&def.name) {
                 continue;
             }
-            let judged = if xrm::is_pattern(&def.name) {
-                known.keys().any(|k| {
-                    JUDGED.contains(&first_component(k.as_bytes()))
-                        && xrm::matches(&def.name, k.as_bytes())
-                })
-            } else {
-                JUDGED.contains(&first_component(&def.name))
-            };
-            if judged {
+            if regolith_reads(&facts, &known, &def.name) {
                 let name = text(&def.name);
                 out.add(
                     &[Session::Sway],
@@ -343,11 +366,17 @@ pub(super) fn fixes(cx: &Context) -> Result<Vec<Proposal>, CheckError> {
             // Every splice of the logical line, so that one fix joins it
             // whole.
             let spliced = continuation(source, *after);
-            if spliced
-                .iter()
-                .any(|s| s.line >= *after && s.line < loc.line)
+            let first = spliced.first().map_or(*after, |s| s.line);
+            // The rest of a line of a key Regolith never reads (an XTerm
+            // translation table) sets nothing Regolith reads either; a
+            // first line without `:` gives no key to judge.
+            let read =
+                line_key(source.line(first)).is_none_or(|key| regolith_reads(&facts, &known, key));
+            if read
+                && spliced
+                    .iter()
+                    .any(|s| s.line >= *after && s.line < loc.line)
             {
-                let first = spliced.first().map_or(*after, |s| s.line);
                 let edits = spliced
                     .iter()
                     .flat_map(|s| {

@@ -23,12 +23,14 @@ The check runs when `regolith-session-common` is installed and there is a home d
 | A comment marker inside a value: `//`, or a `/* */` comment that spans lines | i3, sway |
 | An include target starting with `~/` or `$HOME/`, which the preprocessor does not expand | i3, sway |
 | Any other include target that does not exist: the preprocessor stops, and nothing after the line loads | i3, sway |
-| A macro (GCC's `unix` and `linux` too) changing a line; the finding gives the resulting text | i3, sway |
+| A macro (GCC's `unix` and `linux` too) changing a line of a key Regolith reads (see below); the finding gives the resulting text | i3, sway |
 | A line without `:`, which sets nothing; *info* when it starts with `#` (`## gaps`, which the preprocessor passes on since `##` is no directive marker) | i3, sway |
-| A line continued with `\`: sway reads the continued text as a line of its own | sway |
+| A line of a key Regolith reads continued with `\`: sway reads the continued text as a line of its own | sway |
 | Text after a comment spanning lines inside a value: a line of its own for sway | sway |
 | Preprocessed text that is not valid UTF-8: sway drops every setting of the file | sway |
-| An entry whose name sway's key rule (`[A-Za-z0-9._-]+`) rejects while i3 uses it for a judged key (a plain name, or a pattern that matches a known key: one XRES-001 counts as known) | sway |
+| An entry whose name sway's key rule (`[A-Za-z0-9._-]+`) rejects while i3 uses it for a key Regolith reads (see below) | sway |
+
+A key Regolith reads is a plain name whose first component is one XRES-001 judges (`wm`, `regolith`, `gtk`, `gnome`, `ilia`, `sway`, `rofi`, `gtklock`) or that something installed reads (one XRES-001 counts as known), or a pattern that is the entry in effect for such a known key in the i3 session: the entry the resource manager returns for it, not one that a closer entry (a look's `wm.client.focused.color.background` for `*.background`) overrides. The macro, continuation and key-rule cases leave out the lines of every other key, which change nothing Regolith does: a terminal colour scheme written with macros, app-wide keys such as `*.foreground` or `URxvt.font`, an XTerm translation table continued over several lines. A continued line whose first line holds no `:` is judged all the same.
 
 ## Fix
 
