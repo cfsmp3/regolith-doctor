@@ -91,6 +91,7 @@ docs![
     "PKG-009",
     "PKG-010",
     "PKG-011",
+    "PKG-012",
     "PORT-001",
     "PORT-002",
     "PWR-001",
@@ -203,6 +204,6 @@ mod tests {
         sorted.sort_unstable();
         sorted.dedup();
         assert_eq!(ids, sorted);
-        assert_eq!(ids.len(), 101);
+        assert_eq!(ids.len(), 102);
     }
 }

@@ -11,7 +11,8 @@
 //!
 //! The checks with an honest rpm counterpart also run on rpm systems
 //! (Fedora), from rpm's database and dnf's state ([`rpm`]); the others
-//! are skipped there.
+//! are skipped there. PKG-012 is about rpm systems only and reports
+//! nothing on dpkg systems.
 
 mod alternatives;
 mod autoremove;
@@ -139,6 +140,9 @@ pkg_checks! {
     /// PKG-011: the terminal or browser alternative leads nowhere or off
     /// the registered list. See `docs/checks/PKG-011.md`.
     BrokenAlternative = 11, Guided, Dpkg, "Default terminal or browser alternative points somewhere unexpected", alternatives::run;
+    /// PKG-012: Regolith packages another COPR or source built; reports
+    /// on rpm systems only. See `docs/checks/PKG-012.md`.
+    ForeignBuild = 12, Guided, Both, "Regolith packages installed from another COPR or source", rpm::foreign::run;
 }
 
 /// The codename a Regolith package was built for: what follows the last
@@ -303,13 +307,13 @@ mod tests {
     }
 
     #[test]
-    fn nine_checks() {
+    fn ten_checks() {
         let ids: Vec<String> = checks().iter().map(|c| c.info().id.to_string()).collect();
         assert_eq!(
             ids,
             [
                 "PKG-001", "PKG-002", "PKG-003", "PKG-005", "PKG-006", "PKG-007", "PKG-008",
-                "PKG-010", "PKG-011"
+                "PKG-010", "PKG-011", "PKG-012"
             ]
         );
     }

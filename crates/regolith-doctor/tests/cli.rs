@@ -97,6 +97,7 @@ fn clean_system_exits_zero_with_an_empty_report() {
             "PKG-008",
             "PKG-010",
             "PKG-011",
+            "PKG-012",
             "PORT-001",
             "PORT-002",
             "PWR-001",
@@ -192,7 +193,7 @@ fn text_output_names_the_check_and_the_file() {
     assert!(text.contains("ENV-001 error [i3, sway]:"), "{text}");
     assert!(text.contains("at /proc/sys/kernel/arch"), "{text}");
     assert!(
-        text.contains("90 checks run: 1 error, 0 warnings, 0 info"),
+        text.contains("91 checks run: 1 error, 0 warnings, 0 info"),
         "{text}"
     );
 }
@@ -232,7 +233,7 @@ fn apt_checks_can_be_selected_by_id_and_session() {
     assert_eq!(json["checks"], serde_json::json!(["APT-001", "APT-010"]));
     // Nine checks concern one session only: SES-003, PWR-001, DISP-001,
     // BAR-006 and BAR-007 sway, COMP-003, COMP-004, INPUT-001 and BAR-001 i3.
-    for (session, count) in [("i3", 85), ("sway", 86)] {
+    for (session, count) in [("i3", 86), ("sway", 87)] {
         let out = doctor(&["--json", "check", "--root", root, "--session", session]);
         let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
         assert_eq!(json["checks"].as_array().unwrap().len(), count, "{session}");
@@ -284,9 +285,9 @@ fn explain_covers_every_apt_check() {
     }
 }
 
-const PKG_IDS: [&str; 9] = [
+const PKG_IDS: [&str; 10] = [
     "PKG-001", "PKG-002", "PKG-003", "PKG-005", "PKG-006", "PKG-007", "PKG-008", "PKG-010",
-    "PKG-011",
+    "PKG-011", "PKG-012",
 ];
 
 #[test]
@@ -490,7 +491,7 @@ fn link_loops_fail_only_the_checks_that_need_the_file() {
             "SES-010"
         ]
     );
-    assert_eq!(json["checks"].as_array().unwrap().len(), 90);
+    assert_eq!(json["checks"].as_array().unwrap().len(), 91);
     assert_eq!(json["findings"][0]["id"], "APT-002");
 }
 
