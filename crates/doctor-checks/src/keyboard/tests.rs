@@ -1003,6 +1003,28 @@ fn unreachable_bindings_say_why_and_where() {
 }
 
 #[test]
+fn a_doubled_plus_in_a_combo_is_one_separator() {
+    // i3 and sway both pass over an empty part between two `+`, so
+    // `Mod4++slash` binds Mod4+slash, which us types.
+    let tree = system(&[]);
+    for wm in ["i3", "sway"] {
+        tree.file(
+            &format!("{HOME}/.config/regolith3/{wm}/config.d/50_more"),
+            "bindsym $mod++slash exec x\nbindsym Mod4++NoSuchKey exec y\n",
+        );
+    }
+    let texts = messages(&run(&tree, &UnreachableBindings));
+    assert!(!texts.iter().any(|t| t.contains("slash")), "{texts:#?}");
+    // A keysym the window manager does not know is still reported.
+    for wm in ["i3", "sway"] {
+        let expected = format!(
+            "Warning The binding Mod4++NoSuchKey cannot be pressed in the {wm} session: the combo names a keysym or modifier the window manager does not know"
+        );
+        assert!(texts.contains(&expected), "{texts:#?}");
+    }
+}
+
+#[test]
 fn an_unreachable_workspace_binding_names_its_resource() {
     let tree = i3_only(&[(SOURCES, sources(&[("xkb", "fr")]))]);
     tree.file(
