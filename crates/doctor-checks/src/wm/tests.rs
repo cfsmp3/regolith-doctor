@@ -387,6 +387,38 @@ fn execs_regolith_2_names_and_parity() {
 }
 
 #[test]
+fn a_user_root_that_defines_less_leaves_shipped_variables_undefined() {
+    // A root configuration copied from an older release includes the
+    // shipped partials but does not set the variables they use.
+    let t = tree(BOTH_INSTALLED);
+    let lines = |t: &TempTree| -> Vec<(Vec<Session>, String)> {
+        UndefinedVariable
+            .fixes(&context(t))
+            .unwrap()
+            .into_iter()
+            .map(|p| (p.finding.sessions, p.finding.message))
+            .collect()
+    };
+    // The shipped root configuration defines everything.
+    assert!(lines(&t).is_empty());
+    t.file(
+        "/home/user/.config/regolith3/i3/config",
+        "include /usr/share/regolith/common/config.d/*\n",
+    );
+    let found = lines(&t);
+    assert_eq!(found.len(), 1, "{found:#?}");
+    assert_eq!(found[0].0, [Session::I3]);
+    assert!(
+        found[0].1.starts_with(
+            "nothing defines $mod, which 2 lines of the shipped partials use (the first /usr/share/regolith/common/config.d/15_base:2)"
+        ),
+        "{}",
+        found[0].1
+    );
+    assert!(found[0].1.ends_with("the user root configuration /home/user/.config/regolith3/i3/config does not set it as the shipped root configuration does"));
+}
+
+#[test]
 fn the_lid_switch() {
     let t = tree(BOTH_INSTALLED);
     t.file(

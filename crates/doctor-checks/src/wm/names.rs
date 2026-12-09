@@ -6,9 +6,9 @@
 //! became `wm.*`), whose value is then the line's default.
 
 use doctor_core::fix::{Edit, FileEdit, Proposal};
-use doctor_core::wm::File;
 use doctor_core::wm::lines::split_args;
 use doctor_core::wm::vars::leftovers;
+use doctor_core::wm::{File, Role};
 use doctor_core::{Context, Finding, FixClass, Severity};
 
 use super::{Facts, UndefinedVariable, is_home, line_evidence, proposal, session_name};
@@ -166,8 +166,66 @@ pub(super) fn undefined(_cx: &Context, facts: &Facts) -> Vec<Proposal> {
             };
             proposals.push(proposal(finding, edits));
         }
+        proposals.extend(shipped_left_behind(config));
     }
     proposals
+}
+
+/// Variables the loaded shipped partials use and nothing defines, under a
+/// user root configuration: the shipped root configuration defines what its
+/// partials need, a copy from an older release does not. One finding per
+/// variable, at its first use.
+fn shipped_left_behind(config: &doctor_core::wm::Config) -> Vec<Proposal> {
+    let Some(root) = config.root.as_ref().filter(|r| r.user) else {
+        return Vec::new();
+    };
+    // name → (uses, first statement)
+    let mut found: Vec<(String, usize, usize)> = Vec::new();
+    for (index, statement) in config.statements.iter().enumerate() {
+        if config.files[statement.file].kind != Role::Shipped {
+            continue;
+        }
+        for name in left_behind(&statement.text) {
+            match found.iter_mut().find(|(n, _, _)| *n == name) {
+                Some(entry) => entry.1 += 1,
+                None => found.push((name, 1, index)),
+            }
+        }
+    }
+    found
+        .into_iter()
+        .map(|(name, uses, first)| {
+            let statement = &config.statements[first];
+            let origin = config.origin(statement.file, statement.line);
+            let lines = if uses == 1 {
+                "a line".to_owned()
+            } else {
+                format!("{uses} lines")
+            };
+            let finding = Finding::new(
+                UndefinedVariable::ID,
+                Severity::Warning,
+                format!(
+                    "nothing defines ${name}, which {lines} of the shipped partials use (the first {}:{}), so the {} session passes it on as literal text: the user root configuration {} does not set it as the shipped root configuration does",
+                    origin.path,
+                    origin.line,
+                    session_name(config.session),
+                    root.path
+                ),
+            )
+            .with_sessions(&[config.session])
+            .with_evidence(line_evidence(config, statement.file, statement.line))
+            .with_evidence(doctor_core::Evidence::file(root.path.clone()))
+            .with_fix(
+                FixClass::ReportOnly,
+                format!(
+                    "Define ${name} in {} the way the shipped root configuration does, or start again from a copy of the shipped one.",
+                    root.path
+                ),
+            );
+            proposal(finding, None)
+        })
+        .collect()
 }
 
 #[cfg(test)]

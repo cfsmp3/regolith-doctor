@@ -46,7 +46,10 @@ pub(super) fn evaluate(desktop: &mut Desktop<'_>) -> Result<Vec<Proposal>, Check
         let report = Report { session, first };
 
         for (binding, set) in bindings.iter().zip(&sets) {
-            if set.is_empty() {
+            // A combo still holding a `$name` has a variable nothing
+            // defines: no layout is to blame, and CFG-007 names the
+            // variable.
+            if set.is_empty() && !binding.combo.contains('$') {
                 out.push(report.unreachable(binding));
             }
         }
