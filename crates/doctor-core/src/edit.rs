@@ -216,6 +216,33 @@ mod tests {
     }
 
     #[test]
+    fn a_deletion_takes_the_changes_inside_it() {
+        // One fix removes a line, another rewrites words of it: the line
+        // goes. An insertion at either end of the deletion stays, and a
+        // change reaching past it is still an overlap.
+        let text = b"keep\nold.a old.b\nkeep\n";
+        let out = apply(
+            text,
+            vec![
+                Splice::replace(5..8, "new"),
+                Splice::delete(5..17),
+                Splice::replace(11..14, "new"),
+                Splice::insert(17, "+"),
+                Splice::insert(5, "-"),
+            ],
+        )
+        .unwrap();
+        assert_eq!(out, b"keep\n-+keep\n");
+        assert_eq!(
+            apply(
+                text,
+                vec![Splice::delete(5..17), Splice::replace(16..19, "x")]
+            ),
+            Err(EditError::Overlap)
+        );
+    }
+
+    #[test]
     fn lines_and_whole_line_deletions() {
         let lines = Lines::new(b"a\nbb\n");
         assert_eq!(lines.count(), 2);
