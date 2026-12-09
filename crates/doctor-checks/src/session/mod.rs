@@ -8,6 +8,7 @@
 //! cause, and points at the line responsible.
 
 mod compositor;
+mod cotenants;
 mod env_vars;
 mod input;
 mod launch;
@@ -107,6 +108,9 @@ session_checks! {
     /// SES-010: systemd-oomd may kill the session. See
     /// `docs/checks/SES-010.md`.
     Oomd = Ses 10, BOTH, ReportOnly, "systemd-oomd kills the whole session", ses::oomd;
+    /// SES-013: another desktop's programs start in the session. See
+    /// `docs/checks/SES-013.md`.
+    Cotenants = Ses 13, BOTH, Auto, "Another desktop's programs start in the Regolith session", cotenants::run, fixes: cotenants::fixes;
     /// LNCH-001: programs not on the session's PATH. See
     /// `docs/checks/LNCH-001.md`.
     SessionPath = Lnch 1, BOTH, Guided, "Programs on the user's PATH are not on the session's PATH", launch::path, fixes: launch::path_fixes;
@@ -271,7 +275,7 @@ mod tests {
     }
 
     #[test]
-    fn seventeen_checks() {
+    fn eighteen_checks() {
         let ids: Vec<String> = checks().iter().map(|c| c.info().id.to_string()).collect();
         assert_eq!(
             ids,
@@ -284,6 +288,7 @@ mod tests {
                 "SES-008",
                 "SES-009",
                 "SES-010",
+                "SES-013",
                 "LNCH-001",
                 "LNCH-002",
                 "LNCH-003",
