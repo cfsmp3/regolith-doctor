@@ -2860,6 +2860,50 @@ exit 0"#,
     }
 
     #[test]
+    fn a_sway_overwrite_by_a_no_warn_binding_is_no_message() {
+        // A user partial overriding the shipped gaps keys, as seen live: the
+        // `--no-warn` binding silences the swaynag warning, yet `sway -C -d`
+        // still logs its overwrite.
+        let t = tree();
+        let user = "/home/u/.config/regolith3/sway/config.d/90_user-keybindings";
+        t.file(
+            SWAY_ROOT,
+            "set $mod Mod4\n\
+             bindsym $mod+equal gaps inner current plus 6\n\
+             bindsym $mod+minus gaps inner current minus 6\n\
+             include /home/u/.config/regolith3/sway/config.d/*\n",
+        )
+        .file(
+            user,
+            "bindsym --no-warn $mod+equal exec volumectl -u + 5\n\
+             bindsym $mod+minus exec volumectl -u - 5\n",
+        );
+        checker(
+            &t,
+            Session::Sway,
+            r#"cat >&2 <<'OUT'
+00:00:00.005 [INFO] [sway/config.c:422] Loading config from /etc/regolith/sway/config
+00:00:00.009 [INFO] [sway/config.c:422] Loading config from /home/u/.config/regolith3/sway/config.d/90_user-keybindings
+00:00:00.010 [INFO] [sway/commands/bind.c:470] Overwriting binding 'Mod4+equal' for device '*' to `exec volumectl -u + 5` from `gaps inner current plus 6`
+00:00:00.011 [INFO] [sway/commands/bind.c:470] Overwriting binding 'Mod4+minus' for device '*' to `exec volumectl -u - 5` from `gaps inner current minus 6`
+OUT
+exit 0"#,
+        );
+        let validation = validated(&t, Session::Sway);
+        assert_eq!(validation.status, Status::Checked);
+        assert_eq!(
+            seen(&validation),
+            [(
+                Kind::Overwrite,
+                Some(user.to_owned()),
+                Some(2),
+                vec![at(SWAY_ROOT, 3)],
+                "Overwriting binding 'Mod4+minus' for device '*' to `exec volumectl -u - 5` from `gaps inner current minus 6`".to_owned()
+            )]
+        );
+    }
+
+    #[test]
     fn messages_about_the_staged_files_of_a_run_name_the_real_ones() {
         let t = alt_tree(Session::Sway, ALT_SWAY);
         t.file(
