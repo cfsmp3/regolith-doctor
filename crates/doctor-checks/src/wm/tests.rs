@@ -1682,6 +1682,38 @@ fn an_i3_duplicate_that_repeats_the_shipped_binding_once_expanded_is_removed() {
 }
 
 #[test]
+fn one_fix_run_renames_a_regolith_2_copy_and_removes_its_duplicate() {
+    // Seen live: a Regolith 2 copy of a shipped partial reads its key
+    // through an `i3-wm.` variable. The rename fix rewrites the names on
+    // every line, the duplicate fix removes the binding line, and both
+    // touch that line: one `fix` run makes both changes, the line goes and
+    // the definition is renamed.
+    let t = tree(BOTH_INSTALLED);
+    let path = format!("{UI}/15_old-base");
+    t.file(
+        &path,
+        "set_from_resource $i3-wm.binding.kill i3-wm.binding.kill q\n\
+         bindsym $mod+$i3-wm.binding.kill kill\n",
+    );
+    let mut registry = doctor_core::Registry::new();
+    registry.register(Box::new(DuplicateBinding));
+    registry.register(Box::new(UndefinedVariable));
+    let plan = doctor_core::fix::Plan::build(&context(&t), &registry, &[]).unwrap();
+    assert!(plan.warnings().is_empty(), "{:?}", plan.warnings());
+    assert!(
+        plan.items().iter().all(|item| item.has_edits()),
+        "{:?}",
+        plan.items()
+    );
+    let changes = plan.changes(&plan.all()).unwrap();
+    assert_eq!(changes.len(), 1);
+    assert_eq!(
+        changes[0].after.as_deref(),
+        Some(&b"set_from_resource $wm.binding.kill wm.binding.kill q\n"[..])
+    );
+}
+
+#[test]
 fn parity_advice_for_settings_and_for_a_debian_default_with_nothing_installed() {
     // A setting that is no program: the Xresources line serves both
     // sessions.

@@ -74,9 +74,27 @@ pub enum EditError {
     MovedAndEdited,
 }
 
-/// Applies splices to `bytes`. Overlapping deletions merge into one; any
-/// other overlap is an error. Insertions at one offset keep their order.
+/// Applies splices to `bytes`. Overlapping deletions merge into one; a
+/// change that lies inside a deletion goes with the deleted bytes (one fix
+/// removes a line, another rewrites words of it), while an insertion at
+/// either end of the deletion stays; any other overlap is an error.
+/// Insertions at one offset keep their order.
 pub fn apply(bytes: &[u8], mut splices: Vec<Splice>) -> Result<Vec<u8>, EditError> {
+    let deletions: Vec<Range<usize>> = splices
+        .iter()
+        .filter(|s| s.is_deletion())
+        .map(|s| s.range.clone())
+        .collect();
+    splices.retain(|s| {
+        let Range { start, end } = s.range;
+        s.is_deletion()
+            || !deletions.iter().any(|d| {
+                d.start <= start
+                    && start <= end
+                    && end <= d.end
+                    && (start < end || (d.start < start && end < d.end))
+            })
+    });
     splices.sort_by_key(|s| (s.range.start, s.range.end));
     let mut merged: Vec<Splice> = Vec::with_capacity(splices.len());
     for splice in splices {
@@ -212,6 +230,33 @@ mod tests {
             )
             .unwrap(),
             b"0a3456789"
+        );
+    }
+
+    #[test]
+    fn a_deletion_takes_the_changes_inside_it() {
+        // One fix removes a line, another rewrites words of it: the line
+        // goes. An insertion at either end of the deletion stays, and a
+        // change reaching past it is still an overlap.
+        let text = b"keep\nold.a old.b\nkeep\n";
+        let out = apply(
+            text,
+            vec![
+                Splice::replace(5..8, "new"),
+                Splice::delete(5..17),
+                Splice::replace(11..14, "new"),
+                Splice::insert(17, "+"),
+                Splice::insert(5, "-"),
+            ],
+        )
+        .unwrap();
+        assert_eq!(out, b"keep\n-+keep\n");
+        assert_eq!(
+            apply(
+                text,
+                vec![Splice::delete(5..17), Splice::replace(16..19, "x")]
+            ),
+            Err(EditError::Overlap)
         );
     }
 
