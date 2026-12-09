@@ -290,10 +290,12 @@ const WALLPAPER_KEYS: &[(&str, &str)] = &[
 ///
 /// Each session reads the value as its loader does: i3 as `xrescat`
 /// prints it ([`xrm::xlib_value`]), sway exactly as stored. A leading `~`
-/// (alone or before `/`) stands for the home, as the loader expands it. A
-/// relative path depends on the directory the session starts in and is
-/// not judged, nor is an empty value. A folder exists: the sway session
-/// and the i3 wallpaper-folder helper show its pictures in turn.
+/// (alone or before `/`) stands for the home, as the loader expands it.
+/// No variable is expanded: a value starting with `$` is a path relative
+/// to the home, where the session starts (`$HOME/a.png` is the file
+/// `a.png` in a folder named `$HOME` there). Any other relative path, and
+/// an empty value, are not judged. A folder exists: the sway session and
+/// the i3 wallpaper-folder helper show its pictures in turn.
 fn missing_wallpapers(cx: &Context, facts: &Facts) -> Vec<Finding> {
     let Some(home) = &facts.home else {
         return Vec::new();
@@ -318,6 +320,9 @@ fn missing_wallpapers(cx: &Context, facts: &Facts) -> Vec<Finding> {
                     format!("{}{rest}", home.home.trim_end_matches('/'))
                 }
                 Some(_) => continue,
+                None if value.starts_with('$') => {
+                    format!("{}/{value}", home.home.trim_end_matches('/'))
+                }
                 None => value.clone(),
             };
             if !path.starts_with('/') {
@@ -342,26 +347,48 @@ fn missing_wallpapers(cx: &Context, facts: &Facts) -> Vec<Finding> {
                 .iter()
                 .find(|(k, _)| *k == key)
                 .map_or("the picture", |(_, what)| what);
-            let shown = if value == path {
-                path.clone()
+            let file = home.tilde(&def.path);
+            let (message, fix) = if value.starts_with('$') {
+                let fix = match value
+                    .strip_prefix("$HOME/")
+                    .or_else(|| value.strip_prefix("${HOME}/"))
+                {
+                    Some(rest) => format!(
+                        "Write the path as `~/{rest}` in {file}, which the session expands, or remove the line."
+                    ),
+                    None => format!(
+                        "Write the full path in {file} instead of the variable, or remove the line."
+                    ),
+                };
+                (
+                    format!(
+                        "`{key}` names {value}, but the session expands no variable there (only a leading `~`), so it looks for {path}, where nothing exists, and cannot show {what}: it logs that the path is invalid"
+                    ),
+                    fix,
+                )
             } else {
-                format!("{value} ({path})")
+                let shown = if value == path {
+                    path.clone()
+                } else {
+                    format!("{value} ({path})")
+                };
+                (
+                    format!(
+                        "`{key}` names {shown}, where nothing exists, so the session cannot show {what}: it logs that the path is invalid"
+                    ),
+                    format!("Correct the path in {file} to a picture that exists, or remove the line."),
+                )
             };
             finding(
                 LookProblem::ID,
                 Severity::Warning,
                 &sessions,
-                format!(
-                    "`{key}` names {shown}, where nothing exists, so the session cannot show {what}: it logs that the path is invalid"
-                ),
+                message,
                 Evidence::file(&def.path)
                     .at_line(def.line)
                     .with_note(format!("{}: {}", text(&def.name), text(&def.value))),
                 FixClass::ReportOnly,
-                format!(
-                    "Correct the path in {} to a picture that exists, or remove the line.",
-                    home.tilde(&def.path)
-                ),
+                fix,
             )
         })
         .collect()

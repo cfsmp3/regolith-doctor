@@ -663,6 +663,53 @@ fn wallpaper_files_that_do_not_exist() {
 }
 
 #[test]
+fn a_wallpaper_path_that_starts_with_a_variable() {
+    // Seen live in sway: `regolith.wallpaper.file: $HOME/...` and
+    // "regolith-set-swaybg: regolith.wallpaper.file: no such file:
+    // '$HOME/...'". The loaders expand only a leading `~`, so the value is
+    // a path relative to the home, where the session starts, and `$HOME`
+    // is a folder of that name there.
+    let t = tree();
+    t.file("/usr/share/regolith-look/default/root", "")
+        .file(USER, "regolith.wallpaper.file: $HOME/Pictures/wall.png\n")
+        .file("/home/user/Pictures/wall.png", "png");
+    assert_eq!(
+        found(&LookProblem, &t),
+        [format!(
+            "Warning `regolith.wallpaper.file` names $HOME/Pictures/wall.png, but the session expands no variable there (only a leading `~`), so it looks for /home/user/$HOME/Pictures/wall.png, where nothing exists, and cannot show the wallpaper: it logs that the path is invalid\n  at {USER}:1 regolith.wallpaper.file: $HOME/Pictures/wall.png\n  fix ReportOnly: Write the path as `~/Pictures/wall.png` in ~/.config/regolith3/Xresources, which the session expands, or remove the line."
+        )]
+    );
+    let sessions: Vec<Vec<Session>> = LookProblem
+        .run(&context(&t))
+        .unwrap()
+        .into_iter()
+        .map(|f| f.sessions)
+        .collect();
+    assert_eq!(sessions, [SESSIONS]);
+    // `${HOME}` the same way; another variable gets no `~` advice.
+    t.file(
+        USER,
+        "regolith.lockscreen.wallpaper.file: ${HOME}/Pictures/wall.png\n",
+    );
+    assert_eq!(
+        found(&LookProblem, &t),
+        [format!(
+            "Warning `regolith.lockscreen.wallpaper.file` names ${{HOME}}/Pictures/wall.png, but the session expands no variable there (only a leading `~`), so it looks for /home/user/${{HOME}}/Pictures/wall.png, where nothing exists, and cannot show the lock screen picture: it logs that the path is invalid\n  at {USER}:1 regolith.lockscreen.wallpaper.file: ${{HOME}}/Pictures/wall.png\n  fix ReportOnly: Write the path as `~/Pictures/wall.png` in ~/.config/regolith3/Xresources, which the session expands, or remove the line."
+        )]
+    );
+    t.file(USER, "regolith.wallpaper.file: $PICTURES/wall.png\n");
+    assert_eq!(
+        found(&LookProblem, &t),
+        [format!(
+            "Warning `regolith.wallpaper.file` names $PICTURES/wall.png, but the session expands no variable there (only a leading `~`), so it looks for /home/user/$PICTURES/wall.png, where nothing exists, and cannot show the wallpaper: it logs that the path is invalid\n  at {USER}:1 regolith.wallpaper.file: $PICTURES/wall.png\n  fix ReportOnly: Write the full path in ~/.config/regolith3/Xresources instead of the variable, or remove the line."
+        )]
+    );
+    // A folder of that name in the home is what the session reads.
+    t.file("/home/user/$PICTURES/wall.png", "png");
+    assert!(found(&LookProblem, &t).is_empty());
+}
+
+#[test]
 fn file_settings_that_point_into_another_home() {
     const OTHER: &str = "/home/someone";
     let t = tree();
