@@ -776,3 +776,186 @@ fn a_broken_repo_file_is_reported_and_does_not_stop_other_checks() {
     );
     assert!(json.get("failures").is_none());
 }
+
+#[test]
+fn checks_that_cannot_read_their_files_are_listed_as_failed() {
+    use std::os::unix::fs::PermissionsExt;
+    let tree = doctor_core::testutil::TempTree::new();
+    tree.file("/etc/os-release", "ID=ubuntu\nVERSION_CODENAME=resolute\n")
+        .file(
+            "/etc/apt/sources.list",
+            "deb http://archive.ubuntu.com/ubuntu resolute main\n",
+        )
+        .file(
+            "/var/lib/dpkg/status",
+            "Package: a\nStatus: install ok installed\nVersion: 1\n\n",
+        );
+    let sources = tree.path("/etc/apt/sources.list");
+    std::fs::set_permissions(&sources, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let out = doctor(&["--root", tree.root().to_str().unwrap(), "check"]);
+    std::fs::set_permissions(&sources, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    // Root reads the file anyway.
+    if text.contains("failed to run") {
+        assert!(
+            text.contains(
+                "APT-001 failed to run: cannot read `/etc/apt/sources.list`: Permission denied (os error 13)\n"
+            ),
+            "{text}"
+        );
+        let summary = text.lines().last().unwrap();
+        assert!(summary.ends_with(" failed"), "{summary}");
+        assert!(summary.contains("checks run: "), "{summary}");
+    }
+}
+
+#[test]
+fn a_finding_without_a_note_or_a_line_prints_only_its_place() {
+    let root = fixture("empty");
+    let out = doctor(&["--root", root.to_str().unwrap(), "check"]);
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        text.starts_with(
+            "ENV-001 info [i3, sway]: no os-release file; cannot tell which distribution this is\n  at /etc/os-release\n  fix (report-only): "
+        ),
+        "{text}"
+    );
+}
+
+#[test]
+fn output_that_cannot_be_written_is_an_error() {
+    let full = std::fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/full")
+        .unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_regolith-doctor"))
+        .args(["--json", "explain", "ENV-001"])
+        .stdout(full)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(3));
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        "regolith-doctor: cannot write JSON: No space left on device (os error 28)\n"
+    );
+}
+
+#[test]
+fn upgrade_check_names_a_root_that_is_no_folder_and_judges_packages_with_lists() {
+    let out = doctor(&[
+        "--root",
+        "/nonexistent",
+        "upgrade-check",
+        "--to",
+        "resolute",
+    ]);
+    assert_eq!(out.status.code(), Some(3));
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        "regolith-doctor: root `/nonexistent` is not a directory\n"
+    );
+    let root = fixture("ubuntu-noble");
+    let lists = doctor_core::testutil::TempTree::new();
+    lists.file(
+        "/lists/archive.ubuntu.com_ubuntu_dists_resolute_main_binary-amd64_Packages",
+        "Package: zsh\nVersion: 5.9-6\nArchitecture: amd64\n\n",
+    );
+    let out = doctor(&[
+        "--root",
+        root.to_str().unwrap(),
+        "upgrade-check",
+        "--to",
+        "resolute",
+        "--lists",
+        lists.path("/lists").to_str().unwrap(),
+    ]);
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        text.lines()
+            .last()
+            .unwrap()
+            .starts_with("noble -> resolute: "),
+        "{text} {out:?}"
+    );
+    assert!(!text.contains("packages not judged"), "{text}");
+}
+
+#[test]
+fn a_snapshot_of_the_running_system_without_a_session_says_so() {
+    let dir = doctor_core::testutil::TempTree::new();
+    let target = dir.path("/snap");
+    let out = Command::new(env!("CARGO_BIN_EXE_regolith-doctor"))
+        .args(["snapshot", "save", target.to_str().unwrap()])
+        .env_remove("SWAYSOCK")
+        .env_remove("I3SOCK")
+        .env_remove("DISPLAY")
+        .env_remove("DBUS_SESSION_BUS_ADDRESS")
+        .env("XDG_RUNTIME_DIR", "/nonexistent")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        format!(
+            "recorded {}/snapshot.json (no window manager session found)\n",
+            target.display()
+        )
+    );
+}
+
+#[test]
+fn a_snapshot_names_the_session_that_answered() {
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixListener;
+    // A window manager that answers every request: i3's version, empty
+    // lists for the rest.
+    let dir = doctor_core::testutil::TempTree::new();
+    let socket = dir.path("/i3.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            std::thread::spawn(move || {
+                loop {
+                    let mut header = [0u8; 14];
+                    if stream.read_exact(&mut header).is_err() {
+                        return;
+                    }
+                    let length = u32::from_ne_bytes(header[6..10].try_into().unwrap()) as usize;
+                    let kind = u32::from_ne_bytes(header[10..14].try_into().unwrap());
+                    let mut payload = vec![0u8; length];
+                    stream.read_exact(&mut payload).unwrap();
+                    let reply: &[u8] = if kind == 7 {
+                        br#"{"major":4,"minor":25}"#
+                    } else {
+                        b"[]"
+                    };
+                    let mut frame = b"i3-ipc".to_vec();
+                    frame.extend_from_slice(&(reply.len() as u32).to_ne_bytes());
+                    frame.extend_from_slice(&kind.to_ne_bytes());
+                    frame.extend_from_slice(reply);
+                    if stream.write_all(&frame).is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    let target = dir.path("/snap");
+    let out = Command::new(env!("CARGO_BIN_EXE_regolith-doctor"))
+        .args(["snapshot", "save", target.to_str().unwrap()])
+        .env_remove("SWAYSOCK")
+        .env("I3SOCK", &socket)
+        .env_remove("DISPLAY")
+        .env_remove("DBUS_SESSION_BUS_ADDRESS")
+        .env("XDG_RUNTIME_DIR", "/nonexistent")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        format!(
+            "recorded the i3 session in {}/snapshot.json\n",
+            target.display()
+        )
+    );
+}

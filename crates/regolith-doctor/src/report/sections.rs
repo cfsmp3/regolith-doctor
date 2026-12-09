@@ -813,4 +813,387 @@ mod tests {
         assert_eq!(mode_string(0o041_777), "drwxrwxrwt");
         assert_eq!(mode_string(0o041_776), "drwxrwxrwT");
     }
+
+    use std::collections::BTreeMap;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::time::{Duration, UNIX_EPOCH};
+
+    use doctor_core::probe::{Answer, Recording, WM_VERSION};
+    use doctor_core::testutil::{TempTree, json};
+
+    /// Probes answering as a recording of `session` would.
+    fn replay(session: Option<Session>, probes: &[(&str, Answer)]) -> Probes {
+        Probes::replay(Recording {
+            session,
+            socket: None,
+            recorded_at: None,
+            probes: probes
+                .iter()
+                .map(|(name, answer)| ((*name).to_owned(), answer.clone()))
+                .collect::<BTreeMap<_, _>>(),
+        })
+    }
+
+    fn sections_of(
+        tree: &TempTree,
+        home: Option<&str>,
+        probes: &Probes,
+        sessions: &[Session],
+    ) -> Result<Sections, FsError> {
+        let fs = RootFs::new(tree.root()).unwrap();
+        let packages = doctor_core::installed::read_database(&fs).unwrap();
+        collect(&Inputs {
+            fs: &fs,
+            home,
+            probes,
+            sessions,
+            packages: packages.as_deref(),
+            system: PackageSystem::of(&fs).unwrap(),
+        })
+    }
+
+    fn json_of<T: Serialize>(value: &T) -> Value {
+        serde_json::to_value(value).unwrap()
+    }
+
+    /// Sets a file's modification time to `seconds` after the epoch.
+    fn touch(tree: &TempTree, path: &str, seconds: u64) {
+        let file = std::fs::File::options()
+            .write(true)
+            .open(tree.path(path))
+            .unwrap();
+        file.set_modified(UNIX_EPOCH + Duration::from_secs(seconds))
+            .unwrap();
+    }
+
+    const SCHEMAS: &str = "/usr/share/glib-2.0/schemas";
+
+    /// Both sessions, a dpkg database with packages of every kind the
+    /// packages section judges, Regolith sources, resources, both window
+    /// managers' files and a settings schema.
+    fn full_tree() -> TempTree {
+        let tree = TempTree::new();
+        tree.file(X11_SESSION, "[Desktop Entry]\n")
+            .file(WAYLAND_SESSION, "[Desktop Entry]\n")
+            .file("/etc/regolith/version", "3.5")
+            .file("/etc/lsb-release", "DISTRIB_ID=Ubuntu\n")
+            .file(
+                "/var/lib/dpkg/status",
+                "Package: regolith-desktop\nStatus: install ok installed\nArchitecture: amd64\nMulti-Arch: same\nVersion: 3.5-1\n\n\
+                 Package: regolith-desktop\nStatus: install ok half-configured\nArchitecture: arm64\nMulti-Arch: same\nVersion: 3.5-1\n\n\
+                 Package: i3xrocks-time\nStatus: install ok installed\nArchitecture: amd64\nVersion: 1.0\n\n\
+                 Package: ilia\nStatus: install ok installed\nArchitecture: \nMulti-Arch: same\nVersion: 0.9\n\n\
+                 Package: remontoire\nStatus: deinstall ok config-files\nVersion: 2\n\n\
+                 Package: trawld\nStatus: install ok\nVersion: 1\n\n\
+                 Package: libtrawl-dev\nStatus: purge ok not-installed\n\n\
+                 Package: i3-wm\nStatus: install ok installed\nArchitecture: amd64\nVersion: 4.25-1\n\n\
+                 Package: sway-regolith\nStatus: install ok installed\nArchitecture: amd64\nVersion: 1.11\n\n\
+                 Package: zsh\nStatus: install ok installed\nVersion: 5.9\n\n",
+            )
+            .file("/var/lib/dpkg/info/i3-wm.list", "/.\n/usr/bin/i3\n")
+            .file("/var/lib/dpkg/info/sway-regolith.list", "/usr/bin/sway\n")
+            .file(
+                "/etc/apt/sources.list",
+                "deb http://archive.ubuntu.com/ubuntu resolute main # regolith not here\n",
+            )
+            .file(
+                "/etc/apt/sources.list.d/regolith.list",
+                "# Regolith\n\n  deb [arch=amd64] https://archive.regolith-desktop.com/ubuntu/stable resolute main\n\t; old\nX\n",
+            )
+            .file(
+                "/etc/apt/sources.list.d/regolith.sources",
+                "Types: deb\nURIs: https://archive.regolith-desktop.com/ubuntu\n",
+            )
+            .file("/etc/apt/sources.list.d/.regolith.list", "deb regolith\n")
+            .file("/etc/apt/sources.list.d/notes.txt", "regolith\n")
+            .file("/home/u/.Xresources", "*.foreground: #ffffff\n")
+            .file("/etc/regolith/i3/config", "bar {\n}\n")
+            .file("/etc/regolith/sway/config", "include config.d/*\n")
+            .file("/home/u/.config/regolith3/sway/config", "bindsym Mod4+x nop\n")
+            .file("/usr/share/regolith/sway/config.d/10_base", "set $a b\n")
+            .file("/usr/share/regolith/sway/config.d/.hidden", "x\n")
+            .link("/usr/share/regolith/sway/config.d/20_link", "10_base")
+            .file("/usr/share/i3xrocks/time", "#!/bin/sh\n")
+            .file("/usr/share/i3xrocks/conf.d/10_time", "[time]\n")
+            .file(&format!("{SCHEMAS}/gschemas.compiled"), "")
+            .file(
+                &format!("{SCHEMAS}/org.gnome.desktop.interface.gschema.xml"),
+                "<schemalist><schema id='org.gnome.desktop.interface' path='/org/gnome/desktop/interface/'>\
+                 <key name='gtk-theme' type='s'><default>'Adwaita'</default></key>\
+                 <key name='font-name' type='s'><default>'Cantarell 11'</default></key>\
+                 </schema>\
+                 <schema id='org.gnome.desktop.background'><key name='picture-uri' type='s'><default>''</default></key></schema>\
+                 </schemalist>",
+            );
+        touch(
+            &tree,
+            "/usr/share/regolith/sway/config.d/10_base",
+            1_700_000_000,
+        );
+        tree
+    }
+
+    #[test]
+    fn every_section_is_collected_from_a_full_tree() {
+        let tree = full_tree();
+        let meta =
+            std::fs::metadata(tree.path("/usr/share/regolith/sway/config.d/10_base")).unwrap();
+        tree.file(
+            "/etc/passwd",
+            format!("root:x:0:0::/root:/bin/sh\n:x:7:7::/:/bin/sh\nbuilder:x:{}:{}::/home/u:/bin/sh\nother:x:{}:1::/:/bin/sh\n", meta.uid(), meta.gid(), meta.uid()),
+        );
+        let probes = replay(
+            Some(Session::Sway),
+            &[
+                (
+                    SESSION_ENVIRONMENT,
+                    Answer::ok(json!({ "XDG_SESSION_TYPE": "wayland", "DESKTOP_SESSION": null })),
+                ),
+                (
+                    SYSTEM_UNAME,
+                    Answer::ok(json!({
+                        "sysname": "Linux", "nodename": "box", "release": "6.17.0",
+                        "version": "#1 SMP", "machine": "x86_64",
+                    })),
+                ),
+                (
+                    TRAWL_RESOURCES,
+                    Answer::ok(json!("*.background: #000000\n")),
+                ),
+                (WM_VERSION, Answer::ok(json!({ "human_readable": "1.11" }))),
+            ],
+        );
+        let both = [Session::Sway, Session::I3];
+        let sections = sections_of(&tree, Some("/home/u/"), &probes, &both).unwrap();
+        let s = json_of(&sections);
+        assert_eq!(
+            s["version"],
+            json!({ "path": "/etc/regolith/version", "state": "ok", "text": "3.5" })
+        );
+        assert_eq!(
+            s["session"],
+            json!({ "xdg_session_type": "wayland", "desktop_session": null, "installed": ["regolith-x11", "regolith-wayland"] })
+        );
+        assert_eq!(s["system"]["nodename"], "box");
+        assert_eq!(sections.system_status, "ok");
+        assert_eq!(s["lsb_release"]["state"], "ok");
+        // No os-release: every field is unknown, and the dump names the
+        // first place it is looked for.
+        assert_eq!(
+            s["distribution"],
+            json!({
+                "name": "unknown", "version": "unknown", "codename": "unknown", "id": "unknown",
+                "id_like": "unknown", "file": null,
+            })
+        );
+        assert_eq!(
+            json_of(&sections.distribution.dump),
+            json!({ "path": "/etc/os-release", "state": "missing", "text": null })
+        );
+        assert_eq!(
+            s["packages"],
+            json!({
+                "dpkg": [
+                    { "name": "i3xrocks-time", "arch": null, "version": "1.0", "state": "installed" },
+                    { "name": "ilia", "arch": null, "version": "0.9", "state": "installed" },
+                    { "name": "regolith-desktop", "arch": "amd64", "version": "3.5-1", "state": "installed" },
+                    { "name": "regolith-desktop", "arch": "arm64", "version": "3.5-1", "state": "half-configured" },
+                    { "name": "sway-regolith", "arch": null, "version": "1.11", "state": "installed" },
+                ],
+            })
+        );
+        assert_eq!(sections.packages.rpm, None);
+        assert_eq!(sections.packages.system, PackageSystem::Dpkg);
+        assert_eq!(
+            s["sources"],
+            json!([
+                {
+                    "path": "/etc/apt/sources.list.d/regolith.list",
+                    "lines": ["  deb [arch=amd64] https://archive.regolith-desktop.com/ubuntu/stable resolute main", "X"],
+                },
+                {
+                    "path": "/etc/apt/sources.list.d/regolith.sources",
+                    "lines": ["Types: deb", "URIs: https://archive.regolith-desktop.com/ubuntu"],
+                },
+            ])
+        );
+        assert_eq!(
+            s["xresources"]["files"],
+            json!([
+                { "path": "/home/u/.Xresources", "state": "ok", "text": "*.foreground: #ffffff\n" },
+                { "path": "/home/u/.config/regolith3/Xresources", "state": "missing", "text": null },
+                { "path": "/home/u/.cache/regolith3/Xresources-generated", "state": "missing", "text": null },
+            ])
+        );
+        assert_eq!(
+            s["xresources"]["loaded"],
+            json!({
+                "sway": { "probe": "trawl.resources", "status": "ok", "text": "*.background: #000000\n" },
+                "i3": { "probe": "x11.resources", "status": "unavailable", "text": null },
+            })
+        );
+        let sway = &s["wm"]["sway"];
+        assert_eq!(
+            sway["installed"],
+            json!({ "package": "sway-regolith", "version": "1.11" })
+        );
+        // The probes talked to sway: only sway runs.
+        assert_eq!(sway["running"], "1.11");
+        assert_eq!(s["wm"]["i3"]["running"], Value::Null);
+        assert_eq!(
+            s["wm"]["i3"]["installed"],
+            json!({ "package": "i3-wm", "version": "4.25-1" })
+        );
+        assert_eq!(sway["user_config"]["text"], "bindsym Mod4+x nop\n");
+        assert_eq!(s["wm"]["i3"]["partials"], Value::Null);
+        let partials = sway["partials"].as_array().unwrap();
+        assert_eq!(partials.len(), 2);
+        assert_eq!(partials[0]["name"], "10_base");
+        assert_eq!(partials[0]["mode"], mode_string(meta.mode()));
+        assert_eq!(partials[0]["owner"], "builder");
+        assert_eq!(partials[0]["mtime"], "2023-11-14 22:13");
+        assert_eq!(partials[0]["size"], 9);
+        assert_eq!(partials[1]["name"], "20_link");
+        assert_eq!(partials[1]["target"], "10_base");
+        assert_eq!(partials[1]["mode"], "lrwxrwxrwx");
+        assert_eq!(
+            s["i3xrocks"],
+            json!([
+                I3XROCKS,
+                "/usr/share/i3xrocks/conf.d",
+                "/usr/share/i3xrocks/conf.d/10_time",
+                "/usr/share/i3xrocks/time"
+            ])
+        );
+        // The interface schema has a path and keys; the background schema
+        // is relocatable, so it has no values; the others are missing.
+        let i3 = sections.dconf.i3.as_ref().unwrap();
+        assert_eq!(i3.0.len(), 7);
+        assert_eq!(
+            json_of(&i3.0[0]),
+            json!(["org.gnome.desktop.interface", { "font-name": "'Cantarell 11'", "gtk-theme": "'Adwaita'" }])
+        );
+        assert_eq!(
+            json_of(&i3.0[1]),
+            json!(["org.gnome.desktop.background", null])
+        );
+        // The flashback schema is the i3 session's only.
+        assert_eq!(sections.dconf.sway.as_ref().unwrap().0.len(), 6);
+        assert_eq!(sections.wm.iter().map(|(s, _)| s).collect::<Vec<_>>(), both);
+    }
+
+    #[test]
+    fn a_tree_without_sessions_home_or_database() {
+        let tree = TempTree::new();
+        tree.file(
+            "/usr/lib/os-release",
+            "NAME=\"Debian GNU/Linux\"\nVERSION=\"13 (trixie)\"\nID=debian\nVERSION_CODENAME=\nUBUNTU_CODENAME=noble\n",
+        )
+        .link("/usr/share/i3xrocks", "elsewhere")
+        .dir("/usr/share/elsewhere/sub");
+        let sections = sections_of(&tree, None, &Probes::off(), &[Session::I3]).unwrap();
+        let s = json_of(&sections);
+        assert_eq!(s["version"]["state"], "missing");
+        assert_eq!(s["session"]["installed"], json!([]));
+        assert_eq!(s["system"], Value::Null);
+        assert_eq!(sections.system_status, "unavailable");
+        assert_eq!(s["distribution"]["name"], "Debian GNU/Linux 13 (trixie)");
+        assert_eq!(s["distribution"]["codename"], "noble");
+        assert_eq!(s["distribution"]["file"], "/usr/lib/os-release");
+        assert_eq!(s["packages"], json!({ "dpkg": null }));
+        assert_eq!(s["sources"], json!([]));
+        assert_eq!(s["xresources"]["files"], json!([]));
+        assert_eq!(s["wm"]["i3"]["installed"], Value::Null);
+        assert_eq!(s["wm"]["i3"]["user_config"], Value::Null);
+        assert!(s["wm"].get("sway").is_none());
+        // A link to the i3xrocks folder is listed, not entered.
+        assert_eq!(s["i3xrocks"], json!([I3XROCKS]));
+        assert!(
+            sections
+                .dconf
+                .i3
+                .unwrap()
+                .0
+                .iter()
+                .all(|(_, keys)| keys.is_none())
+        );
+
+        let tree = TempTree::new();
+        tree.file("/etc/os-release", "NAME=Fedora\nID=fedora\n");
+        let s = json_of(&sections_of(&tree, None, &Probes::off(), &[]).unwrap());
+        assert_eq!(s["distribution"]["name"], "Fedora");
+        assert_eq!(s["i3xrocks"], Value::Null);
+    }
+
+    #[test]
+    fn dumps_say_why_a_file_is_not_shown() {
+        let tree = TempTree::new();
+        tree.file("/big", vec![b'a'; MAX_DUMP as usize + 1])
+            .file("/nul", "a\0b")
+            .file("/latin", [0xe9u8, b'\n'])
+            .file("/fine", vec![b'a'; MAX_DUMP as usize])
+            .file("/locked", "secret")
+            .dir("/dir");
+        std::fs::set_permissions(tree.path("/locked"), std::fs::Permissions::from_mode(0o000))
+            .unwrap();
+        let fs = RootFs::new(tree.root()).unwrap();
+        let state = |path: &str| json_of(&dump(&fs, path).state);
+        assert_eq!(state("/big"), "too-large");
+        assert_eq!(state("/nul"), "not-text");
+        assert_eq!(state("/latin"), "not-text");
+        assert_eq!(state("/fine"), "ok");
+        assert_eq!(state("/dir"), "missing");
+        assert_eq!(state("/nothing"), "missing");
+        // Root reads anything; the tests run as an unprivileged user.
+        let locked = state("/locked");
+        assert!(locked == "unreadable" || locked == "ok", "{locked}");
+    }
+
+    #[test]
+    fn listings_of_a_missing_and_an_unreadable_folder() {
+        let tree = TempTree::new();
+        tree.file("/etc/group", "wheel:x:10:\n:x:11:\nbad\n")
+            .dir("/closed/inner");
+        let fs = RootFs::new(tree.root()).unwrap();
+        assert_eq!(listing(&fs, "/none"), Listing::Missing);
+        std::fs::set_permissions(tree.path("/closed"), std::fs::Permissions::from_mode(0o000))
+            .unwrap();
+        let closed = listing(&fs, "/closed");
+        std::fs::set_permissions(tree.path("/closed"), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+        assert!(matches!(closed, Listing::Unreadable | Listing::Entries(_)));
+        assert_eq!(
+            names(&fs, "/etc/group"),
+            BTreeMap::from([(10, "wheel".to_owned())])
+        );
+        assert_eq!(json_of(&Listing::Missing), Value::Null);
+        assert_eq!(json_of(&Listing::Unreadable), Value::Null);
+    }
+
+    #[test]
+    fn a_settings_tree_that_cannot_be_read_fails_the_sections() {
+        let tree = TempTree::new();
+        tree.link("/usr/share/glib-2.0", "glib-2.0");
+        assert!(sections_of(&tree, None, &Probes::off(), &[Session::I3]).is_err());
+    }
+
+    #[test]
+    fn package_states_and_the_rest_of_the_modes() {
+        let packages = dpkg::parse_status(
+            "Package: a\nStatus: install ok installed\n\nPackage: b\nStatus: install ok\n\nPackage: c\n\n",
+        );
+        let states: Vec<Option<&str>> = packages.iter().map(state).collect();
+        assert_eq!(states, [Some("installed"), None, None]);
+        for (mode, text) in [
+            (0o140_755, "srwxr-xr-x"),
+            (0o060_640, "brw-r-----"),
+            (0o020_620, "crw--w----"),
+            (0o010_644, "prw-r--r--"),
+            (0o000_644, "?rw-r--r--"),
+            (0o104_644, "-rwSr--r--"),
+            (0o102_755, "-rwxr-sr-x"),
+        ] {
+            assert_eq!(mode_string(mode), text, "{mode:o}");
+        }
+    }
 }

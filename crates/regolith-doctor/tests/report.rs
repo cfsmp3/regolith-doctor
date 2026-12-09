@@ -238,3 +238,298 @@ fn the_bundle_is_deterministic_and_never_overwrites() {
         .collect();
     assert_eq!(names.len(), 2, "{names:?}");
 }
+
+fn json_out(out: &Output) -> Value {
+    serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("{e}: {out:?}"))
+}
+
+fn stderr(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
+#[test]
+fn sessions_come_from_the_option_the_session_type_or_the_installed_files() {
+    let root = system();
+    let sessions = |extra: &[&str]| json_out(&report(&root, extra))["sessions"].clone();
+    assert_eq!(
+        sessions(&["--json", "report", "--session", "i3"]),
+        json!(["i3"])
+    );
+    assert_eq!(
+        sessions(&["--json", "report", "--session", "sway"]),
+        json!(["sway"])
+    );
+    assert_eq!(
+        sessions(&["--json", "report", "--session", "both"]),
+        json!(["sway", "i3"])
+    );
+
+    let snap = TempTree::new();
+    let doc = json!({
+        "schema_version": 1, "session": null, "socket": null, "recorded_at": null,
+        "probes": {
+            "session.environment": {"status": "ok", "error": null,
+                "data": {"XDG_SESSION_TYPE": "x11", "DESKTOP_SESSION": null}},
+        }
+    });
+    snap.file("/snapshot.json", serde_json::to_vec(&doc).unwrap());
+    let snapshot = snap.root().to_str().unwrap();
+    assert_eq!(
+        sessions(&["--json", "--snapshot", snapshot, "report"]),
+        json!(["i3"])
+    );
+
+    // No session file and no session type: the i3 session.
+    let bare = TempTree::new();
+    bare.file("/etc/os-release", "ID=ubuntu\n");
+    let out = doctor(&["--root", bare.root().to_str().unwrap(), "--json", "report"]);
+    assert_eq!(json_out(&out)["sessions"], json!(["i3"]));
+}
+
+#[test]
+fn a_snapshot_keeps_only_the_journal_fields_the_report_needs() {
+    let root = system();
+    let snap = TempTree::new();
+    let doc = json!({
+        "schema_version": 1, "session": "sway", "socket": null, "recorded_at": "2026-11-15T09:30:00Z",
+        "probes": {
+            "journal": {"status": "ok", "error": null, "data": [
+                {"MESSAGE": "picom: crashed", "PRIORITY": "3", "_PID": "42",
+                 "_HOSTNAME": "workstation-42", "_BOOT_ID": "b1"},
+                "not an entry",
+            ]},
+        }
+    });
+    snap.file("/snapshot.json", serde_json::to_vec(&doc).unwrap());
+    let out_dir = TempTree::new();
+    let bundle = out_dir.path("/r.tar.gz");
+    let out = report(
+        &root,
+        &[
+            "--snapshot",
+            snap.root().to_str().unwrap(),
+            "report",
+            "-o",
+            bundle.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let extracted = Command::new("tar")
+        .args([
+            "-xzOf",
+            bundle.to_str().unwrap(),
+            "regolith-report/snapshot.json",
+        ])
+        .output()
+        .unwrap();
+    let saved: Value = serde_json::from_slice(&extracted.stdout).unwrap();
+    let entries = &saved["probes"]["journal"]["data"];
+    let first = entries[0].as_object().unwrap();
+    let mut keys: Vec<&String> = first.keys().collect();
+    keys.sort();
+    for key in &keys {
+        assert!(
+            [
+                "MESSAGE",
+                "PRIORITY",
+                "_PID",
+                "_COMM",
+                "_SYSTEMD_USER_UNIT",
+                "SYSLOG_IDENTIFIER",
+                "_EXE",
+                "__REALTIME_TIMESTAMP"
+            ]
+            .contains(&key.as_str()),
+            "{key} kept"
+        );
+    }
+    assert!(
+        !first.contains_key("_HOSTNAME") && !first.contains_key("_BOOT_ID"),
+        "{first:?}"
+    );
+    assert_eq!(first["MESSAGE"], "picom: crashed");
+    assert_eq!(entries[1], "not an entry");
+}
+
+#[test]
+fn the_bundle_path_and_the_output_must_be_writable() {
+    let root = system();
+    let out = report(&root, &["report", "-o", "/"]);
+    assert_eq!(out.status.code(), Some(3));
+    assert!(
+        stderr(&out).contains("cannot write /: not a file name"),
+        "{}",
+        stderr(&out)
+    );
+
+    // A bare name is written to the working directory.
+    let cwd = TempTree::new();
+    let out = Command::new(env!("CARGO_BIN_EXE_regolith-doctor"))
+        .args([
+            "--root",
+            root.root().to_str().unwrap(),
+            "--home",
+            "/home/jroe",
+        ])
+        .args(["report", "-o", "bundle.tar.gz"])
+        .current_dir(cwd.root())
+        .env("XDG_RUNTIME_DIR", "/nonexistent")
+        .output()
+        .unwrap();
+    assert_eq!(text(&out), "wrote bundle.tar.gz\n", "{out:?}");
+    assert!(cwd.path("/bundle.tar.gz").is_file());
+
+    // A folder the user may not write to: nothing is left in it.
+    use std::os::unix::fs::PermissionsExt;
+    let locked = TempTree::new();
+    locked.dir("/ro");
+    std::fs::set_permissions(locked.path("/ro"), std::fs::Permissions::from_mode(0o555)).unwrap();
+    let target = locked.path("/ro/r.tar.gz");
+    let out = report(&root, &["report", "-o", target.to_str().unwrap()]);
+    std::fs::set_permissions(locked.path("/ro"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    if out.status.code() == Some(3) {
+        assert!(
+            stderr(&out).contains(&format!(
+                "cannot write {}: Permission denied",
+                target.display()
+            )),
+            "{}",
+            stderr(&out)
+        );
+        assert_eq!(std::fs::read_dir(locked.path("/ro")).unwrap().count(), 0);
+    }
+
+    // Standard output that cannot be written.
+    let full = std::fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/full")
+        .unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_regolith-doctor"))
+        .args(["--root", root.root().to_str().unwrap(), "report"])
+        .stdout(full)
+        .env("XDG_RUNTIME_DIR", "/nonexistent")
+        .output()
+        .unwrap();
+    assert_ne!(out.status.code(), Some(0));
+    assert!(
+        stderr(&out).contains("cannot write output: "),
+        "{}",
+        stderr(&out)
+    );
+}
+
+#[test]
+fn a_tree_whose_files_cannot_be_read_fails_the_report() {
+    use std::os::unix::fs::PermissionsExt;
+    let fail = |root: &TempTree| {
+        let out = report(root, &["report"]);
+        (out.status.code(), stderr(&out))
+    };
+    // The package database and the distribution, which decides the
+    // package system, cannot be read (unless the tests run as root).
+    let root = system();
+    root.file("/var/lib/dpkg/status", "Package: x\n");
+    std::fs::set_permissions(
+        root.path("/var/lib/dpkg/status"),
+        std::fs::Permissions::from_mode(0o000),
+    )
+    .unwrap();
+    let (code, err) = fail(&root);
+    std::fs::set_permissions(
+        root.path("/var/lib/dpkg/status"),
+        std::fs::Permissions::from_mode(0o644),
+    )
+    .unwrap();
+    if code != Some(0) {
+        assert!(err.contains("/var/lib/dpkg/status"), "{err}");
+    }
+    let root = system();
+    std::fs::set_permissions(
+        root.path("/etc/os-release"),
+        std::fs::Permissions::from_mode(0o000),
+    )
+    .unwrap();
+    let (code, err) = fail(&root);
+    std::fs::set_permissions(
+        root.path("/etc/os-release"),
+        std::fs::Permissions::from_mode(0o644),
+    )
+    .unwrap();
+    if code != Some(0) {
+        assert!(err.contains("os-release"), "{err}");
+    }
+    // A settings folder that loops.
+    let root = system();
+    root.link("/usr/share/glib-2.0", "glib-2.0");
+    let (code, _) = fail(&root);
+    assert_ne!(code, Some(0));
+}
+
+#[test]
+fn a_home_no_account_has_and_installed_package_names_in_redaction() {
+    let root = system();
+    root.file(
+        "/home/ghost/.Xresources",
+        "! ghost was here, as was regolith-desktop\n",
+    )
+    .file(
+        "/var/lib/dpkg/status",
+        "Package: regolith-desktop\nStatus: install ok installed\nVersion: 3.5\n\n\
+             Package: ghost\nStatus: deinstall ok config-files\nVersion: 1\n\n",
+    );
+    let out = doctor(&[
+        "--root",
+        root.root().to_str().unwrap(),
+        "--home",
+        "/home/ghost",
+        "report",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let text = text(&out);
+    // The home's last component is its login; an installed package's name
+    // is never replaced.
+    assert!(
+        text.contains("--- <home-3>/.Xresources:\n! <user-3> was here, as was regolith-desktop\n"),
+        "{text}"
+    );
+    assert!(text.contains("regolith-desktop 3.5\n"), "{text}");
+}
+
+#[test]
+fn a_report_on_the_running_system_is_live_and_dated() {
+    // The tests' own machine, read only: no program is started but the
+    // journal reader, and no session is reachable.
+    let out = doctor(&["--json", "report"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let doc = json_out(&out);
+    assert_eq!(doc["source"], "live");
+    let at = doc["generated_at"].as_str().unwrap();
+    assert_eq!(at.len(), "2026-12-07T10:00:00Z".len(), "{at}");
+    assert!(at.ends_with('Z') && at.as_bytes()[10] == b'T', "{at}");
+}
+
+#[test]
+fn redaction_without_an_os_release_and_with_a_login_listed_twice() {
+    let root = TempTree::new();
+    root.file(
+        "/etc/passwd",
+        "jroe:x:1000:1000::/home/jroe:/bin/sh\njroe:x:1001:1001::/home/jroe2:/bin/sh\n",
+    )
+    .file("/home/jroe/.Xresources", "! jroe and /home/jroe2\n");
+    let out = doctor(&[
+        "--root",
+        root.root().to_str().unwrap(),
+        "--home",
+        "/home/jroe",
+        "report",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let text = text(&out);
+    // One user for the name, numbered once; the second entry's home is
+    // not a user's home.
+    assert!(
+        text.contains("--- <home-1>/.Xresources:\n! <user-1> and /home/jroe2\n"),
+        "{text}"
+    );
+    assert!(text.contains("Name: unknown\n"), "{text}");
+}
