@@ -12,11 +12,15 @@
 //!   one.
 //!
 //! The message of a workspace binding suggests its `wm.workspace.NN.key`
-//! resource.
+//! resource. Workspace keys the user parks on purpose are left out: when
+//! `~/.config/regolith3/Xresources` sets the key of two or more workspaces
+//! and none of those keys can be typed, every binding of those workspaces
+//! being unreachable, the bindings are off by choice.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use doctor_core::fix::Proposal;
+use doctor_core::resources::Resources;
 use doctor_core::xkb::{Layout, keysym};
 use doctor_core::{CheckError, FixClass, Session, Severity};
 
@@ -44,12 +48,14 @@ pub(super) fn evaluate(desktop: &mut Desktop<'_>) -> Result<Vec<Proposal>, Check
             .map(|b| matches(session, b, first, first))
             .collect();
         let report = Report { session, first };
+        let parked = parked_workspaces(&desktop.resources, &bindings, &sets);
 
         for (binding, set) in bindings.iter().zip(&sets) {
             // A combo still holding a `$name` has a variable nothing
             // defines: no layout is to blame, and CFG-007 names the
             // variable.
-            if set.is_empty() && !binding.combo.contains('$') {
+            let off = workspace_key(&binding.written).is_some_and(|nn| parked.contains(&nn));
+            if set.is_empty() && !binding.combo.contains('$') && !off {
                 out.push(report.unreachable(binding));
             }
         }
@@ -103,6 +109,34 @@ pub(super) fn evaluate(desktop: &mut Desktop<'_>) -> Result<Vec<Proposal>, Check
         }
     }
     Ok(out)
+}
+
+/// The workspaces (`NN` of `wm.workspace.NN.key`) whose keys the user
+/// parks on purpose: the user's resource file sets the key of two or more
+/// workspaces bound here, and every binding of each of them names a known
+/// keysym the layout cannot type. One workspace key the layout lacks, or a
+/// set of keys of which some can be typed, is a mistake to report.
+fn parked_workspaces(
+    resources: &Resources,
+    bindings: &[Binding],
+    sets: &[BTreeMap<Press, Match>],
+) -> BTreeSet<String> {
+    let mut set_keys: BTreeMap<String, bool> = BTreeMap::new();
+    for (binding, set) in bindings.iter().zip(sets) {
+        let Some(nn) = workspace_key(&binding.written) else {
+            continue;
+        };
+        if resources.get(&format!("wm.workspace.{nn}.key")).is_none() {
+            continue;
+        }
+        let off = set.is_empty() && binding.keysym.is_some();
+        *set_keys.entry(nn).or_insert(true) &= off;
+    }
+    if set_keys.len() >= 2 && set_keys.values().all(|off| *off) {
+        set_keys.into_keys().collect()
+    } else {
+        BTreeSet::new()
+    }
 }
 
 /// Whether two bindings can collide: both name a keysym, in one mode, with
