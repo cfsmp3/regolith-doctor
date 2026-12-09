@@ -1072,6 +1072,119 @@ fn loaded_resources_without_a_home_a_file_or_an_answer() {
 }
 
 #[test]
+fn the_compositor_unit_the_session_does_not_start() {
+    let tree = tree();
+    with_package(&tree, "regolith-compositor-picom-glx");
+    let inactive = json!([{"unit": "regolith-compositor-picom.service", "load_state": "loaded",
+        "active_state": "inactive", "sub_state": "dead", "result": "success", "n_restarts": 0}]);
+    let fixes = |units: &Value, resources: &str| {
+        CompositorUnit
+            .fixes(&context(
+                &tree,
+                Some(Session::I3),
+                &[
+                    (probe::SYSTEMD_UNITS, units.clone()),
+                    (probe::X11_RESOURCES, json!(resources)),
+                ],
+            ))
+            .unwrap()
+    };
+    // The user's Xresources replaces the shipped compositor command with
+    // a script copied from another home, which does not exist here: the
+    // session never starts the unit, and a restart is no fix.
+    let script = "/home/other/.local/bin/picom-restart";
+    tree.file(
+        "/home/u/.config/regolith3/Xresources",
+        format!("! our own compositor\nwm.program.compositor: {script}\n"),
+    );
+    let loaded = format!("wm.program.compositor:\t{script}\nother:\tx");
+    let proposals = fixes(&inactive, &loaded);
+    assert_eq!(proposals.len(), 1);
+    let finding = &proposals[0].finding;
+    assert_eq!(finding.severity, Severity::Warning);
+    assert_eq!(
+        finding.message,
+        format!(
+            "the compositor regolith-compositor-picom.service is not running: wm.program.compositor makes the session start `{script}` instead of Regolith's compositor, and {script} does not exist"
+        )
+    );
+    assert_eq!(
+        finding.evidence[0].note.as_deref(),
+        Some(
+            "regolith-compositor-picom.service: inactive (dead), result success, restarted 0 times"
+        )
+    );
+    assert_eq!(finding.evidence[1].probe.as_deref(), Some("x11.resources"));
+    assert_eq!(
+        finding.evidence[1].note.as_deref(),
+        Some(format!("wm.program.compositor: {script}").as_str())
+    );
+    assert_eq!(
+        finding.evidence[2].path.as_deref(),
+        Some("/home/u/.config/regolith3/Xresources")
+    );
+    assert_eq!(finding.evidence[2].line, Some(2));
+    assert_eq!(finding.fixes[0].class, FixClass::ReportOnly);
+    assert_eq!(
+        finding.fixes[0].summary,
+        "Remove the wm.program.compositor line so that the session starts Regolith's compositor, or point it at a program that exists."
+    );
+    assert_eq!(proposals[0].repair, Repair::None);
+
+    // A command that exists runs instead of Regolith's compositor: the
+    // finding only says so. Without the line in the user's file, the
+    // evidence is the session's.
+    tree.file("/home/u/.config/regolith3/Xresources", "other: x\n");
+    tree.file("/usr/bin/my-picom", "");
+    let executable = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+    std::fs::set_permissions(tree.path("/usr/bin/my-picom"), executable).unwrap();
+    let proposals = fixes(
+        &inactive,
+        "wm.program.compositor:\tmy-picom --config ~/.picom",
+    );
+    let finding = &proposals[0].finding;
+    assert_eq!(finding.severity, Severity::Info);
+    assert_eq!(
+        finding.message,
+        "the compositor regolith-compositor-picom.service is not running: wm.program.compositor makes the session start `my-picom --config ~/.picom` instead of Regolith's compositor"
+    );
+    assert_eq!(finding.evidence.len(), 2);
+    assert_eq!(
+        finding.fixes[0].summary,
+        "Nothing to do if `my-picom --config ~/.picom` starts the compositor you want; otherwise remove the wm.program.compositor line so that the session starts Regolith's compositor."
+    );
+    assert_eq!(proposals[0].repair, Repair::None);
+
+    // The shipped command, an empty value, no such resource or no answer
+    // for the resources: the unit should run, and a restart is offered.
+    for resources in [
+        "wm.program.compositor:\t/usr/share/regolith-compositor/init",
+        "wm.program.compositor:\t",
+        "other:\tx",
+    ] {
+        let proposals = fixes(&inactive, resources);
+        assert!(
+            matches!(&proposals[0].repair, Repair::Action(a) if a.kind == Kind::RestartUnit),
+            "{resources}"
+        );
+    }
+    let proposals = CompositorUnit
+        .fixes(&context(
+            &tree,
+            Some(Session::I3),
+            &[(probe::SYSTEMD_UNITS, inactive.clone())],
+        ))
+        .unwrap();
+    assert!(matches!(&proposals[0].repair, Repair::Action(_)));
+    // A unit that was started and failed is judged as before.
+    let failed = json!([{"unit": "regolith-compositor-picom.service",
+        "active_state": "failed", "sub_state": "failed", "result": "exit-code", "n_restarts": 5}]);
+    let proposals = fixes(&failed, &loaded);
+    assert_eq!(proposals[0].finding.severity, Severity::Error);
+    assert!(matches!(&proposals[0].repair, Repair::Action(_)));
+}
+
+#[test]
 fn the_compositor_unit_without_its_answers_or_with_another_failure() {
     let tree = tree();
     with_package(&tree, "regolith-compositor-picom-glx");
