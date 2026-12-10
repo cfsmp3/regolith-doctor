@@ -14,7 +14,7 @@ use doctor_core::xres::db::{self, Definition, Grammar};
 use doctor_core::xres::lex::Source;
 use doctor_core::xres::session::{self, LOOK_ROOT};
 use doctor_core::xres::xrm;
-use doctor_core::{CheckError, Context, Finding, FixClass, Session, Severity};
+use doctor_core::{CheckError, Context, FileKind, Finding, FixClass, Session, Severity};
 
 use super::{
     Facts, RenamedKey, SESSIONS, UnknownKey, WrongType, XresourcesKeys, at, finding,
@@ -447,6 +447,8 @@ const BOOLEANS: &[&str] = &["yes", "no", "true", "false", "on", "off"];
 struct Mismatch {
     value: String,
     kind: Type,
+    /// The type comes from the doctor's table of program keys.
+    program: bool,
     /// Values the directives take besides the type's.
     also: Vec<String>,
     sessions: Vec<Session>,
@@ -462,6 +464,153 @@ impl Mismatch {
         }
         text
     }
+}
+
+/// When regolith-init-term-profile, which hands the program keys of the
+/// doctor's table to `dconf write`, runs: the look loader
+/// (`default_loader.sh`) runs it when gnome-terminal is installed and
+/// `gnome.terminal.update` is not set to anything but `true`. The session
+/// start scripts run the loader at login while `~/.config/regolith3/flags`
+/// does not exist (they create it after the loader succeeds);
+/// `regolith-look refresh` and `regolith-look set` run it at any time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TermProfile {
+    /// At every login, until the loader once succeeds.
+    AtLogin,
+    /// Only when the look is applied again.
+    OnRefresh,
+}
+
+impl TermProfile {
+    const SCRIPT: &str = "/usr/share/regolith-ftue/regolith-init-term-profile";
+    const TERMINAL: &str = "/usr/bin/gnome-terminal";
+
+    fn of(cx: &Context, facts: &Facts) -> Option<TermProfile> {
+        let home = facts.home.as_ref()?;
+        let file = |path: &str| cx.fs.kind(path).ok() == Some(FileKind::File);
+        if !file(Self::SCRIPT) || !file(Self::TERMINAL) {
+            return None;
+        }
+        let update = facts
+            .i3
+            .lookup(b"gnome.terminal.update")
+            .is_none_or(|e| e.definition.value == b"true");
+        if !update {
+            return None;
+        }
+        let flags = format!(
+            "{}/.config/regolith3/flags",
+            home.home.trim_end_matches('/')
+        );
+        Some(match cx.fs.kind(&flags).ok() {
+            Some(FileKind::Missing) | None => TermProfile::AtLogin,
+            Some(_) => TermProfile::OnRefresh,
+        })
+    }
+}
+
+/// Where a program value turns into a resource line of its own: a value
+/// of the type, then, without a line break, the name of a dotted key and
+/// its `:` (`falseregolith.wallpaper.file: ~/a.png`, two lines glued by a
+/// missing newline). The offset of the glued key in the value.
+fn glued(kind: Type, value: &str) -> Option<usize> {
+    let lead = match kind {
+        Type::DconfBoolean => ["true", "false"]
+            .into_iter()
+            .find(|v| value.starts_with(v))?
+            .len(),
+        _ => value.bytes().take_while(u8::is_ascii_digit).count(),
+    };
+    let rest = &value[lead..];
+    let colon = rest.find(':')?;
+    let name = rest[..colon].trim_end_matches([' ', '\t']);
+    let valid = lead > 0
+        && name.contains('.')
+        && name.starts_with(|c: char| c.is_ascii_alphabetic())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b));
+    valid.then_some(lead)
+}
+
+/// XRES-005 for a program key regolith-init-term-profile writes with
+/// `dconf write`, when the script runs: dconf refuses the value, the
+/// script stops (`set -e`), and with it the loader and the session start
+/// script that runs it at login. The fix splits a line glued to the next
+/// setting at the glue, or removes the line so that the script's default
+/// applies.
+fn term_profile_value(
+    profile: TermProfile,
+    sources: &BTreeMap<String, std::rc::Rc<Source>>,
+    defs: &[&Definition],
+    mismatch: &Mismatch,
+    (path, line, key): (&str, u32, &str),
+) -> Proposal {
+    let (value, expected) = (&mismatch.value, mismatch.expected());
+    let glue = glued(mismatch.kind, value);
+    // The value as it stands on the line, not continued.
+    let split = glue.and_then(|at| {
+        let source = sources.get(path)?;
+        let start = value_start(source, line, &mismatch.def.name)?;
+        let range = start..start + mismatch.def.value.len();
+        (source.bytes.get(range) == Some(mismatch.def.value.as_slice()))
+            .then(|| vec![splice(path, source, start + at..start + at, b"\n".to_vec())])
+    });
+    let glued_note = glue
+        .map(|at| {
+            format!(
+                " The line holds two settings: a line break is missing before `{}`.",
+                &value[at..]
+            )
+        })
+        .unwrap_or_default();
+    let (severity, effect) = match profile {
+        TermProfile::AtLogin => (
+            Severity::Error,
+            "the look loader runs regolith-init-term-profile at login while ~/.config/regolith3/flags does not exist, its `dconf write` refuses the value, and the session start script stops with it: no session starts",
+        ),
+        TermProfile::OnRefresh => (
+            Severity::Warning,
+            "regolith-init-term-profile's `dconf write` refuses the value, so `regolith-look refresh` and `regolith-look set` stop there, and so would the next login that applies the look",
+        ),
+    };
+    let message = format!("`{key}` expects {expected}, not `{value}`: {effect}.{glued_note}");
+    let (class, fix, edits) = match (split, glue) {
+        (Some(edits), Some(at)) => (
+            FixClass::Guided,
+            format!(
+                "Put a line break before `{}`, so that each setting has its line.",
+                &value[at..]
+            ),
+            Some(edits),
+        ),
+        _ => match reset_to_default(sources, defs, &mismatch.def, key) {
+            Some(edits) => (
+                FixClass::Guided,
+                format!(
+                    "Remove the line, so that the script's default applies; or set `{key}` to {expected}."
+                ),
+                Some(edits),
+            ),
+            None => (
+                FixClass::ReportOnly,
+                format!("Set `{key}` to {expected}."),
+                None,
+            ),
+        },
+    };
+    proposal(
+        finding(
+            WrongType::ID,
+            severity,
+            &mismatch.sessions,
+            message,
+            at(path, line, format!("{key}: {value}")),
+            class,
+            fix,
+        ),
+        edits,
+    )
 }
 
 /// The key name inside a value written in double quotes (`"x"`), which X
@@ -681,9 +830,9 @@ pub(super) fn wrong_type(cx: &Context) -> Result<Vec<Proposal>, CheckError> {
             }
             // A key the configuration reads takes its readers' type; a key
             // only a program reads, the type of the doctor's table.
-            let kind = match types[session].get(key) {
-                Some(kind) => *kind,
-                None => Type::of_program(key),
+            let (kind, program) = match types[session].get(key) {
+                Some(kind) => (*kind, false),
+                None => (Type::of_program(key), true),
             };
             let Some(kind) = kind else {
                 continue;
@@ -698,6 +847,7 @@ pub(super) fn wrong_type(cx: &Context) -> Result<Vec<Proposal>, CheckError> {
                     .or_insert_with(|| Mismatch {
                         value: value.clone(),
                         kind,
+                        program,
                         also: extra.iter().map(|v| (*v).to_owned()).collect(),
                         sessions: Vec::new(),
                         def: (*def).clone(),
@@ -707,8 +857,21 @@ pub(super) fn wrong_type(cx: &Context) -> Result<Vec<Proposal>, CheckError> {
             }
         }
     }
+    let profile = TermProfile::of(cx, &facts);
     for ((path, line, key), mismatch) in wrong {
         let (value, expected) = (&mismatch.value, mismatch.expected());
+        if mismatch.program {
+            if let Some(profile) = profile {
+                findings.push(term_profile_value(
+                    profile,
+                    &sources,
+                    &all_defs,
+                    &mismatch,
+                    (&path, line, &key),
+                ));
+                continue;
+            }
+        }
         // A colour the window manager cannot parse breaks the line that
         // reads it: sway rejects the line, i3 drops the colour.
         let edits = (mismatch.kind == Type::Colour)
@@ -1034,5 +1197,27 @@ wm.program.3: /usr/bin/nm-applet
             Some(Type::Integer)
         );
         assert_eq!(Type::of_program("gnome.terminal.font"), None);
+    }
+
+    #[test]
+    fn a_value_glued_to_the_next_setting_splits_after_its_own_value() {
+        let boolean = Type::DconfBoolean;
+        assert_eq!(
+            glued(boolean, "falseregolith.wallpaper.file: ~/a.png"),
+            Some(5)
+        );
+        assert_eq!(glued(boolean, "truewm.x : 1"), Some(4));
+        assert_eq!(glued(Type::Integer, "10gnome.terminal.font: Mono"), Some(2));
+        for (kind, value) in [
+            (boolean, "yes"),
+            (boolean, "falsefoo: 1"),
+            (boolean, "false1.x: 1"),
+            (boolean, "falsea.b c: 1"),
+            (boolean, "falsea.b"),
+            (boolean, "nowm.x: 1"),
+            (Type::Integer, "gnome.terminal.font: Mono"),
+        ] {
+            assert_eq!(glued(kind, value), None, "{value}");
+        }
     }
 }

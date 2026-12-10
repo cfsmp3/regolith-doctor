@@ -3,8 +3,12 @@
 //! Reported for the sessions concerned:
 //!
 //! - `regolith.look.path` set to something that is not an existing
-//!   directory (missing, empty, relative, starting with `~`): the session
-//!   uses the default look instead (a warning);
+//!   directory (missing, empty, starting with `~`; a relative path is read
+//!   from the home): the session uses the default look instead (a
+//!   warning);
+//! - a look whose `root` holds an `#include` the preprocessor cannot
+//!   find: the session's resource step fails and the session stops at
+//!   login (an error; the fix rewrites the include targets);
 //! - a setting only i3 can read (a quoted value or a loose pattern): sway
 //!   uses the default look (a warning);
 //! - `regolith.look.path` set to a folder without a `root` file: the
@@ -31,11 +35,14 @@ use doctor_core::xres::session::{self, LOOK_KEY, LOOK_ROOT, LookChoice};
 use doctor_core::xres::xrm;
 use doctor_core::{CheckError, Context, Evidence, FileKind, Finding, FixClass, Session, Severity};
 
-use super::{Facts, LookProblem, finding, text};
+use super::{Facts, LookProblem, finding, proposal, splice, text};
 use crate::offer::{Offer, Offered};
 use crate::packager::Packager;
 use doctor_core::apt_state;
+use doctor_core::fix::Proposal;
 use doctor_core::rootfs::RootFs;
+use doctor_core::xres::cpp::{self, Event};
+use doctor_core::xres::session::Merge;
 use std::collections::BTreeSet;
 
 /// What is wrong with one setting.
@@ -125,9 +132,21 @@ fn advice(path: &str, packager: Packager, offer: &dyn Fn(&str) -> Offered) -> St
 }
 
 pub(super) fn run(cx: &Context) -> Result<Vec<Finding>, CheckError> {
+    Ok(fixes(cx)?.into_iter().map(|p| p.finding).collect())
+}
+
+/// XRES-006 with its repairs: only a look's `root` that stops the session
+/// gets one (its include targets rewritten); the rest is report-only.
+pub(super) fn fixes(cx: &Context) -> Result<Vec<Proposal>, CheckError> {
     let Some(facts) = Facts::gather(cx)? else {
         return Ok(Vec::new());
     };
+    let mut proposals = stopping_roots(&cx.fs, &facts);
+    proposals.extend(findings(cx, &facts).into_iter().map(Proposal::manual));
+    Ok(proposals)
+}
+
+fn findings(cx: &Context, facts: &Facts) -> Vec<Finding> {
     // (setting, problem, path as read) → sessions.
     let mut problems: Vec<(Definition, Problem, String, Vec<Session>)> = Vec::new();
     let mut note =
@@ -270,9 +289,234 @@ pub(super) fn run(cx: &Context) -> Result<Vec<Finding>, CheckError> {
             ));
         }
     }
-    findings.extend(missing_wallpapers(cx, &facts));
-    findings.extend(paths_in_other_homes(cx, &facts));
-    Ok(findings)
+    findings.extend(missing_wallpapers(cx, facts));
+    findings.extend(paths_in_other_homes(cx, facts));
+    findings
+}
+
+/// The file a quoted `#include` target names, as the preprocessor looks
+/// for it: next to the including file, then in the `-I` folder, each path
+/// resolved as the kernel does ([`cpp::resolve`]). With `physical` false,
+/// `..` is taken lexically instead, as a reader of the line would.
+fn include_target(
+    fs: &RootFs,
+    dir: &str,
+    include_dir: &str,
+    target: &str,
+    physical: bool,
+) -> Option<String> {
+    let candidates = if target.starts_with('/') {
+        vec![target.to_owned()]
+    } else {
+        vec![format!("{dir}/{target}"), format!("{include_dir}/{target}")]
+    };
+    candidates.into_iter().find_map(|path| {
+        let path = if physical {
+            cpp::resolve(fs, &path)?
+        } else {
+            cpp::normalize(&path)?
+        };
+        (fs.kind(&path).ok() == Some(FileKind::File)).then_some(path)
+    })
+}
+
+/// The quoted target of an `#include` line, with its byte range in the
+/// line.
+fn quoted_include(line: &[u8]) -> Option<(std::ops::Range<usize>, String)> {
+    let start = line.iter().position(|&b| b != b' ' && b != b'\t')?;
+    let rest = line[start..].strip_prefix(b"#")?;
+    let gap = rest
+        .iter()
+        .take_while(|&&b| b == b' ' || b == b'\t')
+        .count();
+    let rest = rest[gap..].strip_prefix(b"include")?;
+    let open = rest.iter().position(|&b| b != b' ' && b != b'\t')?;
+    if rest[open] != b'"' {
+        return None;
+    }
+    let from = line.len() - rest.len() + open + 1;
+    let length = line[from..].iter().position(|&b| b == b'"')?;
+    let target = std::str::from_utf8(&line[from..from + length]).ok()?;
+    Some((from..from + length, target.to_owned()))
+}
+
+/// An include that stops a look's `root`: the setting that selected the
+/// look, the file and line of the include, its target as written, the
+/// sessions, and the merge it ended.
+struct Stop<'m> {
+    def: Definition,
+    path: String,
+    line: u32,
+    target: String,
+    sessions: Vec<Session>,
+    merge: &'m Merge,
+}
+
+/// XRES-006 for a look whose `root` (or a file it includes) has an
+/// `#include` target the preprocessor cannot find: cpp stops with a fatal
+/// error, xrdb or trawldb fails, and with it the session start script
+/// (`set -e`): the session stops at login. The fix rewrites, in the file
+/// that holds the include, every quoted target the preprocessor cannot
+/// find but a reader would (its `..` taken lexically, as from the `-I`
+/// folder when that folder is missing), to that file: relative to the
+/// including file when it lies below its folder, else as an absolute path.
+fn stopping_roots(fs: &RootFs, facts: &Facts) -> Vec<Proposal> {
+    let Some(home) = &facts.home else {
+        return Vec::new();
+    };
+    let mut stops: Vec<Stop> = Vec::new();
+    for session in [Session::I3, Session::Sway] {
+        let resolved = facts.session(session);
+        for choice in &resolved.looks {
+            let (Some(def), Some(root), true) =
+                (&choice.setting, &choice.root, choice.from_setting)
+            else {
+                continue;
+            };
+            let Some(merge) = resolved.merges.iter().find(|m| &m.path == root) else {
+                continue;
+            };
+            let Some(loc) = merge.output.fatal else {
+                continue;
+            };
+            let Some(target) = merge.output.events.iter().find_map(|e| match e {
+                Event::Include {
+                    at,
+                    target,
+                    found: None,
+                    angled,
+                } if *at == loc => Some(if *angled {
+                    format!("<{target}>")
+                } else {
+                    format!("\"{target}\"")
+                }),
+                _ => None,
+            }) else {
+                continue;
+            };
+            let path = merge.output.path(loc).to_owned();
+            match stops.iter_mut().find(|s| {
+                s.path == path
+                    && s.line == loc.line
+                    && s.def.path == def.path
+                    && s.def.line == def.line
+            }) {
+                Some(stop) => {
+                    if !stop.sessions.contains(&session) {
+                        stop.sessions.push(session);
+                    }
+                }
+                None => stops.push(Stop {
+                    def: def.clone(),
+                    path,
+                    line: loc.line,
+                    target,
+                    sessions: vec![session],
+                    merge,
+                }),
+            }
+        }
+    }
+    let mut proposals = Vec::new();
+    for Stop {
+        def,
+        path,
+        line,
+        target,
+        sessions,
+        merge,
+    } in stops
+    {
+        let name = text(&def.name);
+        let value = text(&def.value);
+        let relative = if value.trim_start_matches('"').starts_with('/') {
+            ""
+        } else {
+            " (the session reads a relative path from the home folder)"
+        };
+        let dir = path.rsplit_once('/').map_or("/", |p| p.0).to_owned();
+        let include_dir = home.include_dir();
+        let source = merge
+            .output
+            .files
+            .iter()
+            .find(|f| f.path == path)
+            .map(|f| f.source.clone());
+        let mut edits = Vec::new();
+        let mut fixed_stop = None;
+        if let Some(source) = source.filter(|_| facts.in_home(&path)) {
+            for number in 1..=source.line_count() {
+                let Some((range, written)) = quoted_include(source.line(number)) else {
+                    continue;
+                };
+                if include_target(fs, &dir, &include_dir, &written, true).is_some() {
+                    continue;
+                }
+                let Some(meant) = include_target(fs, &dir, &include_dir, &written, false) else {
+                    continue;
+                };
+                let new = match meant.strip_prefix(&format!("{dir}/")) {
+                    Some(below) => below.to_owned(),
+                    None => meant.clone(),
+                };
+                let start = source.line_range(number).start;
+                edits.push(splice(
+                    &path,
+                    &source,
+                    start + range.start..start + range.end,
+                    new.as_bytes().to_vec(),
+                ));
+                if number == line {
+                    fixed_stop = Some(new);
+                }
+            }
+        }
+        let message = format!(
+            "`{name}` selects {}{relative}, but `#include {target}` at {path}:{line} names no file the preprocessor finds (it looks next to the including file and in {}), so it stops with a fatal error, the session's resource step fails, and the session stops at login: no session starts",
+            dir_of_root(&merge.path),
+            home.tilde(&include_dir),
+        );
+        let (class, fix, edits) = match fixed_stop {
+            Some(new) => (
+                FixClass::Guided,
+                format!(
+                    "Name the files the look's includes mean relative to the including file (`#include \"{new}\"`), so that the preprocessor finds them."
+                ),
+                Some(edits),
+            ),
+            None => (
+                FixClass::ReportOnly,
+                format!(
+                    "Correct the include target so that it names an existing file next to {path} or in {}, or choose another look with `regolith-look set <name>`.",
+                    home.tilde(&include_dir)
+                ),
+                None,
+            ),
+        };
+        let finding = finding(
+            LookProblem::ID,
+            Severity::Error,
+            &sessions,
+            message,
+            Evidence::file(&def.path)
+                .at_line(def.line)
+                .with_note(format!("{name}: {value}")),
+            class,
+            fix,
+        )
+        .with_evidence(
+            Evidence::file(&path)
+                .at_line(line)
+                .with_note(format!("#include {target}")),
+        );
+        proposals.push(proposal(finding, edits));
+    }
+    proposals
+}
+
+/// The look folder of a `root` file's path.
+fn dir_of_root(root: &str) -> &str {
+    root.rsplit_once('/').map_or(root, |p| p.0)
 }
 
 /// The resources the look loader (`default_loader.sh`) and the sway
