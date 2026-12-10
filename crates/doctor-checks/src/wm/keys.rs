@@ -19,6 +19,7 @@ use doctor_core::wm::bind::{BindKind, Identity, sway_only};
 use doctor_core::wm::lines::split_args;
 use doctor_core::wm::partials::Folder;
 use doctor_core::wm::{Binding, Config, Model, Origin, Role, VarKind, Wm};
+use doctor_core::xkb::keysym;
 use doctor_core::xres::session::resolve;
 use doctor_core::{Context, Evidence, Finding, FixClass, Session, Severity};
 
@@ -135,6 +136,23 @@ fn key_resource(config: &Config, binding: &Binding, set: bool) -> Option<String>
     let resource = var.resource.as_ref()?;
     (var.kind == VarKind::SetFromResource && resource.uses_default != set)
         .then(|| resource.key.clone())
+}
+
+/// Whether a `bindsym` binding's key names no key the window manager
+/// knows (i3 matches the name exactly, sway in any case), such as `none`,
+/// which users write to switch a binding off. i3 leaves such a binding
+/// unbound but still counts two of them as one key (Duplicate keybinding);
+/// sway rejects the line (`Unknown key or button`).
+fn names_no_key(binding: &Binding, wm: Wm) -> bool {
+    let key = binding.key.to_ascii_lowercase();
+    let button = key
+        .strip_prefix("button")
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+    let sym = match wm {
+        Wm::I3 => keysym::from_name(&binding.key),
+        Wm::Sway => keysym::from_name_case_insensitive(&binding.key),
+    };
+    binding.kind == BindKind::Bindsym && !button && sym.unwrap_or(0) == 0
 }
 
 /// The keys the fix may move a shipped binding to: function keys, which
@@ -733,7 +751,10 @@ fn changed_resources(config: &Config, file: usize, line: usize) -> Vec<String> {
 /// reports the duplicate and shows its nagbar; sway warns about the
 /// overwrite unless the later binding carries `--no-warn`. One finding
 /// per later binding. The fix gives the resource the user set a free key
-/// ([`rekey`]).
+/// ([`rekey`]). When the shared key names no key (`none`, which switches a
+/// binding off), i3's duplicate is real and the fix text says how to keep
+/// the binding off; sway rejects each line instead of overwriting, so its
+/// finding says so and is left to the user.
 fn resource_duplicates(
     cx: &Context,
     facts: &Facts,
@@ -789,7 +810,19 @@ fn resource_duplicates(
         let here = format!("{}:{}", binding.origin.path, binding.origin.line);
         let there = format!("{}:{}", twin.origin.path, twin.origin.line);
         let named = keys.join(" and ");
+        // The resources give both bindings a key that names no key, such as
+        // `none`, which switches a binding off in i3. sway rejects each line
+        // and overwrites nothing, so no key the fix gives one resource ends
+        // its swaynag: the finding says so and is left to the user.
+        let off = names_no_key(binding, wm);
         let (severity, message) = match wm {
+            Wm::Sway if off => (
+                Severity::Error,
+                format!(
+                    "{combo} at the shipped {here} and the shipped {there} get the key {} from the user's resources ({named}), a key sway does not know: sway rejects both lines (Unknown key or button) and shows its swaynag at every login",
+                    binding.key
+                ),
+            ),
             Wm::I3 => (
                 Severity::Error,
                 format!(
@@ -818,6 +851,17 @@ fn resource_duplicates(
                         )),
                 );
             }
+        }
+        if wm == Wm::Sway && off {
+            let finding = finding.with_fix(
+                FixClass::ReportOnly,
+                format!(
+                    "`{}` names no key, which switches a binding off in i3 while no other binding has it, but sway rejects the line: to switch these bindings off in both sessions, give each of these resources a key name that no key of your keyboard types and no other binding uses, a different one for each, such as F35 and F34 (i3 and sway accept such a name, and no key press runs it); or remove a resource's line to bring its binding back.",
+                    binding.key
+                ),
+            );
+            proposals.push(proposal(finding, None));
+            continue;
         }
         let fix = rekey(cx, facts, config, &resolved, [binding, twin], chosen);
         if let (Some(rekey), Some(home)) = (fix, facts.world.home()) {
@@ -864,18 +908,29 @@ fn resource_duplicates(
                     } else {
                         "no free key works for the other binding"
                     };
-                    let (why, was) = if empty {
+                    // A value that names no key switches the binding off;
+                    // i3 still counts both bindings on it as one key.
+                    let (why, was, keep_off) = if empty {
                         (
                             format!("You left {key} empty, but {UNBINDS_NOTHING}, and {other}"),
                             format!("{key}:"),
+                            "",
+                        )
+                    } else if off {
+                        (
+                            format!(
+                                "`{key}: {old}` names no key, which switches the binding off, but i3 counts the two bindings on `{old}` as one key, and {other}"
+                            ),
+                            format!("{key}: {old}"),
+                            ", or, to keep the binding off, a key name that no key of your keyboard types and no other binding uses, such as F35 (i3 and sway accept such a name, and no key press runs it)",
                         )
                     } else {
                         let mut why = other.to_owned();
                         why[..1].make_ascii_uppercase();
-                        (why, format!("{key}: {old}"))
+                        (why, format!("{key}: {old}"), "")
                     };
                     format!(
-                        "{why}, so give your {key} the key {value}: change `{was}` to `{key}: {value}` in {}, so that the shipped {from} moves to {moved}; put another free key there if you prefer.",
+                        "{why}, so give your {key} the key {value}: change `{was}` to `{key}: {value}` in {}, so that the shipped {from} moves to {moved}; put another free key there if you prefer{keep_off}.",
                         home.tilde(&edit.path)
                     )
                 }

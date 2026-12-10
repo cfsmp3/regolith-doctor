@@ -376,6 +376,79 @@ fn shipped_bindings_the_users_resources_put_on_one_key() {
 }
 
 #[test]
+fn resources_that_name_no_key_are_rekeyed_only_where_i3_counts_them_as_one() {
+    // Seen live (elyoni): the user set `wm.binding.display: none` and
+    // `wm.binding.browser: none`, which switches both bindings off. Checked
+    // in i3 4.24 and sway 1.10: i3 leaves one binding on `none` unbound
+    // with no error, but counts two as one key (Duplicate keybinding, the
+    // nagbar); sway rejects each line (`Unknown key or button 'none'`, the
+    // swaynag) and overwrites nothing, so a key for one resource would not
+    // end it.
+    let launch = "/usr/share/regolith/common/config.d/20_launch";
+    let xres = "/home/user/.config/regolith3/Xresources";
+    let t = launcher_tree("wm.binding.launcher.cmd: none\nwm.binding.bluetooth: none\n");
+    let proposals = DuplicateBinding.fixes(&context(&t)).unwrap();
+    let shown: Vec<_> = proposals
+        .iter()
+        .map(|p| {
+            (
+                p.finding.severity,
+                p.finding.sessions.clone(),
+                p.finding.fixes[0].class,
+                p.finding.fixes[0].summary.clone(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        shown,
+        [
+            (
+                Severity::Error,
+                vec![Session::I3],
+                FixClass::Guided,
+                "`wm.binding.bluetooth: none` names no key, which switches the binding off, but i3 counts the two bindings on `none` as one key, and the other binding's key is not a resource left at its default, so give your wm.binding.bluetooth the key F1: change `wm.binding.bluetooth: none` to `wm.binding.bluetooth: F1` in ~/.config/regolith3/Xresources, so that the shipped bindsym Mod4+none moves to bindsym Mod4+F1; put another free key there if you prefer, or, to keep the binding off, a key name that no key of your keyboard types and no other binding uses, such as F35 (i3 and sway accept such a name, and no key press runs it).".to_owned()
+            ),
+            (
+                Severity::Error,
+                vec![Session::Sway],
+                FixClass::ReportOnly,
+                "`none` names no key, which switches a binding off in i3 while no other binding has it, but sway rejects the line: to switch these bindings off in both sessions, give each of these resources a key name that no key of your keyboard types and no other binding uses, a different one for each, such as F35 and F34 (i3 and sway accept such a name, and no key press runs it); or remove a resource's line to bring its binding back.".to_owned()
+            ),
+        ]
+    );
+    assert_eq!(
+        proposals[1].finding.message,
+        format!(
+            "bindsym Mod4+none at the shipped {launch}:6 and the shipped {launch}:5 get the key none from the user's resources (wm.binding.bluetooth and wm.binding.launcher.cmd), a key sway does not know: sway rejects both lines (Unknown key or button) and shows its swaynag at every login"
+        )
+    );
+    // Only i3's finding changes the file.
+    assert_eq!(
+        edits(&proposals),
+        [
+            vec![FileEdit {
+                path: xres.to_owned(),
+                edit: Edit::Splice {
+                    range: 52..56,
+                    expect: b"none".to_vec(),
+                    with: b"F1".to_vec(),
+                },
+            }],
+            vec![],
+        ]
+    );
+    // One binding switched off: i3 leaves it unbound, nothing collides,
+    // nothing is rekeyed. Nor are two that name different unknown keys.
+    t.file(xres, "wm.binding.bluetooth: none\n");
+    assert!(findings(&DuplicateBinding, &t).is_empty());
+    t.file(
+        xres,
+        "wm.binding.launcher.cmd: none\nwm.binding.bluetooth: off\n",
+    );
+    assert!(findings(&DuplicateBinding, &t).is_empty());
+}
+
+#[test]
 fn the_other_shipped_binding_moves_so_that_the_users_key_stays() {
     let xres = "/home/user/.config/regolith3/Xresources";
     let fixes = |t: &TempTree| -> Vec<(FixClass, String, Vec<FileEdit>)> {
