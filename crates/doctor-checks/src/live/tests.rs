@@ -472,6 +472,95 @@ fn workspace_rules_on_i3_and_sway() {
     );
 }
 
+#[test]
+fn workspace_rules_of_files_i3_read_but_does_not_list() {
+    // AriAbr--dotfiles: i3 leaves the user's partial out of its list of
+    // loaded files because a duplicate binding in it is a configuration
+    // error, but its `set $wspBrowser "🌎 I"` and `workspace $wspBrowser
+    // output eDP-1` are in effect.
+    let tree = tree();
+    let root = "set $dir /etc/i3/config.d\nset_from_resource $out wm.out HDMI-1\ninclude $dir/*\ninclude ~/.config/i3/*\nworkspace 1 output nowhere\n";
+    let listed = "workspace 2 output gone\ninclude /etc/i3/config.d/*\n";
+    tree.file("/etc/i3/config", root)
+        .file("/etc/i3/config.d/10_listed", listed)
+        .file(
+            "/etc/i3/config.d/20_errors",
+            "bindsym Mod4+Print exec peek\nset $wsp \"🌎 I\"\nworkspace $wsp output eDP-1\nworkspace 3 output $out\nworkspace 4 output $unset\nworkspace 5 output Virtual-1\nset $late eDP-2\nworkspace 6 output $late\n",
+        )
+        .file("/home/u/.config/i3/50_more", "workspace 7 output HDMI-1\n");
+    let outputs = json!([
+        {"name": "xroot-0", "active": false, "primary": false},
+        {"name": "Virtual-1", "active": true, "primary": true}
+    ]);
+    let probes = |resources: Option<&str>| {
+        let mut probes = vec![
+            (
+                probe::WM_CONFIG,
+                i3_config(root, &[("/etc/i3/config.d/10_listed", listed)]),
+            ),
+            (probe::WM_OUTPUTS, outputs.clone()),
+        ];
+        if let Some(text) = resources {
+            probes.push((probe::X11_RESOURCES, json!(text)));
+        }
+        probes
+    };
+    let cx = context(&tree, Some(Session::I3), &probes(None));
+    assert_eq!(
+        messages(&WorkspaceOutputs, &cx),
+        [
+            "workspace 1 is assigned to nowhere, which i3 does not have (active outputs: Virtual-1)",
+            "workspace 2 is assigned to gone, which i3 does not have (active outputs: Virtual-1)",
+            "workspace 🌎 I is assigned to eDP-1, which i3 does not have (active outputs: Virtual-1)",
+            "workspace 3 is assigned to HDMI-1, which i3 does not have (active outputs: Virtual-1)",
+            "workspace 6 is assigned to eDP-2, which i3 does not have (active outputs: Virtual-1)",
+            "workspace 7 is assigned to HDMI-1, which i3 does not have (active outputs: Virtual-1)",
+        ]
+    );
+    let found = DispFindings::of(&WorkspaceOutputs, &cx);
+    assert_eq!(found[2], ("/etc/i3/config.d/20_errors".to_owned(), Some(3)));
+    assert_eq!(found[5], ("/home/u/.config/i3/50_more".to_owned(), Some(1)));
+    // The loaded resource gives the variable its value.
+    let cx = context(
+        &tree,
+        Some(Session::I3),
+        &probes(Some("wm.out:\tVirtual-1\n")),
+    );
+    let lines: Vec<String> = messages(&WorkspaceOutputs, &cx)
+        .into_iter()
+        .filter(|m| m.starts_with("workspace 3 "))
+        .collect();
+    assert!(lines.is_empty(), "{lines:?}");
+    // Once i3 lists the file, its rules come from the loaded text, once.
+    let cx = context(
+        &tree,
+        Some(Session::I3),
+        &[
+            (
+                probe::WM_CONFIG,
+                i3_config(
+                    root,
+                    &[
+                        ("/etc/i3/config.d/10_listed", listed),
+                        ("/etc/i3/config.d/20_errors", "workspace 8 output eDP-1\n"),
+                    ],
+                ),
+            ),
+            (probe::WM_OUTPUTS, outputs.clone()),
+        ],
+    );
+    let found = DispFindings::of(&WorkspaceOutputs, &cx);
+    assert_eq!(
+        found,
+        [
+            ("/etc/i3/config".to_owned(), Some(5)),
+            ("/etc/i3/config.d/10_listed".to_owned(), Some(1)),
+            ("/etc/i3/config.d/20_errors".to_owned(), Some(1)),
+            ("/home/u/.config/i3/50_more".to_owned(), Some(1)),
+        ]
+    );
+}
+
 struct DispFindings;
 
 impl DispFindings {

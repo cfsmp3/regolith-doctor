@@ -2,7 +2,7 @@
 //! (phantom outputs).
 
 use doctor_core::fix::Proposal;
-use doctor_core::probe::view::{self, LoadedConfig, Output};
+use doctor_core::probe::view::{self, Database, LoadedConfig, LoadedFile, Output};
 use doctor_core::probe::{WM_OUTPUTS, WM_WORKSPACES};
 use doctor_core::{CheckError, Session, Severity};
 
@@ -74,15 +74,40 @@ impl Variables {
             Some("set_from_resource") if words.len() >= 3 => (&words[1], words[3..].join(" ")),
             _ => return false,
         };
+        self.store(name, &value);
+        true
+    }
+
+    /// Reads an assignment as i3 does; whether the line was one. The value
+    /// is the rest of the line as written, quotes included
+    /// (`set $ws "1: www"`), and a `set_from_resource` name takes the
+    /// loaded resource's value when there is one, else its default.
+    fn assign_i3(&mut self, line: &str, resources: Option<&Database>) -> bool {
+        let (keyword, rest) = split_word(line);
+        let (name, rest) = split_word(rest);
+        let value = match keyword {
+            "set" => rest,
+            "set_from_resource" => {
+                let (resource, default) = split_word(rest);
+                resources.and_then(|r| r.get(resource)).unwrap_or(default)
+            }
+            _ => return false,
+        };
+        self.store(name, value);
+        true
+    }
+
+    /// Keeps a variable's value, its own variables replaced; a name that
+    /// does not start with `$` is no variable.
+    fn store(&mut self, name: &str, value: &str) {
         if !name.starts_with('$') {
-            return true;
+            return;
         }
-        let value = self.replace(&value);
+        let value = self.replace(value);
         self.known.retain(|(n, _)| n != name);
-        self.known.push((name.clone(), value));
+        self.known.push((name.to_owned(), value));
         self.known
             .sort_by(|a, b| b.0.len().cmp(&a.0.len()).then(a.0.cmp(&b.0)));
-        true
     }
 
     /// A line with every known variable replaced.
@@ -96,7 +121,8 @@ impl Variables {
 }
 
 /// The rules of the running configuration: on i3 from the loaded files'
-/// variable-replaced contents; on sway from the root configuration and
+/// variable-replaced contents, and from the included files i3 read but
+/// does not list ([`Unlisted`]); on sway from the root configuration and
 /// the files its `include` lines name, as they are on disk now.
 fn loaded_rules(live: &Live<'_>) -> Result<Option<Vec<Rule>>, CheckError> {
     let Some(config) = view::config(live.probes, live.session) else {
@@ -109,6 +135,19 @@ fn loaded_rules(live: &Live<'_>) -> Result<Option<Vec<Rule>>, CheckError> {
                 for (line, text) in config_lines(&file.replaced) {
                     found.extend(rule(&file.path, line, &words(&text)));
                 }
+            }
+            if let Some(root) = files.first() {
+                let mut unlisted = Unlisted {
+                    live,
+                    listed: &files,
+                    resources: view::resources(live.probes, live.session),
+                    home: live.home(),
+                    variables: Variables::default(),
+                    seen: vec![root.path.clone()],
+                    found: Vec::new(),
+                };
+                unlisted.walk(&root.path, &root.raw, true)?;
+                found.extend(unlisted.found);
             }
         }
         LoadedConfig::Root(text) => {
@@ -146,6 +185,70 @@ fn loaded_rules(live: &Live<'_>) -> Result<Option<Vec<Rule>>, CheckError> {
         }
     }
     Ok(Some(found))
+}
+
+/// The first blank-separated word of a line and the rest after its blanks.
+fn split_word(line: &str) -> (&str, &str) {
+    let line = line.trim_start();
+    let end = line.find(char::is_whitespace).unwrap_or(line.len());
+    (&line[..end], line[end..].trim_start())
+}
+
+/// i3 leaves out of its list of loaded files every included file whose
+/// parse reported an error (a duplicate binding counts as one), although
+/// what the file sets is in effect. This walks the `include` lines from
+/// the root as i3 reads them, the listed files with their loaded text,
+/// and takes the rules of the files they name that i3 does not list, read
+/// from disk as they are now. Variables are replaced as far as the walk
+/// knows them, as i3 reads them ([`Variables::assign_i3`]); a rule with a
+/// word still holding `$` is left out.
+struct Unlisted<'a, 'l> {
+    live: &'a Live<'l>,
+    listed: &'a [LoadedFile],
+    resources: Option<Database>,
+    home: Option<String>,
+    variables: Variables,
+    /// The files walked, as i3 names them (links followed).
+    seen: Vec<String>,
+    found: Vec<Rule>,
+}
+
+impl Unlisted<'_, '_> {
+    fn walk(&mut self, path: &str, text: &str, listed: bool) -> Result<(), CheckError> {
+        for (line, raw) in config_lines(text) {
+            if self.variables.assign_i3(&raw, self.resources.as_ref()) {
+                continue;
+            }
+            let replaced = words(&self.variables.replace(&raw));
+            if replaced.first().map(String::as_str) != Some("include") {
+                if !listed && !replaced.iter().any(|w| w.contains('$')) {
+                    self.found.extend(rule(path, line, &replaced));
+                }
+                continue;
+            }
+            for word in &replaced[1..] {
+                let home = self.home.clone();
+                for included in expand_include(self.live.cx, word, parent(path), home.as_deref())? {
+                    let real = match self.live.cx.fs.canonical(&included)? {
+                        Some(real) => real.to_string_lossy().into_owned(),
+                        None => included,
+                    };
+                    if self.seen.contains(&real) {
+                        continue;
+                    }
+                    self.seen.push(real.clone());
+                    match self.listed.iter().find(|f| f.path == real) {
+                        Some(file) => self.walk(&real, &file.raw, true)?,
+                        None => {
+                            let text = self.live.cx.fs.read_to_string(&real)?.unwrap_or_default();
+                            self.walk(&real, &text, false)?;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 pub(crate) fn rules(live: &Live<'_>) -> Result<Vec<Proposal>, CheckError> {
