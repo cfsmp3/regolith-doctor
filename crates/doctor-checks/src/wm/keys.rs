@@ -129,6 +129,38 @@ fn free_key_candidates() -> impl Iterator<Item = String> {
         .flat_map(|mods| (1..=12).map(move |n| format!("{mods}F{n}")))
 }
 
+/// The user files whose bindings go with the copy CFG-002 moves aside, as
+/// indices into the files of `config`; a user file of its own stays, and
+/// so do its duplicates.
+fn covered(config: &Config) -> Vec<usize> {
+    super::files::same_name_files(config)
+        .into_iter()
+        .filter(|&index| {
+            config.model == Some(Model::Replacement)
+                || super::files::is_copy(config, &config.files[index])
+        })
+        .collect()
+}
+
+/// The bindings of `config` that stay once the copies CFG-002 moves aside
+/// are gone, each with the earlier binding on its key among them.
+fn staying(config: &Config) -> Vec<(&Binding, Option<Origin>)> {
+    let gone = covered(config);
+    let kept = |o: &Origin| {
+        config
+            .bindings
+            .iter()
+            .find(|a| a.origin == *o)
+            .is_none_or(|a| !gone.contains(&a.file))
+    };
+    config
+        .bindings
+        .iter()
+        .filter(|b| !gone.contains(&b.file))
+        .map(|b| (b, b.same_as.clone().filter(|o| kept(o))))
+        .collect()
+}
+
 /// Where a shipped binding moves to free the key of a user binding.
 struct Remap {
     /// The resource key.
@@ -144,8 +176,9 @@ struct Remap {
 /// judged session, no two bindings share a key that did not share one
 /// before (counting the resources already chosen in `chosen`), the user
 /// binding shares its key with no binding, and no user binding changes.
-/// `None` when the shipped key is not a resource of its own, or no
-/// candidate works.
+/// The bindings of the copies CFG-002 moves aside in the same run do not
+/// count ([`covered`]): `fix` applies both. `None` when the shipped key is
+/// not a resource of its own, or no candidate works.
 fn remap(
     cx: &Context,
     facts: &Facts,
@@ -158,15 +191,12 @@ fn remap(
     let key = key_resource(config, twin)?;
     // The user binding alone on its key, and where the shipped one went.
     let outcome = |rebuilt: &Config| -> Option<String> {
-        let alone = rebuilt
-            .bindings
-            .iter()
-            .all(|b| b.same_as.as_ref() != Some(&user.origin))
-            && rebuilt
-                .bindings
+        let kept = staying(rebuilt);
+        let alone = kept.iter().all(|(_, e)| e.as_ref() != Some(&user.origin))
+            && kept
                 .iter()
-                .find(|b| b.origin == user.origin)
-                .is_some_and(|b| b.same_as.is_none());
+                .find(|(b, _)| b.origin == user.origin)
+                .is_some_and(|(_, e)| e.is_none());
         let moved = rebuilt.bindings.iter().find(|b| b.origin == twin.origin);
         moved.filter(|_| alone).map(combo)
     };
@@ -182,14 +212,15 @@ fn remap(
     }
     type Links = HashSet<(Origin, Origin)>;
     let links = |c: &Config| -> Links {
-        c.bindings
-            .iter()
-            .filter_map(|b| Some((b.origin.clone(), b.same_as.clone()?)))
+        staying(c)
+            .into_iter()
+            .filter_map(|(b, e)| Some((b.origin.clone(), e?)))
             .collect()
     };
     let user_bindings = |c: &Config| -> Vec<(Origin, Identity)> {
-        c.bindings
-            .iter()
+        staying(c)
+            .into_iter()
+            .map(|(b, _)| b)
             .filter(|b| is_home(c, &c.files[b.file]))
             .map(|b| (b.origin.clone(), b.identity.clone()))
             .collect()
@@ -236,15 +267,7 @@ pub(super) fn duplicates(cx: &Context, facts: &Facts) -> Vec<Proposal> {
     for config in &facts.configs {
         proposals.extend(resource_duplicates(cx, facts, config));
         let wm = Wm::of(config.session);
-        // The bindings of a copy CFG-002 moves aside go with it; a user
-        // file of its own stays, and so do its duplicates.
-        let covered: Vec<usize> = super::files::same_name_files(config)
-            .into_iter()
-            .filter(|&index| {
-                config.model == Some(Model::Replacement)
-                    || super::files::is_copy(config, &config.files[index])
-            })
-            .collect();
+        let covered = covered(config);
         for (at, binding) in config.bindings.iter().enumerate() {
             let file = &config.files[binding.file];
             // A sway user binding carrying `--no-warn` is a deliberate
