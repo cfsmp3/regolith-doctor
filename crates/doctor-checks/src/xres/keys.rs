@@ -80,7 +80,7 @@ impl Known {
     /// Whether `key` is known: readable, or an old name of the rename
     /// table that XRES-002 reports (a rename into one key counts only when
     /// that key is readable, so `i3-wm.<typo>` is not known).
-    fn contains(&self, key: &str) -> bool {
+    pub(super) fn contains(&self, key: &str) -> bool {
         self.readable.contains(key)
             || rename_of(key).is_some_and(|(_, new)| self.renamed_known(&new))
     }

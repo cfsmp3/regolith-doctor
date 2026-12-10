@@ -4,7 +4,9 @@
 //! quote rewrite) are judged: a name that does not start with a decimal
 //! number, or starts with another number than NN's, breaks switching to the
 //! workspace by number; a `;` or `,` in a name breaks the window manager
-//! commands it is used in.
+//! commands it is used in. A name nothing installed reads (XRES-001's
+//! finding, such as `wm.workspace.2.name` for Regolith's
+//! `wm.workspace.02.name`) names no workspace and is left out.
 
 use std::collections::BTreeSet;
 
@@ -61,6 +63,8 @@ pub(super) fn fixes(cx: &Context) -> Result<Vec<Proposal>, CheckError> {
         return Ok(Vec::new());
     };
     let sources = facts.home_sources();
+    // XRES-001's known keys: a name nothing reads is that check's finding.
+    let known = super::keys::Known::gather(cx, &facts);
     let mut found: Vec<Problem> = Vec::new();
     for session in SESSIONS {
         let resolved = facts.session(*session);
@@ -76,7 +80,7 @@ pub(super) fn fixes(cx: &Context) -> Result<Vec<Proposal>, CheckError> {
                 .filter_map(|e| String::from_utf8(e.definition.name.clone()).ok()),
         );
         for key in keys {
-            let Some(number) = workspace_number(&key) else {
+            let Some(number) = workspace_number(&key).filter(|_| known.contains(&key)) else {
                 continue;
             };
             let Some(entry) = resolved.lookup(key.as_bytes()) else {

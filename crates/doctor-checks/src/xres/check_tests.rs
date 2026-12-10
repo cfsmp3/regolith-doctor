@@ -494,6 +494,21 @@ fn suggestions_renames_types_workspaces_and_the_look() {
             ),
         ]
     );
+    // Seen live (elyoni): XRES-001 says nothing reads the two names, so
+    // they name no workspace, and XRES-007 has nothing to say about them.
+    assert!(found(&WorkspaceName, &t).is_empty());
+    // Once the configuration reads them, they are workspace names to judge,
+    // and no longer unread.
+    for root in ["/etc/regolith/i3/config", "/etc/regolith/sway/config"] {
+        let old = std::fs::read_to_string(t.path(root)).unwrap();
+        t.file(
+            root,
+            format!(
+                "{old}set_from_resource $ws1 wm.workspace.01.name 1\nset_from_resource $ws2 wm.workspace.02.name 2\n"
+            ),
+        );
+    }
+    assert_eq!(found(&UnknownKey, &t), [unread(1, "wm.gap")]);
     let workspaces = WorkspaceName.fixes(&context(&t)).unwrap();
     assert_eq!(
         workspaces
@@ -609,7 +624,7 @@ fn renames_into_unread_keys_empty_values_and_other_keys() {
     let old = std::fs::read_to_string(t.path("/etc/regolith/i3/config")).unwrap();
     t.file(
         "/etc/regolith/i3/config",
-        format!("{old}set_from_resource $z2 wm.gapz 2\n"),
+        format!("{old}set_from_resource $z2 wm.gapz 2\nset_from_resource $ws4 wm.workspace.04.name 4\n"),
     )
     .file(
         USER,
