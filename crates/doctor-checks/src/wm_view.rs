@@ -13,7 +13,9 @@
 //!   with an unknown modifier or keysym has no keysym and can never be
 //!   pressed. Mouse buttons (`buttonN`) are not keys and are skipped, and
 //!   so is a binding with a flag the press model does not know (such as
-//!   `--input-device`).
+//!   `--input-device`). Each `bindcode` binding is read the same way, with
+//!   the keycode in place of the keysym, and kept apart; one with an
+//!   unknown modifier or a keycode that is no number is left out.
 //! - **Keyboard settings.** sway's `input IDENTIFIER xkb_* VALUE` lines,
 //!   also when written as a block (`input type:keyboard { xkb_layout fr }`),
 //!   whose inner lines take the block's opening words in front.
@@ -24,6 +26,7 @@
 use std::collections::HashMap;
 
 use doctor_core::Session;
+use doctor_core::wm::bind::BindKind;
 use doctor_core::wm::{Config, Role, Statement};
 use doctor_core::xkb::keysym;
 
@@ -76,8 +79,11 @@ pub struct Binding {
     pub written: String,
     /// The combo with variables replaced.
     pub combo: String,
-    /// The keysym; `None` when the combo has an unknown modifier or keysym.
+    /// The keysym; `None` when the combo has an unknown modifier or keysym,
+    /// and for a `bindcode` binding.
     pub keysym: Option<u32>,
+    /// The keycode of a `bindcode` binding.
+    pub keycode: Option<u32>,
     /// The modifiers ([`modifier`] bits).
     pub mods: u8,
     /// `--release`.
@@ -147,6 +153,9 @@ impl Bar {
 pub struct WmConfig {
     /// The `bindsym` bindings, in reading order.
     pub bindings: Vec<Binding>,
+    /// The `bindcode` bindings with known modifiers and a keycode, in
+    /// reading order.
+    pub codes: Vec<Binding>,
     /// The `input … xkb_*` settings, in reading order.
     pub inputs: Vec<InputSetting>,
     /// The `exec` and `exec_always` lines, in reading order.
@@ -187,23 +196,25 @@ impl WmConfig {
             read: !config.files.is_empty(),
             ..WmConfig::default()
         };
-        // Key bindings (not key codes) with the statement they are on.
-        let bindsyms = config
+        // Key bindings and key code bindings with the statement they are on.
+        let keys = config
             .bindings
             .iter()
-            .filter(|b| b.kind == doctor_core::wm::bind::BindKind::Bindsym)
             .filter_map(|b| Some((b, *statements.get(&(b.file, b.line))?)));
-        for (b, statement) in bindsyms {
+        for (b, statement) in keys {
             let mode = (b.mode != "default").then(|| b.mode.clone());
             let written = written_combo(config.raw(b.file, b.line));
-            if let Some(binding) = binding(
+            let found = binding(
                 session,
                 &statement.text,
                 written,
                 place(b.file, b.line),
                 mode,
-            ) {
-                view.bindings.push(binding);
+            );
+            match b.kind {
+                BindKind::Bindsym => view.bindings.extend(found),
+                BindKind::Bindcode => view.codes.extend(found.and_then(|f| code(session, f))),
+                BindKind::Bindswitch => {}
             }
         }
         if session == Session::Sway {
@@ -372,12 +383,32 @@ fn binding(
         written,
         combo,
         keysym,
+        keycode: None,
         mods,
         release: flags.contains(&"--release"),
         locked: flags.contains(&"--locked"),
         to_code: flags.contains(&"--to-code"),
         command: command.to_owned(),
     })
+}
+
+/// A `bindcode` binding read as [`binding`] reads a `bindsym` one: its
+/// last part is the keycode, in decimal as i3 reads it. `None` when a
+/// modifier is unknown or the keycode is no number.
+fn code(session: Session, mut binding: Binding) -> Option<Binding> {
+    let (mods, key) = binding
+        .combo
+        .rsplit_once('+')
+        .unwrap_or(("", &binding.combo));
+    if mods
+        .split('+')
+        .any(|name| !name.is_empty() && modifier_bit(session, name).is_none())
+    {
+        return None;
+    }
+    binding.keycode = Some(key.parse().ok()?);
+    binding.keysym = None;
+    Some(binding)
 }
 
 /// An `input IDENTIFIER xkb_* VALUE` line.

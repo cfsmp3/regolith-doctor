@@ -9,7 +9,11 @@
 //! - warning (sway): a binding every press of which another binding takes
 //!   by an earlier kind of match;
 //! - info (sway): a binding pressed in the first layout but not in a later
-//!   one.
+//!   one;
+//! - error (i3): a `bindcode` binding whose keycode and modifiers are a
+//!   press of a `bindsym` binding of its mode, with equal `--release`, in
+//!   the first layout: i3 reports the duplicate binding when it turns the
+//!   keysyms into keycodes and shows its error bar.
 //!
 //! The message of a workspace binding suggests its `wm.workspace.NN.key`
 //! resource. Workspace keys the user parks on purpose are left out: when
@@ -82,6 +86,18 @@ pub(super) fn evaluate(desktop: &mut Desktop<'_>) -> Result<Vec<Proposal>, Check
                 }
                 if let Some(press) = collision {
                     out.push(report.collision(a, b, press));
+                }
+            }
+        }
+        if session != Session::Sway {
+            let codes = &desktop.wm(session)?.codes;
+            for code in codes {
+                let press = (code.keycode.unwrap_or_default(), code.mods);
+                let symbol = bindings.iter().zip(&sets).find(|(b, set)| {
+                    b.mode == code.mode && b.release == code.release && set.contains_key(&press)
+                });
+                if let Some((symbol, _)) = symbol {
+                    out.push(report.same_code(symbol, code, press));
                 }
             }
         }
@@ -177,14 +193,19 @@ fn workspace_hint(binding: &Binding) -> Option<String> {
     })
 }
 
-/// A binding as evidence: its place and its `bindsym` line, variables
-/// replaced.
+/// A binding as evidence: its place and its `bindsym` or `bindcode` line,
+/// variables replaced.
 pub(super) fn evidence(binding: &Binding) -> doctor_core::Evidence {
     at(
         &binding.place.path,
         Some(binding.place.line),
         format!(
-            "bindsym {} {}",
+            "{} {} {}",
+            if binding.keycode.is_some() {
+                "bindcode"
+            } else {
+                "bindsym"
+            },
             binding.written,
             shown_command(&binding.command)
         ),
@@ -332,6 +353,27 @@ impl Report<'_> {
             message,
             vec![evidence(a), evidence(b)],
             "Change one of the two bindings so that each key press fires one of them.",
+        ))
+    }
+
+    /// i3's duplicate of a `bindcode` binding and a `bindsym` binding that
+    /// resolves to its key press.
+    fn same_code(&self, symbol: &Binding, code: &Binding, (key, mods): Press) -> Proposal {
+        Proposal::manual(finding(
+            UnreachableBindings::ID,
+            Severity::Error,
+            FixClass::ReportOnly,
+            &[self.session],
+            format!(
+                "bindsym {} and bindcode {}{} are the same key press in {}, keycode {key} with {}, so i3 reports a duplicate binding and shows its error bar",
+                symbol.combo,
+                code.combo,
+                in_mode(code),
+                layout_name(self.first),
+                modifier_names(mods),
+            ),
+            vec![evidence(symbol), evidence(code)],
+            "Change the key of one of the two bindings, or remove one of them.",
         ))
     }
 

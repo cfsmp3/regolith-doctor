@@ -270,6 +270,50 @@ fn collisions_name_both_bindings_in_reading_order() {
 }
 
 #[test]
+fn a_bindcode_on_the_key_press_of_a_bindsym_is_an_i3_error() {
+    // samip--dotfiles: `bindcode $mod+49 scratchpad show` against the
+    // shipped `bindsym $mod+grave`; i3 reports "Duplicate keybinding in
+    // config file: keysym = grave, keycode = 49, state_mask = 0x8" when it
+    // turns keysyms into keycodes, and shows its error bar.
+    let tree = system(&[]);
+    let codes = "set $mod Mod4\nbindcode $mod+20 layout tabbed\nbindcode Mod4+Shift+10 kill\n\
+        bindcode --release Mod4+20 nop\nbindcode Mod4+Control+20 nop\nbindcode Mod4+47 nop\n\
+        bindcode Hyper+20 nop\nbindcode Mod4+x20 nop\nmode \"resize\" {\n  bindcode Mod4+20 nop\n}\n";
+    tree.file(
+        &format!("{HOME}/.config/regolith3/i3/config.d/50_codes"),
+        codes,
+    )
+    .file(
+        &format!("{HOME}/.config/regolith3/sway/config.d/50_codes"),
+        "bindcode Mod4+20 layout tabbed\n",
+    );
+    let found = run(&tree, &UnreachableBindings);
+    let errors: Vec<&Finding> = found
+        .iter()
+        .filter(|f| f.severity == Severity::Error)
+        .collect();
+    assert_eq!(
+        messages(&found),
+        [
+            "Error bindsym Mod4+minus and bindcode Mod4+20 are the same key press in us, keycode 20 with Mod4, so i3 reports a duplicate binding and shows its error bar",
+            "Error bindsym Mod4+Shift+1 and bindcode Mod4+Shift+10 are the same key press in us, keycode 10 with Mod4+Shift, so i3 reports a duplicate binding and shows its error bar",
+        ]
+    );
+    assert!(errors.iter().all(|f| f.sessions == [Session::I3]));
+    let user = format!("{HOME}/.config/regolith3/i3/config.d/50_codes");
+    assert_eq!(
+        errors[0].evidence[0].note.as_deref(),
+        Some("bindsym $mod+minus split v")
+    );
+    assert_eq!(errors[0].evidence[1].path.as_deref(), Some(user.as_str()));
+    assert_eq!(errors[0].evidence[1].line, Some(2));
+    assert_eq!(
+        errors[0].evidence[1].note.as_deref(),
+        Some("bindcode $mod+20 layout tabbed")
+    );
+}
+
+#[test]
 fn sway_runs_the_raw_match_of_a_shared_press() {
     // Escape on both levels, as pc has BackSpace: Mod4+Shift+Escape matches
     // the press raw, Mod4+Escape translated, so sway runs the first and
