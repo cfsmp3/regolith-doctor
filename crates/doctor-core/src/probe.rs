@@ -47,6 +47,13 @@ pub const DBUS_TIMEOUT: Duration = Duration::from_secs(5);
 pub const X11_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long the journal call may run.
 pub const JOURNAL_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long the portal's Settings read may wait when it is asked again
+/// after a timeout: right after login the portal may still be starting its
+/// backends, which D-Bus activation gives 25 s.
+#[cfg(not(test))]
+const PORTAL_RETRY_TIMEOUT: Duration = Duration::from_secs(20);
+#[cfg(test)]
+const PORTAL_RETRY_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// `GET_VERSION`.
 pub const WM_VERSION: &str = "wm.version";
@@ -951,7 +958,11 @@ fn ask_portal(bus: &mut dbus::Connection) -> Result<Answer, Answer> {
         member: "ReadOne",
         args: &["org.freedesktop.appearance", "color-scheme"],
     };
-    let color_scheme = match bus.call(&read, DBUS_TIMEOUT) {
+    let mut color_scheme = bus.call(&read, DBUS_TIMEOUT);
+    if matches!(color_scheme, Err(dbus::CallError::Timeout)) {
+        color_scheme = bus.call(&read, PORTAL_RETRY_TIMEOUT);
+    }
+    let color_scheme = match color_scheme {
         Ok(body) => json!({ "value": body.first().map(|v| v.unwrap_variant().to_json()) }),
         Err(dbus::CallError::Remote { name, message }) => {
             json!({ "error": { "name": name, "message": message } })
@@ -1671,6 +1682,18 @@ mod tests {
         assert_eq!(
             answer.data().unwrap()["color_scheme"],
             json!({ "timeout": true })
+        );
+        // A portal still starting right after login answers when asked
+        // again.
+        let asked = Arc::new(AtomicUsize::new(0));
+        let late = move |call: &Message| {
+            (fake::member(call) == "ReadOne" && asked.fetch_add(1, Ordering::Relaxed) == 0)
+                .then(Vec::new)
+        };
+        let answer = portal(Box::new(late));
+        assert_eq!(
+            answer.data().unwrap()["color_scheme"],
+            json!({ "value": 1 })
         );
     }
 
