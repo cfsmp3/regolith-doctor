@@ -18,7 +18,7 @@
 When `xdg-desktop-portal` is installed, the doctor asks the session bus, each call with a 5 s timeout. One error per failure, naming the session:
 
 - the name has no owner and the bus cannot activate it (then nothing else is judged);
-- `ReadOne("org.freedesktop.appearance", "color-scheme")` on the portal's Settings interface returns an error (the evidence names the error and its message) or does not answer in time (noted as a timeout);
+- `ReadOne("org.freedesktop.appearance", "color-scheme")` on the portal's Settings interface returns an error (the evidence names the error and its message) or does not answer in time (noted as a timeout). When the first read times out, the doctor asks once more and waits up to 20 s: right after login the portal may still be starting its backends, and a portal that answers then is not reported;
 - the portal object's introspection does not offer `org.freedesktop.portal.FileChooser`.
 
 The evidence is the portal probe (`bus.portal`). The answer is the same in both sessions.
