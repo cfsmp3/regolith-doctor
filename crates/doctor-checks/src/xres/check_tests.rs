@@ -631,9 +631,14 @@ fn renames_into_unread_keys_empty_values_and_other_keys() {
         "i3-wm.nonexistent: 1\nwm.nodefault:\nwm.workspace.04.name:\n#define F \"~/x\"\n#include F\n",
     )
     .file(XRESOURCES, "xterm.background: black\n");
-    // `wm.nonexistent` is read by nothing: no rename to report.
+    // `wm.nonexistent` is read by nothing: no rename to report. The empty
+    // workspace name, which i3 reads, is XRES-005's too.
     assert!(found(&RenamedKey, &t).is_empty());
-    assert!(found(&WrongType, &t).is_empty());
+    let wrong = found(&WrongType, &t);
+    assert!(
+        wrong.len() == 1 && wrong[0].contains("`wm.workspace.04.name` is set to an empty value"),
+        "{wrong:#?}"
+    );
     assert!(found(&XresourcesKeys, &t).is_empty());
     assert!(found(&Mangled, &t).is_empty());
     assert_eq!(
