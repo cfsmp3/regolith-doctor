@@ -306,12 +306,53 @@ fn shipped_bindings_the_users_resources_put_on_one_key() {
         ]
     );
     assert_eq!(found[0].evidence[0].package, None);
+    // Every launcher's key is a resource the user set, so no binding can
+    // move through a resource at its default: the fix gives each later
+    // launcher's resource a free key of its own, the command launcher F1,
+    // bluetooth F2 (F1 is taken by then); both sessions write the same
+    // values.
     let proposals = DuplicateBinding.fixes(&context(&t)).unwrap();
-    assert!(proposals.iter().all(|p| p.repair == Repair::None));
+    assert!(
+        proposals
+            .iter()
+            .all(|p| p.finding.fixes[0].class == FixClass::Guided)
+    );
     assert_eq!(
         proposals[0].finding.fixes[0].summary,
-        "Give each of these resources a key of its own in the resource file, or remove its line so that the shipped default applies."
+        "The other binding's key is not a resource left at its default, so give your wm.binding.launcher.cmd the key F1: change `wm.binding.launcher.cmd: Shift+F12` to `wm.binding.launcher.cmd: F1` in ~/.config/regolith3/Xresources, so that the shipped bindsym Mod4+Shift+F12 moves to bindsym Mod4+F1; put another free key there if you prefer."
     );
+    let cmd = FileEdit {
+        path: xres.to_owned(),
+        edit: Edit::Splice {
+            range: 60..69,
+            expect: b"Shift+F12".to_vec(),
+            with: b"F1".to_vec(),
+        },
+    };
+    let bluetooth = FileEdit {
+        path: xres.to_owned(),
+        edit: Edit::Splice {
+            range: 92..101,
+            expect: b"Shift+F12".to_vec(),
+            with: b"F2".to_vec(),
+        },
+    };
+    assert_eq!(
+        edits(&proposals),
+        [
+            vec![cmd.clone()],
+            vec![bluetooth.clone()],
+            vec![cmd],
+            vec![bluetooth]
+        ]
+    );
+    t.file(
+        xres,
+        "wm.binding.launcher.app: Shift+F12\n\
+         wm.binding.launcher.cmd: F1\n\
+         wm.binding.bluetooth: F2\n",
+    );
+    assert!(findings(&DuplicateBinding, &t).is_empty());
 
     // Keys of their own: nothing, and the user's Mod4+b is free.
     let t = launcher_tree(
@@ -331,6 +372,128 @@ fn shipped_bindings_the_users_resources_put_on_one_key() {
             format!("{UI}/50_keys"),
             Some(1)
         ),]
+    );
+}
+
+#[test]
+fn the_other_shipped_binding_moves_so_that_the_users_key_stays() {
+    let xres = "/home/user/.config/regolith3/Xresources";
+    let fixes = |t: &TempTree| -> Vec<(FixClass, String, Vec<FileEdit>)> {
+        let proposals = DuplicateBinding.fixes(&context(t)).unwrap();
+        let edits = edits(&proposals);
+        proposals
+            .into_iter()
+            .zip(edits)
+            .map(|(p, e)| {
+                (
+                    p.finding.fixes[0].class,
+                    p.finding.fixes[0].summary.clone(),
+                    e,
+                )
+            })
+            .collect()
+    };
+    let append = |line: &str| FileEdit {
+        path: xres.to_owned(),
+        edit: Edit::Append {
+            line: line.as_bytes().to_vec(),
+        },
+    };
+    let splice = |range: std::ops::Range<usize>, expect: &str, with: &str| FileEdit {
+        path: xres.to_owned(),
+        edit: Edit::Splice {
+            range,
+            expect: expect.as_bytes().to_vec(),
+            with: with.as_bytes().to_vec(),
+        },
+    };
+    // The user put wifi on the screenshot's key: the screenshot binding,
+    // whose resource is at its default, moves through it; the user's line
+    // stays as it is. Both sessions write the same line.
+    let t = settings_tree(&format!("{UI}/60_keys"), "");
+    t.file(xres, "! keys\nwm.binding.wifi:  Shift+Print\n");
+    let moved = (
+        FixClass::Guided,
+        "Move the shipped bindsym Mod4+Shift+Print to bindsym Mod4+F1 through its resource: add `wm.binding.screenshot: F1` to ~/.config/regolith3/Xresources, so that your wm.binding.wifi: Shift+Print keeps its key; put another free key there if you prefer.".to_owned(),
+        vec![append("wm.binding.screenshot: F1\n")],
+    );
+    assert_eq!(fixes(&t), [moved.clone(), moved]);
+    t.file(
+        xres,
+        "! keys\nwm.binding.wifi:  Shift+Print\nwm.binding.screenshot: F1\n",
+    );
+    assert!(findings(&DuplicateBinding, &t).is_empty());
+    // A copy of the shipped partial reads the resource too, but CFG-002
+    // moves it aside in the same run (ethho), so it does not count.
+    t.file(xres, "! keys\nwm.binding.wifi:  Shift+Print\n")
+        .file(
+            &format!("{UC}/60_settings"),
+            "set_from_resource $wm.binding.wifi wm.binding.wifi w\n\
+         set_from_resource $wm.binding.screenshot wm.binding.screenshot Shift+Print\n\
+         bindsym $mod+$wm.binding.wifi exec wifi\n\
+         bindsym $mod+$wm.binding.screenshot exec shot\n",
+        );
+    let edits_of =
+        |t: &TempTree| -> Vec<Vec<FileEdit>> { fixes(t).into_iter().map(|(_, _, e)| e).collect() };
+    let screenshot = vec![append("wm.binding.screenshot: F1\n")];
+    assert_eq!(edits_of(&t), [screenshot.clone(), screenshot]);
+
+    // The other binding's key is literal: the user's resource takes the
+    // free key on its line.
+    let t = settings_tree(&format!("{UI}/60_keys"), "");
+    t.file(
+        "/usr/share/regolith/common/config.d/70_literal",
+        "bindsym $mod+x exec literal\n",
+    )
+    .file(xres, "wm.binding.wifi: x\n");
+    let rekeyed = (
+        FixClass::Guided,
+        "The other binding's key is not a resource left at its default, so give your wm.binding.wifi the key F1: change `wm.binding.wifi: x` to `wm.binding.wifi: F1` in ~/.config/regolith3/Xresources, so that the shipped bindsym Mod4+x moves to bindsym Mod4+F1; put another free key there if you prefer.".to_owned(),
+        vec![splice(17..18, "x", "F1")],
+    );
+    assert_eq!(fixes(&t), [rekeyed.clone(), rekeyed]);
+    t.file(xres, "wm.binding.wifi: F1\n");
+    assert!(findings(&DuplicateBinding, &t).is_empty());
+
+    // A user binding reads the other binding's resource, so moving it
+    // would move the user's binding: the user's resource takes the key.
+    let t = settings_tree(
+        &format!("{UI}/60_keys"),
+        "bindsym $mod+Control+$wm.binding.screenshot exec mine\n",
+    );
+    t.file(xres, "wm.binding.wifi: Shift+Print\n");
+    let fallback = (
+        FixClass::Guided,
+        "No free key works for the other binding, so give your wm.binding.wifi the key F1: change `wm.binding.wifi: Shift+Print` to `wm.binding.wifi: F1` in ~/.config/regolith3/Xresources, so that the shipped bindsym Mod4+Shift+Print moves to bindsym Mod4+F1; put another free key there if you prefer.".to_owned(),
+        vec![splice(17..28, "Shift+Print", "F1")],
+    );
+    assert_eq!(fixes(&t), [fallback.clone(), fallback]);
+    // With the value continued on the next line, it is not rewritten
+    // either: the finding is left to the user.
+    t.file(xres, "wm.binding.wifi: Shift+\\\nPrint\n");
+    let left = fixes(&t);
+    assert!(!left.is_empty());
+    assert!(
+        left.iter()
+            .all(|(class, _, e)| *class == FixClass::ReportOnly && e.is_empty()),
+        "{left:#?}"
+    );
+
+    // Every key the fix could pick is taken: left to the user.
+    let mut taken = String::new();
+    for mods in ["", "Shift+", "Control+", "Control+Shift+"] {
+        for n in 1..=12 {
+            taken.push_str(&format!("bindsym $mod+{mods}F{n} nop\n"));
+        }
+    }
+    let t = settings_tree(&format!("{UI}/60_keys"), "");
+    t.file(xres, "wm.binding.screenshot: w\n")
+        .file("/usr/share/regolith/common/config.d/10_taken", &taken);
+    let left = fixes(&t);
+    assert!(!left.is_empty());
+    assert!(
+        left.iter()
+            .all(|(class, _, e)| *class == FixClass::ReportOnly && e.is_empty())
     );
 }
 
