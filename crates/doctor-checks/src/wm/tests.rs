@@ -1985,6 +1985,55 @@ fn a_shipped_binding_moves_off_the_users_key_through_its_resource() {
 }
 
 #[test]
+fn a_shipped_binding_moves_although_a_copy_that_moves_aside_reads_its_resource() {
+    // ethho, mustardamus: a user copy of the shipped partial reads the
+    // same resource. CFG-002 moves the copy aside in the same `fix` run,
+    // so its bindings do not count against the move; before, the move was
+    // offered only by the check after that run.
+    let xres = "/home/user/.config/regolith3/Xresources";
+    let shipped = "set_from_resource $wm.binding.wifi wm.binding.wifi w\n\
+         set_from_resource $wm.binding.screenshot wm.binding.screenshot Shift+Print\n\
+         bindsym $mod+$wm.binding.wifi exec wifi\n\
+         bindsym $mod+$wm.binding.screenshot exec shot\n";
+    let t = settings_tree(&format!("{UC}/60_keys"), "bindsym $mod+w layout tabbed\n");
+    t.file(&format!("{UC}/60_settings"), shipped);
+    let proposals = DuplicateBinding.fixes(&context(&t)).unwrap();
+    assert_eq!(proposals.len(), 2, "{proposals:#?}");
+    let append = FileEdit {
+        path: xres.to_owned(),
+        edit: Edit::Append {
+            line: b"wm.binding.wifi: F1\n".to_vec(),
+        },
+    };
+    assert_eq!(edits(&proposals), [vec![append.clone()], vec![append]]);
+    assert!(
+        proposals
+            .iter()
+            .all(|p| p.finding.fixes[0].class == FixClass::Guided)
+    );
+    // The copy is the one CFG-002 moves aside.
+    let copy = format!("{UC}/60_settings");
+    let moves = SameName.fixes(&context(&t)).unwrap();
+    let moved = |p: &Proposal| {
+        p.finding.evidence[0].path.as_deref() == Some(copy.as_str()) && p.repair != Repair::None
+    };
+    assert!(moves.iter().any(moved), "{moves:#?}");
+    // With the line written, no session reports the key, copy or not.
+    t.file(xres, "wm.binding.wifi: F1\n");
+    assert!(findings(&DuplicateBinding, &t).is_empty());
+    // A user file of its own that reads the resource still keeps the
+    // shipped binding where it is.
+    let t = settings_tree(&format!("{UC}/60_keys"), "bindsym $mod+w layout tabbed\n");
+    t.file(
+        &format!("{UC}/60_settings"),
+        "bindsym $mod+Shift+$wm.binding.wifi exec mine\n",
+    );
+    let proposals = DuplicateBinding.fixes(&context(&t)).unwrap();
+    assert!(!proposals.is_empty());
+    assert!(proposals.iter().all(|p| p.repair == Repair::None));
+}
+
+#[test]
 fn a_shipped_binding_stays_when_moving_it_is_not_the_users_choice_or_cannot_help() {
     let xres = "/home/user/.config/regolith3/Xresources";
     let report_only = |t: &TempTree| {
