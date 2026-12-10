@@ -989,11 +989,12 @@ Other keys may be added to these documents.
 
 ```
 regolith-doctor-gtk [--root DIR] [--home DIR] [--snapshot DIR] [--session i3|sway|both]
+regolith-doctor-gtk --help | --version
 ```
 
 `regolith-doctor-gtk` is a GTK 4 window over the same core as `regolith-doctor`: every finding, plan, transaction and explanation it shows comes from the core, in process, and it holds no check logic of its own. `regolith-doctor` itself does not link against GTK, so it keeps working when the graphical stack is what is broken. The window follows the desktop's GTK theme and runs in X11 and Wayland sessions alike. Each start opens its own window; a second instance does not join the first.
 
-`--root`, `--home` and `--snapshot` mean what they mean for the command line, and everything the window shows is computed for them. `--session` picks the session filter the window starts with (default `both`). `--user NAME` is accepted and exits with status 4: looking up another user is not implemented in the window yet. `--help` prints the usage text.
+`--root`, `--home` and `--snapshot` mean what they mean for the command line, and everything the window shows is computed for them. `--session` picks the session filter the window starts with (default `both`). `--user NAME` is accepted and exits with status 4: looking up another user is not implemented in the window yet. `--help` prints the usage text, and `--version` prints `regolith-doctor-gtk` and the version, the same version `regolith-doctor --version` prints; both exit 0 without opening a window.
 
 | Status | When |
 |---|---|

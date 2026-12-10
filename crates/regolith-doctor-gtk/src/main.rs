@@ -26,7 +26,7 @@ const NOT_IMPLEMENTED: u8 = 4;
 
 /// A window that shows what regolith-doctor finds and applies its fixes.
 #[derive(Debug, Parser)]
-#[command(name = "regolith-doctor-gtk", about)]
+#[command(name = "regolith-doctor-gtk", version, about)]
 struct Cli {
     /// Inspect the system rooted at DIR; every file is read relative to it
     #[arg(long, value_name = "DIR", default_value = "/")]
@@ -70,8 +70,8 @@ fn main() -> ExitCode {
     let cli = match Cli::try_parse() {
         Ok(cli) => cli,
         Err(e) => {
-            // Help goes to standard output and exits 0; usage errors exit
-            // with the doctor's usage status and open no window.
+            // Help and the version go to standard output and exit 0; usage
+            // errors exit with the doctor's usage status and open no window.
             let _ = e.print();
             return if e.use_stderr() {
                 ExitCode::from(USAGE)
@@ -164,11 +164,16 @@ mod tests {
     }
 
     #[test]
-    fn help_is_not_an_error_but_anything_else_unknown_is() {
+    fn help_and_version_are_not_errors_but_anything_else_unknown_is() {
         assert!(!parse(&["--help"]).unwrap_err().use_stderr());
+        let version = parse(&["--version"]).unwrap_err();
+        assert!(!version.use_stderr());
+        assert_eq!(
+            version.to_string(),
+            format!("regolith-doctor-gtk {}\n", env!("CARGO_PKG_VERSION"))
+        );
         for args in [
             &["--json"][..],
-            &["--version"],
             &["check"],
             &["--session", "gnome"],
             &["--root"],
