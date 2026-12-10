@@ -8,7 +8,8 @@
 //!   folder only, and `common-wm` lines i3 misreads. A program default the
 //!   system lacks is never proposed as an Xresources line.
 //! - KBD-004: user bindings that spell `Mod1` or `Mod4` out while the
-//!   modifier resources are swapped.
+//!   modifier resources are swapped, when neither `$mod` nor `$alt`
+//!   stands for that modifier.
 
 use doctor_core::fix::{Edit, FileEdit, Proposal};
 use doctor_core::program::{self, Program};
@@ -656,8 +657,10 @@ pub(super) fn literal_modifiers(cx: &Context, facts: &Facts) -> Vec<Proposal> {
     let mut findings = Vec::new();
     for config in &facts.configs {
         let resolved = resolve(&cx.fs, facts.world.home(), config.session);
-        // The resources that hold another value than the default layout's.
+        // The resources that hold another value than the default layout's,
+        // and the modifiers $mod and $alt stand for.
         let mut swapped = Vec::new();
+        let mut taken: Vec<String> = Vec::new();
         for (key, expected) in [("wm.mod", "Mod4"), ("wm.alt", "Mod1")] {
             let Some(var) = config
                 .variables
@@ -668,6 +671,7 @@ pub(super) fn literal_modifiers(cx: &Context, facts: &Facts) -> Vec<Proposal> {
                 continue;
             };
             let value = var.value.trim();
+            taken.push(value.to_owned());
             if value.eq_ignore_ascii_case(expected) {
                 continue;
             }
@@ -698,7 +702,10 @@ pub(super) fn literal_modifiers(cx: &Context, facts: &Facts) -> Vec<Proposal> {
             if !is_home(config, file) || binding.kind == BindKind::Bindswitch {
                 continue;
             }
-            let spelled = spelled_modifiers(config.raw(binding.file, binding.line));
+            // A modifier $mod or $alt stands for lands on their key: Super+L
+            // written out under `wm.alt: Mod4` is $alt+L, a choice.
+            let mut spelled = spelled_modifiers(config.raw(binding.file, binding.line));
+            spelled.retain(|m| !taken.iter().any(|t| t.eq_ignore_ascii_case(m)));
             if spelled.is_empty() {
                 continue;
             }

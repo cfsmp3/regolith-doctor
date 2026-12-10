@@ -796,14 +796,13 @@ fn the_lid_switch() {
 #[test]
 fn literal_modifiers_against_swapped_resources() {
     let t = tree(BOTH_INSTALLED);
-    t.file(
-        "/home/user/.config/regolith3/Xresources",
-        "wm.mod: Mod1\nwm.alt: Mod4\n",
-    )
-    .file(
-        &format!("{UI}/50_keys"),
-        "bindsym Mod4+F3 nop\nbindsym $mod+F4 nop\n",
-    );
+    // Only $mod moves to Alt: $mod and $alt are both Mod1, so a Super
+    // spelled out lands on a key no binding written with them uses.
+    t.file("/home/user/.config/regolith3/Xresources", "wm.mod: Mod1\n")
+        .file(
+            &format!("{UI}/50_keys"),
+            "bindsym Mod4+F3 nop\nbindsym $mod+F4 nop\nbindsym Mod1+F5 nop\n",
+        );
     let found = findings(&LiteralModifiers, &t);
     assert_eq!(
         summary(&found),
@@ -814,11 +813,23 @@ fn literal_modifiers_against_swapped_resources() {
             Some(1)
         )]
     );
-    assert_eq!(found[0].evidence.len(), 3);
+    assert_eq!(found[0].evidence.len(), 2);
     assert_eq!(
         found[0].evidence[1].path.as_deref(),
         Some("/home/user/.config/regolith3/Xresources")
     );
+    // Both swapped: Super is $alt now, and Super+L to lock the screen is
+    // the same key as $alt+l, a choice rather than a mistake; Alt is $mod.
+    t.file(
+        "/home/user/.config/regolith3/Xresources",
+        "wm.mod: Mod1\nwm.alt: Mod4\n",
+    );
+    assert!(findings(&LiteralModifiers, &t).is_empty());
+    t.file(
+        &format!("{US}/90_swaylock"),
+        "bindsym Mod4+L exec swaylock\n",
+    );
+    assert!(findings(&LiteralModifiers, &t).is_empty());
 }
 
 /// The tree of [`tree`] as a Fedora system: os-release, an rpm database
@@ -1462,7 +1473,7 @@ fn a_literal_modifier_against_the_default_of_a_resource() {
     assert_eq!(
         shown(&LiteralModifiers, &t),
         [format!(
-            "Warning bindsym Mod1+Mod4+F3 at {UI}/50_keys:1 spells out Mod4 and Mod1 while wm.mod is Mod1, so it lands on another key than the bindings written with $mod and $alt\n  at {UI}/50_keys:1\n  at - wm.mod is Mod1, the default of /usr/share/regolith/common/config.d/15_base:1\n  fix ReportOnly: Write $mod or $alt instead of the literal modifier.\n  repair None"
+            "Warning bindsym Mod1+Mod4+F3 at {UI}/50_keys:1 spells out Mod4 while wm.mod is Mod1, so it lands on another key than the bindings written with $mod and $alt\n  at {UI}/50_keys:1\n  at - wm.mod is Mod1, the default of /usr/share/regolith/common/config.d/15_base:1\n  fix ReportOnly: Write $mod or $alt instead of the literal modifier.\n  repair None"
         )]
     );
 }
