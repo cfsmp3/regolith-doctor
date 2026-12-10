@@ -307,10 +307,13 @@ pub fn validate(
         _ => files,
     };
     let mut rejected: HashMap<String, usize> = HashMap::new();
+    // The part of each message's line the window manager read, when known.
+    let mut parsed: Vec<Option<String>> = Vec::new();
     for raw in raw {
         if silenced_overwrite(&raw, defaults) {
             continue;
         }
+        let read = raw.parsed.clone();
         let mut message = attribute(raw, defaults, &mut sources, &mut rejected);
         if let (Some(staging), Some(names)) = (&staging, &names) {
             staging.map_back(names, &mut message);
@@ -324,19 +327,25 @@ pub fn validate(
         });
         if !repeat {
             result.messages.push(message);
+            parsed.push(read);
         }
     }
     let changed = Changed::of(config);
-    for message in &mut result.messages {
-        let places = message
+    for (message, read) in result.messages.iter_mut().zip(&parsed) {
+        let attributed = message
             .path
             .clone()
             .zip(message.line)
-            .into_iter()
-            .chain(message.related.iter().map(|o| (o.path.clone(), o.line)));
+            .map(|(path, line)| (path, line, read.as_deref()));
+        let places = attributed.into_iter().chain(
+            message
+                .related
+                .iter()
+                .map(|o| (o.path.clone(), o.line, None)),
+        );
         message.resource_defaults = places
             .into_iter()
-            .any(|(path, line)| changed.used_at(config, fs, &path, line));
+            .any(|(path, line, read)| changed.used_at(config, fs, &path, line, read));
     }
     Ok(result)
 }
@@ -803,6 +812,9 @@ struct Raw {
     file: Option<String>,
     /// The line number the program printed.
     wm_line: Option<u32>,
+    /// i3 parse errors: the line as i3 read it, variables replaced, up to
+    /// the end of the word its parser stopped at.
+    parsed: Option<String>,
     detail: Detail,
 }
 
@@ -834,6 +846,7 @@ impl Raw {
             text: text.into(),
             file: None,
             wm_line: None,
+            parsed: None,
             detail: Detail::None,
         }
     }
@@ -891,6 +904,7 @@ fn parse_i3(output: &Output, root: &str) -> (Vec<String>, Vec<Raw>) {
             }
             let mut raw = Raw::new(Kind::ParseError, error);
             let mut above = None;
+            let mut above_text = "";
             while at < lines.len() {
                 let Some(next) = i3_body(&lines[at]).strip_prefix("ERROR: CONFIG: ") else {
                     break;
@@ -902,11 +916,12 @@ fn parse_i3(output: &Output, root: &str) -> (Vec<String>, Vec<Raw>) {
                 if let Some(file) = next.strip_prefix("(in file ") {
                     raw.file = Some(file.strip_suffix(')').unwrap_or(file).to_owned());
                 } else if let Some(context) = next.strip_prefix("Line ") {
-                    above = context
-                        .split_once(':')
-                        .and_then(|(n, _)| n.trim().parse::<u32>().ok());
+                    let (number, text) = context.split_once(':').unwrap_or((context, ""));
+                    above = number.trim().parse::<u32>().ok();
+                    above_text = text.strip_prefix(' ').unwrap_or(text);
                 } else if raw.wm_line.is_none() && next.bytes().all(|b| b == b' ' || b == b'^') {
                     raw.wm_line = above;
+                    raw.parsed = parsed_part(above_text, next);
                 }
             }
             messages.push(raw);
@@ -941,6 +956,18 @@ fn parse_i3(output: &Output, root: &str) -> (Vec<String>, Vec<Raw>) {
         }
     }
     (files, messages)
+}
+
+/// The part of an i3 error line its parser read: up to the end of the word
+/// at the first `^` of the marker line, which i3 prints after ten blanks
+/// (the width of `Line %3d: `), one marker character per byte of the line.
+fn parsed_part(line: &str, marker: &str) -> Option<String> {
+    let at = marker.get(10..)?.find('^')?;
+    let end = line
+        .get(at..)?
+        .find([' ', '\t'])
+        .map_or(line.len(), |n| at + n);
+    Some(line[..end].to_owned())
 }
 
 /// `state mask 0xM with keysym K, command "C"` (or `with keycode K`).
@@ -1340,8 +1367,18 @@ impl Changed {
     }
 
     /// Whether the line of `path` starting at physical line `line` uses a
-    /// changed variable.
-    fn used_at(&self, config: &Config, fs: &RootFs, path: &str, line: u32) -> bool {
+    /// changed variable. With `read`, the part of the line the window
+    /// manager read with the default values (an i3 parse error stops at
+    /// the end of it): when the line starts with that text, no variable
+    /// changed it, and only a variable in it would count.
+    fn used_at(
+        &self,
+        config: &Config,
+        fs: &RootFs,
+        path: &str,
+        line: u32,
+        read: Option<&str>,
+    ) -> bool {
         if !self.names.iter().any(|(_, changed)| *changed) {
             return false;
         }
@@ -1353,9 +1390,13 @@ impl Changed {
                 f.path == path || (real.is_some() && fs.canonical(&f.path).ok().flatten() == real)
             })
             .and_then(|file| file.lines.iter().find(|l| l.first == line))
-            .map(|l| &l.text)
+            .map(|l| l.text.as_str())
         else {
             return false;
+        };
+        let text = match read {
+            Some(read) if text.starts_with(read) => read,
+            _ => text,
         };
         text.match_indices('$').any(|(at, _)| {
             let after = &text[at + 1..];
@@ -1444,6 +1485,27 @@ mod tests {
             "Duplicate keybinding in config file: state mask 0x40 with keysym Return, command \"nop mine\""
         );
         assert_eq!(raw[3].file.as_deref(), Some("/u/sub"));
+    }
+
+    #[test]
+    fn the_part_of_an_i3_error_line_its_parser_read() {
+        let line = "for_window [app_id=\"x\"] move to workspace 9";
+        let marker = format!("{}{}", " ".repeat(22), "^".repeat(33));
+        assert_eq!(
+            parsed_part(line, &marker).as_deref(),
+            Some("for_window [app_id=\"x\"]")
+        );
+        // The last word runs to the end of the line; a tab ends a word.
+        let marker = format!("{}^^", " ".repeat(13));
+        assert_eq!(parsed_part("ab cd", &marker).as_deref(), Some("ab cd"));
+        assert_eq!(
+            parsed_part("a\tb", &format!("{}^", " ".repeat(10))).as_deref(),
+            Some("a")
+        );
+        // No marker, or one past the line, tells nothing.
+        assert_eq!(parsed_part("ab", "    "), None);
+        assert_eq!(parsed_part("ab", &" ".repeat(12)), None);
+        assert_eq!(parsed_part("ab", &format!("{}^", " ".repeat(15))), None);
     }
 
     #[test]
@@ -2525,7 +2587,8 @@ bindsym Ctrl+Mod1+t exec --no-startup-id systemd-run --user --scope $wm.program.
              include /etc/x\n\
              include /etc/locked\n\
              set_from_resource $gap wm.gaps 4\n\
-             set $mod Mod4\n",
+             set $mod Mod4\n\
+             for_window [app_id=\"x\"] move to workspace $gap\n",
         )
         .file("/home/u/.Xresources", "wm.gaps: 9\n")
         .file("/etc/other", "y\n")
@@ -2546,7 +2609,7 @@ bindsym Ctrl+Mod1+t exec --no-startup-id systemd-run --user --scope $wm.program.
 12/04/26 01:07:46 - ERROR: CONFIG: Expected one of these tokens: <end>, '#'
 12/04/26 01:07:46 - ERROR: CONFIG: (in file /etc/regolith/i3/config)
 12/04/26 01:07:46 - ERROR: CONFIG: Line   3: frobnicate 9
-12/04/26 01:07:46 - ERROR: CONFIG:           ^^^^^^^^^^^^^^
+12/04/26 01:07:46 - ERROR: CONFIG:                      ^
 12/04/26 01:07:46 - ERROR: CONFIG:           ^^^^^^^^^^^^^^
 12/04/26 01:07:46 - ERROR: CONFIG: Expected one of these tokens: <string>
 12/04/26 01:07:46 - ERROR: CONFIG: Line   1: x
@@ -2555,6 +2618,11 @@ bindsym Ctrl+Mod1+t exec --no-startup-id systemd-run --user --scope $wm.program.
 12/04/26 01:07:46 - ERROR: CONFIG: (in file /etc/other)
 12/04/26 01:07:46 - ERROR: CONFIG: Line   1: y
 12/04/26 01:07:46 - ERROR: CONFIG:           ^
+12/04/26 01:07:46 - ERROR: CONFIG: Expected one of these tokens: 'class', ']'
+12/04/26 01:07:46 - ERROR: CONFIG: (in file /etc/regolith/i3/config)
+12/04/26 01:07:46 - ERROR: CONFIG: Line   9: set $mod Mod4
+12/04/26 01:07:46 - ERROR: CONFIG: Line  10: for_window [app_id="x"] move to workspace 9
+12/04/26 01:07:46 - ERROR: CONFIG:                       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 12/04/26 01:07:47 - ERROR: Duplicate keybinding in config file:
   state mask 0x40 with keysym Return, command "nop two"
 12/04/26 01:07:47 - ERROR: Duplicate keybinding in config file:
@@ -2612,6 +2680,13 @@ exit 1"#,
                     "CONFIG: Expected one of these tokens: <end>".to_owned()
                 ),
                 (
+                    Kind::ParseError,
+                    root(),
+                    Some(10),
+                    vec![],
+                    "CONFIG: Expected one of these tokens: 'class', ']'".to_owned()
+                ),
+                (
                     Kind::Duplicate,
                     root(),
                     Some(4),
@@ -2650,7 +2725,9 @@ exit 1"#,
                 ),
             ]
         );
-        // Only the line using the resource the user changed is marked.
+        // Only the line using the resource the user changed is marked,
+        // and of a parse error only when i3 stopped at or after the
+        // variable: line 10 uses it too, but i3 rejects `app_id` before it.
         let noted: Vec<bool> = validation
             .messages
             .iter()
@@ -2658,7 +2735,9 @@ exit 1"#,
             .collect();
         assert_eq!(
             noted,
-            [false, true, false, false, false, false, false, false, false]
+            [
+                false, true, false, false, false, false, false, false, false, false
+            ]
         );
     }
 

@@ -664,7 +664,7 @@ Every message gets a `path` and a `line`, the file and the first physical line o
 - For `directory` and `unreadable`, `path` is where the include led, `line` is `null`, and the include line is `related`.
 - A sway `bar-id` is the `id` line inside the bar block.
 
-A message whose `path` and `line` are the first evidence of a CFG-001, CFG-004, CFG-007 or CFG-014 finding for the same session gets that check's id as `reported_by` (`directory` and `unreadable` compare the path alone). A message whose line, or one of its `related` lines, uses a `set_from_resource` variable whose value for the session differs from its default gets `resource_defaults: true`: neither checker reads the user's resources, so it judged the line with the default. CFG-011 reports the messages with neither.
+A message whose `path` and `line` are the first evidence of a CFG-001, CFG-004, CFG-007 or CFG-014 finding for the same session gets that check's id as `reported_by` (`directory` and `unreadable` compare the path alone). A message whose line, or one of its `related` lines, uses a `set_from_resource` variable whose value for the session differs from its default gets `resource_defaults: true`: neither checker reads the user's resources, so it judged the line with the default. Of the line of an i3 parse error, only the part i3 read counts, up to the end of the word at the first `^` of its marker, when the file's line starts with that text (no variable changed it): a variable after it cannot change the error. CFG-011 reports the messages with neither.
 
 ### Output
 
