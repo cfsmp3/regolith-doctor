@@ -1908,3 +1908,108 @@ fn a_quoted_variable_whose_value_holds_the_quote_breaks_an_exec_line() {
         .collect();
     assert_eq!(sessions, [vec![Session::I3], vec![Session::Sway]]);
 }
+
+/// Shipped settings bindings whose keys come from resources, as in
+/// `60_config_keybindings`, and a shipped one with a literal key.
+fn settings_tree(user_file: &str, user: &str) -> TempTree {
+    let t = tree(BOTH_INSTALLED);
+    t.file(
+        "/usr/share/regolith/common/config.d/60_settings",
+        "set_from_resource $wm.binding.wifi wm.binding.wifi w\n\
+         set_from_resource $wm.binding.screenshot wm.binding.screenshot Shift+Print\n\
+         bindsym $mod+$wm.binding.wifi exec wifi\n\
+         bindsym $mod+$wm.binding.screenshot exec shot\n",
+    )
+    .file(user_file, user);
+    t
+}
+
+/// The edits of each proposal.
+fn edits(proposals: &[Proposal]) -> Vec<Vec<FileEdit>> {
+    proposals
+        .iter()
+        .map(|p| match &p.repair {
+            Repair::Edits(edits) => edits.clone(),
+            _ => Vec::new(),
+        })
+        .collect()
+}
+
+#[test]
+fn a_shipped_binding_moves_off_the_users_key_through_its_resource() {
+    let xres = "/home/user/.config/regolith3/Xresources";
+    // A common user file: i3 keeps the shipped binding read first, sway
+    // the user's, with a swaynag; both clear when the shipped binding
+    // moves, and both sessions' fixes write the same line.
+    let t = settings_tree(&format!("{UC}/60_keys"), "bindsym $mod+w layout tabbed\n");
+    let proposals = DuplicateBinding.fixes(&context(&t)).unwrap();
+    assert_eq!(proposals.len(), 2);
+    let append = FileEdit {
+        path: xres.to_owned(),
+        edit: Edit::Append {
+            line: b"wm.binding.wifi: F1\n".to_vec(),
+        },
+    };
+    assert_eq!(edits(&proposals), [vec![append.clone()], vec![append]]);
+    assert_eq!(proposals[0].finding.fixes[0].class, FixClass::Guided);
+    assert_eq!(
+        proposals[0].finding.fixes[0].summary,
+        "Move the shipped binding off the key through its resource: add `wm.binding.wifi: F1` to ~/.config/regolith3/Xresources, so that the user binding keeps bindsym Mod4+w and the shipped one moves to bindsym Mod4+F1 (in every session that reads the resource); put another free key there if you prefer."
+    );
+    // With the line written, neither session reports the key.
+    t.file(xres, "wm.binding.wifi: F1\n");
+    assert!(findings(&DuplicateBinding, &t).is_empty());
+
+    // Two clashes of an i3 file: two resources, two keys.
+    let t = settings_tree(
+        &format!("{UI}/60_keys"),
+        "bindsym $mod+w layout tabbed\nbindsym $mod+Shift+Print exec mine\n",
+    );
+    let lines: Vec<Vec<u8>> = edits(&DuplicateBinding.fixes(&context(&t)).unwrap())
+        .into_iter()
+        .flatten()
+        .map(|e| match e.edit {
+            Edit::Append { line } => line,
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        lines,
+        [
+            b"wm.binding.wifi: F1\n".to_vec(),
+            b"wm.binding.screenshot: F2\n".to_vec()
+        ]
+    );
+    t.file(xres, "wm.binding.wifi: F1\nwm.binding.screenshot: F2\n");
+    assert!(findings(&DuplicateBinding, &t).is_empty());
+}
+
+#[test]
+fn a_shipped_binding_stays_when_moving_it_is_not_the_users_choice_or_cannot_help() {
+    let xres = "/home/user/.config/regolith3/Xresources";
+    let report_only = |t: &TempTree| {
+        let proposals = DuplicateBinding.fixes(&context(t)).unwrap();
+        assert!(!proposals.is_empty());
+        assert!(proposals.iter().all(|p| p.repair == Repair::None));
+    };
+    // The user set the resource to that key: their choice stays.
+    let t = settings_tree(&format!("{UI}/60_keys"), "bindsym $mod+w layout tabbed\n");
+    t.file(xres, "wm.binding.wifi: w\n");
+    report_only(&t);
+    // A user binding reads the resource too, so it would move as well.
+    let t = settings_tree(
+        &format!("{UI}/60_keys"),
+        "bindsym $mod+w layout tabbed\nbindsym $mod+Shift+$wm.binding.wifi exec mine\n",
+    );
+    report_only(&t);
+    // Every key the fix could pick is taken.
+    let mut taken = String::new();
+    for mods in ["", "Shift+", "Control+", "Control+Shift+"] {
+        for n in 1..=12 {
+            taken.push_str(&format!("bindsym $mod+{mods}F{n} nop\n"));
+        }
+    }
+    let t = settings_tree(&format!("{UI}/60_keys"), "bindsym $mod+w layout tabbed\n");
+    t.file("/usr/share/regolith/common/config.d/10_taken", &taken);
+    report_only(&t);
+}
