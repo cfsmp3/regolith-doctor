@@ -479,6 +479,47 @@ fn the_other_shipped_binding_moves_so_that_the_users_key_stays() {
         "{left:#?}"
     );
 
+    // Seen live (ethho): the user left `wm.binding.up` and
+    // `wm.binding.down` empty and put `left` on j. i3 takes the next word of
+    // each line for the key, so the two focus bindings meet on `focus`; the
+    // fix gives the user's empty line a key and says it was left empty.
+    // sway uses the default j for `down`, on the user's `left`: `down`
+    // moves through its resource, and the fix says that too.
+    let t = tree(BOTH_INSTALLED);
+    t.file(
+        "/usr/share/regolith/common/config.d/30_navigation",
+        "set_from_resource $wm.binding.left wm.binding.left h\n\
+         set_from_resource $wm.binding.up wm.binding.up k\n\
+         set_from_resource $wm.binding.down wm.binding.down j\n\
+         bindsym $mod+$wm.binding.left focus left\n\
+         bindsym $mod+$wm.binding.down focus down\n\
+         bindsym $mod+$wm.binding.up focus up\n",
+    )
+    .file(
+        xres,
+        "wm.binding.up:\nwm.binding.down:\nwm.binding.left: j\n",
+    );
+    let empty = "an empty value unbinds nothing (i3 takes the next word of each line that reads it for the key, sway uses the default key)";
+    assert_eq!(
+        fixes(&t),
+        [
+            (
+                FixClass::Guided,
+                format!(
+                    "You left wm.binding.up empty, but {empty}, and the other binding's key is not a resource left at its default, so give your wm.binding.up the key F1: change `wm.binding.up:` to `wm.binding.up: F1` in ~/.config/regolith3/Xresources, so that the shipped bindsym Mod4+focus moves to bindsym Mod4+F1; put another free key there if you prefer."
+                ),
+                vec![splice(14..14, "", "F1")],
+            ),
+            (
+                FixClass::Guided,
+                format!(
+                    "Move the shipped bindsym Mod4+j to bindsym Mod4+F2 through its resource: you left wm.binding.down empty, but {empty}, so add `wm.binding.down: F2` to ~/.config/regolith3/Xresources, so that your wm.binding.left: j keeps its key; put another free key there if you prefer."
+                ),
+                vec![append("wm.binding.down: F2\n")],
+            ),
+        ]
+    );
+
     // Every key the fix could pick is taken: left to the user.
     let mut taken = String::new();
     for mods in ["", "Shift+", "Control+", "Control+Shift+"] {
