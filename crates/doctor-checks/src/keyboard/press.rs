@@ -197,6 +197,7 @@ mod tests {
             written: String::new(),
             combo: String::new(),
             keysym: Some(keysym),
+            keycode: None,
             mods,
             release: false,
             locked: false,
