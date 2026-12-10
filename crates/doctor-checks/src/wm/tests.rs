@@ -446,6 +446,32 @@ fn resources_that_name_no_key_are_rekeyed_only_where_i3_counts_them_as_one() {
         "wm.binding.launcher.cmd: none\nwm.binding.bluetooth: off\n",
     );
     assert!(findings(&DuplicateBinding, &t).is_empty());
+
+    // Seen live (elyoni, Regolith 3.5): sway-regolith binds nothing on the
+    // key `none` (its patch 10-bind-none-disables-binding logs "contains
+    // the key none, nothing to do"), so sway has no finding; i3's
+    // duplicate stays. A key sway-regolith does not know either is still
+    // rejected.
+    t.file(
+        xres,
+        "wm.binding.launcher.cmd: none\nwm.binding.bluetooth: none\n",
+    )
+    .file(
+        "/usr/bin/sway",
+        "\0bindsym - %s contains the key none, nothing to do\0",
+    );
+    let sessions = |t: &TempTree| -> Vec<Vec<Session>> {
+        findings(&DuplicateBinding, t)
+            .into_iter()
+            .map(|f| f.sessions)
+            .collect()
+    };
+    assert_eq!(sessions(&t), [vec![Session::I3]]);
+    t.file(
+        xres,
+        "wm.binding.launcher.cmd: nosuchkey\nwm.binding.bluetooth: nosuchkey\n",
+    );
+    assert_eq!(sessions(&t), [vec![Session::I3], vec![Session::Sway]]);
 }
 
 #[test]

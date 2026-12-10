@@ -211,6 +211,33 @@ pub(crate) fn combo(binding: &Binding) -> String {
     format!("{} {keys}{mode}", binding.kind.as_str())
 }
 
+/// What sway-regolith logs for a key combination holding the key `none`
+/// (its patch 10-bind-none-disables-binding, from 1.11.2-2): the line binds
+/// nothing and draws no error, so `none` switches a binding off.
+const SWAY_NONE_OFF: &[u8] = b"contains the key none, nothing to do";
+
+/// Whether the installed sway takes the key `none` as a binding switched
+/// off, as sway-regolith does, rather than rejecting the line (`Unknown key
+/// or button 'none'`, and the swaynag), as upstream sway does: its binary
+/// holds the patch's message. Unknown (no binary) counts as upstream.
+pub(crate) fn sway_switches_none_off(fs: &doctor_core::RootFs) -> bool {
+    fs.read("/usr/bin/sway")
+        .ok()
+        .flatten()
+        .is_some_and(|bytes| {
+            bytes
+                .windows(SWAY_NONE_OFF.len())
+                .any(|w| w == SWAY_NONE_OFF)
+        })
+}
+
+/// Whether a key is `none` (in any letter case), the key that switches a
+/// binding off: i3 leaves a binding on it unbound without an error, and so
+/// does sway-regolith ([`sway_switches_none_off`]).
+pub(crate) fn is_none_key(key: &str) -> bool {
+    key.eq_ignore_ascii_case("none")
+}
+
 /// The session's name for people.
 pub(crate) fn session_name(session: Session) -> &'static str {
     match session {
