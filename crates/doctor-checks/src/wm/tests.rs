@@ -335,6 +335,45 @@ fn shipped_bindings_the_users_resources_put_on_one_key() {
 }
 
 #[test]
+fn a_later_shipped_sway_binding_with_no_warn_draws_no_overwrite() {
+    // The shipped grimshot partial: with `wm.mod: Mod1`, `$mod+Print` is
+    // Alt+Print, which the later `--no-warn` line replaces silently.
+    let grimshot = "/usr/share/regolith/sway/config.d/80_grimshot";
+    let shots = |flag: &str| {
+        let t = tree(BOTH_INSTALLED);
+        t.file(
+            grimshot,
+            format!(
+                "set_from_resource $wm.binding.screenshot.window wm.binding.screenshot.window Print\n\
+                 bindsym $mod+$wm.binding.screenshot.window exec grimshot copy active\n\
+                 set_from_resource $wm.binding.screenshot.save_window wm.binding.screenshot.save_window Alt+Print\n\
+                 bindsym{flag} $wm.binding.screenshot.save_window exec grimshot --notify save active\n"
+            ),
+        )
+        .file("/home/user/.config/regolith3/Xresources", "wm.mod: Mod1\n");
+        t
+    };
+    assert!(findings(&DuplicateBinding, &shots(" --no-warn")).is_empty());
+    // Without the flag sway warns about the overwrite.
+    let found = findings(&DuplicateBinding, &shots(""));
+    assert_eq!(
+        summary(&found),
+        [(
+            Severity::Warning,
+            vec![Session::Sway],
+            grimshot.to_owned(),
+            Some(4)
+        )]
+    );
+    assert_eq!(
+        found[0].message,
+        format!(
+            "bindsym Mod1+Print at the shipped {grimshot}:4 overwrites the shipped binding at {grimshot}:2 because the user's resources (wm.mod) put both bindings on the same key, and sway shows a swaynag warning about it at every login"
+        )
+    );
+}
+
+#[test]
 fn same_names_load_on_top_and_move_aside() {
     let t = tree(BOTH_INSTALLED);
     t.file(&format!("{UI}/70_bar"), "bar {\n}\n");
