@@ -40,6 +40,37 @@ fn help_goes_to_standard_output() {
 }
 
 #[test]
+fn the_version_goes_to_standard_output_and_is_the_command_lines() {
+    let out = window(&["--version"]);
+    assert_eq!(out.status.code(), Some(0));
+    // Both programs take the workspace's version, which the command line
+    // prints as `regolith-doctor <version>`.
+    let manifest = |path: &str| {
+        std::fs::read_to_string(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(path)).unwrap()
+    };
+    for crate_manifest in ["Cargo.toml", "../regolith-doctor/Cargo.toml"] {
+        assert!(
+            manifest(crate_manifest)
+                .lines()
+                .any(|l| l == "version.workspace = true"),
+            "{crate_manifest}"
+        );
+    }
+    let workspace = manifest("../../Cargo.toml");
+    let version = workspace
+        .lines()
+        .skip_while(|l| *l != "[workspace.package]")
+        .find_map(|l| l.strip_prefix("version = "))
+        .unwrap()
+        .trim_matches('"');
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        format!("regolith-doctor-gtk {version}\n")
+    );
+    assert!(out.stderr.is_empty(), "{}", stderr(&out));
+}
+
+#[test]
 fn usage_errors_exit_three_and_say_why() {
     let root = fixture();
     let root = root.to_str().unwrap();
