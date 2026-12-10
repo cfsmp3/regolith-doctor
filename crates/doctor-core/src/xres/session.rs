@@ -25,7 +25,8 @@
 //!    value turned into `'`.
 //!
 //! The look is the folder `regolith.look.path` names when that is an
-//! existing directory, otherwise the default look: the newest folder of
+//! existing directory (a relative path from the home, where the session
+//! scripts run), otherwise the default look: the newest folder of
 //! `/usr/share/regolith-look` by birth time (by modification time when
 //! some folder has no birth time), or `/usr/share/regolith-look/default`
 //! when there is none. The i3 session finds the setting with the resource
@@ -360,7 +361,9 @@ impl Resolver<'_> {
     }
 
     /// The folder for a setting (or its absence): the setting's path when
-    /// it is an existing directory, otherwise the default look.
+    /// it is an existing directory, otherwise the default look. The
+    /// session scripts test the path with `[ -d ]` from their working
+    /// directory, the home, so a relative path is read from there.
     fn choose_look(
         &self,
         setting: Option<Definition>,
@@ -369,7 +372,12 @@ impl Resolver<'_> {
         let as_dir = setting_path
             .as_deref()
             .and_then(|p| std::str::from_utf8(p).ok())
-            .and_then(cpp::normalize)
+            .filter(|p| !p.is_empty())
+            .and_then(|p| match (p.starts_with('/'), self.home) {
+                (true, _) => cpp::resolve(self.fs, p),
+                (false, Some(home)) => cpp::resolve(self.fs, &home.join(p)),
+                (false, None) => None,
+            })
             .filter(|p| self.kind(p) == FileKind::Dir);
         let (from_setting, candidate) = match as_dir {
             Some(dir) => (true, dir),
@@ -579,6 +587,44 @@ mod tests {
         assert_eq!(value(&sway, "wm.gaps.inner.size").as_deref(), Some("7"));
         assert_eq!(value(&sway, "wm.only.a").as_deref(), Some("1"));
         assert_eq!(sway.looks.len(), 2);
+    }
+
+    #[test]
+    fn a_relative_look_path_is_read_from_the_home() {
+        let tree = tree();
+        tree.file(
+            &format!("{HOME}/.config/regolith3/Xresources"),
+            "regolith.look.path: .config/regolith3/looks/jb\n",
+        );
+        tree.file(
+            &format!("{HOME}/.config/regolith3/looks/jb/root"),
+            "regolith.look: jb\n",
+        );
+        let (i3, sway) = both(&tree);
+        for session in [&i3, &sway] {
+            assert!(session.look().from_setting);
+            assert_eq!(value(session, "regolith.look").as_deref(), Some("jb"));
+            assert_eq!(
+                session.look().root,
+                Some(format!("{HOME}/.config/regolith3/looks/jb/root"))
+            );
+        }
+        // Without a home there is nothing to read it from.
+        tree.file(
+            "/etc/X11/Xresources/zz",
+            "regolith.look.path: .config/regolith3/looks/jb\n",
+        );
+        let fs = RootFs::new(tree.root()).unwrap();
+        let none = resolve(&fs, None, Session::I3);
+        assert!(none.look().setting.is_some());
+        assert!(!none.look().from_setting);
+        // Nor does an empty or missing relative path name a folder.
+        tree.file(
+            &format!("{HOME}/.config/regolith3/Xresources"),
+            "regolith.look.path: looks/gone\n",
+        );
+        let (i3, _) = both(&tree);
+        assert!(!i3.look().from_setting);
     }
 
     #[test]

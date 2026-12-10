@@ -108,7 +108,7 @@ xres_checks! {
     /// XRES-006: the look, a wallpaper or another file a look setting
     /// names cannot load. See
     /// `docs/checks/XRES-006.md`.
-    LookProblem = 6, ReportOnly, "Selected look or a file a look setting names cannot load", look::run;
+    LookProblem = 6, Guided, "Selected look or a file a look setting names cannot load", look::run, fixes: look::fixes;
     /// XRES-007: workspace names that break their workspace. See
     /// `docs/checks/XRES-007.md`.
     WorkspaceName = 7, Guided, "Workspace names that break workspace keys", workspaces::run, fixes: workspaces::fixes;

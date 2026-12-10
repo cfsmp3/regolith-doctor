@@ -849,6 +849,160 @@ fn terminal_profile_keys_are_known_and_their_dconf_values_checked() {
 }
 
 #[test]
+fn a_look_root_whose_include_is_missing_stops_the_session() {
+    // jbylsma--dotfiles: a relative look path, which the session reads from
+    // the home, and a root whose includes were written relative to
+    // ~/.config/regolith3/Xresources.d. That folder does not exist, so the
+    // preprocessor finds none of them and the session never starts.
+    let tree = Tree::new("look-root-include");
+    let look = "/home/user/.config/regolith3/looks/jb";
+    let root = format!("{look}/root");
+    tree.file(USER_FILE, "regolith.look.path: .config/regolith3/looks/jb\n")
+        .file(
+            &root,
+            "regolith.look: jb\n! Relative paths from $HOME/.config/regolith3/Xresources.d\n#include \"../looks/jb/i3xrocks\"\n# include \"../shared/colors\"\n#include \"wm\"\n#include <angled>\n",
+        )
+        .file(&format!("{look}/i3xrocks"), "i3xrocks.x: 1\n")
+        .file(&format!("{look}/wm"), "wm.y: 1\n")
+        .file("/home/user/.config/regolith3/shared/colors", "wm.z: 1\n");
+    let (_, json) = tree.json(&["check", "--id", "XRES-006"]);
+    let found = json["findings"].as_array().unwrap();
+    assert_eq!(found.len(), 1, "{found:?}");
+    let message = found[0]["message"].as_str().unwrap();
+    assert_eq!(found[0]["severity"], "error");
+    assert_eq!(found[0]["sessions"].to_string(), r#"["i3","sway"]"#);
+    assert_eq!(found[0]["fixes"][0]["class"], "guided");
+    for part in [
+        "selects /home/user/.config/regolith3/looks/jb (the session reads a relative path from the home folder)",
+        "`#include \"../looks/jb/i3xrocks\"` at /home/user/.config/regolith3/looks/jb/root:3",
+        "~/.config/regolith3/Xresources.d",
+        "no session starts",
+    ] {
+        assert!(message.contains(part), "{part}: {message}");
+    }
+    assert_eq!(found[0]["evidence"][1]["line"], 3);
+    let out = tree.doctor(&["fix", "--yes", "--id", "XRES-006"], "");
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert_eq!(
+        String::from_utf8(tree.read(&root)).unwrap(),
+        "regolith.look: jb\n! Relative paths from $HOME/.config/regolith3/Xresources.d\n#include \"i3xrocks\"\n# include \"/home/user/.config/regolith3/shared/colors\"\n#include \"wm\"\n#include <angled>\n"
+    );
+    // The angled include stops it now: nothing to rewrite, the advice only.
+    let (_, json) = tree.json(&["check", "--id", "XRES-006"]);
+    let found = json["findings"].as_array().unwrap();
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(
+        found[0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("`#include <angled>` at /home/user/.config/regolith3/looks/jb/root:6"),
+        "{found:?}"
+    );
+    assert_eq!(found[0]["fixes"][0]["class"], "report-only");
+    // An absolute look path gets no note, and a target nobody can find
+    // the advice only.
+    tree.file(USER_FILE, format!("regolith.look.path: {look}\n"));
+    tree.file(&root, "regolith.look: jb\n#include \"../gone\"\n");
+    let (_, json) = tree.json(&["check", "--id", "XRES-006"]);
+    let found = json["findings"].as_array().unwrap();
+    assert_eq!(found.len(), 1, "{found:?}");
+    let message = found[0]["message"].as_str().unwrap();
+    assert!(!message.contains("relative path"), "{message}");
+    assert_eq!(found[0]["fixes"][0]["class"], "report-only");
+    assert!(
+        found[0]["fixes"][0]["summary"]
+            .as_str()
+            .unwrap()
+            .starts_with("Correct the include target"),
+        "{found:?}"
+    );
+}
+
+#[test]
+fn a_terminal_value_dconf_refuses_stops_the_session_at_the_first_login() {
+    // eriktok--dotnet-i3: two lines of ~/.Xresources glued by a missing
+    // newline. The terminal profile script's `dconf write` refuses the
+    // value, and the session start script stops with it.
+    let tree = Tree::new("terminal-login");
+    let xresources = "/home/user/.Xresources";
+    tree.file(
+        xresources,
+        "gnome.terminal.use-transparent-background: falseregolith.wallpaper.file: ~/w.jpg\n",
+    )
+    .file(
+        "/usr/share/regolith-ftue/regolith-init-term-profile",
+        "#!/bin/sh\n",
+    )
+    .file("/usr/bin/gnome-terminal", "");
+    let (_, json) = tree.json(&["check", "--id", "XRES-005"]);
+    let found = json["findings"].as_array().unwrap();
+    assert_eq!(found.len(), 1, "{found:?}");
+    let message = found[0]["message"].as_str().unwrap();
+    assert_eq!(found[0]["severity"], "error");
+    assert_eq!(found[0]["fixes"][0]["class"], "guided");
+    for part in [
+        "not `falseregolith.wallpaper.file: ~/w.jpg`",
+        "while ~/.config/regolith3/flags does not exist",
+        "no session starts",
+        "a line break is missing before `regolith.wallpaper.file: ~/w.jpg`",
+    ] {
+        assert!(message.contains(part), "{part}: {message}");
+    }
+    let out = tree.doctor(&["fix", "--yes", "--id", "XRES-005"], "");
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(
+        String::from_utf8(tree.read(xresources)).unwrap(),
+        "gnome.terminal.use-transparent-background: false\nregolith.wallpaper.file: ~/w.jpg\n"
+    );
+    assert!(of_check(&tree, "XRES-005").is_empty());
+
+    // A number glued to the next line is split as well.
+    tree.file(
+        xresources,
+        "gnome.terminal.background-transparency-percent: 10gnome.terminal.audible-bell: true\n",
+    );
+    tree.doctor(&["fix", "--yes", "--id", "XRES-005"], "");
+    assert_eq!(
+        String::from_utf8(tree.read(xresources)).unwrap(),
+        "gnome.terminal.background-transparency-percent: 10\ngnome.terminal.audible-bell: true\n"
+    );
+
+    // Once the look was applied (the flags folder exists), only a refresh
+    // runs the script: a warning. A value that is not glued is removed, so
+    // that the script's default applies; set twice, it is left to the user.
+    std::fs::create_dir_all(tree.host("/home/user/.config/regolith3/flags")).unwrap();
+    tree.file(xresources, "gnome.terminal.audible-bell: yes\n");
+    let (_, json) = tree.json(&["check", "--id", "XRES-005"]);
+    let message = json["findings"][0]["message"].as_str().unwrap().to_owned();
+    assert!(message.contains("`regolith-look refresh`"), "{message}");
+    assert_eq!(
+        of_check(&tree, "XRES-005"),
+        [graded_line("warning", 1, "guided")]
+    );
+    tree.doctor(&["fix", "--yes", "--id", "XRES-005"], "");
+    assert_eq!(tree.read(xresources), b"");
+    tree.file(xresources, "gnome.terminal.audible-bell: yes\n")
+        .file(USER_FILE, "gnome.terminal.audible-bell: no\n");
+    assert_eq!(
+        of_check(&tree, "XRES-005"),
+        [
+            graded_line("warning", 1, "report-only"),
+            graded_line("warning", 1, "report-only")
+        ]
+    );
+    // With `gnome.terminal.update: false` the loader skips the script.
+    tree.file(USER_FILE, "gnome.terminal.update: false\n");
+    let (_, json) = tree.json(&["check", "--id", "XRES-005"]);
+    let message = json["findings"][0]["message"].as_str().unwrap().to_owned();
+    assert!(!message.contains("regolith-init-term-profile"), "{message}");
+}
+
+#[test]
 fn regolith_keys_in_xresources_are_reported_overridden_or_in_effect() {
     let tree = Tree::new("xresources");
     tree.file(

@@ -1265,7 +1265,7 @@ impl<'a> Engine<'a> {
             }
         }
         let found = candidates.into_iter().find_map(|(path, display)| {
-            let normal = normalize(&path)?;
+            let normal = resolve(self.fs, &path)?;
             (self.fs.kind(&normal).ok()? == FileKind::File).then_some((normal, display))
         });
         let bytes = found
@@ -1495,6 +1495,31 @@ pub fn normalize(path: &str) -> Option<String> {
         match part {
             "" | "." => {}
             ".." => {
+                parts.pop();
+            }
+            other => parts.push(other),
+        }
+    }
+    Some(format!("/{}", parts.join("/")))
+}
+
+/// Resolves an absolute path as the kernel does: `.` and empty components
+/// go, and `..` leaves the component before it, which must be an existing
+/// directory (`/a/gone/../b` names nothing when `/a/gone` does not exist,
+/// whatever `/a/b` is). `None` for a relative path or such a `..`.
+pub fn resolve(fs: &RootFs, path: &str) -> Option<String> {
+    if !path.starts_with('/') {
+        return None;
+    }
+    let mut parts: Vec<&str> = Vec::new();
+    for part in path.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                let here = format!("/{}", parts.join("/"));
+                if fs.kind(&here).ok()? != FileKind::Dir {
+                    return None;
+                }
                 parts.pop();
             }
             other => parts.push(other),
@@ -1946,6 +1971,38 @@ mod tests {
         assert_eq!(out.lines[0].origin.line, 1);
         assert_eq!(out.lines[0].macros, ["K"]);
         assert_eq!(out.lines[1].origin.line, 4);
+    }
+
+    #[test]
+    fn a_dot_dot_needs_the_folder_before_it() {
+        let tree = TempTree::new();
+        tree.file("/home/u/looks/jb/i3xrocks", "wm.x: 1\n");
+        tree.dir("/home/u/there");
+        let fs = RootFs::new(tree.root()).unwrap();
+        assert_eq!(
+            resolve(&fs, "/home/u/there/../looks/jb/i3xrocks").as_deref(),
+            Some("/home/u/looks/jb/i3xrocks")
+        );
+        assert_eq!(resolve(&fs, "/home/u/gone/../looks/jb/i3xrocks"), None);
+        assert_eq!(resolve(&fs, "/../home/./u").as_deref(), Some("/home/u"));
+        assert_eq!(resolve(&fs, "home"), None);
+        // An include through a missing -I folder finds nothing, as in cpp.
+        tree.file(
+            "/home/u/root",
+            "#include \"../looks/jb/i3xrocks\"\nwm.after: 1\n",
+        );
+        let options = Options {
+            layout: Layout::Logical,
+            include_dirs: vec!["/home/u/Xresources.d".into()],
+            defines: Vec::new(),
+            stdin: false,
+        };
+        let out = preprocess(&fs, "/home/u/root", &options).unwrap();
+        assert_eq!(out.fatal, Some(Loc { file: 0, line: 1 }));
+        tree.dir("/home/u/Xresources.d");
+        let out = preprocess(&fs, "/home/u/root", &options).unwrap();
+        assert_eq!(out.fatal, None);
+        assert_eq!(text(&out), ["wm.x: 1", "wm.after: 1"]);
     }
 
     #[test]
