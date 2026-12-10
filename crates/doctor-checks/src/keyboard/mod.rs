@@ -61,7 +61,7 @@ const IBUS_COMPONENTS: &str = "/usr/share/ibus/component";
 desktop_checks! {
     /// KBD-002: bindings the session's layouts cannot press, or press
     /// together. See `docs/checks/KBD-002.md`.
-    UnreachableBindings = Kbd 2, ReportOnly, SESSIONS, files: false, commands: false, "Bindings use keys the active keyboard layout does not have", bindings::evaluate;
+    UnreachableBindings = Kbd 2, Guided, SESSIONS, files: true, commands: false, "Bindings use keys the active keyboard layout does not have", bindings::evaluate;
     /// KBD-003: keyboard layouts set in places that fight. See
     /// `docs/checks/KBD-003.md`.
     LayoutConflicts = Kbd 3, Guided, SESSIONS, files: false, commands: true, "Keyboard layout set in several places that disagree", sources::evaluate;

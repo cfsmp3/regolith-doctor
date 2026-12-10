@@ -22,6 +22,8 @@ mod names;
 
 use std::path::Path;
 
+pub(crate) use keys::{ShippedMove, ShippedMoves};
+
 use doctor_core::fix::{Edit, FileEdit, Proposal, Repair};
 use doctor_core::wm::lines::Line;
 use doctor_core::wm::partials::Folder;

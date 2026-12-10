@@ -193,15 +193,16 @@ struct Remap {
 /// before (counting the resources already chosen in `chosen`), the user
 /// binding shares its key with no binding, and no user binding changes.
 /// The bindings of the copies CFG-002 moves aside in the same run do not
-/// count ([`covered`]): `fix` applies both. `None` when the shipped key is
-/// not a resource of its own, or no candidate works.
+/// count ([`covered`]): `fix` applies both. `accept` judges the rebuilt
+/// configuration of the user binding's session too. `None` when the
+/// shipped key is not a resource of its own, or no candidate works.
 fn remap(
     cx: &Context,
     facts: &Facts,
     config: &Config,
-    user: &Binding,
-    twin: &Binding,
+    [user, twin]: [&Binding; 2],
     chosen: &mut Vec<(String, String)>,
+    accept: &dyn Fn(&Config) -> bool,
 ) -> Option<Remap> {
     facts.world.home()?;
     let key = key_resource(config, twin, false)?;
@@ -214,7 +215,7 @@ fn remap(
                 .find(|(b, _)| b.origin == user.origin)
                 .is_some_and(|(_, e)| e.is_none());
         let moved = rebuilt.bindings.iter().find(|b| b.origin == twin.origin);
-        moved.filter(|_| alone).map(combo)
+        moved.filter(|_| alone && accept(rebuilt)).map(combo)
     };
     if let Some((_, value)) = chosen.iter().find(|(k, _)| *k == key) {
         let rebuilt = facts
@@ -273,6 +274,81 @@ fn remap(
         }
     }
     None
+}
+
+/// A move of a shipped binding off the key of a user binding that another
+/// check offers: the resource line appended, and the shipped binding's key
+/// combination afterwards.
+pub(crate) struct ShippedMove {
+    /// The resource key.
+    pub key: String,
+    /// Its new value.
+    pub value: String,
+    /// The shipped binding's key combination afterwards.
+    pub moved: String,
+    /// The edit that appends the resource line.
+    pub edit: FileEdit,
+}
+
+/// The moves of shipped bindings that other checks offer (KBD-002's
+/// `bindcode` clashes), chosen after CFG-001's own and after each other,
+/// so that the fixes of one run never share a key.
+pub(crate) struct ShippedMoves {
+    facts: Facts,
+    chosen: Vec<(String, String)>,
+}
+
+impl ShippedMoves {
+    pub(crate) fn new(cx: &Context) -> ShippedMoves {
+        let facts = Facts::gather(cx);
+        let mut chosen = Vec::new();
+        duplicates_choosing(cx, &facts, &mut chosen);
+        ShippedMoves { facts, chosen }
+    }
+
+    /// The move, as CFG-001 moves a shipped binding ([`remap`]), of the
+    /// shipped binding at `shipped` (path and line) off the key of the
+    /// user binding at `user` in the judged configuration of `session`;
+    /// `accept` judges the session's configuration rebuilt with the new
+    /// value too.
+    pub(crate) fn off(
+        &mut self,
+        cx: &Context,
+        session: Session,
+        [user, shipped]: [(&str, u32); 2],
+        accept: &dyn Fn(&Config) -> bool,
+    ) -> Option<ShippedMove> {
+        let config = self.facts.config(session)?;
+        let at = |(path, line): (&str, u32)| {
+            config
+                .bindings
+                .iter()
+                .find(|b| b.origin.path == path && b.origin.line == line)
+        };
+        let user = at(user).filter(|b| is_home(config, &config.files[b.file]))?;
+        let twin = at(shipped).filter(|b| config.files[b.file].kind == Role::Shipped)?;
+        let remap = remap(
+            cx,
+            &self.facts,
+            config,
+            [user, twin],
+            &mut self.chosen,
+            accept,
+        )?;
+        let home = self.facts.world.home()?;
+        let edit = FileEdit {
+            path: home.user_file(),
+            edit: Edit::Append {
+                line: format!("{}: {}\n", remap.key, remap.value).into_bytes(),
+            },
+        };
+        Some(ShippedMove {
+            key: remap.key,
+            value: remap.value,
+            moved: remap.moved,
+            edit,
+        })
+    }
 }
 
 /// How a fix frees the key two shipped bindings share.
@@ -465,12 +541,20 @@ fn rekey(
 }
 
 pub(super) fn duplicates(cx: &Context, facts: &Facts) -> Vec<Proposal> {
+    duplicates_choosing(cx, facts, &mut Vec::new())
+}
+
+/// CFG-001's proposals. `chosen` gathers the resources the fixes move
+/// shipped bindings with, so that two moves never pick the same key, and
+/// both sessions the same one.
+fn duplicates_choosing(
+    cx: &Context,
+    facts: &Facts,
+    chosen: &mut Vec<(String, String)>,
+) -> Vec<Proposal> {
     let mut proposals = Vec::new();
-    // The resources the fixes below move shipped bindings with, so that
-    // two moves never pick the same key, and both sessions the same one.
-    let mut chosen: Vec<(String, String)> = Vec::new();
     for config in &facts.configs {
-        proposals.extend(resource_duplicates(cx, facts, config, &mut chosen));
+        proposals.extend(resource_duplicates(cx, facts, config, chosen));
         let wm = Wm::of(config.session);
         let covered = covered(config);
         for (at, binding) in config.bindings.iter().enumerate() {
@@ -552,7 +636,7 @@ pub(super) fn duplicates(cx: &Context, facts: &Facts) -> Vec<Proposal> {
             // key in both window managers, and neither reports the clash.
             let moved = edit
                 .is_none()
-                .then(|| remap(cx, facts, config, binding, twin, &mut chosen))
+                .then(|| remap(cx, facts, config, [binding, twin], chosen, &|_| true))
                 .flatten();
             if let (Some(remap), Some(home)) = (&moved, facts.world.home()) {
                 let finding = finding.with_fix(
