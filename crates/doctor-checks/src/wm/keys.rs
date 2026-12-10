@@ -575,6 +575,7 @@ fn duplicates_choosing(
         proposals.extend(resource_duplicates(cx, facts, config, chosen));
         let wm = Wm::of(config.session);
         let covered = covered(config);
+        let none_off = wm == Wm::Sway && super::sway_switches_none_off(&cx.fs);
         for (at, binding) in config.bindings.iter().enumerate() {
             let file = &config.files[binding.file];
             // A sway user binding carrying `--no-warn` is a deliberate
@@ -584,6 +585,7 @@ fn duplicates_choosing(
                 || binding.kind == BindKind::Bindswitch
                 || (wm == Wm::I3 && binding.mode != "default")
                 || (wm == Wm::Sway && binding.has_flag("--no-warn"))
+                || (none_off && super::is_none_key(&binding.key))
             {
                 continue;
             }
@@ -780,6 +782,8 @@ fn resource_duplicates(
     if candidates.is_empty() {
         return Vec::new();
     }
+    // sway-regolith binds nothing on the key `none`: no pair to report.
+    let none_off = wm == Wm::Sway && super::sway_switches_none_off(&cx.fs);
     let defaults = facts.world.config_at_defaults(&cx.fs, config.session);
     let linked: std::collections::HashSet<_> = defaults
         .bindings
@@ -794,6 +798,7 @@ fn resource_duplicates(
         // sway warns only when the later binding lacks `--no-warn`.
         if linked.contains(&(place(&binding.origin), place(&twin.origin)))
             || (wm == Wm::Sway && binding.has_flag("--no-warn"))
+            || (none_off && super::is_none_key(&binding.key))
         {
             continue;
         }

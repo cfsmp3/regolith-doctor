@@ -1157,6 +1157,48 @@ fn a_doubled_plus_in_a_combo_is_one_separator() {
 }
 
 #[test]
+fn the_key_none_switches_a_binding_off_where_the_window_manager_does() {
+    // Seen live (elyoni, Regolith 3.5): `wm.binding.display: none`. i3
+    // leaves a binding on `none` unbound without an error, and so does
+    // sway-regolith (its patch 10-bind-none-disables-binding logs
+    // "contains the key none, nothing to do"); upstream sway rejects the
+    // line. A key neither knows is still reported.
+    let tree = system(&[]);
+    for wm in ["i3", "sway"] {
+        tree.file(
+            &format!("{HOME}/.config/regolith3/{wm}/config.d/50_more"),
+            "bindsym $mod+none exec x\nbindsym Mod4+Shift+NONE exec y\nbindsym Mod4+nosuchkey exec z\n",
+        );
+    }
+    let about = |texts: &[String], key: &str| -> Vec<String> {
+        texts
+            .iter()
+            .filter(|t| t.contains(key))
+            .map(|t| t.split(" session").next().unwrap_or_default().to_owned())
+            .collect()
+    };
+    let texts = messages(&run(&tree, &UnreachableBindings));
+    assert_eq!(
+        about(&texts, "none"),
+        ["Warning The binding Mod4+none cannot be pressed in the sway"],
+        "{texts:#?}"
+    );
+    assert_eq!(
+        about(&texts, "NONE"),
+        ["Warning The binding Mod4+Shift+NONE cannot be pressed in the sway"]
+    );
+    assert_eq!(about(&texts, "nosuchkey").len(), 2, "{texts:#?}");
+    tree.file(
+        "/usr/bin/sway",
+        "\0bindsym - %s contains the key none, nothing to do\0",
+    );
+    let texts = messages(&run(&tree, &UnreachableBindings));
+    assert!(about(&texts, "none").is_empty(), "{texts:#?}");
+    assert!(about(&texts, "NONE").is_empty(), "{texts:#?}");
+    assert_eq!(about(&texts, "nosuchkey").len(), 2, "{texts:#?}");
+}
+
+#[test]
 fn an_unreachable_workspace_binding_names_its_resource() {
     let tree = i3_only(&[(SOURCES, sources(&[("xkb", "fr")]))]);
     tree.file(

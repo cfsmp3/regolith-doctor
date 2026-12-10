@@ -62,12 +62,22 @@ pub(super) fn evaluate(desktop: &mut Desktop<'_>) -> Result<Vec<Proposal>, Check
             .collect();
         let report = Report { session, first };
         let parked = parked_workspaces(&desktop.resources, &bindings, &sets);
+        // The key `none` switches a binding off: i3 leaves it unbound, and
+        // so does sway-regolith; upstream sway rejects the line.
+        let none_off = session == Session::I3 || crate::wm::sway_switches_none_off(&desktop.cx.fs);
 
         for (binding, set) in bindings.iter().zip(&sets) {
             // A combo still holding a `$name` has a variable nothing
             // defines: no layout is to blame, and CFG-007 names the
             // variable.
-            let off = workspace_key(&binding.written).is_some_and(|nn| parked.contains(&nn));
+            let off = workspace_key(&binding.written).is_some_and(|nn| parked.contains(&nn))
+                || (none_off
+                    && binding.keycode.is_none()
+                    && binding
+                        .combo
+                        .rsplit('+')
+                        .next()
+                        .is_some_and(crate::wm::is_none_key));
             if set.is_empty() && !binding.combo.contains('$') && !off {
                 out.push(report.unreachable(binding));
             }
