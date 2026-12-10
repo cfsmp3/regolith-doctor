@@ -1,0 +1,33 @@
+#!/usr/bin/make -f
+
+# Like the other Regolith Rust packages, the build uses the distribution's
+# cargo and fetches the crates pinned in Cargo.lock at build time into a
+# CARGO_HOME under debian/.
+export CARGO_HOME = $(CURDIR)/debian/cargo-home
+export CARGO_TERM_COLOR = never
+
+# Ubuntu 24.04's cargo is 1.75, older than the workspace's rust-version, so
+# there the build depends on the versioned toolchain (cargo-1.91), which
+# installs under /usr/lib/rust-1.91/bin. Put such a toolchain first.
+RUST_VERSIONED_BIN := $(lastword $(sort $(wildcard /usr/lib/rust-1.*/bin)))
+ifneq (,$(RUST_VERSIONED_BIN))
+export PATH := $(RUST_VERSIONED_BIN):$(PATH)
+endif
+
+%:
+	dh $@
+
+override_dh_auto_build:
+	cargo --version
+	rustc --version
+	cargo build --release --locked --workspace
+
+override_dh_auto_test:
+ifeq (,$(filter nocheck,$(DEB_BUILD_OPTIONS)))
+	cargo test --release --locked --workspace
+endif
+
+# The release profile carries no debug information, so the -dbgsym
+# packages would be empty (and voulage does not publish them).
+override_dh_strip:
+	dh_strip --no-automatic-dbgsym

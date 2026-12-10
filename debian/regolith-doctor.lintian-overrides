@@ -1,0 +1,7 @@
+# The doctor reads /var/lib/dpkg/status (and the same file under --root or
+# in a snapshot) to see what is installed without running dpkg.
+regolith-doctor: uses-dpkg-database-directly [usr/bin/regolith-doctor]
+# "sensible-browser" is only a name in the doctor's built-in data (the
+# Debian-only commands it flags in a Fedora window manager configuration);
+# it never runs it.
+regolith-doctor: missing-depends-on-sensible-utils sensible-browser [usr/bin/regolith-doctor]

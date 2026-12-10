@@ -1,0 +1,6 @@
+regolith-doctor (0.1.0) focal; urgency=medium
+
+  * Initial Debian packaging: regolith-doctor (command line and console) and
+    regolith-doctor-gtk (GTK 4 window).
+
+ -- Regolith Linux <regolith.linux@gmail.com>  Thu, 10 Dec 2026 14:30:34 -0800

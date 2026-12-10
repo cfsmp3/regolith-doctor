@@ -1,1 +1,11 @@
 /target/
+# dpkg-buildpackage output
+/debian/.debhelper/
+/debian/cargo-home/
+/debian/debhelper-build-stamp
+/debian/files
+/debian/*.substvars
+/debian/*.debhelper.log
+/debian/regolith-doctor/
+/debian/regolith-doctor-gtk/
+/debian/tmp/

@@ -1,0 +1,49 @@
+Source: regolith-doctor
+Section: admin
+Priority: optional
+Maintainer: Regolith Linux <regolith.linux@gmail.com>
+Rules-Requires-Root: no
+Build-Depends:
+ debhelper-compat (= 13),
+ cargo (>= 1.85) | cargo-1.91,
+ rustc (>= 1.85) | rustc-1.91,
+ ca-certificates,
+ pkgconf,
+ libgtk-4-dev (>= 4.12),
+Standards-Version: 4.7.2
+Homepage: https://github.com/regolith-linux/regolith-doctor
+Vcs-Browser: https://github.com/regolith-linux/regolith-doctor
+Vcs-Git: https://github.com/regolith-linux/regolith-doctor.git
+
+Package: regolith-doctor
+Architecture: any
+Depends:
+ ${misc:Depends},
+ ${shlibs:Depends},
+Suggests:
+ regolith-doctor-gtk,
+Description: diagnose and fix problems in a Regolith Desktop installation
+ regolith-doctor knows the common ways a Regolith system goes wrong (package
+ repositories, package sets, window manager partials, Xresources, looks,
+ session environment, bars, displays, keyboard, power) and explains each
+ finding with the file and line it comes from. It fixes what is safe to fix,
+ shows each fix as a patch first and can undo it.
+ .
+ This package has the command-line interface and the full-screen console
+ front end (regolith-doctor tui). It does not depend on GTK, so it keeps
+ working when the graphical session is what is broken.
+
+Package: regolith-doctor-gtk
+Architecture: any
+Depends:
+ ${misc:Depends},
+ ${shlibs:Depends},
+Recommends:
+ regolith-doctor,
+Description: GTK 4 window for regolith-doctor
+ regolith-doctor-gtk is a GTK 4 window over the same core as regolith-doctor:
+ findings by area or severity, the evidence and documentation of each
+ finding side by side, and the fix flow with patch preview, apply and undo.
+ .
+ It is a separate package so that regolith-doctor itself does not depend on
+ GTK.

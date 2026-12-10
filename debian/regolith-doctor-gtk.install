@@ -1,0 +1,2 @@
+target/release/regolith-doctor-gtk usr/bin
+crates/regolith-doctor-gtk/data/org.regolith.Doctor.desktop usr/share/applications
