@@ -107,8 +107,9 @@ fn remove_line(config: &Config, binding: &Binding) -> FileEdit {
 /// The resource whose value is the key of a shipped binding: the last
 /// part of the line's key combination is a variable that the line in force
 /// sets with `set_from_resource`, and the user's resources leave it at its
-/// default (a key the user chose stays). Returns the resource key.
-fn key_resource(config: &Config, binding: &Binding) -> Option<String> {
+/// default (a key the user chose stays), or with `set`, set it. Returns
+/// the resource key.
+fn key_resource(config: &Config, binding: &Binding, set: bool) -> Option<String> {
     let args = split_args(config.raw(binding.file, binding.line));
     let written = args.iter().skip(1).find(|a| !a.starts_with("--"))?;
     let name = written.rsplit('+').next()?.strip_prefix('$')?;
@@ -118,7 +119,8 @@ fn key_resource(config: &Config, binding: &Binding) -> Option<String> {
     };
     let var = config.variables.iter().rev().find(|v| same(&v.name))?;
     let resource = var.resource.as_ref()?;
-    (var.kind == VarKind::SetFromResource && resource.uses_default).then(|| resource.key.clone())
+    (var.kind == VarKind::SetFromResource && resource.uses_default != set)
+        .then(|| resource.key.clone())
 }
 
 /// The keys the fix may move a shipped binding to: function keys, which
@@ -188,7 +190,7 @@ fn remap(
     chosen: &mut Vec<(String, String)>,
 ) -> Option<Remap> {
     facts.world.home()?;
-    let key = key_resource(config, twin)?;
+    let key = key_resource(config, twin, false)?;
     // The user binding alone on its key, and where the shipped one went.
     let outcome = |rebuilt: &Config| -> Option<String> {
         let kept = staying(rebuilt);
@@ -259,13 +261,202 @@ fn remap(
     None
 }
 
+/// How a fix frees the key two shipped bindings share.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Freeing {
+    /// The binding whose key the user did not set moves through its own
+    /// key resource, appended to the user's resources.
+    Move,
+    /// The other binding's key is not a resource of its own: the user's
+    /// resource takes the new key.
+    NoResource,
+    /// No free key works for the other binding: the user's resource takes
+    /// the new key.
+    NoFreeKey,
+}
+
+/// The fix for two shipped bindings the user's resources put on one key:
+/// how, the resource written and its new value, the value it had (for a
+/// user's resource), the edit, the binding that moves with its key
+/// combination before and after.
+struct Rekey {
+    how: Freeing,
+    key: String,
+    value: String,
+    old: String,
+    edit: FileEdit,
+    from: String,
+    moved: String,
+}
+
+/// For two shipped bindings the user's resources put on one key: first,
+/// the binding of the two (`binding`, then `twin`) whose key is a resource
+/// the user's resources leave at its default moves, through that resource
+/// appended to `~/.config/regolith3/Xresources`, so the user's choice
+/// stays. Failing that, the first of the two whose key is a resource the
+/// user set in a home file takes the new key on that line, which must hold
+/// the value as read (not continued). The key is the first candidate with
+/// which, in every judged session, each binding that reads the resource is
+/// alone on its new key and no user binding changes (counting the
+/// resources already chosen in `chosen`; the bindings of the copies
+/// CFG-002 moves aside in the same run do not count). `None` when neither
+/// way works.
+fn rekey(
+    cx: &Context,
+    facts: &Facts,
+    config: &Config,
+    resolved: &doctor_core::xres::session::Resolved,
+    pair: [&Binding; 2],
+    chosen: &mut Vec<(String, String)>,
+) -> Option<Rekey> {
+    let home = facts.world.home()?;
+    // The bindings whose key combination differs, each alone on its key.
+    let alone = |before: &Config, after: &Config| {
+        let gone = covered(after);
+        let stays = |o: &Origin| {
+            after
+                .bindings
+                .iter()
+                .find(|a| a.origin == *o)
+                .is_some_and(|a| !gone.contains(&a.file))
+        };
+        after
+            .bindings
+            .iter()
+            .filter(|b| !gone.contains(&b.file))
+            .all(|b| {
+                let was = before.bindings.iter().find(|a| a.origin == b.origin);
+                was.is_none_or(|a| combo(a) == combo(b))
+                    || (!b.same_as.as_ref().is_some_and(stays)
+                        && after.bindings.iter().all(|o| {
+                            o.same_as.as_ref() != Some(&b.origin) || gone.contains(&o.file)
+                        }))
+            })
+    };
+    let user_bindings = |c: &Config| -> Vec<(Origin, Identity)> {
+        let gone = covered(c);
+        c.bindings
+            .iter()
+            .filter(|b| is_home(c, &c.files[b.file]) && !gone.contains(&b.file))
+            .map(|b| (b.origin.clone(), b.identity.clone()))
+            .collect()
+    };
+    // The value of `key` that moves `binding` off the key, with its key
+    // combination afterwards.
+    let search = |binding: &Binding, key: &str, chosen: &[(String, String)]| {
+        let moved_in = |rebuilt: &Config| {
+            rebuilt
+                .bindings
+                .iter()
+                .find(|b| b.origin == binding.origin)
+                .map(combo)
+                .filter(|m| *m != combo(binding))
+        };
+        if let Some((_, value)) = chosen.iter().find(|(k, _)| k == key) {
+            let rebuilt = facts
+                .world
+                .config_with_resources(&cx.fs, config.session, chosen);
+            return moved_in(&rebuilt).map(|m| (value.clone(), m));
+        }
+        let base: Vec<Config> = facts
+            .configs
+            .iter()
+            .map(|c| facts.world.config_with_resources(&cx.fs, c.session, chosen))
+            .collect();
+        free_key_candidates().find_map(|value| {
+            let mut overrides = chosen.to_vec();
+            overrides.push((key.to_owned(), value.clone()));
+            let mut moved = None;
+            for (c, was) in facts.configs.iter().zip(&base) {
+                let rebuilt = facts
+                    .world
+                    .config_with_resources(&cx.fs, c.session, &overrides);
+                if user_bindings(&rebuilt) != user_bindings(was) || !alone(was, &rebuilt) {
+                    return None;
+                }
+                if c.session == config.session {
+                    moved = moved_in(&rebuilt);
+                }
+            }
+            moved.map(|m| (value, m))
+        })
+    };
+    let mut how = Freeing::NoResource;
+    for binding in pair {
+        let Some(key) = key_resource(config, binding, false) else {
+            continue;
+        };
+        how = Freeing::NoFreeKey;
+        let Some((value, moved)) = search(binding, &key, chosen) else {
+            continue;
+        };
+        if !chosen.iter().any(|(k, _)| *k == key) {
+            chosen.push((key.clone(), value.clone()));
+        }
+        let edit = FileEdit {
+            path: home.user_file(),
+            edit: Edit::Append {
+                line: format!("{key}: {value}\n").into_bytes(),
+            },
+        };
+        return Some(Rekey {
+            how: Freeing::Move,
+            key,
+            value,
+            old: String::new(),
+            edit,
+            from: combo(binding),
+            moved,
+        });
+    }
+    for binding in pair {
+        let Some(key) = key_resource(config, binding, true) else {
+            continue;
+        };
+        let Some(def) = resolved
+            .lookup(key.as_bytes())
+            .map(|e| &e.definition)
+            .filter(|d| d.name == key.as_bytes() && home.contains(&d.path))
+        else {
+            continue;
+        };
+        // The value as it stands on the line, not continued.
+        let Some((source, range)) = cx.fs.read(&def.path).ok().flatten().and_then(|bytes| {
+            let source = doctor_core::xres::lex::Source::new(bytes);
+            let start = crate::xres::value_start(&source, def.line, &def.name)?;
+            let range = start..start + def.value.len();
+            (source.bytes.get(range.clone()) == Some(def.value.as_slice()))
+                .then_some((source, range))
+        }) else {
+            continue;
+        };
+        let Some((value, moved)) = search(binding, &key, chosen) else {
+            continue;
+        };
+        if !chosen.iter().any(|(k, _)| *k == key) {
+            chosen.push((key.clone(), value.clone()));
+        }
+        let edit = crate::xres::splice(&def.path, &source, range, value.as_bytes().to_vec());
+        return Some(Rekey {
+            how,
+            key,
+            value,
+            old: String::from_utf8_lossy(&def.value).into_owned(),
+            edit,
+            from: combo(binding),
+            moved,
+        });
+    }
+    None
+}
+
 pub(super) fn duplicates(cx: &Context, facts: &Facts) -> Vec<Proposal> {
     let mut proposals = Vec::new();
     // The resources the fixes below move shipped bindings with, so that
     // two moves never pick the same key, and both sessions the same one.
     let mut chosen: Vec<(String, String)> = Vec::new();
     for config in &facts.configs {
-        proposals.extend(resource_duplicates(cx, facts, config));
+        proposals.extend(resource_duplicates(cx, facts, config, &mut chosen));
         let wm = Wm::of(config.session);
         let covered = covered(config);
         for (at, binding) in config.bindings.iter().enumerate() {
@@ -428,8 +619,14 @@ fn changed_resources(config: &Config, file: usize, line: usize) -> Vec<String> {
 /// sees), and one of the two reads a resource the user changed. i3
 /// reports the duplicate and shows its nagbar; sway warns about the
 /// overwrite unless the later binding carries `--no-warn`. One finding
-/// per later binding.
-fn resource_duplicates(cx: &Context, facts: &Facts, config: &Config) -> Vec<Proposal> {
+/// per later binding. The fix gives the resource the user set a free key
+/// ([`rekey`]).
+fn resource_duplicates(
+    cx: &Context,
+    facts: &Facts,
+    config: &Config,
+    chosen: &mut Vec<(String, String)>,
+) -> Vec<Proposal> {
     let wm = Wm::of(config.session);
     let shipped = |b: &Binding| config.files[b.file].kind == Role::Shipped;
     let place = |o: &doctor_core::wm::Origin| (o.path.clone(), o.line);
@@ -508,6 +705,48 @@ fn resource_duplicates(cx: &Context, facts: &Facts, config: &Config) -> Vec<Prop
                         )),
                 );
             }
+        }
+        let fix = rekey(cx, facts, config, &resolved, [binding, twin], chosen);
+        if let (Some(rekey), Some(home)) = (fix, facts.world.home()) {
+            let Rekey {
+                how,
+                key,
+                value,
+                old,
+                edit,
+                from,
+                moved,
+            } = rekey;
+            let summary = match how {
+                Freeing::Move => {
+                    // The user's resource that stays.
+                    let yours = keys
+                        .iter()
+                        .filter(|k| **k != key)
+                        .find_map(|k| {
+                            let def = &resolved.lookup(k.as_bytes())?.definition;
+                            Some(format!("{k}: {}", String::from_utf8_lossy(&def.value)))
+                        })
+                        .unwrap_or_else(|| named.clone());
+                    format!(
+                        "Move the shipped {from} to {moved} through its resource: add `{key}: {value}` to ~/.config/regolith3/Xresources, so that your {yours} keeps its key; put another free key there if you prefer."
+                    )
+                }
+                _ => {
+                    let why = if how == Freeing::NoResource {
+                        "The other binding's key is not a resource left at its default"
+                    } else {
+                        "No free key works for the other binding"
+                    };
+                    format!(
+                        "{why}, so give your {key} the key {value}: change `{key}: {old}` to `{key}: {value}` in {}, so that the shipped {from} moves to {moved}; put another free key there if you prefer.",
+                        home.tilde(&edit.path)
+                    )
+                }
+            };
+            let finding = finding.with_fix(FixClass::Guided, summary);
+            proposals.push(proposal(finding, Some(vec![edit])));
+            continue;
         }
         let finding = finding.with_fix(
             FixClass::ReportOnly,
