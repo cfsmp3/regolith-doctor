@@ -638,18 +638,39 @@ impl World {
     /// neither `i3 -C` nor `sway -C` consults the user's resources.
     pub fn config_at_defaults(&self, fs: &RootFs, session: Session) -> Config {
         let root = catalogue::root_config(fs, self.home.as_ref(), session);
-        self.build(fs, session, &root, true)
+        self.build(fs, session, &root, true, &[])
+    }
+
+    /// The configuration of a session as it would be with each resource
+    /// of `resources` (key, value) set in the user's resources: what a fix
+    /// that writes those resources leaves.
+    pub fn config_with_resources(
+        &self,
+        fs: &RootFs,
+        session: Session,
+        resources: &[(String, String)],
+    ) -> Config {
+        let root = catalogue::root_config(fs, self.home.as_ref(), session);
+        self.build(fs, session, &root, false, resources)
     }
 
     /// The configuration a session would have with `root` as its root
     /// configuration.
     pub fn config_from(&self, fs: &RootFs, session: Session, root: &str) -> Config {
-        self.build(fs, session, root, false)
+        self.build(fs, session, root, false, &[])
     }
 
     /// The configuration from `root`; with `defaults`, every
-    /// `set_from_resource` variable takes its default.
-    fn build(&self, fs: &RootFs, session: Session, root: &str, defaults: bool) -> Config {
+    /// `set_from_resource` variable takes its default; a resource of
+    /// `overrides` takes the value given there.
+    fn build(
+        &self,
+        fs: &RootFs,
+        session: Session,
+        root: &str,
+        defaults: bool,
+        overrides: &[(String, String)],
+    ) -> Config {
         let mut config = Config::empty(session, self.is_installed(session));
         let bytes = match fs.kind(root) {
             Ok(FileKind::File) => fs.read(root).ok().flatten(),
@@ -681,6 +702,7 @@ impl World {
             wm,
             resolved: xsession::resolve(fs, self.home.as_ref(), session),
             defaults,
+            overrides,
             config,
             read: HashSet::new(),
             table: Table::default(),
@@ -745,6 +767,8 @@ struct Walker<'a> {
     resolved: Resolved,
     /// Every `set_from_resource` variable takes its default.
     defaults: bool,
+    /// Resources given another value than the files give.
+    overrides: &'a [(String, String)],
     config: Config,
     read: HashSet<PathBuf>,
     table: Table,
@@ -820,6 +844,9 @@ impl Walker<'_> {
     /// The value a `set_from_resource` line gives, and whether it is the
     /// default.
     fn resource(&self, key: &str, default: &str) -> (String, bool) {
+        if let Some((_, value)) = self.overrides.iter().find(|(k, _)| k == key) {
+            return (value.clone(), false);
+        }
         let key_bytes = key.as_bytes();
         match self.resolved.lookup(key_bytes) {
             Some(entry) if !self.defaults && !self.resolved.uses_default(key_bytes) => (

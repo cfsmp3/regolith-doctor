@@ -11,12 +11,14 @@
 //!   modifier resources are swapped, when neither `$mod` nor `$alt`
 //!   stands for that modifier.
 
+use std::collections::HashSet;
+
 use doctor_core::fix::{Edit, FileEdit, Proposal};
 use doctor_core::program::{self, Program};
-use doctor_core::wm::bind::{BindKind, sway_only};
+use doctor_core::wm::bind::{BindKind, Identity, sway_only};
 use doctor_core::wm::lines::split_args;
 use doctor_core::wm::partials::Folder;
-use doctor_core::wm::{Binding, Config, Model, Role, VarKind, Wm};
+use doctor_core::wm::{Binding, Config, Model, Origin, Role, VarKind, Wm};
 use doctor_core::xres::session::resolve;
 use doctor_core::{Context, Evidence, Finding, FixClass, Session, Severity};
 
@@ -102,8 +104,135 @@ fn remove_line(config: &Config, binding: &Binding) -> FileEdit {
     }
 }
 
+/// The resource whose value is the key of a shipped binding: the last
+/// part of the line's key combination is a variable that the line in force
+/// sets with `set_from_resource`, and the user's resources leave it at its
+/// default (a key the user chose stays). Returns the resource key.
+fn key_resource(config: &Config, binding: &Binding) -> Option<String> {
+    let args = split_args(config.raw(binding.file, binding.line));
+    let written = args.iter().skip(1).find(|a| !a.starts_with("--"))?;
+    let name = written.rsplit('+').next()?.strip_prefix('$')?;
+    let same = |a: &str| match Wm::of(config.session) {
+        Wm::I3 => a.eq_ignore_ascii_case(name),
+        Wm::Sway => a == name,
+    };
+    let var = config.variables.iter().rev().find(|v| same(&v.name))?;
+    let resource = var.resource.as_ref()?;
+    (var.kind == VarKind::SetFromResource && resource.uses_default).then(|| resource.key.clone())
+}
+
+/// The keys the fix may move a shipped binding to: function keys, which
+/// every layout types, alone and with Shift, Control or both.
+fn free_key_candidates() -> impl Iterator<Item = String> {
+    ["", "Shift+", "Control+", "Control+Shift+"]
+        .into_iter()
+        .flat_map(|mods| (1..=12).map(move |n| format!("{mods}F{n}")))
+}
+
+/// Where a shipped binding moves to free the key of a user binding.
+struct Remap {
+    /// The resource key.
+    key: String,
+    /// Its new value.
+    value: String,
+    /// The shipped binding's key combination afterwards.
+    moved: String,
+}
+
+/// The resource value that moves the shipped binding `twin` off the key
+/// of the user binding `user`: the first candidate with which, in every
+/// judged session, no two bindings share a key that did not share one
+/// before (counting the resources already chosen in `chosen`), the user
+/// binding shares its key with no binding, and no user binding changes.
+/// `None` when the shipped key is not a resource of its own, or no
+/// candidate works.
+fn remap(
+    cx: &Context,
+    facts: &Facts,
+    config: &Config,
+    user: &Binding,
+    twin: &Binding,
+    chosen: &mut Vec<(String, String)>,
+) -> Option<Remap> {
+    facts.world.home()?;
+    let key = key_resource(config, twin)?;
+    // The user binding alone on its key, and where the shipped one went.
+    let outcome = |rebuilt: &Config| -> Option<String> {
+        let alone = rebuilt
+            .bindings
+            .iter()
+            .all(|b| b.same_as.as_ref() != Some(&user.origin))
+            && rebuilt
+                .bindings
+                .iter()
+                .find(|b| b.origin == user.origin)
+                .is_some_and(|b| b.same_as.is_none());
+        let moved = rebuilt.bindings.iter().find(|b| b.origin == twin.origin);
+        moved.filter(|_| alone).map(combo)
+    };
+    if let Some((_, value)) = chosen.iter().find(|(k, _)| *k == key) {
+        let rebuilt = facts
+            .world
+            .config_with_resources(&cx.fs, config.session, chosen);
+        return Some(Remap {
+            key,
+            value: value.clone(),
+            moved: outcome(&rebuilt)?,
+        });
+    }
+    type Links = HashSet<(Origin, Origin)>;
+    let links = |c: &Config| -> Links {
+        c.bindings
+            .iter()
+            .filter_map(|b| Some((b.origin.clone(), b.same_as.clone()?)))
+            .collect()
+    };
+    let user_bindings = |c: &Config| -> Vec<(Origin, Identity)> {
+        c.bindings
+            .iter()
+            .filter(|b| is_home(c, &c.files[b.file]))
+            .map(|b| (b.origin.clone(), b.identity.clone()))
+            .collect()
+    };
+    let before: Vec<(Links, Vec<(Origin, Identity)>)> = facts
+        .configs
+        .iter()
+        .map(|c| {
+            let base = facts.world.config_with_resources(&cx.fs, c.session, chosen);
+            (links(&base), user_bindings(&base))
+        })
+        .collect();
+    for value in free_key_candidates() {
+        let mut overrides = chosen.clone();
+        overrides.push((key.clone(), value.clone()));
+        let mut moved = None;
+        let mut fits = true;
+        for (c, (was, users)) in facts.configs.iter().zip(&before) {
+            let rebuilt = facts
+                .world
+                .config_with_resources(&cx.fs, c.session, &overrides);
+            // The resource moves a user binding too: so would every value.
+            if user_bindings(&rebuilt) != *users {
+                return None;
+            }
+            if c.session == config.session {
+                moved = outcome(&rebuilt);
+            }
+            fits &= links(&rebuilt).is_subset(was);
+        }
+        if let (true, Some(moved)) = (fits, moved) {
+            chosen.push((key.clone(), value.clone()));
+            return Some(Remap { key, value, moved });
+        }
+    }
+    None
+}
+
 pub(super) fn duplicates(cx: &Context, facts: &Facts) -> Vec<Proposal> {
     let mut proposals = Vec::new();
+    // The resources the fixes below move shipped bindings with, so that
+    // two moves never pick the same key, and both sessions the same one.
+    let mut chosen: Vec<(String, String)> = Vec::new();
     for config in &facts.configs {
         proposals.extend(resource_duplicates(cx, facts, config));
         let wm = Wm::of(config.session);
@@ -179,6 +308,30 @@ pub(super) fn duplicates(cx: &Context, facts: &Facts) -> Vec<Proposal> {
                 }
                 _ => None,
             };
+            // Otherwise the shipped binding can move off the key through
+            // the resource its key comes from: the user binding keeps the
+            // key in both window managers, and neither reports the clash.
+            let moved = edit
+                .is_none()
+                .then(|| remap(cx, facts, config, binding, twin, &mut chosen))
+                .flatten();
+            if let (Some(remap), Some(home)) = (&moved, facts.world.home()) {
+                let finding = finding.with_fix(
+                    FixClass::Guided,
+                    format!(
+                        "Move the shipped binding off the key through its resource: add `{}: {}` to ~/.config/regolith3/Xresources, so that the user binding keeps {keys} and the shipped one moves to {} (in every session that reads the resource); put another free key there if you prefer.",
+                        remap.key, remap.value, remap.moved
+                    ),
+                );
+                let edit = FileEdit {
+                    path: home.user_file(),
+                    edit: Edit::Append {
+                        line: format!("{}: {}\n", remap.key, remap.value).into_bytes(),
+                    },
+                };
+                proposals.push(proposal(finding, Some(vec![edit])));
+                continue;
+            }
             // Nor does i3 read the user's own sway configuration.
             let i3_reads = !sway_only_file && file.kind != Role::Root;
             let finding = match (&edit, wm) {
