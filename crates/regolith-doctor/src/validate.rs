@@ -162,6 +162,7 @@ mod tests {
             }],
             reported_by: None,
             resource_defaults: false,
+            sway_criterion: None,
         }
     }
 

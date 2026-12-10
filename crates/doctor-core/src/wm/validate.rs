@@ -160,7 +160,18 @@ pub struct Message {
     /// Whether the attributed line or a related one uses a resource
     /// variable whose value for the session differs from its default.
     pub resource_defaults: bool,
+    /// i3 parse errors: the window criterion i3's parser stopped at, when
+    /// it is one only sway knows ([`SWAY_ONLY_CRITERIA`]).
+    #[serde(skip)]
+    pub sway_criterion: Option<String>,
 }
+
+/// The window criteria only sway knows: sway(5) lists them besides the
+/// ones i3 4.24's parser accepts (`class`, `instance`, `window_role`,
+/// `con_id`, `id`, `window_type`, `con_mark`, `title`, `urgent`,
+/// `workspace`, `machine`, `floating_from`, `tiling_from`, `tiling`,
+/// `floating`, `all`).
+pub const SWAY_ONLY_CRITERIA: [&str; 3] = ["app_id", "pid", "shell"];
 
 /// The validation of one session.
 #[derive(Debug, Clone, Serialize)]
@@ -815,6 +826,8 @@ struct Raw {
     /// i3 parse errors: the line as i3 read it, variables replaced, up to
     /// the end of the word its parser stopped at.
     parsed: Option<String>,
+    /// i3 parse errors: the sway-only criterion its parser stopped at.
+    sway_criterion: Option<String>,
     detail: Detail,
 }
 
@@ -847,6 +860,7 @@ impl Raw {
             file: None,
             wm_line: None,
             parsed: None,
+            sway_criterion: None,
             detail: Detail::None,
         }
     }
@@ -922,6 +936,7 @@ fn parse_i3(output: &Output, root: &str) -> (Vec<String>, Vec<Raw>) {
                 } else if raw.wm_line.is_none() && next.bytes().all(|b| b == b' ' || b == b'^') {
                     raw.wm_line = above;
                     raw.parsed = parsed_part(above_text, next);
+                    raw.sway_criterion = sway_criterion(above_text, next);
                 }
             }
             messages.push(raw);
@@ -968,6 +983,16 @@ fn parsed_part(line: &str, marker: &str) -> Option<String> {
         .find([' ', '\t'])
         .map_or(line.len(), |n| at + n);
     Some(line[..end].to_owned())
+}
+
+/// The criterion an i3 parse error stopped at, when it is one only sway
+/// knows: the name at the marker's first `^`, inside the brackets of a
+/// window criteria list, up to `=` or `]`.
+fn sway_criterion(line: &str, marker: &str) -> Option<String> {
+    let at = marker.get(10..)?.find('^')?;
+    let rest = line.get(at..).filter(|_| line[..at].contains('['))?;
+    let name = rest.split(['=', ']', ' ', '\t']).next()?;
+    SWAY_ONLY_CRITERIA.contains(&name).then(|| name.to_owned())
 }
 
 /// `state mask 0xM with keysym K, command "C"` (or `with keycode K`).
@@ -1198,6 +1223,7 @@ fn attribute(
         related: Vec::new(),
         reported_by: None,
         resource_defaults: false,
+        sway_criterion: raw.sway_criterion.clone(),
     };
     match (raw.kind, &raw.detail) {
         (Kind::ParseError | Kind::BarId, _) => {
@@ -1485,6 +1511,33 @@ mod tests {
             "Duplicate keybinding in config file: state mask 0x40 with keysym Return, command \"nop mine\""
         );
         assert_eq!(raw[3].file.as_deref(), Some("/u/sub"));
+    }
+
+    #[test]
+    fn the_sway_criterion_an_i3_error_line_stops_at() {
+        // Markers as i3 4.24 prints them: the first `^` under the name.
+        let marker = |at: usize| format!("{}^^^", " ".repeat(10 + at));
+        let cases = [
+            (
+                "for_window [app_id=\"firefox\"] floating enable",
+                12,
+                Some("app_id"),
+            ),
+            ("assign [class=\"x\" pid=42] 2", 18, Some("pid")),
+            ("no_focus [title=\"a b\" shell]", 22, Some("shell")),
+            // A criterion i3 knows, and a word outside brackets.
+            ("for_window [class=\"x\"] floating enable", 12, None),
+            ("app_id x", 0, None),
+        ];
+        for (line, at, expected) in cases {
+            assert_eq!(
+                sway_criterion(line, &marker(at)).as_deref(),
+                expected,
+                "{line}"
+            );
+        }
+        assert_eq!(sway_criterion("for_window [app_id]", "    "), None);
+        assert_eq!(sway_criterion("ab", &marker(5)), None);
     }
 
     #[test]
@@ -2108,6 +2161,7 @@ bad line
             related: Vec::new(),
             reported_by: None,
             resource_defaults: false,
+            sway_criterion: None,
         };
         staging.map_back(&names, &mut m);
         assert_eq!(
@@ -2413,6 +2467,7 @@ bindsym Ctrl+Mod1+t exec --no-startup-id systemd-run --user --scope $wm.program.
             related: Vec::new(),
             reported_by: None,
             resource_defaults: false,
+            sway_criterion: None,
         };
         staging.map_back(&names, &mut m);
         assert_eq!(m.path.as_deref(), Some(alt_partial(Session::I3).as_str()));
@@ -2737,6 +2792,27 @@ exit 1"#,
             noted,
             [
                 false, true, false, false, false, false, false, false, false, false
+            ]
+        );
+        // Line 10's error stops at `app_id`, which only sway knows.
+        let criteria: Vec<Option<&str>> = validation
+            .messages
+            .iter()
+            .map(|m| m.sway_criterion.as_deref())
+            .collect();
+        assert_eq!(
+            criteria,
+            [
+                None,
+                None,
+                None,
+                None,
+                Some("app_id"),
+                None,
+                None,
+                None,
+                None,
+                None
             ]
         );
     }
