@@ -13,7 +13,11 @@
 //! - error (i3): a `bindcode` binding whose keycode and modifiers are a
 //!   press of a `bindsym` binding of its mode, with equal `--release`, in
 //!   the first layout: i3 reports the duplicate binding when it turns the
-//!   keysyms into keycodes and shows its error bar.
+//!   keysyms into keycodes and shows its error bar. When the `bindcode`
+//!   is the user's and the `bindsym` a shipped binding whose key is a
+//!   resource left at its default, the fix moves the shipped binding off
+//!   the key through that resource, as CFG-001 does
+//!   ([`crate::wm::ShippedMoves`]).
 //!
 //! The message of a workspace binding suggests its `wm.workspace.NN.key`
 //! resource. Workspace keys the user parks on purpose are left out: when
@@ -23,18 +27,23 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use doctor_core::fix::Proposal;
+use doctor_core::fix::{Proposal, Repair};
 use doctor_core::resources::Resources;
+use doctor_core::wm::Config;
 use doctor_core::xkb::{Layout, keysym};
 use doctor_core::{CheckError, FixClass, Session, Severity};
 
 use super::press::{Match, Press, code_key, matches, modifier_names, presses};
 use super::{SESSIONS, UnreachableBindings, compile, resolve};
 use crate::desktop::{Desktop, at, finding};
-use crate::wm_view::{Binding, workspace_key};
+use crate::wm::{ShippedMove, ShippedMoves};
+use crate::wm_view::{Binding, Place, WmConfig, workspace_key};
 
 pub(super) fn evaluate(desktop: &mut Desktop<'_>) -> Result<Vec<Proposal>, CheckError> {
     let mut out = Vec::new();
+    // CFG-001's moves of shipped bindings, read when a clash below can
+    // move one too.
+    let mut moves: Option<ShippedMoves> = None;
     for &session in SESSIONS {
         if !desktop.installed(session) {
             continue;
@@ -90,15 +99,33 @@ pub(super) fn evaluate(desktop: &mut Desktop<'_>) -> Result<Vec<Proposal>, Check
             }
         }
         if session != Session::Sway {
-            let codes = &desktop.wm(session)?.codes;
-            for code in codes {
+            let cx = desktop.cx;
+            let codes = desktop.wm(session)?.codes.clone();
+            for code in &codes {
                 let press = (code.keycode.unwrap_or_default(), code.mods);
                 let symbol = bindings.iter().zip(&sets).find(|(b, set)| {
                     b.mode == code.mode && b.release == code.release && set.contains_key(&press)
                 });
-                if let Some((symbol, _)) = symbol {
-                    out.push(report.same_code(symbol, code, press));
+                let Some((symbol, _)) = symbol else {
+                    continue;
+                };
+                // A shipped binding on the key of the user's bindcode
+                // moves off it through its resource, as CFG-001 moves one
+                // off a user bindsym, once no bindcode takes its new key.
+                fn place(b: &Binding) -> (&str, u32) {
+                    (b.place.path.as_str(), b.place.line)
                 }
+                let moved = (!symbol.place.user && code.place.user)
+                    .then(|| {
+                        moves.get_or_insert_with(|| ShippedMoves::new(cx)).off(
+                            cx,
+                            session,
+                            [place(code), place(symbol)],
+                            &|rebuilt| off_codes(session, rebuilt, &symbol.place, first),
+                        )
+                    })
+                    .flatten();
+                out.push(report.same_code(symbol, code, press, moved));
             }
         }
         // A binding whose every press another one takes; its presses are
@@ -125,6 +152,22 @@ pub(super) fn evaluate(desktop: &mut Desktop<'_>) -> Result<Vec<Proposal>, Check
         }
     }
     Ok(out)
+}
+
+/// Whether, in a configuration rebuilt with a moved key, the binding at
+/// `place` presses no key of a `bindcode` binding of its mode in the
+/// first layout.
+fn off_codes(session: Session, rebuilt: &Config, place: &Place, first: &Layout) -> bool {
+    let view = WmConfig::new(rebuilt);
+    let Some(moved) = view.bindings.iter().find(|b| b.place == *place) else {
+        return false;
+    };
+    let set = matches(session, moved, first, first);
+    !view.codes.iter().any(|c| {
+        c.mode == moved.mode
+            && c.release == moved.release
+            && set.contains_key(&(c.keycode.unwrap_or_default(), c.mods))
+    })
 }
 
 /// The workspaces (`NN` of `wm.workspace.NN.key`) whose keys the user
@@ -357,12 +400,32 @@ impl Report<'_> {
     }
 
     /// i3's duplicate of a `bindcode` binding and a `bindsym` binding that
-    /// resolves to its key press.
-    fn same_code(&self, symbol: &Binding, code: &Binding, (key, mods): Press) -> Proposal {
-        Proposal::manual(finding(
+    /// resolves to its key press, with the move of the shipped binding off
+    /// the user's key when there is one.
+    fn same_code(
+        &self,
+        symbol: &Binding,
+        code: &Binding,
+        (key, mods): Press,
+        moved: Option<ShippedMove>,
+    ) -> Proposal {
+        let (class, fix) = match &moved {
+            Some(m) => (
+                FixClass::Guided,
+                format!(
+                    "Move the shipped binding off the key through its resource: add `{}: {}` to ~/.config/regolith3/Xresources, so that your bindcode {} keeps its key and the shipped one moves to {} (in every session that reads the resource); put another free key there if you prefer.",
+                    m.key, m.value, code.combo, m.moved
+                ),
+            ),
+            None => (
+                FixClass::ReportOnly,
+                "Change the key of one of the two bindings, or remove one of them.".to_owned(),
+            ),
+        };
+        let finding = finding(
             UnreachableBindings::ID,
             Severity::Error,
-            FixClass::ReportOnly,
+            class,
             &[self.session],
             format!(
                 "bindsym {} and bindcode {}{} are the same key press in {}, keycode {key} with {}, so i3 reports a duplicate binding and shows its error bar",
@@ -373,8 +436,12 @@ impl Report<'_> {
                 modifier_names(mods),
             ),
             vec![evidence(symbol), evidence(code)],
-            "Change the key of one of the two bindings, or remove one of them.",
-        ))
+            fix,
+        );
+        Proposal {
+            finding,
+            repair: moved.map_or(Repair::None, |m| Repair::Edits(vec![m.edit])),
+        }
     }
 
     /// `binding` loses each of its `count` presses; `winner` takes the

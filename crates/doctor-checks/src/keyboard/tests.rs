@@ -1,9 +1,9 @@
 //! The keyboard checks against a small Regolith 3.5-like tree.
 
-use doctor_core::fix::Repair;
+use doctor_core::fix::{Edit, FileEdit, Repair};
 use doctor_core::gvariant::{Type, Value};
 use doctor_core::testutil::{TempTree, gvdb, variant};
-use doctor_core::{Check, Context, Finding, RootFs, Session, Severity};
+use doctor_core::{Check, Context, Finding, FixClass, RootFs, Session, Severity};
 
 use super::*;
 use crate::settings::shell_word;
@@ -311,6 +311,94 @@ fn a_bindcode_on_the_key_press_of_a_bindsym_is_an_i3_error() {
         errors[0].evidence[1].note.as_deref(),
         Some("bindcode $mod+20 layout tabbed")
     );
+}
+
+#[test]
+fn a_shipped_binding_moves_off_the_key_of_a_user_bindcode() {
+    // samip--dotfiles: the shipped `bindsym $mod+$wm.binding.next_free`
+    // reads its key from a resource left at its default, and the user's
+    // `bindcode $mod+49` is the same key press. The shipped binding moves
+    // off it through its resource, as CFG-001 moves one off a user
+    // bindsym; the key is checked in both sessions, after CFG-001's own
+    // moves, and against the user's bindcodes.
+    let tree = system(&[]);
+    let status: String = [
+        "dpkg",
+        "regolith-inputd",
+        "sway",
+        "i3",
+        "regolith-session-flashback",
+        "regolith-session-sway",
+    ]
+    .map(stanza)
+    .concat();
+    let partial = "set_from_resource $wm.binding.next_free wm.binding.next_free semicolon\n\
+        bindsym $mod+$wm.binding.next_free exec next\n\
+        set_from_resource $wm.binding.other wm.binding.other a\n\
+        bindsym $mod+$wm.binding.other exec other\n";
+    let user = format!("{HOME}/.config/regolith3/i3/config.d/50_codes");
+    let xres = format!("{HOME}/.config/regolith3/Xresources");
+    tree.file("/var/lib/dpkg/status", status)
+        .file("/usr/share/regolith/i3/config.d/40_next", partial)
+        .file("/usr/share/regolith/sway/config.d/40_next", partial)
+        .file(
+            &user,
+            "bindcode $mod+47 scratchpad show\nbindsym $mod+a exec mine\n",
+        );
+    let moves = |tree: &TempTree| -> Vec<(FixClass, String, Repair)> {
+        UnreachableBindings
+            .fixes(&context(tree))
+            .unwrap()
+            .into_iter()
+            .filter(|p| p.finding.severity == Severity::Error)
+            .map(|p| {
+                let fix = &p.finding.fixes[0];
+                (fix.class, fix.summary.clone(), p.repair)
+            })
+            .collect()
+    };
+    let moved = |key: &str| {
+        vec![(
+            FixClass::Guided,
+            format!(
+                "Move the shipped binding off the key through its resource: add `wm.binding.next_free: {key}` to ~/.config/regolith3/Xresources, so that your bindcode Mod4+47 keeps its key and the shipped one moves to bindsym Mod4+{key} (in every session that reads the resource); put another free key there if you prefer."
+            ),
+            Repair::Edits(vec![FileEdit {
+                path: xres.clone(),
+                edit: Edit::Append {
+                    line: format!("wm.binding.next_free: {key}\n").into_bytes(),
+                },
+            }]),
+        )]
+    };
+    // CFG-001 moves the shipped `other` binding off the user's Mod4+a to
+    // F1, so this move takes F2.
+    assert_eq!(moves(&tree), moved("F2"));
+    // A user bindcode on F1's key press: F1 is not free either.
+    tree.file(
+        "/usr/share/X11/xkb/keycodes/evdev",
+        KEYCODES.replace("<ESC> = 9;", "<ESC> = 9; <FK01> = 67;"),
+    )
+    .file(
+        "/usr/share/X11/xkb/symbols/pc",
+        "default partial xkb_symbols \"pc105\" { key <ESC> {[ Escape ]}; key <FK01> {[ F1 ]}; };",
+    )
+    .file(
+        &user,
+        "bindcode $mod+47 scratchpad show\nbindcode $mod+67 nop\n",
+    );
+    assert_eq!(moves(&tree), moved("F2"));
+    tree.file(&user, "bindcode $mod+47 scratchpad show\n");
+    assert_eq!(moves(&tree), moved("F1"));
+    // Once moved, nothing is left; a shipped key the user's resource sets
+    // does not move.
+    tree.file(&xres, "wm.binding.next_free: F1\n");
+    assert!(moves(&tree).is_empty());
+    tree.file(&xres, "wm.binding.next_free: semicolon\n");
+    let left = moves(&tree);
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].0, FixClass::ReportOnly);
+    assert_eq!(left[0].2, Repair::None);
 }
 
 #[test]
