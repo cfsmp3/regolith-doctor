@@ -129,12 +129,15 @@ fn judgement(results: Vec<Validation>) -> Judgement {
 
 fn finding(result: &Validation, message: &Message) -> Finding {
     let program = result.program.rsplit('/').next().unwrap_or(result.program);
-    let mut finding = Finding::new(
-        WmRejects::ID,
-        message.severity,
-        format!("{program} reports: {}", message.text),
-    )
-    .with_sessions(&[result.session]);
+    let reports = format!("{program} reports: {}", message.text);
+    let text = match &message.sway_criterion {
+        Some(name) => format!(
+            "`{name}` is a sway criterion; i3 does not support it and rejects the line ({reports})"
+        ),
+        None => reports,
+    };
+    let mut finding =
+        Finding::new(WmRejects::ID, message.severity, text).with_sessions(&[result.session]);
     match &message.path {
         Some(path) => {
             let mut evidence = Evidence::file(path.clone());
@@ -151,6 +154,14 @@ fn finding(result: &Validation, message: &Message) -> Finding {
                 ..Evidence::default()
             });
         }
+    }
+    if let Some(name) = &message.sway_criterion {
+        return finding.with_fix(
+            FixClass::ReportOnly,
+            format!(
+                "In the files i3 reads, match the window without `{name}` (i3 knows the X11 `class` and `instance` instead), and keep the `{name}` criterion in a file only sway reads, such as ~/.config/regolith3/sway/config.d."
+            ),
+        );
     }
     let summary = match message.kind {
         Kind::Duplicate | Kind::Overwrite => {
@@ -248,6 +259,7 @@ Version: 1
             related: Vec::new(),
             reported_by: None,
             resource_defaults: false,
+            sway_criterion: None,
         }
     }
 
@@ -378,6 +390,30 @@ Version: 1
         assert!(advice(Kind::Directory).starts_with("Point the include at files"));
         assert!(advice(Kind::Unreadable).starts_with("Make the file readable"));
         assert!(advice(Kind::Variable).starts_with("Give the variable a name"));
+    }
+
+    #[test]
+    fn a_sway_criterion_i3_rejects_is_named() {
+        // Seen live (mfisher87, bpalavikas): `for_window [app_id="firefox"
+        // …]` in a file i3 reads; i3 4.24 stops at `app_id` and shows its
+        // nagbar.
+        let text = "CONFIG: Expected one of these tokens: 'class', 'instance', ']'";
+        let mut rejected = message(Kind::ParseError, Some(CONFIG), Some(67), text);
+        rejected.sway_criterion = Some("app_id".to_owned());
+        let result = validation(Session::I3, Status::Checked, Vec::new());
+        let found = finding(&result, &rejected);
+        assert_eq!(
+            found.message,
+            format!(
+                "`app_id` is a sway criterion; i3 does not support it and rejects the line (i3 reports: {text})"
+            )
+        );
+        assert_eq!(found.evidence, [Evidence::file(CONFIG).at_line(67)]);
+        assert_eq!(found.fixes[0].class, FixClass::ReportOnly);
+        assert_eq!(
+            found.fixes[0].summary,
+            "In the files i3 reads, match the window without `app_id` (i3 knows the X11 `class` and `instance` instead), and keep the `app_id` criterion in a file only sway reads, such as ~/.config/regolith3/sway/config.d."
+        );
     }
 
     #[test]
