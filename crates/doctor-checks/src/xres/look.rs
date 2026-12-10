@@ -35,7 +35,7 @@ use doctor_core::xres::session::{self, LOOK_KEY, LOOK_ROOT, LookChoice};
 use doctor_core::xres::xrm;
 use doctor_core::{CheckError, Context, Evidence, FileKind, Finding, FixClass, Session, Severity};
 
-use super::{Facts, LookProblem, finding, proposal, splice, text};
+use super::{Facts, LookProblem, finding, proposal, splice, text, value_start};
 use crate::offer::{Offer, Offered};
 use crate::packager::Packager;
 use doctor_core::apt_state;
@@ -142,11 +142,11 @@ pub(super) fn fixes(cx: &Context) -> Result<Vec<Proposal>, CheckError> {
         return Ok(Vec::new());
     };
     let mut proposals = stopping_roots(&cx.fs, &facts);
-    proposals.extend(findings(cx, &facts).into_iter().map(Proposal::manual));
+    proposals.extend(findings(cx, &facts));
     Ok(proposals)
 }
 
-fn findings(cx: &Context, facts: &Facts) -> Vec<Finding> {
+fn findings(cx: &Context, facts: &Facts) -> Vec<Proposal> {
     // (setting, problem, path as read) → sessions.
     let mut problems: Vec<(Definition, Problem, String, Vec<Session>)> = Vec::new();
     let mut note =
@@ -289,9 +289,14 @@ fn findings(cx: &Context, facts: &Facts) -> Vec<Finding> {
             ));
         }
     }
-    findings.extend(missing_wallpapers(cx, facts));
-    findings.extend(paths_in_other_homes(cx, facts));
-    findings
+    let mut proposals: Vec<Proposal> = findings.into_iter().map(Proposal::manual).collect();
+    proposals.extend(missing_wallpapers(cx, facts));
+    proposals.extend(
+        paths_in_other_homes(cx, facts)
+            .into_iter()
+            .map(Proposal::manual),
+    );
+    proposals
 }
 
 /// The file a quoted `#include` target names, as the preprocessor looks
@@ -540,12 +545,16 @@ const WALLPAPER_KEYS: &[(&str, &str)] = &[
 /// `a.png` in a folder named `$HOME` there). Any other relative path, and
 /// an empty value, are not judged. A folder exists: the sway session and
 /// the i3 wallpaper-folder helper show its pictures in turn.
-fn missing_wallpapers(cx: &Context, facts: &Facts) -> Vec<Finding> {
+///
+/// A value starting with `$HOME/` or `${HOME}/` gets a guided fix that
+/// writes `~` in place of the variable, when every session that reads it
+/// would then find something at the path.
+fn missing_wallpapers(cx: &Context, facts: &Facts) -> Vec<Proposal> {
     let Some(home) = &facts.home else {
         return Vec::new();
     };
-    // (setting, key, path as written, path in the root) → sessions.
-    let mut missing: Vec<(Definition, &str, String, String, Vec<Session>)> = Vec::new();
+    let home_dir = home.home.trim_end_matches('/');
+    let mut missing: Vec<MissingWallpaper> = Vec::new();
     for (key, _) in WALLPAPER_KEYS {
         for session in [Session::I3, Session::Sway] {
             let Some(entry) = facts.session(session).lookup(key.as_bytes()) else {
@@ -561,12 +570,10 @@ fn missing_wallpapers(cx: &Context, facts: &Facts) -> Vec<Finding> {
             };
             let path = match value.strip_prefix('~') {
                 Some(rest) if rest.is_empty() || rest.starts_with('/') => {
-                    format!("{}{rest}", home.home.trim_end_matches('/'))
+                    format!("{home_dir}{rest}")
                 }
                 Some(_) => continue,
-                None if value.starts_with('$') => {
-                    format!("{}/{value}", home.home.trim_end_matches('/'))
-                }
+                None if value.starts_with('$') => format!("{home_dir}/{value}"),
                 None => value.clone(),
             };
             if !path.starts_with('/') {
@@ -575,28 +582,48 @@ fn missing_wallpapers(cx: &Context, facts: &Facts) -> Vec<Finding> {
             if cx.fs.kind(&path).ok() != Some(FileKind::Missing) {
                 continue;
             }
+            let tilde = home_variable(&def.value).is_some()
+                && home_rest(&value).is_some_and(|rest| {
+                    !rest.is_empty()
+                        && cx.fs.kind(format!("{home_dir}/{rest}")).ok() != Some(FileKind::Missing)
+                });
             match missing
                 .iter_mut()
                 .find(|(d, k, ..)| d.path == def.path && d.line == def.line && k == key)
             {
-                Some((.., sessions)) => sessions.push(session),
-                None => missing.push((def.clone(), key, value, path, vec![session])),
+                Some((.., fixable, sessions)) => {
+                    *fixable &= tilde;
+                    sessions.push(session);
+                }
+                None => missing.push((def.clone(), key, value, path, tilde, vec![session])),
             }
         }
     }
+    let sources = facts.home_sources();
     missing
         .into_iter()
-        .map(|(def, key, value, path, sessions)| {
+        .map(|(def, key, value, path, fixable, sessions)| {
             let what = WALLPAPER_KEYS
                 .iter()
                 .find(|(k, _)| *k == key)
                 .map_or("the picture", |(_, what)| what);
             let file = home.tilde(&def.path);
+            // `~` in place of the variable, as the value starts on its line.
+            let edits = sources
+                .get(&def.path)
+                .zip(home_variable(&def.value))
+                .filter(|_| fixable)
+                .and_then(|(source, variable)| {
+                    let start = value_start(source, def.line, &def.name)?;
+                    let range = start..start + variable.len();
+                    (source.bytes.get(range.clone()) == Some(variable))
+                        .then(|| vec![splice(&def.path, source, range, b"~".to_vec())])
+                });
             let (message, fix) = if value.starts_with('$') {
-                let fix = match value
-                    .strip_prefix("$HOME/")
-                    .or_else(|| value.strip_prefix("${HOME}/"))
-                {
+                let fix = match home_rest(&value) {
+                    Some(rest) if edits.is_some() => format!(
+                        "Write the path as `~/{rest}`, which the session expands to {home_dir}/{rest}, where the picture is."
+                    ),
                     Some(rest) => format!(
                         "Write the path as `~/{rest}` in {file}, which the session expands, or remove the line."
                     ),
@@ -623,19 +650,45 @@ fn missing_wallpapers(cx: &Context, facts: &Facts) -> Vec<Finding> {
                     format!("Correct the path in {file} to a picture that exists, or remove the line."),
                 )
             };
-            finding(
-                LookProblem::ID,
-                Severity::Warning,
-                &sessions,
-                message,
-                Evidence::file(&def.path)
-                    .at_line(def.line)
-                    .with_note(format!("{}: {}", text(&def.name), text(&def.value))),
-                FixClass::ReportOnly,
-                fix,
+            let class = match edits {
+                Some(_) => FixClass::Guided,
+                None => FixClass::ReportOnly,
+            };
+            proposal(
+                finding(
+                    LookProblem::ID,
+                    Severity::Warning,
+                    &sessions,
+                    message,
+                    Evidence::file(&def.path)
+                        .at_line(def.line)
+                        .with_note(format!("{}: {}", text(&def.name), text(&def.value))),
+                    class,
+                    fix,
+                ),
+                edits,
             )
         })
         .collect()
+}
+
+/// A wallpaper setting where nothing exists: the setting, the key, the
+/// path as written, the path in the root, whether `~` in place of the
+/// variable names something for every session, and the sessions.
+type MissingWallpaper = (Definition, &'static str, String, String, bool, Vec<Session>);
+
+/// The `$HOME` or `${HOME}` a value starts with, before a `/`.
+fn home_variable(value: &[u8]) -> Option<&'static [u8]> {
+    [b"$HOME".as_slice(), b"${HOME}".as_slice()]
+        .into_iter()
+        .find(|v| value.strip_prefix(*v).is_some_and(|r| r.starts_with(b"/")))
+}
+
+/// The path after a leading `$HOME/` or `${HOME}/`.
+fn home_rest(value: &str) -> Option<&str> {
+    value
+        .strip_prefix("$HOME/")
+        .or_else(|| value.strip_prefix("${HOME}/"))
 }
 
 /// Which sessions read a resource that names a file.

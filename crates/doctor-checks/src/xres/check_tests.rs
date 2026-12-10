@@ -724,33 +724,51 @@ fn a_wallpaper_path_that_starts_with_a_variable() {
     // is a folder of that name there.
     let t = tree();
     t.file("/usr/share/regolith-look/default/root", "")
-        .file(USER, "regolith.wallpaper.file: $HOME/Pictures/wall.png\n")
-        .file("/home/user/Pictures/wall.png", "png");
+        .file(USER, "regolith.wallpaper.file: $HOME/Pictures/wall.png\n");
+    // Nothing at ~/Pictures/wall.png either: the advice only.
+    let report = format!(
+        "Warning `regolith.wallpaper.file` names $HOME/Pictures/wall.png, but the session expands no variable there (only a leading `~`), so it looks for /home/user/$HOME/Pictures/wall.png, where nothing exists, and cannot show the wallpaper: it logs that the path is invalid\n  at {USER}:1 regolith.wallpaper.file: $HOME/Pictures/wall.png\n  fix ReportOnly: Write the path as `~/Pictures/wall.png` in ~/.config/regolith3/Xresources, which the session expands, or remove the line."
+    );
+    assert_eq!(found(&LookProblem, &t), [report]);
+    let fixes = LookProblem.fixes(&context(&t)).unwrap();
+    assert_eq!(fixes[0].repair, doctor_core::fix::Repair::None);
+    // With the picture at ~/Pictures/wall.png, `~` for the variable.
+    t.file("/home/user/Pictures/wall.png", "png");
     assert_eq!(
         found(&LookProblem, &t),
         [format!(
-            "Warning `regolith.wallpaper.file` names $HOME/Pictures/wall.png, but the session expands no variable there (only a leading `~`), so it looks for /home/user/$HOME/Pictures/wall.png, where nothing exists, and cannot show the wallpaper: it logs that the path is invalid\n  at {USER}:1 regolith.wallpaper.file: $HOME/Pictures/wall.png\n  fix ReportOnly: Write the path as `~/Pictures/wall.png` in ~/.config/regolith3/Xresources, which the session expands, or remove the line."
+            "Warning `regolith.wallpaper.file` names $HOME/Pictures/wall.png, but the session expands no variable there (only a leading `~`), so it looks for /home/user/$HOME/Pictures/wall.png, where nothing exists, and cannot show the wallpaper: it logs that the path is invalid\n  at {USER}:1 regolith.wallpaper.file: $HOME/Pictures/wall.png\n  fix Guided: Write the path as `~/Pictures/wall.png`, which the session expands to /home/user/Pictures/wall.png, where the picture is."
         )]
     );
-    let sessions: Vec<Vec<Session>> = LookProblem
-        .run(&context(&t))
-        .unwrap()
-        .into_iter()
-        .map(|f| f.sessions)
-        .collect();
-    assert_eq!(sessions, [SESSIONS]);
-    // `${HOME}` the same way; another variable gets no `~` advice.
+    let fixes = LookProblem.fixes(&context(&t)).unwrap();
+    assert_eq!(fixes[0].finding.sessions, SESSIONS);
+    assert_eq!(fixes[0].repair, splices(&[(USER, 25..30, b"$HOME", b"~")]));
+    // `${HOME}` the same way, after other lines.
     t.file(
         USER,
-        "regolith.lockscreen.wallpaper.file: ${HOME}/Pictures/wall.png\n",
+        "! pictures\nregolith.lockscreen.wallpaper.file:  ${HOME}/Pictures/wall.png\n",
     );
     assert_eq!(
         found(&LookProblem, &t),
         [format!(
-            "Warning `regolith.lockscreen.wallpaper.file` names ${{HOME}}/Pictures/wall.png, but the session expands no variable there (only a leading `~`), so it looks for /home/user/${{HOME}}/Pictures/wall.png, where nothing exists, and cannot show the lock screen picture: it logs that the path is invalid\n  at {USER}:1 regolith.lockscreen.wallpaper.file: ${{HOME}}/Pictures/wall.png\n  fix ReportOnly: Write the path as `~/Pictures/wall.png` in ~/.config/regolith3/Xresources, which the session expands, or remove the line."
+            "Warning `regolith.lockscreen.wallpaper.file` names ${{HOME}}/Pictures/wall.png, but the session expands no variable there (only a leading `~`), so it looks for /home/user/${{HOME}}/Pictures/wall.png, where nothing exists, and cannot show the lock screen picture: it logs that the path is invalid\n  at {USER}:2 regolith.lockscreen.wallpaper.file: ${{HOME}}/Pictures/wall.png\n  fix Guided: Write the path as `~/Pictures/wall.png`, which the session expands to /home/user/Pictures/wall.png, where the picture is."
         )]
     );
-    t.file(USER, "regolith.wallpaper.file: $PICTURES/wall.png\n");
+    let fixes = LookProblem.fixes(&context(&t)).unwrap();
+    assert_eq!(
+        fixes[0].repair,
+        splices(&[(USER, 48..55, b"${HOME}", b"~")])
+    );
+    // A value that is the home alone names no picture: the advice only.
+    t.file(USER, "regolith.wallpaper.file: $HOME/\n");
+    let fixes = LookProblem.fixes(&context(&t)).unwrap();
+    assert_eq!(fixes.len(), 1);
+    assert_eq!(fixes[0].finding.fixes[0].class, FixClass::ReportOnly);
+    assert_eq!(fixes[0].repair, doctor_core::fix::Repair::None);
+    // Another variable gets no `~` advice and no repair, even when the
+    // picture is in the home.
+    t.file(USER, "regolith.wallpaper.file: $PICTURES/wall.png\n")
+        .file("/home/user/wall.png", "png");
     assert_eq!(
         found(&LookProblem, &t),
         [format!(
@@ -760,6 +778,25 @@ fn a_wallpaper_path_that_starts_with_a_variable() {
     // A folder of that name in the home is what the session reads.
     t.file("/home/user/$PICTURES/wall.png", "png");
     assert!(found(&LookProblem, &t).is_empty());
+}
+
+#[test]
+fn a_home_variable_only_one_session_reads_gets_no_repair() {
+    // i3 reads the value as `xrescat` prints it, without the quotes, and
+    // sway exactly as stored: the quoted value starts with `"` for sway,
+    // which it does not judge, and the line does not start with `$HOME`.
+    let t = tree();
+    t.file("/usr/share/regolith-look/default/root", "")
+        .file(
+            USER,
+            "regolith.wallpaper.file: \"$HOME/Pictures/wall.png\"\n",
+        )
+        .file("/home/user/Pictures/wall.png", "png");
+    let fixes = LookProblem.fixes(&context(&t)).unwrap();
+    assert_eq!(fixes.len(), 1, "{:?}", found(&LookProblem, &t));
+    assert_eq!(fixes[0].finding.sessions, [Session::I3]);
+    assert_eq!(fixes[0].finding.fixes[0].class, FixClass::ReportOnly);
+    assert_eq!(fixes[0].repair, doctor_core::fix::Repair::None);
 }
 
 #[test]

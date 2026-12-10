@@ -924,6 +924,45 @@ fn a_look_root_whose_include_is_missing_stops_the_session() {
 }
 
 #[test]
+fn a_wallpaper_under_a_home_variable_is_rewritten_to_a_tilde_where_the_picture_is() {
+    // Yabes--dotfiles: `regolith.wallpaper.file: $HOME/dotfiles/assets/…`.
+    // The session expands no variable, so it shows no wallpaper; with the
+    // picture in ~/dotfiles/assets, `fix --yes` writes `~` instead.
+    let tree = Tree::new("wallpaper-home-variable");
+    let line = "regolith.wallpaper.file: $HOME/dotfiles/assets/shrine.jpg\n";
+    tree.file(USER_FILE, format!("wm.gaps.inner.size: 5\n{line}"));
+    let (_, json) = tree.json(&["check", "--id", "XRES-006"]);
+    let found = json["findings"].as_array().unwrap();
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0]["fixes"][0]["class"], "report-only");
+    // Nothing at ~/dotfiles/assets/shrine.jpg: nothing is rewritten.
+    tree.doctor(&["fix", "--yes", "--id", "XRES-006"], "");
+    assert_eq!(
+        tree.read(USER_FILE),
+        format!("wm.gaps.inner.size: 5\n{line}").into_bytes()
+    );
+    tree.file("/home/user/dotfiles/assets/shrine.jpg", "jpg");
+    let (_, json) = tree.json(&["check", "--id", "XRES-006"]);
+    let found = json["findings"].as_array().unwrap();
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0]["fixes"][0]["class"], "guided");
+    assert_eq!(found[0]["evidence"][0]["line"], 2);
+    let out = tree.doctor(&["fix", "--yes", "--id", "XRES-006"], "");
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert_eq!(
+        String::from_utf8(tree.read(USER_FILE)).unwrap(),
+        "wm.gaps.inner.size: 5\nregolith.wallpaper.file: ~/dotfiles/assets/shrine.jpg\n"
+    );
+    let (_, json) = tree.json(&["check", "--id", "XRES-006"]);
+    assert_eq!(json["findings"].as_array().unwrap().len(), 0, "{json}");
+}
+
+#[test]
 fn a_terminal_value_dconf_refuses_stops_the_session_at_the_first_login() {
     // eriktok--dotnet-i3: two lines of ~/.Xresources glued by a missing
     // newline. The terminal profile script's `dconf write` refuses the
