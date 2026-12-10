@@ -1841,12 +1841,71 @@ fn an_i3_duplicate_that_repeats_the_shipped_line_is_removed() {
         proposals[0].repair,
         removal(0..20, b"bindsym Mod4+q kill\n")
     );
-    // Nor is a repeat removed from a file sway reads too.
+    // A repeat in a file sway reads too goes only when it repeats the
+    // shipped binding there as well (see the test below).
     std::fs::remove_file(t.path(&path)).unwrap();
     t.file(&format!("{UC}/15_my-base"), "bindsym $mod+q kill\n");
     let proposals = DuplicateBinding.fixes(&context(&t)).unwrap();
-    assert!(!proposals.is_empty());
-    assert!(proposals.iter().all(|p| p.repair == Repair::None));
+    assert_eq!(proposals.len(), 2, "{proposals:?}");
+    assert!(proposals.iter().all(|p| p.repair != Repair::None));
+}
+
+#[test]
+fn a_common_repeat_of_the_shipped_binding_in_both_sessions_is_removed() {
+    // Seen live (mfisher87): renamed copies of shipped partials in
+    // common-wm, which both installed sessions read, repeat the shipped
+    // bindings line for line. Each session's finding removes the line, the
+    // same edit once; a line that gives the shipped binding again in one
+    // session only, or that sway binds on a free key, is left to the user.
+    let t = tree(BOTH_INSTALLED);
+    t.file(
+        "/usr/share/regolith/i3/config.d/40_next",
+        "bindsym $mod+t exec i3-next\nbindsym $mod+y exec i3-only\n",
+    )
+    .file(
+        "/usr/share/regolith/sway/config.d/40_next",
+        "bindsym $mod+t exec childe\n",
+    );
+    let path = format!("{UC}/11-copy");
+    let copy = "bindsym $mod+q kill\nbindsym $mod+t exec i3-next\nbindsym $mod+y exec i3-only\n";
+    t.file(&path, copy);
+    let proposals = DuplicateBinding.fixes(&context(&t)).unwrap();
+    let removal = Repair::Edits(vec![FileEdit {
+        path: path.clone(),
+        edit: Edit::Splice {
+            range: 0..20,
+            expect: b"bindsym $mod+q kill\n".to_vec(),
+            with: Vec::new(),
+        },
+    }]);
+    let found: Vec<(Session, Option<u32>, &str, bool)> = proposals
+        .iter()
+        .map(|p| {
+            (
+                p.finding.sessions[0],
+                p.finding.evidence[0].line,
+                p.finding.fixes[0].summary.as_str(),
+                p.repair == removal,
+            )
+        })
+        .collect();
+    let both = "Remove the user binding: once variables are expanded it is the shipped binding again in both i3 and sway, which read this file, so each keeps the same binding, i3 stops reporting the duplicate and sway stops warning.";
+    let i3_keeps = "In i3 the earlier binding keeps the key: remove the user binding or bind it to another key.";
+    let sway_wins = "In i3, which reads this file too, the earlier binding keeps the key: remove the user binding or bind it to another key.";
+    assert_eq!(
+        found,
+        [
+            (Session::I3, Some(1), both, true),
+            (Session::I3, Some(2), i3_keeps, false),
+            (Session::I3, Some(3), i3_keeps, false),
+            (Session::Sway, Some(1), both, true),
+            (Session::Sway, Some(2), sway_wins, false),
+        ]
+    );
+    for p in &proposals[1..3] {
+        assert_eq!(p.repair, Repair::None);
+    }
+    assert_eq!(proposals[4].repair, Repair::None);
 }
 
 #[test]
