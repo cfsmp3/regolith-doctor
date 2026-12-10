@@ -82,6 +82,20 @@ fn repeats(binding: &Binding, other: &Binding) -> bool {
         && binding.command == other.command
 }
 
+/// Whether the judged configuration of `session` reads the line of
+/// `binding` too, and there the line repeats the shipped binding it hits.
+fn repeats_there(facts: &Facts, session: Session, binding: &Binding) -> bool {
+    let repeat = |config: &Config| {
+        let at = config
+            .bindings
+            .iter()
+            .position(|b| b.origin == binding.origin)?;
+        let twin = shipped_twin(config, at, Wm::of(session))?;
+        Some(repeats(&config.bindings[at], &config.bindings[twin]))
+    };
+    facts.config(session).and_then(repeat).unwrap_or(false)
+}
+
 /// The edit that removes a binding's line, with its newline (the newline
 /// before it for a last line without one).
 fn remove_line(config: &Config, binding: &Binding) -> FileEdit {
@@ -515,11 +529,22 @@ pub(super) fn duplicates(cx: &Context, facts: &Facts) -> Vec<Proposal> {
                 Some(Folder::UserCommon) => !facts.world.is_installed(Session::Sway),
                 _ => file.kind == Role::Root,
             };
+            // A `common-wm` line both installed sessions read goes too when
+            // it gives the shipped binding again in each of them: neither
+            // window manager binds anything else without it.
+            let other = match wm {
+                Wm::I3 => Session::Sway,
+                Wm::Sway => Session::I3,
+            };
+            let both_repeat = file.folder == Some(Folder::UserCommon)
+                && facts.world.is_installed(other)
+                && repeats_there(facts, other, binding);
             let edit = match wm {
                 Wm::Sway if sway_only_file => no_warn(config, binding),
                 Wm::I3 if i3_only_file && repeats(binding, twin) => {
                     Some(remove_line(config, binding))
                 }
+                _ if both_repeat && repeats(binding, twin) => Some(remove_line(config, binding)),
                 _ => None,
             };
             // Otherwise the shipped binding can move off the key through
@@ -549,6 +574,10 @@ pub(super) fn duplicates(cx: &Context, facts: &Facts) -> Vec<Proposal> {
             // Nor does i3 read the user's own sway configuration.
             let i3_reads = !sway_only_file && file.kind != Role::Root;
             let finding = match (&edit, wm) {
+                (Some(_), _) if both_repeat => finding.with_fix(
+                    FixClass::Guided,
+                    "Remove the user binding: once variables are expanded it is the shipped binding again in both i3 and sway, which read this file, so each keeps the same binding, i3 stops reporting the duplicate and sway stops warning.",
+                ),
                 (Some(_), Wm::I3) => finding.with_fix(
                     FixClass::Guided,
                     "Remove the user binding: once variables are expanded it is the shipped binding again, so i3 keeps the same binding and stops reporting the duplicate.",
