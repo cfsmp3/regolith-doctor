@@ -746,6 +746,14 @@ fn resource_duplicates(
                 from,
                 moved,
             } = rekey;
+            // A resource the user left empty, which unbinds nothing.
+            let empty = resolved.lookup(key.as_bytes()).is_some_and(|e| {
+                let def = &e.definition;
+                def.name == key.as_bytes()
+                    && home.contains(&def.path)
+                    && def.value.trim_ascii().is_empty()
+            });
+            const UNBINDS_NOTHING: &str = "an empty value unbinds nothing (i3 takes the next word of each line that reads it for the key, sway uses the default key)";
             let summary = match how {
                 Freeing::Move => {
                     // The user's resource that stays.
@@ -757,18 +765,33 @@ fn resource_duplicates(
                             Some(format!("{k}: {}", String::from_utf8_lossy(&def.value)))
                         })
                         .unwrap_or_else(|| named.clone());
+                    let left = if empty {
+                        format!("you left {key} empty, but {UNBINDS_NOTHING}, so ")
+                    } else {
+                        String::new()
+                    };
                     format!(
-                        "Move the shipped {from} to {moved} through its resource: add `{key}: {value}` to ~/.config/regolith3/Xresources, so that your {yours} keeps its key; put another free key there if you prefer."
+                        "Move the shipped {from} to {moved} through its resource: {left}add `{key}: {value}` to ~/.config/regolith3/Xresources, so that your {yours} keeps its key; put another free key there if you prefer."
                     )
                 }
                 _ => {
-                    let why = if how == Freeing::NoResource {
-                        "The other binding's key is not a resource left at its default"
+                    let other = if how == Freeing::NoResource {
+                        "the other binding's key is not a resource left at its default"
                     } else {
-                        "No free key works for the other binding"
+                        "no free key works for the other binding"
+                    };
+                    let (why, was) = if empty {
+                        (
+                            format!("You left {key} empty, but {UNBINDS_NOTHING}, and {other}"),
+                            format!("{key}:"),
+                        )
+                    } else {
+                        let mut why = other.to_owned();
+                        why[..1].make_ascii_uppercase();
+                        (why, format!("{key}: {old}"))
                     };
                     format!(
-                        "{why}, so give your {key} the key {value}: change `{key}: {old}` to `{key}: {value}` in {}, so that the shipped {from} moves to {moved}; put another free key there if you prefer.",
+                        "{why}, so give your {key} the key {value}: change `{was}` to `{key}: {value}` in {}, so that the shipped {from} moves to {moved}; put another free key there if you prefer.",
                         home.tilde(&edit.path)
                     )
                 }
