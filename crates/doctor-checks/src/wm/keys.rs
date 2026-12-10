@@ -250,7 +250,8 @@ fn changed_resources(config: &Config, file: usize, line: usize) -> Vec<String> {
 /// (the pair is not linked in the model the window manager's own checker
 /// sees), and one of the two reads a resource the user changed. i3
 /// reports the duplicate and shows its nagbar; sway warns about the
-/// overwrite. One finding per later binding.
+/// overwrite unless the later binding carries `--no-warn`. One finding
+/// per later binding.
 fn resource_duplicates(cx: &Context, facts: &Facts, config: &Config) -> Vec<Proposal> {
     let wm = Wm::of(config.session);
     let shipped = |b: &Binding| config.files[b.file].kind == Role::Shipped;
@@ -282,7 +283,10 @@ fn resource_duplicates(cx: &Context, facts: &Facts, config: &Config) -> Vec<Prop
     for (at, twin_at) in candidates {
         let binding = &config.bindings[at];
         let twin = &config.bindings[twin_at];
-        if linked.contains(&(place(&binding.origin), place(&twin.origin))) {
+        // sway warns only when the later binding lacks `--no-warn`.
+        if linked.contains(&(place(&binding.origin), place(&twin.origin)))
+            || (wm == Wm::Sway && binding.has_flag("--no-warn"))
+        {
             continue;
         }
         let mut keys = changed_resources(config, binding.file, binding.line);
