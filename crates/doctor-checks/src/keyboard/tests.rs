@@ -1199,6 +1199,31 @@ fn the_key_none_switches_a_binding_off_where_the_window_manager_does() {
 }
 
 #[test]
+fn a_shipped_media_key_the_layout_lacks_is_not_reported() {
+    // Seen on a stock Regolith 3.5 (the corpus run's empty home): sway's
+    // 65_media_keybindings binds XF86AudioRepeat, which no key of us
+    // types. sway binds it without an error; the user cannot act on it.
+    // The user's own binding on such a key, and a shipped binding on an
+    // ordinary key the layout lacks, are still reported.
+    let tree = system(&[]);
+    for wm in ["i3", "sway"] {
+        tree.file(
+            &format!("/usr/share/regolith/{wm}/config.d/65_media"),
+            "bindsym --locked XF86AudioRepeat exec a\nbindsym $mod+eacute exec b\n",
+        );
+        tree.file(
+            &format!("{HOME}/.config/regolith3/{wm}/config.d/50_more"),
+            "bindsym XF86AudioRandomPlay exec c\n",
+        );
+    }
+    let texts = messages(&run(&tree, &UnreachableBindings));
+    let about = |key: &str| texts.iter().filter(|t| t.contains(key)).count();
+    assert_eq!(about("XF86AudioRepeat"), 0, "{texts:#?}");
+    assert_eq!(about("Mod4+eacute"), 2, "{texts:#?}");
+    assert_eq!(about("XF86AudioRandomPlay"), 2, "{texts:#?}");
+}
+
+#[test]
 fn an_unreachable_workspace_binding_names_its_resource() {
     let tree = i3_only(&[(SOURCES, sources(&[("xkb", "fr")]))]);
     tree.file(

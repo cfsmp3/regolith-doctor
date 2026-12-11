@@ -19,6 +19,13 @@
 //!   the key through that resource, as CFG-001 does
 //!   ([`crate::wm::ShippedMoves`]).
 //!
+//! A shipped binding on an XFree86 vendor keysym (the media and hardware
+//! keys, `XF86AudioRepeat` and the like) that the layout does not type is
+//! not reported: the user's keyboard lacks that key, the binding is a
+//! harmless no-op (Regolith 3.5's sway binds the shipped `XF86AudioRepeat`
+//! with no error or warning), and the user has nothing to change. The
+//! user's own bindings on such keys are still reported.
+//!
 //! The message of a workspace binding suggests its `wm.workspace.NN.key`
 //! resource. Workspace keys the user parks on purpose are left out: when
 //! `~/.config/regolith3/Xresources` sets the key of two or more workspaces
@@ -77,7 +84,8 @@ pub(super) fn evaluate(desktop: &mut Desktop<'_>) -> Result<Vec<Proposal>, Check
                         .combo
                         .rsplit('+')
                         .next()
-                        .is_some_and(crate::wm::is_none_key));
+                        .is_some_and(crate::wm::is_none_key))
+                || (!binding.place.user && binding.keysym.is_some_and(is_vendor_key));
             if set.is_empty() && !binding.combo.contains('$') && !off {
                 out.push(report.unreachable(binding));
             }
@@ -178,6 +186,12 @@ fn off_codes(session: Session, rebuilt: &Config, place: &Place, first: &Layout) 
             && c.release == moved.release
             && set.contains_key(&(c.keycode.unwrap_or_default(), c.mods))
     })
+}
+
+/// Whether a keysym is in the XFree86 vendor range (`XF86keysym.h`,
+/// 0x10080001 to 0x1008FFFF): the media and hardware keys.
+fn is_vendor_key(sym: u32) -> bool {
+    (0x1008_0001..=0x1008_ffff).contains(&sym)
 }
 
 /// The workspaces (`NN` of `wm.workspace.NN.key`) whose keys the user
