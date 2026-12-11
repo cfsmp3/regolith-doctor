@@ -805,6 +805,85 @@ fn export_folders_are_judged_only_when_the_data_dirs_are_known() {
     assert_eq!(lnch(&tree), missing);
 }
 
+/// snapd's `/etc/profile.d/apps-bin-path.sh` (snapd 2.78, Ubuntu 26.04).
+const SNAPD_PROFILE: &str = r#"# shellcheck shell=sh
+# Expand $PATH to include the directory where snappy applications go.
+snap_bin_path="/snap/bin"
+if test -n "${PATH##*${snap_bin_path}}" && test -n "${PATH##*${snap_bin_path}:*}"; then
+    export PATH="$PATH:${snap_bin_path}"
+fi
+
+# Ensure base distro defaults xdg path are set if nothing filed up some
+# defaults yet.
+if test -z "$XDG_DATA_DIRS" ; then
+    export XDG_DATA_DIRS="/usr/local/share:/usr/share"
+fi
+
+# Desktop files (used by desktop environments within both X11 and Wayland) are
+# looked for in XDG_DATA_DIRS; make sure it includes the relevant directory for
+# snappy applications' desktop files.
+snap_xdg_path="/var/lib/snapd/desktop"
+if test -n "${XDG_DATA_DIRS##*${snap_xdg_path}}" && test -n "${XDG_DATA_DIRS##*${snap_xdg_path}:*}"; then
+    export XDG_DATA_DIRS="${XDG_DATA_DIRS}:${snap_xdg_path}"
+fi
+
+"#;
+
+/// snapd's `/usr/lib/environment.d/990-snapd.conf` (snapd 2.78).
+const SNAPD_ENVIRONMENT_D: &str = "PATH=$PATH:/snap/bin\n\nXDG_DATA_DIRS=${XDG_DATA_DIRS:-/usr/local/share/:/usr/share/}:/var/lib/snapd/desktop\n";
+
+#[test]
+fn snapds_profile_block_puts_its_folder_in_the_x11_session() {
+    // Seen on a stock Regolith 3.5 (the corpus run's empty home): LNCH-002
+    // said the i3 session misses /var/lib/snapd/desktop, while the live
+    // i3 session's XDG_DATA_DIRS ends with it. lightdm-session sources
+    // /etc/profile, and snapd's apps-bin-path.sh adds the folder (and
+    // /snap/bin to PATH) inside `if` blocks the doctor did not follow.
+    let tree = Tree::new("snapd");
+    let snapd = "/var/lib/snapd/desktop";
+    tree.file(
+        &format!("{snapd}/applications/firefox_firefox.desktop"),
+        "[Desktop Entry]\nType=Application\nName=Firefox\nExec=/snap/bin/firefox\n",
+    )
+    .file("/usr/lib/environment.d/990-snapd.conf", SNAPD_ENVIRONMENT_D);
+    let lnch = |tree: &Tree| -> Vec<String> {
+        tree.findings()
+            .into_iter()
+            .filter(|f| f.0 == "LNCH-002")
+            .map(|f| format!("{} {}", f.2, f.3))
+            .collect()
+    };
+    // environment.d gives sway the folder; the X11 session's Xsession
+    // value replaces it.
+    assert_eq!(lnch(&tree), [format!("i3 {snapd}")]);
+
+    tree.file("/etc/profile.d/apps-bin-path.sh", SNAPD_PROFILE);
+    assert_eq!(lnch(&tree), Vec::<String>::new());
+    let (_, json) = tree.json(&["session", "--session", "i3", "XDG_DATA_DIRS", "PATH"]);
+    let env = &json["sessions"]["i3"]["environment"];
+    assert_eq!(
+        env["XDG_DATA_DIRS"]["session"]["value"],
+        "/usr/share/regolith-x11:/usr/local/share:/usr/share:/var/lib/snapd/desktop"
+    );
+    let path = env["PATH"]["session"]["value"].as_str().unwrap_or_default();
+    assert!(path.ends_with(":/snap/bin"), "{path}");
+    assert_eq!(
+        env["XDG_DATA_DIRS"]["session"]["origin"][1],
+        serde_json::json!({ "layer": "profile", "path": "/etc/profile.d/apps-bin-path.sh", "line": 19 })
+    );
+
+    // A value that already holds the folder is left as it is.
+    tree.file(
+        "/home/user/.pam_environment",
+        "XDG_DATA_DIRS DEFAULT=/var/lib/snapd/desktop:/usr/share\n",
+    );
+    let (_, json) = tree.json(&["session", "--session", "i3", "XDG_DATA_DIRS"]);
+    assert_eq!(
+        json["sessions"]["i3"]["environment"]["XDG_DATA_DIRS"]["session"]["value"],
+        "/usr/share/regolith-x11:/var/lib/snapd/desktop:/usr/share"
+    );
+}
+
 #[test]
 fn an_export_folder_fix_names_each_profile_once() {
     let tree = Tree::new("exports-once");

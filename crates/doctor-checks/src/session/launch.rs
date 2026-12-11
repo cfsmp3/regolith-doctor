@@ -104,7 +104,7 @@ fn unread_dirs(world: &World, model: &SessionModel) -> Result<Vec<Added>, CheckE
                         });
                     }
                 }
-                shell::Line::Assign { .. } => {}
+                _ => {}
             }
         }
     }
