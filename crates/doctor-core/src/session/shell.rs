@@ -6,7 +6,15 @@
 //!   VALUE is one word made of bare, `'…'` and `"…"` parts holding
 //!   literal text, `$NAME` and `${NAME}` references and a leading `~/`;
 //! - Ubuntu's stock `~/.profile` block that puts `$HOME/bin` or
-//!   `$HOME/.local/bin` first in `PATH` when the directory exists.
+//!   `$HOME/.local/bin` first in `PATH` when the directory exists;
+//! - the two blocks of snapd's stock `/etc/profile.d/apps-bin-path.sh`:
+//!   `if test -z "$NAME"; then export NAME=VALUE; fi`, which sets an
+//!   empty variable, and
+//!   `if test -n "${NAME##*DIR}" && test -n "${NAME##*DIR:*}"; then export NAME="${NAME}:DIR"; fi`,
+//!   which appends `DIR` unless the value already ends with it or holds it
+//!   followed by a `:` (and, as there, appends nothing to an empty value).
+//!   This is how `/snap/bin` reaches `PATH` and `/var/lib/snapd/desktop`
+//!   reaches `XDG_DATA_DIRS` in every session that reads the profiles.
 //!
 //! Every other line is ignored. A VALUE with anything else in it (command
 //! substitution, `${NAME:-…}`, positional parameters…) is kept as an
@@ -44,13 +52,35 @@ pub enum Line {
         /// The line of the `PATH=` assignment.
         line: u32,
     },
+    /// snapd's block: `NAME=VALUE` when `NAME` is empty or unset.
+    DefaultIfEmpty {
+        /// The variable.
+        name: String,
+        /// The value.
+        value: Word,
+        /// The line of the assignment.
+        line: u32,
+    },
+    /// snapd's block: `:DIR` appended to a non-empty `NAME` that neither
+    /// ends with `DIR` nor holds `DIR:`.
+    AppendIfMissing {
+        /// The variable.
+        name: String,
+        /// The directory.
+        dir: Word,
+        /// The line of the assignment.
+        line: u32,
+    },
 }
 
 impl Line {
     /// The line number.
     pub fn line(&self) -> u32 {
         match self {
-            Line::Assign { line, .. } | Line::PathIfExists { line, .. } => *line,
+            Line::Assign { line, .. }
+            | Line::PathIfExists { line, .. }
+            | Line::DefaultIfEmpty { line, .. }
+            | Line::AppendIfMissing { line, .. } => *line,
         }
     }
 }
@@ -75,6 +105,11 @@ pub fn parse(text: &str) -> Vec<Line> {
         if depth == 0 {
             if let Some((dir, consumed, at)) = stock_block(&logical[i - 1..]) {
                 out.push(Line::PathIfExists { dir, line: at });
+                i += consumed - 1;
+                continue;
+            }
+            if let Some((found, consumed)) = snapd_block(&logical[i - 1..]) {
+                out.push(found);
                 i += consumed - 1;
                 continue;
             }
@@ -135,6 +170,69 @@ fn stock_block(lines: &[(u32, String)]) -> Option<(String, usize, u32)> {
     }
     let consumed = lines.iter().position(|(n, _)| n == end_line)? + 1;
     Some((dir.to_owned(), consumed, *at))
+}
+
+/// Matches one of the blocks of snapd's `apps-bin-path.sh` at the start
+/// of `lines`: the line it gives and how many lines it takes.
+fn snapd_block(lines: &[(u32, String)]) -> Option<(Line, usize)> {
+    let mut rest = lines.iter().filter(|(_, l)| !l.trim().is_empty());
+    let (_, head) = rest.next()?;
+    let head = squeeze(head);
+    let cond = head
+        .strip_prefix("if ")?
+        .strip_suffix("; then")
+        .map(str::trim_end)?;
+    let (at, body) = rest.next()?;
+    let Line::Assign { name, value, line } = assignment(body.trim(), *at)? else {
+        return None;
+    };
+    let (end_line, end) = rest.next()?;
+    if squeeze(end) != "fi" {
+        return None;
+    }
+    let found = if [
+        format!("test -z \"${name}\""),
+        format!("test -z \"${{{name}}}\""),
+    ]
+    .contains(&cond.to_owned())
+    {
+        Line::DefaultIfEmpty { name, value, line }
+    } else {
+        // test -n "${NAME##*DIR}" && test -n "${NAME##*DIR:*}"
+        let dir = cond
+            .strip_prefix(&format!("test -n \"${{{name}##*"))?
+            .split_once("}\" && test -n ")?
+            .0;
+        if cond != format!("test -n \"${{{name}##*{dir}}}\" && test -n \"${{{name}##*{dir}:*}}\"") {
+            return None;
+        }
+        let (dir_word, tail) = word(dir)?;
+        let dir_parts = dir_word.clone()?;
+        let mut expected = vec![Part::Var(name.clone()), Part::Text(":".to_owned())];
+        expected.extend(dir_parts);
+        if !tail.is_empty() || value.map(merged) != Some(merged(expected)) {
+            return None;
+        }
+        Line::AppendIfMissing {
+            name,
+            dir: dir_word,
+            line,
+        }
+    };
+    let consumed = lines.iter().position(|(n, _)| n == end_line)? + 1;
+    Some((found, consumed))
+}
+
+/// Parts with neighbouring texts joined.
+fn merged(parts: Vec<Part>) -> Vec<Part> {
+    let mut out: Vec<Part> = Vec::new();
+    for part in parts {
+        match (out.last_mut(), part) {
+            (Some(Part::Text(prev)), Part::Text(text)) => prev.push_str(&text),
+            (_, part) => out.push(part),
+        }
+    }
+    out
 }
 
 /// A line with runs of blanks made single spaces and ends trimmed.
@@ -517,6 +615,64 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn snapds_profile_blocks() {
+        // snapd 2.78's /etc/profile.d/apps-bin-path.sh, and spellings of
+        // the same blocks with a literal folder and `$NAME`.
+        let profile = "snap_bin_path=\"/snap/bin\"\n\
+            if test -n \"${PATH##*${snap_bin_path}}\" && test -n \"${PATH##*${snap_bin_path}:*}\"; then\n    export PATH=\"$PATH:${snap_bin_path}\"\nfi\n\n\
+            if test -z \"$XDG_DATA_DIRS\" ; then\n    export XDG_DATA_DIRS=\"/usr/local/share:/usr/share\"\nfi\n\
+            if test -z \"${X}\"; then\n  X=1\nfi\n\
+            if test -n \"${XDG_DATA_DIRS##*/var/lib/snapd/desktop}\" && test -n \"${XDG_DATA_DIRS##*/var/lib/snapd/desktop:*}\"; then\n    export XDG_DATA_DIRS=\"${XDG_DATA_DIRS}:/var/lib/snapd/desktop\"\nfi\n";
+        assert_eq!(
+            parse(profile),
+            [
+                Line::Assign {
+                    name: "snap_bin_path".into(),
+                    value: Some(vec![text("/snap/bin")]),
+                    line: 1
+                },
+                Line::AppendIfMissing {
+                    name: "PATH".into(),
+                    dir: Some(vec![var("snap_bin_path")]),
+                    line: 3
+                },
+                Line::DefaultIfEmpty {
+                    name: "XDG_DATA_DIRS".into(),
+                    value: Some(vec![text("/usr/local/share:/usr/share")]),
+                    line: 7
+                },
+                Line::DefaultIfEmpty {
+                    name: "X".into(),
+                    value: Some(vec![text("1")]),
+                    line: 10
+                },
+                Line::AppendIfMissing {
+                    name: "XDG_DATA_DIRS".into(),
+                    dir: Some(vec![text("/var/lib/snapd/desktop")]),
+                    line: 13
+                },
+            ]
+        );
+        assert!(parse(profile).iter().map(Line::line).eq([1, 3, 7, 10, 13]));
+        // Anything else inside such an `if` is not followed: another
+        // test, a body for another variable or folder, another word after
+        // the folder, a second line, or no `fi`.
+        for other in [
+            "if test -n \"$A\"; then\n  A=1\nfi\n",
+            "if test -z \"$A\"; then\n  B=1\nfi\n",
+            "if test -z \"$A\"; then\n  A=1\n  B=2\nfi\n",
+            "if test -n \"${A##*/x}\" && test -n \"${A##*/x:*}\"; then\n  A=\"$A:/y\"\nfi\n",
+            "if test -n \"${A##*/x}\" && test -n \"${A##*/y:*}\"; then\n  A=\"$A:/x\"\nfi\n",
+            "if test -n \"${A##*/x y}\" && test -n \"${A##*/x y:*}\"; then\n  A=\"$A:/x y\"\nfi\n",
+            "if test -n \"${A##*/x}\" && test -n \"${A##*/x:*}\"; then\n  A=\"$B:/x\"\nfi\n",
+            "if test -n \"${A##*/x}\" && test -n \"${A##*/x:*}\" then\n  A=\"$A:/x\"\nfi\n",
+            "if test -z \"$A\"; then\n  A=1\n",
+        ] {
+            assert_eq!(parse(other), [], "{other}");
+        }
     }
 
     #[test]

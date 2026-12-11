@@ -541,6 +541,34 @@ impl<'a> Builder<'a> {
                             extends,
                         );
                     }
+                    shell::Line::DefaultIfEmpty { name, value, line } => {
+                        let value = match self.lookup(&name) {
+                            Some(Some(current)) if !current.is_empty() => continue,
+                            Some(_) => shell::evaluate(&value, &|n| self.lookup(n))
+                                .map_or(Value::Unknown, Value::Set),
+                            None => Value::Unknown,
+                        };
+                        let origin = Origin::file(Layer::Profile, path, Some(line));
+                        self.set(&name, value, origin, false);
+                    }
+                    shell::Line::AppendIfMissing { name, dir, line } => {
+                        let dir = shell::evaluate(&dir, &|n| self.lookup(n));
+                        let value = match (self.lookup(&name), dir) {
+                            (Some(None), _) => continue,
+                            (Some(Some(current)), Some(dir)) => {
+                                if current.is_empty()
+                                    || current.ends_with(&dir)
+                                    || current.contains(&format!("{dir}:"))
+                                {
+                                    continue;
+                                }
+                                Value::Set(format!("{current}:{dir}"))
+                            }
+                            _ => Value::Unknown,
+                        };
+                        let origin = Origin::file(Layer::Profile, path, Some(line));
+                        self.set(&name, value, origin, true);
+                    }
                     shell::Line::PathIfExists { dir, line } => {
                         let Some(home) = inputs.home.as_deref() else {
                             continue;
