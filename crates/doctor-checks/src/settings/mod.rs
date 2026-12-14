@@ -13,7 +13,7 @@
 
 mod disp;
 mod kbd;
-mod look;
+pub(crate) mod look;
 mod pwr;
 mod ses;
 

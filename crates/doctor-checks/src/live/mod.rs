@@ -16,7 +16,7 @@ mod layout;
 mod notif;
 mod port;
 mod scale;
-mod xres;
+pub(crate) mod xres;
 
 use doctor_core::fix::Proposal;
 use doctor_core::probe::Probes;

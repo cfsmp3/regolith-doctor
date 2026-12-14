@@ -20,6 +20,7 @@ pub mod docs;
 pub mod env;
 pub mod keyboard;
 pub mod live;
+pub mod look;
 mod offer;
 mod packager;
 pub mod pkg;
@@ -44,6 +45,7 @@ pub fn registry() -> Registry {
         .chain(dnf::checks())
         .chain(pkg::checks())
         .chain(settings::checks())
+        .chain(look::checks())
         .chain(session::checks())
         .chain(live::checks())
         .chain(xres::checks())

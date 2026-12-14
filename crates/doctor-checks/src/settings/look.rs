@@ -19,7 +19,7 @@ const BUILT_IN: &[&str] = &["Adwaita", "HighContrast", "HighContrastInverse"];
 
 /// The kinds of theme a key names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Kind {
+pub(crate) enum Kind {
     Gtk,
     Icon,
     Cursor,
@@ -36,14 +36,14 @@ impl Kind {
 }
 
 /// Where themes are looked for.
-struct Themes<'a> {
+pub(crate) struct Themes<'a> {
     fs: &'a RootFs,
     gtk_dirs: Vec<String>,
     icon_dirs: Vec<String>,
 }
 
 impl<'a> Themes<'a> {
-    fn new(fs: &'a RootFs, home: Option<&str>) -> Self {
+    pub(crate) fn new(fs: &'a RootFs, home: Option<&str>) -> Self {
         let mut gtk_dirs = Vec::new();
         let mut icon_dirs = Vec::new();
         if let Some(home) = home {
@@ -65,7 +65,7 @@ impl<'a> Themes<'a> {
         }
     }
 
-    fn installed(&self, kind: Kind, name: &str) -> Result<bool, CheckError> {
+    pub(crate) fn installed(&self, kind: Kind, name: &str) -> Result<bool, CheckError> {
         if kind == Kind::Gtk && BUILT_IN.contains(&name) {
             return Ok(true);
         }
@@ -229,7 +229,7 @@ fn is_dark(name: &str) -> bool {
     lower.ends_with("-dark") || lower.ends_with("-darker")
 }
 
-pub(super) fn evaluate_dark(world: &mut World<'_>) -> Result<Vec<Proposal>, CheckError> {
+pub(crate) fn evaluate_dark(world: &mut World<'_>) -> Result<Vec<Proposal>, CheckError> {
     let (Some((schema, theme_key)), Some((_, scheme_key))) = (
         world.key(INTERFACE, "gtk-theme"),
         world.key(INTERFACE, "color-scheme"),
