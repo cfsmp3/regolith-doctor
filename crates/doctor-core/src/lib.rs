@@ -62,6 +62,8 @@
 //! - [`xres`]: X resources as each Regolith session builds them: the
 //!   preprocessor, the line grammars, the load order and look selection,
 //!   and the key catalogue.
+//! - [`look`]: what each session's look loader would write into GNOME's
+//!   settings, predicted from its resources and the schemas.
 //! - [`wm`]: the window manager configuration of each session: the files
 //!   i3 and sway read, their variables, bindings, bars and execs, and what
 //!   the window managers' own checkers say about it.
@@ -103,6 +105,7 @@ pub mod installed;
 pub mod invocation;
 pub mod journal;
 pub mod kanshi;
+pub mod look;
 pub mod markup;
 pub mod md5;
 pub mod openpgp;
