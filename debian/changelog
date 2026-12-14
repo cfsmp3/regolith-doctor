@@ -1,3 +1,23 @@
+regolith-doctor (0.1.1) focal; urgency=medium
+
+  * A stock Regolith 3.5 no longer warns about the media keys its own
+    configuration binds when the keyboard layout lacks them (KBD-002, #152).
+  * The doctor now reads snapd's profile script, so it no longer reports
+    /var/lib/snapd/desktop missing from the i3 session's application
+    folders (LNCH-002, #153).
+  * Fedora: a build of a release tag (v<version>) keeps the spec's release
+    instead of a snapshot suffix (#154).
+  * New live checks: an i3 bar whose scale depends on which monitor was
+    measured at login (DISP-005), monitor layouts that leave part of the
+    screen dark, overlap or can't be reached (DISP-006), and more reasons a
+    tray doesn't show (BAR-004) (#155).
+  * New look checks: a look's theme, icons or fonts that never reached
+    GNOME's settings (LOOK-002), a wallpaper chosen in GNOME that the session
+    replaces (LOOK-005), and a plain GNOME session that keeps Regolith's look
+    (LOOK-006) (#156).
+
+ -- Regolith Linux <regolith.linux@gmail.com>  Mon, 14 Dec 2026 03:46:30 -0800
+
 regolith-doctor (0.1.0) focal; urgency=medium
 
   * Initial Debian packaging: regolith-doctor (command line and console) and

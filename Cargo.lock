@@ -246,7 +246,7 @@ dependencies = [
 
 [[package]]
 name = "doctor-checks"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "doctor-core",
  "serde",
@@ -255,7 +255,7 @@ dependencies = [
 
 [[package]]
 name = "doctor-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -892,7 +892,7 @@ dependencies = [
 
 [[package]]
 name = "regolith-doctor"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "clap",
  "doctor-checks",
@@ -907,7 +907,7 @@ dependencies = [
 
 [[package]]
 name = "regolith-doctor-gtk"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "clap",
  "doctor-checks",
