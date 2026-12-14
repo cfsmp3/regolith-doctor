@@ -3,7 +3,7 @@
 
 use doctor_core::probe::view::{self, Bar, Database, Entry, LoadedConfig, Output, Workspace};
 use doctor_core::probe::{
-    BUS_NOTIFICATIONS, BUS_PORTAL, Probes, SYSTEMD_ENVIRONMENT, SYSTEMD_UNITS, Source,
+    BUS_NOTIFICATIONS, BUS_PORTAL, Probes, SYSTEMD_ENVIRONMENT, SYSTEMD_UNITS, Source, X11_SCREEN,
 };
 use doctor_core::{ExitStatus, FileKind, RootFs, Session};
 use serde::Serialize;
@@ -21,6 +21,8 @@ struct LiveDoc {
     session: Option<Session>,
     source: Option<Source>,
     wm: Option<WmDoc>,
+    /// The `x11.screen` data.
+    screen: Option<Value>,
     bus: Option<BusDoc>,
     systemd: Option<SystemdDoc>,
     journal: Option<Vec<Entry>>,
@@ -170,6 +172,7 @@ fn document(fs: &RootFs, probes: &Probes, wanted: SessionArg) -> LiveDoc {
         session,
         source: probes.source(),
         wm: shown.map(|s| wm(fs, probes, s)),
+        screen: data(X11_SCREEN),
         bus,
         systemd,
         journal: view::journal(probes),
@@ -268,6 +271,24 @@ fn print_text(doc: &LiveDoc) {
             Some(db) => println!("resources: {} loaded", db.0.len()),
             None => println!("resources: unknown"),
         }
+    }
+    let screen = doc
+        .screen
+        .clone()
+        .and_then(|v| serde_json::from_value::<view::Screen>(v).ok());
+    for monitor in screen.iter().flat_map(|s| s.monitors.iter().flatten()) {
+        println!(
+            "monitor {}: {}x{}{:+}{:+}, {}x{} mm{}{}",
+            monitor.name,
+            monitor.width,
+            monitor.height,
+            monitor.x,
+            monitor.y,
+            monitor.width_mm,
+            monitor.height_mm,
+            if monitor.primary { ", primary" } else { "" },
+            if monitor.automatic { ", automatic" } else { "" }
+        );
     }
     match &doc.bus {
         Some(bus) => {

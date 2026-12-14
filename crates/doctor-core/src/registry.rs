@@ -115,6 +115,14 @@ pub trait Check: Send + Sync {
         false
     }
 
+    /// Whether the check's findings keep the order the check reports them
+    /// in: a report places them among the other checks' findings by id
+    /// only, not by severity, evidence or message (see
+    /// [`report::order_keeping`](crate::report::order_keeping)).
+    fn keeps_order(&self) -> bool {
+        false
+    }
+
     /// Whether the check judges the running session: it draws its facts
     /// from the probes, and is skipped when there is no session data at
     /// all.
@@ -379,8 +387,14 @@ impl Registry {
             .map(|f| if atomic { crate::atomic::finding(f) } else { f })
             .filter_map(|f| selection.scope(only_installed(f, &installed)))
             .collect();
-        report.finish();
+        report.finish_keeping(|id| self.keeps_order(id));
         report
+    }
+
+    /// Whether the check with this id keeps the order of its findings (see
+    /// [`Check::keeps_order`]).
+    pub fn keeps_order(&self, id: CheckId) -> bool {
+        self.get(id).is_some_and(|c| c.keeps_order())
     }
 }
 

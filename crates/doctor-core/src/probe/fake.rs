@@ -1,6 +1,7 @@
 //! Stand-ins for a running session in the probes' tests: a window manager
 //! answering i3 IPC, a session bus answering D-Bus calls and an X server
-//! answering the connection setup and `GetProperty`, each on a socket of
+//! answering the connection setup and `GetProperty`, or the requests that
+//! describe its screen and monitors, each on a socket of
 //! its own and for as many connections as the code under test opens.
 
 use std::io::{Read, Write};
@@ -303,20 +304,22 @@ pub(crate) fn arg(call: &Message, n: usize) -> &str {
         .unwrap_or_default()
 }
 
-/// What the stand-in X server does with its one connection.
+/// What the stand-in X server does with each connection.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum X {
     /// Accepts it; the root window's `RESOURCE_MANAGER` is this value
     /// (`None`: not set).
     Property(Option<&'static [u8]>),
+    /// Accepts it and describes this screen.
+    Screen(super::x11::tests::FakeScreen),
     /// Closes it straight away.
     Close,
     /// Holds it open and says nothing.
     Silent,
 }
 
-/// An X server on the abstract socket of a display number of its own.
-/// Returns the display number.
+/// An X server on the abstract socket of a display number of its own,
+/// treating every connection as `mode` says. Returns the display number.
 pub(crate) fn x_server(mode: X) -> u32 {
     use std::os::linux::net::SocketAddrExt;
     use std::sync::atomic::{AtomicU32, Ordering};
@@ -326,24 +329,31 @@ pub(crate) fn x_server(mode: X) -> u32 {
     let address = std::os::unix::net::SocketAddr::from_abstract_name(name.as_bytes()).unwrap();
     let listener = UnixListener::bind_addr(&address).unwrap();
     thread::spawn(move || {
-        let (mut stream, _) = listener.accept().unwrap();
-        match mode {
-            X::Property(value) => super::x11::tests::serve_on(&mut stream, value, 64),
-            X::Close => {
-                // After the setup request, so that the client reads the
-                // close rather than failing to write.
-                let mut setup = [0u8; 12];
-                stream.read_exact(&mut setup).unwrap();
-                let name = u16::from_le_bytes([setup[6], setup[7]]) as usize;
-                let data = u16::from_le_bytes([setup[8], setup[9]]) as usize;
-                let mut auth = vec![0u8; name.div_ceil(4) * 4 + data.div_ceil(4) * 4];
-                stream.read_exact(&mut auth).unwrap();
-            }
-            X::Silent => {
-                let mut rest = Vec::new();
-                let _ = stream.read_to_end(&mut rest);
-            }
+        for mut stream in listener.incoming().flatten() {
+            thread::spawn(move || serve_x(&mut stream, mode));
         }
     });
     number
+}
+
+/// What the stand-in X server does with one connection.
+fn serve_x(stream: &mut UnixStream, mode: X) {
+    match mode {
+        X::Property(value) => super::x11::tests::serve_on(stream, value, 64),
+        X::Screen(screen) => super::x11::tests::serve_screen(stream, screen),
+        X::Close => {
+            // After the setup request, so that the client reads the
+            // close rather than failing to write.
+            let mut setup = [0u8; 12];
+            stream.read_exact(&mut setup).unwrap();
+            let name = u16::from_le_bytes([setup[6], setup[7]]) as usize;
+            let data = u16::from_le_bytes([setup[8], setup[9]]) as usize;
+            let mut auth = vec![0u8; name.div_ceil(4) * 4 + data.div_ceil(4) * 4];
+            stream.read_exact(&mut auth).unwrap();
+        }
+        X::Silent => {
+            let mut rest = Vec::new();
+            let _ = stream.read_to_end(&mut rest);
+        }
+    }
 }

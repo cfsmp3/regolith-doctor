@@ -12,8 +12,10 @@ mod bar;
 mod comp;
 mod config;
 mod disp;
+mod layout;
 mod notif;
 mod port;
+mod scale;
 mod xres;
 
 use doctor_core::fix::Proposal;
@@ -94,9 +96,14 @@ live_checks! {
     WorkspaceOutputs = Disp 3, BOTH, ReportOnly, "Workspace-to-output rules name outputs that do not exist", disp::rules;
     /// DISP-004: phantom outputs. See `docs/checks/DISP-004.md`.
     PhantomOutputs = Disp 4, BOTH, ReportOnly, "Phantom outputs", disp::phantoms;
-    /// BAR-004: the tray is drawn on no output. See
-    /// `docs/checks/BAR-004.md`.
-    TrayOutput = Bar 4, BOTH, Guided, "The system tray is not shown", bar::tray, has_file_fixes;
+    /// DISP-005: the X11 bar's scale depends on the monitor measured at
+    /// login. See `docs/checks/DISP-005.md`.
+    BarScale = Disp 5, I3, ReportOnly, "The bar's scale depends on which monitor was measured at login", scale::bar_scale;
+    /// DISP-006: monitors that leave part of the screen dark, overlap, or
+    /// cannot be reached. See `docs/checks/DISP-006.md`.
+    MonitorLayout = Disp 6, BOTH, ReportOnly, "Monitors leave part of the screen dark, overlap, or cannot be reached", layout::layout, keeps_order;
+    /// BAR-004: the tray is not shown. See `docs/checks/BAR-004.md`.
+    TrayOutput = Bar 4, BOTH, Guided, "The system tray is not shown", bar::tray, has_file_fixes, keeps_order;
     /// COMP-004: the compositor is not running, or restarts in a loop.
     /// See `docs/checks/COMP-004.md`.
     CompositorUnit = Comp 4, I3, Auto, "Compositor not running or restarting in a loop", comp::unit, has_actions;

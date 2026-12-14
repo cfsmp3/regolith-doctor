@@ -23,7 +23,7 @@ Global options may come before or after the command.
 
 | Command | Does | State |
 |---|---|---|
-| `check [--area A]... [--id ID]... [--session i3\|sway\|both]` | Run checks and print findings. | works; ENV-001, APT-001 to APT-011, the package checks, LOOK-001, LOOK-003, KBD-001, SES-007, PWR-002 and DISP-002, the session checks, the resource checks, the window manager configuration checks (CFG-001, CFG-002, CFG-004, CFG-005, CFG-006, CFG-007, CFG-012, CFG-014, CFG-016, PWR-001 and KBD-004), the live checks CFG-015, XRES-009, DISP-003, DISP-004, BAR-004, COMP-004, PORT-002 and NOTIF-002, and BAR-001, BAR-002, BAR-003, BAR-005, BAR-007, DISP-001, KBD-002, KBD-003 and PWR-003, and the checks that ask the real programs, CFG-011, SES-005, LOOK-004 and BAR-006, so far |
+| `check [--area A]... [--id ID]... [--session i3\|sway\|both]` | Run checks and print findings. | works; ENV-001, APT-001 to APT-011, the package checks, LOOK-001, LOOK-003, KBD-001, SES-007, PWR-002 and DISP-002, the session checks, the resource checks, the window manager configuration checks (CFG-001, CFG-002, CFG-004, CFG-005, CFG-006, CFG-007, CFG-012, CFG-014, PWR-001 and KBD-004), the live checks CFG-015, XRES-009, DISP-003, DISP-004, DISP-005, DISP-006, BAR-004, COMP-004, PORT-002 and NOTIF-002, and BAR-001, BAR-002, BAR-003, BAR-005, BAR-007, DISP-001, KBD-002, KBD-003 and PWR-003, and the checks that ask the real programs, CFG-011, SES-005, LOOK-004 and BAR-006, so far |
 | `explain <ID or topic>` | Print a check's documentation. Topics ("how do I change the bar font") are planned. | works for check ids |
 | `session [--session i3\|sway\|both] [VAR]...` | How each Regolith session is put together: its environment with the origin of every value, its autostart entries, portal backends and notification owners (see [Session](#session)). | works |
 | `keys [--session S] [KEY]...` | Effective Xresources values per session, with the file and line that set each one (see [Keys](#keys)). | works |
@@ -56,7 +56,7 @@ Findings name only the Regolith sessions installed on the system, by the rule th
 
 The session checks look only at the Regolith sessions whose packages are installed: the X11 session (i3) when the package database has `regolith-session-flashback` installed, the Wayland session (sway) when it has `regolith-session-sway`. The package database is dpkg's status file, or, on Fedora and every system whose os-release `ID` or `ID_LIKE` names `fedora`, rpm's database (`/usr/lib/sysimage/rpm/rpmdb.sqlite`, else `/var/lib/rpm/rpmdb.sqlite`, with its write-ahead log), read without running rpm. On a tree with neither they report nothing. Checks that read files in the home report nothing without a home.
 
-The live checks (CFG-015, XRES-009, DISP-003, DISP-004, BAR-004, COMP-004, PORT-002 and NOTIF-002) take their facts from the running session's answers, or from a snapshot's, and name the session the answers belong to (see [The running session](#the-running-session)). They run only for a session that is installed by the rule above (its session file exists). When there is no session data at all, because no snapshot was given and no running session was found, or the root is not `/` and no snapshot was given, each of them reports nothing and is listed as skipped: `check --json` carries `skipped`, a list of `{ "id", "reason" }` sorted by id with reason `needs-session`, and the text output prints one line naming them before the summary. A probe that did not answer `ok` makes its facts unknown, and a check whose facts are unknown reports nothing without being listed as skipped.
+The live checks (CFG-015, XRES-009, DISP-003, DISP-004, DISP-005, DISP-006, BAR-004, COMP-004, PORT-002 and NOTIF-002) take their facts from the running session's answers, or from a snapshot's, and name the session the answers belong to (see [The running session](#the-running-session)). They run only for a session that is installed by the rule above (its session file exists). When there is no session data at all, because no snapshot was given and no running session was found, or the root is not `/` and no snapshot was given, each of them reports nothing and is listed as skipped: `check --json` carries `skipped`, a list of `{ "id", "reason" }` sorted by id with reason `needs-session`, and the text output prints one line naming them before the summary. A probe that did not answer `ok` makes its facts unknown, and a check whose facts are unknown reports nothing without being listed as skipped.
 
 The checks that ask the real programs (CFG-011, SES-005, LOOK-004 and BAR-006; see [Programs the doctor starts](#programs-the-doctor-starts)) run only for the root `/` without `--snapshot`, and never for `report`. Under any other root, with `--snapshot`, or in a report, each of them reports nothing and is listed in the same `skipped` list, in id order with the live checks, with reason `needs-programs`; the text output names them on a line of their own. Where it runs, CFG-011 is also listed as skipped, with reason `runs-commands`, when a session it covers (the one `--session` names, or any) came out `not-run` in [`validate`](#validate) because an include line would run a command: the window manager's checker never looked at that session's configuration, so no finding means nothing there. Its findings about the other session still count. The text output prints ``skipped, an include line would run a command, so the window manager's checker was not started (`validate` names the line): CFG-011``. A skip never changes the exit status. BAR-007 is never skipped: it asks the sway bar's i3status-rs its `--version` only under those same conditions, and otherwise judges from the package database alone.
 
@@ -198,6 +198,7 @@ Each question is a *probe*, recorded with a status: `ok`; `unavailable` when it 
 | `wm.version`, `wm.outputs`, `wm.workspaces`, `wm.config`, `wm.binding_state` | `GET_VERSION`, `GET_OUTPUTS`, `GET_WORKSPACES`, `GET_CONFIG`, `GET_BINDING_STATE` over the IPC socket. |
 | `wm.bar_ids`, `wm.bars` | `GET_BAR_CONFIG` for the list of bar ids, then for each bar. |
 | `x11.resources` | i3 only: the `RESOURCE_MANAGER` property of the X11 root window. |
+| `x11.screen` | i3 only: the first screen's size in pixels and millimetres from the connection setup; then, when the server has the RANDR extension, the version it agrees to for 1.6 (`RRQueryVersion`) and, from RANDR 1.5 on, its active monitors (`RRGetMonitors` with the active flag) with each name atom's string (`GetAtomName`). |
 | `trawl.resources` | sway only: `org.regolith.trawl1.Query("")` on the session bus. |
 | `bus.notifications` | The owner and the queued owners of `org.freedesktop.Notifications`, with each one's process id and `GetServerInformation` answer. |
 | `bus.portal` | The owner of `org.freedesktop.portal.Desktop`, whether it is activatable, the portal object's interfaces, its Settings `version` and `ReadOne("org.freedesktop.appearance", "color-scheme")`. |
@@ -251,6 +252,10 @@ Without a home, `HOME` is left out. With root's rights the doctor starts the swa
     "bars": [{ "id": "bar-0", "mode": "dock", "position": "bottom", "tray_outputs": ["primary"], "status_command": "i3xrocks" }],
     "resources": { "wm.bar.trayoutput": "primary" }
   },
+  "screen": {
+    "width": 1920, "height": 1080, "width_mm": 508, "height_mm": 286, "randr": "1.6",
+    "monitors": [{ "name": "eDP-1", "primary": true, "automatic": true, "x": 0, "y": 0, "width": 1920, "height": 1080, "width_mm": 344, "height_mm": 194 }]
+  },
   "bus": { "notifications": { "owner": ":1.12", "queue": [] }, "portal": null },
   "systemd": { "units": [], "environment": [] },
   "journal": []
@@ -260,6 +265,7 @@ Without a home, `HOME` is left out. With root's rights the doctor starts the swa
 - `session` is `i3`, `sway` or `null`; `source` is `live`, `snapshot`, or `null` when there is no session data.
 - `wm` is `null` without a window manager session, and when `--session` names the other one. `socket` is the socket that answered (from the snapshot under `--snapshot`). `config.root.matches_disk` is `true` when the loaded root configuration equals the file's current bytes under the root, `false` when they differ or the file is gone, and `null` when the file cannot be read. `config.files` is `null` on sway; on i3 it lists the loaded files in loaded order, root first, each compared the same way, with `exists`.
 - `outputs` keeps the reply's order; on i3 `make`, `model` and `serial` are `null`, on sway `primary` is `false`. `workspaces` keeps the reply's order. `bars` keeps the bar-id order; on sway a bar without a tray list is shown with `["*"]`. `resources` is the loaded resource database, name to value in its order. Each of these is `null` when its probe was not `ok`.
+- `screen` is the `x11.screen` data (see [Snapshots](#snapshots)), or `null` when that probe was not `ok` (always on sway). The text form prints one line per monitor: `monitor <name>: <width>x<height>+<x>+<y>, <width_mm>x<height_mm> mm` (a negative position written with `-` instead of `+`), followed by `, primary` and `, automatic` when those flags are set. `compare` takes no part in the screen.
 - `bus` holds the `bus.notifications` and `bus.portal` data, each `null` when its probe was not `ok`, and is `null` when the bus could not be reached. `systemd` holds `units` and `environment`, and is `null` when the manager could not be reached. `journal` lists `{ "unit", "priority", "message", "timestamp" }`, oldest first, from each entry's `_SYSTEMD_USER_UNIT` (or `UNIT`), `PRIORITY`, `MESSAGE` and `__REALTIME_TIMESTAMP`, or is `null`.
 
 The text form prints the same facts readably.
@@ -298,6 +304,7 @@ The document:
 | `wm.bar_ids` | The bar-id list (an array of strings). |
 | `wm.bars` | Bar id to that bar's `GET_BAR_CONFIG` reply. |
 | `x11.resources` | The `RESOURCE_MANAGER` property as a string, `null` when unset. |
+| `x11.screen` | `{ "width", "height", "width_mm", "height_mm", "randr", "monitors" }`: the screen's size in pixels and millimetres; `randr` the agreed version as `"<major>.<minor>"`, `null` without the extension; `monitors` `[{ "name", "primary", "automatic", "x", "y", "width", "height", "width_mm", "height_mm" }]` in the server's order, `null` without RANDR 1.5. Snapshots written before the probe existed lack it. |
 | `trawl.resources` | The string `Query("")` returned. |
 | `bus.notifications` | `{ "owner", "queue": [{ "name", "pid", "server" }] }`: the current owner (`null` for none), then each queued owner, current owner first and newest last, with `server` the four strings of `GetServerInformation` or `null`. |
 | `bus.portal` | `{ "owner", "activatable", "interfaces", "settings_version", "color_scheme" }`: interfaces sorted; `color_scheme` is `{ "value" }`, `{ "error": { "name", "message" } }` or `{ "timeout": true }`. |
@@ -862,7 +869,7 @@ The fix commands use these statuses:
 ```
 
 - `checks` lists the checks that ran, sorted.
-- `findings` are sorted by id, then most severe first, then by the first evidence path and line, then by message.
+- `findings` are sorted by id, then most severe first, then by the first evidence path and line, then by message. The findings of DISP-006 and BAR-004 keep the order their pages give instead, after the findings of lower ids and before those of higher ones.
 - Evidence fields that are unknown are left out. Paths are as seen inside the root.
 - `failures` (a list of `{ "id", "message" }`) appears only when a check failed to run.
 - `skipped` lists the checks that were not run, as `{ "id", "reason" }` sorted by id: the live checks for want of session data, with reason `needs-session`, the checks that ask the real programs where those do not run, with reason `needs-programs`, the checks of the other package system, with `needs-dpkg` or `needs-rpm`, and CFG-011 when the window manager's checker was not started for a session it covers, with `runs-commands`; it is empty otherwise. A skipped check is still listed in `checks`.
