@@ -377,7 +377,9 @@ impl Plan {
         if crate::atomic::is_atomic(&cx.fs).unwrap_or(false) {
             proposals = proposals.into_iter().map(crate::atomic::proposal).collect();
         }
-        proposals.sort_by(|a, b| report::order(&a.finding, &b.finding));
+        proposals.sort_by(|a, b| {
+            report::order_keeping(&a.finding, &b.finding, |id| registry.keeps_order(id))
+        });
         let root = fs::canonicalize(cx.fs.root())
             .unwrap_or_else(|_| cx.fs.root().to_owned())
             .to_string_lossy()

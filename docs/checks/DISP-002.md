@@ -22,7 +22,7 @@ From files in the home directory (see [the settings model](../architecture.md#gs
 - **warning:** the user's database holds a value for `text-scaling-factor` or `scaling-factor` that does not count because it is invalid for the key.
 - **info**, per installed session: the user's database sets `/org/gnome/mutter/experimental-features` (read as it stands; mutter's schema need not be installed) to a list holding `x11-randr-fractional-scaling` or `scale-monitor-framebuffer`, GNOME's fractional scaling, which belongs to mutter: neither session runs mutter. The message names what scales instead: `Xft.dpi` (or `text-scaling-factor`) in i3, the output scale in sway.
 
-Sessions with the same finding share it. Comparing with the effective `Xft.dpi` resource and with live output scales is not done yet.
+Sessions with the same finding share it. Comparing the loaded `Xft.dpi` with the scales the monitors need is a matter for the running session; see DISP-005.
 
 ## Fix
 

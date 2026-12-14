@@ -9,9 +9,11 @@ use serde_json::Value;
 
 use super::{
     BUS_NOTIFICATIONS, BUS_PORTAL, JOURNAL, Probes, SYSTEMD_UNITS, TRAWL_RESOURCES, WM_BAR_IDS,
-    WM_BARS, WM_CONFIG, WM_OUTPUTS, WM_VERSION, WM_WORKSPACES, X11_RESOURCES, journal,
+    WM_BARS, WM_CONFIG, WM_OUTPUTS, WM_VERSION, WM_WORKSPACES, X11_RESOURCES, X11_SCREEN, journal,
 };
 use crate::finding::Session;
+
+pub use super::x11::{Monitor, Screen};
 
 fn from<T: for<'de> Deserialize<'de>>(probes: &Probes, name: &str) -> Option<T> {
     serde_json::from_value(probes.data(name)?.clone()).ok()
@@ -149,6 +151,11 @@ pub fn workspaces(probes: &Probes) -> Option<Vec<Workspace>> {
     from(probes, WM_WORKSPACES)
 }
 
+/// The X11 screen and its monitors.
+pub fn screen(probes: &Probes) -> Option<Screen> {
+    from(probes, X11_SCREEN)
+}
+
 /// One bar.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct Bar {
@@ -163,6 +170,10 @@ pub struct Bar {
     pub tray_outputs: Vec<String>,
     /// Its status command.
     pub status_command: Option<String>,
+    /// The outputs it is drawn on, as configured; `None` when the reply
+    /// has no list. Not part of what `live` shows.
+    #[serde(skip)]
+    pub outputs: Option<Vec<String>>,
 }
 
 #[derive(Deserialize)]
@@ -175,6 +186,8 @@ struct BarReply {
     tray_outputs: Option<Vec<String>>,
     #[serde(default)]
     status_command: Option<String>,
+    #[serde(default)]
+    outputs: Option<Vec<String>>,
 }
 
 /// The bars, in the order of the bar-id list. A bar whose configuration
@@ -197,6 +210,7 @@ pub fn bars(probes: &Probes, session: Session) -> Option<Vec<Bar>> {
                 position: reply.position,
                 tray_outputs,
                 status_command: reply.status_command,
+                outputs: reply.outputs,
             })
         })
         .collect();

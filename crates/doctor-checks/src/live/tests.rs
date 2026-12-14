@@ -117,6 +117,8 @@ fn live_checks_are_skipped_without_session_data() {
             "COMP-004",
             "DISP-003",
             "DISP-004",
+            "DISP-005",
+            "DISP-006",
             "NOTIF-002",
             "PORT-002",
             "XRES-009"
@@ -134,7 +136,7 @@ fn live_checks_are_skipped_without_session_data() {
         skipped(&report, "needs-programs"),
         ["BAR-006", "CFG-011", "LOOK-004", "SES-005"]
     );
-    assert_eq!(report.skipped.len(), 18);
+    assert_eq!(report.skipped.len(), 20);
     // A snapshot without a session is session data: no live check is
     // skipped, but nothing is started for a snapshot.
     let cx = context(&tree, None, &[]);
@@ -932,6 +934,116 @@ fn the_tray_fix_without_an_output_with_preprocessor_lines_and_a_file_without_the
     );
 }
 
+/// Bars with their configuration replies, in order, and the outputs.
+fn bars_and_outputs(bars: Value, outputs: Value) -> Vec<(&'static str, Value)> {
+    let ids: Vec<Value> = bars.as_object().unwrap().keys().map(|k| json!(k)).collect();
+    vec![
+        (probe::WM_BAR_IDS, Value::Array(ids)),
+        (probe::WM_BARS, bars),
+        (probe::WM_OUTPUTS, outputs),
+    ]
+}
+
+/// A laptop panel (primary on i3) and a monitor on the right.
+fn laptop_and_monitor() -> Value {
+    json!([
+        {"name": "xroot-0", "active": false, "rect": {"width": 3840, "height": 1080}},
+        {"name": "eDP-1", "active": true, "primary": true,
+         "rect": {"x": 0, "y": 0, "width": 1920, "height": 1080},
+         "make": "BOE", "model": "0x0a1c", "serial": "Unknown"},
+        {"name": "HDMI-1", "active": true, "primary": false,
+         "rect": {"x": 1920, "y": 0, "width": 1920, "height": 1080},
+         "make": "Dell Inc.", "model": "U2720Q", "serial": "ABC123"}
+    ])
+}
+
+#[test]
+fn the_tray_must_land_on_an_output_the_bar_is_drawn_on() {
+    let tree = tree();
+    let one = |session: Session, bar: Value| {
+        let cx = context(
+            &tree,
+            Some(session),
+            &bars_and_outputs(json!({ "bar-0": bar }), laptop_and_monitor()),
+        );
+        TrayOutput.fixes(&cx).unwrap()
+    };
+    // i3: the bar is on HDMI-1 only, the tray on the primary output.
+    let proposals = one(
+        Session::I3,
+        json!({"id": "bar-0", "outputs": ["HDMI-1"], "tray_outputs": ["primary"]}),
+    );
+    assert_eq!(proposals.len(), 1);
+    let finding = &proposals[0].finding;
+    assert_eq!(finding.severity, Severity::Warning);
+    assert!(finding.message.contains("HDMI-1"), "{}", finding.message);
+    let probes: Vec<_> = finding
+        .evidence
+        .iter()
+        .map(|e| e.probe.as_deref())
+        .collect();
+    assert_eq!(probes, [Some("wm.bars"), Some("wm.outputs")]);
+    match &proposals[0].repair {
+        Repair::Edits(edits) => assert_eq!(
+            edits[0].edit,
+            Edit::Append {
+                line: b"wm.bar.trayoutput: HDMI-1\n".to_vec()
+            }
+        ),
+        other => panic!("{other:?}"),
+    }
+    // i3 names match in any letter case, and nonprimary is every output
+    // but the primary one.
+    for outputs in [json!(["hdmi-1"]), json!(["NonPrimary"])] {
+        let bar = json!({"id": "bar-0", "outputs": outputs, "tray_outputs": ["primary"]});
+        assert_eq!(one(Session::I3, bar).len(), 1);
+    }
+    for (outputs, tray) in [
+        (json!(["primary"]), json!(["primary"])),
+        (json!(["hdmi-1"]), json!(["HDMI-1"])),
+        (json!(["nonprimary"]), json!([])),
+    ] {
+        let bar = json!({"id": "bar-0", "outputs": outputs, "tray_outputs": tray});
+        assert!(one(Session::I3, bar).is_empty());
+    }
+    // A bar on no active output is a manual item.
+    let proposals = one(
+        Session::I3,
+        json!({"id": "bar-0", "outputs": ["DP-9"], "tray_outputs": []}),
+    );
+    assert!(matches!(proposals[0].repair, Repair::None));
+    // sway: names and identifiers byte for byte, `*` every output.
+    let sway = |outputs: Value, tray: Value| {
+        one(
+            Session::Sway,
+            json!({"id": "bar-0", "outputs": outputs, "tray_outputs": tray}),
+        )
+        .len()
+    };
+    assert_eq!(sway(json!(["HDMI-1"]), json!(["eDP-1"])), 1);
+    assert_eq!(sway(json!(["hdmi-1"]), json!(["HDMI-1"])), 1);
+    assert_eq!(
+        sway(json!(["Dell Inc. U2720Q ABC123"]), json!(["HDMI-1"])),
+        0
+    );
+    assert_eq!(
+        sway(json!(["HDMI-1"]), json!(["Dell Inc. U2720Q ABC123"])),
+        0
+    );
+    assert_eq!(sway(json!(["*"]), json!(["eDP-1"])), 0);
+    // The existing outcome comes first: a tray list selecting nothing.
+    let proposals = one(
+        Session::I3,
+        json!({"id": "bar-0", "outputs": ["HDMI-1"], "tray_outputs": ["DP-9"]}),
+    );
+    assert!(
+        proposals[0]
+            .finding
+            .message
+            .contains("selects no active output")
+    );
+}
+
 #[test]
 fn workspace_rules_that_are_no_rules_unset_variables_and_missing_answers() {
     let tree = tree();
@@ -1374,4 +1486,285 @@ fn rofication_daemons_one_none_or_without_pids() {
         "2 rofication daemons queue for org.freedesktop.Notifications: notifications are delivered to :1.5, but the bar and the viewer talk to the newest, :1.9"
     );
     assert_eq!(proposals[0].repair, Repair::None);
+}
+
+#[test]
+fn x11_bars_compete_for_the_tray_and_invisible_bars_hide_it() {
+    let tree = tree();
+    let run = |session: Session, bars: Value| {
+        let cx = context(
+            &tree,
+            Some(session),
+            &bars_and_outputs(bars, laptop_and_monitor()),
+        );
+        TrayOutput.fixes(&cx).unwrap()
+    };
+    let two = json!({
+        "bar-0": {"id": "bar-0"},
+        "bar-1": {"id": "bar-1", "mode": "invisible", "outputs": ["HDMI-1"]}
+    });
+    let proposals = run(Session::I3, two.clone());
+    assert_eq!(proposals.len(), 1);
+    assert_eq!(proposals[0].finding.severity, Severity::Warning);
+    assert!(proposals[0].finding.message.contains("bar-0, bar-1"));
+    assert!(matches!(proposals[0].repair, Repair::None));
+    // On sway every output shows its own tray; the invisible bar remains.
+    let proposals = run(Session::Sway, two);
+    assert_eq!(proposals.len(), 1);
+    assert_eq!(proposals[0].finding.severity, Severity::Info);
+    assert!(proposals[0].finding.message.contains("bar-1"));
+    // One bar: invisible is an info finding, hide nothing.
+    let mode = |mode: &str| {
+        run(
+            Session::I3,
+            json!({"bar-0": {"id": "bar-0", "mode": mode, "tray_outputs": ["primary"]}}),
+        )
+    };
+    assert_eq!(mode("invisible")[0].finding.severity, Severity::Info);
+    assert!(mode("hide").is_empty());
+    // A bar whose tray is off does not compete.
+    let off = json!({
+        "bar-0": {"id": "bar-0", "tray_outputs": ["primary"]},
+        "bar-1": {"id": "bar-1", "tray_outputs": ["none"]}
+    });
+    let proposals = run(Session::I3, off);
+    assert_eq!(proposals.len(), 1);
+    assert_eq!(proposals[0].finding.severity, Severity::Info);
+}
+
+/// The X11 screen probe's data.
+fn screen(size: [i64; 4], monitors: Value) -> Value {
+    json!({"width": size[0], "height": size[1], "width_mm": size[2], "height_mm": size[3],
+           "randr": "1.6", "monitors": monitors})
+}
+
+fn monitor(name: &str, primary: bool, rect: [i64; 4], mm: [i64; 2]) -> Value {
+    json!({"name": name, "primary": primary, "automatic": true,
+           "x": rect[0], "y": rect[1], "width": rect[2], "height": rect[3],
+           "width_mm": mm[0], "height_mm": mm[1]})
+}
+
+const INTERFACE_SCHEMA: &str = r#"<schemalist>
+  <schema id="org.gnome.desktop.interface" path="/org/gnome/desktop/interface/">
+    <key name="scaling-factor" type="u"><default>0</default></key>
+  </schema>
+</schemalist>
+"#;
+
+#[test]
+fn the_bar_scale_on_monitors_of_different_density() {
+    let tree = tree();
+    tree.file("/usr/share/glib-2.0/schemas/gschemas.compiled", "")
+        .file(
+            "/usr/share/glib-2.0/schemas/org.gnome.desktop.interface.gschema.xml",
+            INTERFACE_SCHEMA,
+        );
+    let panel_and_monitor = json!([
+        monitor("eDP-1", true, [0, 0, 3840, 2160], [344, 194]),
+        monitor("HDMI-1", false, [3840, 0, 1920, 1080], [527, 296])
+    ]);
+    let probes = |resources: Value, monitors: Value| {
+        vec![
+            (probe::X11_SCREEN, screen([5760, 2160, 1524, 571], monitors)),
+            (probe::X11_RESOURCES, resources),
+        ]
+    };
+    let cx = context(
+        &tree,
+        Some(Session::I3),
+        &probes(json!("Xft.dpi:\t192\n"), panel_and_monitor.clone()),
+    );
+    let findings = BarScale.run(&cx).unwrap();
+    assert_eq!(findings.len(), 1);
+    let message = &findings[0].message;
+    for part in [
+        "Xft.dpi 192",
+        "eDP-1 (primary) scale 2",
+        "HDMI-1 scale 1",
+        "96 for scale 1",
+        "192 for scale 2",
+    ] {
+        assert!(message.contains(part), "{part}: {message}");
+    }
+    let evidence: Vec<_> = findings[0]
+        .evidence
+        .iter()
+        .map(|e| e.probe.as_deref().or(e.path.as_deref()))
+        .collect();
+    assert_eq!(
+        evidence,
+        [
+            Some("x11.screen"),
+            Some("x11.resources"),
+            Some("/usr/share/glib-2.0/schemas/org.gnome.desktop.interface.gschema.xml")
+        ]
+    );
+    // Nothing publishes a DPI: the screen's 96 does not scale, the panel's
+    // 282 does.
+    let cx = context(
+        &tree,
+        Some(Session::I3),
+        &probes(Value::Null, panel_and_monitor.clone()),
+    );
+    let findings = BarScale.run(&cx).unwrap();
+    assert_eq!(findings.len(), 1);
+    assert!(findings[0].message.contains("96 DPI (does not scale)"));
+    assert!(
+        findings[0]
+            .message
+            .contains("eDP-1 (primary) 282 DPI (scales)")
+    );
+    assert_eq!(findings[0].evidence.len(), 2);
+    // A monitor of 0 mm does not count, and one monitor is not enough.
+    let zero = json!([
+        monitor("eDP-1", true, [0, 0, 3840, 2160], [344, 194]),
+        monitor("HDMI-1", false, [3840, 0, 1920, 1080], [0, 0])
+    ]);
+    let cx = context(&tree, Some(Session::I3), &probes(Value::Null, zero));
+    assert!(BarScale.run(&cx).unwrap().is_empty());
+    // A non-zero scaling-factor wins over the automatic scale.
+    tree.file(
+        "/usr/share/glib-2.0/schemas/20_test.gschema.override",
+        "[org.gnome.desktop.interface]\nscaling-factor=2\n",
+    );
+    let cx = context(
+        &tree,
+        Some(Session::I3),
+        &probes(json!("Xft.dpi:\t192\n"), panel_and_monitor.clone()),
+    );
+    assert!(BarScale.run(&cx).unwrap().is_empty());
+    // Xft.dpi pinned in the user's files: the user chose.
+    let xresources = cx
+        .home
+        .as_ref()
+        .unwrap()
+        .join(".config/regolith3/Xresources");
+    tree.file(xresources.to_str().unwrap(), "Xft.dpi: 96\n");
+    let cx = context(
+        &tree,
+        Some(Session::I3),
+        &probes(Value::Null, panel_and_monitor),
+    );
+    assert!(BarScale.run(&cx).unwrap().is_empty());
+}
+
+#[test]
+fn layouts_with_dark_areas_overlaps_and_unreachable_outputs() {
+    let tree = tree();
+    let i3 = |screen_data: Value, outputs: Value| {
+        let cx = context(
+            &tree,
+            Some(Session::I3),
+            &[
+                (probe::X11_SCREEN, screen_data),
+                (probe::WM_OUTPUTS, outputs),
+            ],
+        );
+        messages(&MonitorLayout, &cx)
+    };
+    let output = |name: &str, rect: [i64; 4]| {
+        json!({"name": name, "active": true,
+               "rect": {"x": rect[0], "y": rect[1], "width": rect[2], "height": rect[3]}})
+    };
+    // Two 1080p monitors side by side on a screen twice as high.
+    let side_by_side = json!([
+        output("A", [0, 0, 1920, 1080]),
+        output("B", [1920, 0, 1920, 1080])
+    ]);
+    let dark = screen(
+        [3840, 2160, 1016, 571],
+        json!([
+            monitor("A", true, [0, 0, 1920, 1080], [508, 286]),
+            monitor("B", false, [1920, 0, 1920, 1080], [508, 286])
+        ]),
+    );
+    let found = i3(dark.clone(), side_by_side);
+    assert_eq!(found.len(), 1);
+    assert!(found[0].contains("3840x1080+0+1080"), "{}", found[0]);
+    // Different heights side by side are fine.
+    let found = i3(
+        screen(
+            [4480, 1440, 1185, 381],
+            json!([
+                monitor("A", true, [0, 0, 2560, 1440], [597, 336]),
+                monitor("B", false, [2560, 0, 1920, 1080], [508, 286])
+            ]),
+        ),
+        json!([
+            output("A", [0, 0, 2560, 1440]),
+            output("B", [2560, 0, 1920, 1080])
+        ]),
+    );
+    assert!(found.is_empty(), "{found:?}");
+    // Overlap on sway, mirrors are fine, a corner does not link, no dark area.
+    let sway = |outputs: Value| {
+        let probes = [
+            (probe::X11_SCREEN, dark.clone()),
+            (probe::WM_OUTPUTS, outputs),
+        ];
+        let cx = context(&tree, Some(Session::Sway), &probes);
+        let findings = MonitorLayout.run(&cx).unwrap();
+        assert!(findings.iter().all(|f| f.sessions == [Session::Sway]));
+        findings.into_iter().map(|f| f.message).collect::<Vec<_>>()
+    };
+    let found = sway(json!([
+        output("A", [0, 0, 1920, 1080]),
+        output("B", [1000, 0, 1920, 1080])
+    ]));
+    assert_eq!(found.len(), 1);
+    assert!(found[0].contains("A (1920x1080+0+0) and B (1920x1080+1000+0)"));
+    assert!(
+        sway(json!([
+            output("A", [0, 0, 1920, 1080]),
+            output("B", [0, 0, 1920, 1080]),
+            output("C", [0, 0, 1280, 720])
+        ]))
+        .is_empty()
+    );
+    let found = sway(json!([
+        output("A", [0, 0, 1920, 1080]),
+        output("B", [1920, 1080, 1920, 1080])
+    ]));
+    assert_eq!(found.len(), 1);
+    assert!(found[0].contains("[A], [B]"), "{}", found[0]);
+    assert!(
+        sway(json!([
+            output("A", [0, 0, 1920, 1080]),
+            output("B", [1920, 1079, 1920, 1080])
+        ]))
+        .is_empty()
+    );
+    let found = sway(json!([
+        output("A", [0, 0, 1920, 1080]),
+        output("B", [2500, 0, 1920, 1080]),
+        output("C", [1920, 0, 580, 1080]),
+        output("D", [5000, 0, 1920, 1080])
+    ]));
+    assert!(found[0].contains("[A, B, C], [D]"), "{}", found[0]);
+    // On i3 without the screen probe only the outputs count; xroot-0
+    // and outputs without a size never do.
+    let cx = context(
+        &tree,
+        Some(Session::I3),
+        &[(
+            probe::WM_OUTPUTS,
+            json!([
+                {"name": "xroot-0", "active": true, "rect": {"width": 3840, "height": 1080}},
+                output("A", [0, 0, 1920, 1080]),
+                output("B", [1920, 0, 1920, 1080]),
+                output("Z", [9000, 0, 0, 1080])
+            ]),
+        )],
+    );
+    assert!(MonitorLayout.run(&cx).unwrap().is_empty());
+}
+
+#[test]
+fn layout_and_tray_findings_keep_their_order() {
+    let keeping: Vec<String> = crate::registry()
+        .iter()
+        .filter(|c| c.keeps_order())
+        .map(|c| c.info().id.to_string())
+        .collect();
+    assert_eq!(keeping, ["BAR-004", "DISP-006"]);
 }

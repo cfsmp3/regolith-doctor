@@ -10,7 +10,8 @@
 //! A probe answers live (root `/`, no `--snapshot`), from a recording
 //! (`--snapshot`), or not at all. Live probes speak each protocol
 //! themselves, with timeouts: i3 and sway IPC ([`ipc`]), D-Bus on the
-//! session bus ([`dbus`]), the X11 core protocol ([`x11`]); the journal
+//! session bus ([`dbus`]), the X11 core protocol and its RANDR extension
+//! ([`x11`]); the journal
 //! is the output of the one program the doctor may start ([`journal`]).
 //! They are gathered lazily, a group at a time, the first time a check
 //! asks, so that a run that needs no session fact asks nothing.
@@ -71,6 +72,8 @@ pub const WM_CONFIG: &str = "wm.config";
 pub const WM_BINDING_STATE: &str = "wm.binding_state";
 /// The X11 root window's `RESOURCE_MANAGER` (i3).
 pub const X11_RESOURCES: &str = "x11.resources";
+/// The X11 screen's size and its RANDR monitors (i3).
+pub const X11_SCREEN: &str = "x11.screen";
 /// The resource daemon's `Query("")` (sway).
 pub const TRAWL_RESOURCES: &str = "trawl.resources";
 /// The owner and queue of `org.freedesktop.Notifications`.
@@ -92,7 +95,7 @@ pub const SYSTEM_UNAME: &str = "system.uname";
 pub const KERNEL_DIR: &str = "/proc/sys/kernel";
 
 /// Every probe, in the order a snapshot lists them.
-pub const ALL: [&str; 16] = [
+pub const ALL: [&str; 17] = [
     WM_VERSION,
     WM_OUTPUTS,
     WM_WORKSPACES,
@@ -101,6 +104,7 @@ pub const ALL: [&str; 16] = [
     WM_CONFIG,
     WM_BINDING_STATE,
     X11_RESOURCES,
+    X11_SCREEN,
     TRAWL_RESOURCES,
     BUS_NOTIFICATIONS,
     BUS_PORTAL,
@@ -389,6 +393,7 @@ impl Probes {
                 version: OnceLock::new(),
                 wm: OnceLock::new(),
                 resources: OnceLock::new(),
+                screen: OnceLock::new(),
                 bus: OnceLock::new(),
                 systemd: OnceLock::new(),
                 journal_answer: OnceLock::new(),
@@ -494,6 +499,7 @@ struct Live {
     version: OnceLock<Version>,
     wm: OnceLock<BTreeMap<&'static str, Answer>>,
     resources: OnceLock<[Answer; 2]>,
+    screen: OnceLock<Answer>,
     bus: OnceLock<[Answer; 2]>,
     systemd: OnceLock<[Answer; 2]>,
     journal_answer: OnceLock<Answer>,
@@ -521,6 +527,9 @@ impl Live {
                     .get_or_init(|| ask_resources(&self.env, self.home.as_deref(), self.version()));
                 if name == X11_RESOURCES { x11 } else { trawl }
             }
+            X11_SCREEN => self
+                .screen
+                .get_or_init(|| ask_screen(&self.env, self.home.as_deref(), self.version())),
             BUS_NOTIFICATIONS | BUS_PORTAL => {
                 let [notifications, portal] = self.bus.get_or_init(|| ask_bus(&self.env));
                 if name == BUS_NOTIFICATIONS {
@@ -724,10 +733,10 @@ fn ask_resources(env: &LiveEnv, home: Option<&Path>, version: &Version) -> [Answ
     }
 }
 
-fn ask_x11(env: &LiveEnv, home: Option<&Path>) -> Answer {
-    let Some(display) = env.display.as_ref().and_then(|d| d.to_str()) else {
-        return Answer::unavailable();
-    };
+/// The display to ask (`DISPLAY`) and the authority file's contents
+/// (`XAUTHORITY`, else the home's `.Xauthority`), when it can be read.
+fn x11_display<'a>(env: &'a LiveEnv, home: Option<&Path>) -> Option<(&'a str, Option<Vec<u8>>)> {
+    let display = env.display.as_ref().and_then(|d| d.to_str())?;
     let authority = env
         .xauthority
         .as_ref()
@@ -735,12 +744,40 @@ fn ask_x11(env: &LiveEnv, home: Option<&Path>) -> Answer {
         .map(PathBuf::from)
         .or_else(|| home.map(|h| h.join(".Xauthority")))
         .and_then(|path| std::fs::read(path).ok());
+    Some((display, authority))
+}
+
+/// An X11 failure as an answer.
+fn x11_answer(error: x11::X11Error) -> Answer {
+    match error {
+        x11::X11Error::Unavailable(_) => Answer::unavailable(),
+        x11::X11Error::Timeout => Answer::timeout(),
+        x11::X11Error::Failed(why) => Answer::error(why),
+    }
+}
+
+fn ask_x11(env: &LiveEnv, home: Option<&Path>) -> Answer {
+    let Some((display, authority)) = x11_display(env, home) else {
+        return Answer::unavailable();
+    };
     match x11::resource_manager(display, authority.as_deref(), X11_TIMEOUT) {
         Ok(Some(bytes)) => Answer::ok(Value::String(String::from_utf8_lossy(&bytes).into_owned())),
         Ok(None) => Answer::ok(Value::Null),
-        Err(x11::X11Error::Unavailable(_)) => Answer::unavailable(),
-        Err(x11::X11Error::Timeout) => Answer::timeout(),
-        Err(x11::X11Error::Failed(why)) => Answer::error(why),
+        Err(e) => x11_answer(e),
+    }
+}
+
+/// The X11 screen and its monitors, asked in the i3 session only.
+fn ask_screen(env: &LiveEnv, home: Option<&Path>, version: &Version) -> Answer {
+    if version.session != Some(Session::I3) {
+        return Answer::unavailable();
+    }
+    let Some((display, authority)) = x11_display(env, home) else {
+        return Answer::unavailable();
+    };
+    match x11::screen(display, authority.as_deref(), X11_TIMEOUT) {
+        Ok(screen) => Answer::ok(serde_json::to_value(screen).unwrap_or(Value::Null)),
+        Err(e) => x11_answer(e),
     }
 }
 
@@ -1399,6 +1436,92 @@ mod tests {
         assert_eq!(probes.data(WM_BARS), Some(&json!({})));
         assert_eq!(probes.data(X11_RESOURCES), Some(&json!("Xft.dpi:\t96\n")));
         assert_eq!(probes.answer(TRAWL_RESOURCES).status, Status::Unavailable);
+    }
+
+    #[test]
+    fn the_screen_is_asked_in_the_i3_session_only() {
+        use super::x11::tests::{FakeMonitor, FakeScreen};
+        const SCREEN: FakeScreen = FakeScreen {
+            size: [1920, 1080, 508, 286],
+            randr: Some((1, 6)),
+            monitors: &[FakeMonitor {
+                name: "screen",
+                primary: false,
+                automatic: true,
+                rect: (0, 0, 1920, 1080),
+                mm: (508, 286),
+                outputs: 1,
+            }],
+            fail: None,
+        };
+        let i3 = |mode: X| {
+            let (wm, socket) = fake::wm(|kind, payload| wm_reply(false, kind, payload));
+            let number = fake::x_server(mode);
+            let dir = crate::testutil::TempTree::new();
+            dir.file("/auth", authority(number));
+            let env = LiveEnv {
+                i3sock: Some(socket.into_os_string()),
+                display: Some(format!(":{number}").into()),
+                xauthority: Some(dir.path("/auth").into_os_string()),
+                ..LiveEnv::default()
+            };
+            (wm, dir, Probes::live(env, None, false))
+        };
+        let (_wm, _dir, probes) = i3(X::Screen(SCREEN));
+        let recording = probes.record();
+        assert_eq!(
+            recording.probes[X11_SCREEN].data(),
+            Some(&json!({
+                "width": 1920, "height": 1080, "width_mm": 508, "height_mm": 286,
+                "randr": "1.6",
+                "monitors": [{ "name": "screen", "primary": false, "automatic": true,
+                    "x": 0, "y": 0, "width": 1920, "height": 1080,
+                    "width_mm": 508, "height_mm": 286 }],
+            }))
+        );
+        // The snapshot lists it right after the resources.
+        let doc = recording.to_json();
+        let names: Vec<&String> = doc["probes"].as_object().unwrap().keys().collect();
+        assert!(names.iter().any(|n| *n == X11_SCREEN));
+        assert_eq!(
+            ALL[ALL.iter().position(|n| *n == X11_RESOURCES).unwrap() + 1],
+            X11_SCREEN
+        );
+        let (_wm, _dir, probes) = i3(X::Close);
+        assert_eq!(
+            probes.answer(X11_SCREEN),
+            &Answer::error("the X server closed the connection")
+        );
+        // sway, and no session at all, never ask the X server.
+        let (_wm, socket) = fake::wm(|kind, payload| wm_reply(true, kind, payload));
+        let number = fake::x_server(X::Screen(SCREEN));
+        let env = LiveEnv {
+            swaysock: Some(socket.into_os_string()),
+            display: Some(format!(":{number}").into()),
+            ..LiveEnv::default()
+        };
+        assert_eq!(
+            Probes::live(env.clone(), None, false).answer(X11_SCREEN),
+            &Answer::unavailable()
+        );
+        let alone = LiveEnv {
+            swaysock: None,
+            ..env
+        };
+        assert_eq!(
+            Probes::live(alone, None, false).answer(X11_SCREEN),
+            &Answer::unavailable()
+        );
+        // Without DISPLAY there is nothing to ask.
+        let i3_version = Version {
+            session: Some(Session::I3),
+            socket: None,
+            answer: Answer::unavailable(),
+        };
+        assert_eq!(
+            ask_screen(&LiveEnv::default(), None, &i3_version),
+            Answer::unavailable()
+        );
     }
 
     #[test]

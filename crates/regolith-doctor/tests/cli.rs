@@ -67,6 +67,8 @@ fn clean_system_exits_zero_with_an_empty_report() {
             "DISP-002",
             "DISP-003",
             "DISP-004",
+            "DISP-005",
+            "DISP-006",
             "DNF-001",
             "DNF-002",
             "DNF-003",
@@ -140,7 +142,7 @@ fn clean_system_exits_zero_with_an_empty_report() {
             .map(|s| s["id"].as_str().unwrap())
             .collect()
     };
-    assert_eq!(json["skipped"].as_array().unwrap().len(), 18);
+    assert_eq!(json["skipped"].as_array().unwrap().len(), 20);
     assert_eq!(
         skipped("needs-rpm"),
         [
@@ -155,6 +157,8 @@ fn clean_system_exits_zero_with_an_empty_report() {
             "COMP-004",
             "DISP-003",
             "DISP-004",
+            "DISP-005",
+            "DISP-006",
             "NOTIF-002",
             "PORT-002",
             "XRES-009"
@@ -194,7 +198,7 @@ fn text_output_names_the_check_and_the_file() {
     assert!(text.contains("ENV-001 error [i3, sway]:"), "{text}");
     assert!(text.contains("at /proc/sys/kernel/arch"), "{text}");
     assert!(
-        text.contains("92 checks run: 1 error, 0 warnings, 0 info"),
+        text.contains("94 checks run: 1 error, 0 warnings, 0 info"),
         "{text}"
     );
 }
@@ -232,9 +236,10 @@ fn apt_checks_can_be_selected_by_id_and_session() {
     assert_eq!(out.status.code(), Some(0));
     let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(json["checks"], serde_json::json!(["APT-001", "APT-010"]));
-    // Nine checks concern one session only: SES-003, PWR-001, DISP-001,
-    // BAR-006 and BAR-007 sway, COMP-003, COMP-004, INPUT-001 and BAR-001 i3.
-    for (session, count) in [("i3", 87), ("sway", 88)] {
+    // Ten checks concern one session only: SES-003, PWR-001, DISP-001,
+    // BAR-006 and BAR-007 sway, COMP-003, COMP-004, INPUT-001, BAR-001 and
+    // DISP-005 i3.
+    for (session, count) in [("i3", 89), ("sway", 89)] {
         let out = doctor(&["--json", "check", "--root", root, "--session", session]);
         let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
         assert_eq!(json["checks"].as_array().unwrap().len(), count, "{session}");
@@ -493,7 +498,7 @@ fn link_loops_fail_only_the_checks_that_need_the_file() {
             "SES-013"
         ]
     );
-    assert_eq!(json["checks"].as_array().unwrap().len(), 92);
+    assert_eq!(json["checks"].as_array().unwrap().len(), 94);
     assert_eq!(json["findings"][0]["id"], "APT-002");
 }
 

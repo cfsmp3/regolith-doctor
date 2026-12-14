@@ -80,11 +80,19 @@ impl Report {
     /// output: checks by id; findings by id, then most severe first, then by
     /// the first evidence path and line, then by message.
     pub fn finish(&mut self) {
+        self.finish_keeping(|_| false);
+    }
+
+    /// [`Report::finish`], except that the findings of a check for which
+    /// `keeps_order` holds stay in the order the check reported them (see
+    /// [`order_keeping`]).
+    pub fn finish_keeping(&mut self, keeps_order: impl Fn(CheckId) -> bool) {
         self.checks.sort_unstable();
         self.checks.dedup();
         self.failures.sort_by_key(|f| f.id);
         self.skipped.sort_by_key(|s| s.id);
-        self.findings.sort_by(order);
+        self.findings
+            .sort_by(|a, b| order_keeping(a, b, &keeps_order));
     }
 
     /// The most severe finding, if any.
@@ -126,6 +134,20 @@ pub fn order(a: &Finding, b: &Finding) -> std::cmp::Ordering {
         .then(b.severity.cmp(&a.severity))
         .then_with(|| first(a).cmp(&first(b)))
         .then_with(|| a.message.cmp(&b.message))
+}
+
+/// [`order`], except that two findings of one check for which
+/// `keeps_order` holds are equal, so that a stable sort leaves them in the
+/// order the check reported them.
+pub fn order_keeping(
+    a: &Finding,
+    b: &Finding,
+    keeps_order: impl Fn(CheckId) -> bool,
+) -> std::cmp::Ordering {
+    if a.id == b.id && keeps_order(a.id) {
+        return std::cmp::Ordering::Equal;
+    }
+    order(a, b)
 }
 
 /// Process exit statuses of `regolith-doctor`.
@@ -209,5 +231,25 @@ mod tests {
                 ("ENV-002".into(), Severity::Info, Some("/b".into())),
             ]
         );
+    }
+
+    #[test]
+    fn a_check_may_keep_the_order_of_its_findings() {
+        let mut report = Report {
+            findings: vec![
+                finding(2, Severity::Warning, "/b"),
+                finding(1, Severity::Warning, "/z"),
+                finding(2, Severity::Error, "/c"),
+                finding(1, Severity::Error, "/a"),
+            ],
+            ..Report::default()
+        };
+        report.finish_keeping(|id| id == CheckId::new(Area::Env, 2));
+        let paths: Vec<_> = report
+            .findings
+            .iter()
+            .map(|f| f.evidence[0].path.as_deref())
+            .collect();
+        assert_eq!(paths, [Some("/a"), Some("/z"), Some("/b"), Some("/c")]);
     }
 }
