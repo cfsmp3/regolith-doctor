@@ -48,6 +48,17 @@ impl Table {
 
     /// Replaces the variables in `text` as i3 does.
     pub fn expand_i3(&self, text: &str) -> String {
+        self.replace_i3(text).0
+    }
+
+    /// The names (with their `$`, as defined) whose values replace text in
+    /// `text` under i3's rule, each once, in the order they first replace.
+    pub fn uses_i3(&self, text: &str) -> Vec<String> {
+        self.names(self.replace_i3(text).1)
+    }
+
+    /// i3's replacement, with the index of every variable that replaced.
+    fn replace_i3(&self, text: &str) -> (String, Vec<usize>) {
         let lower = text.to_ascii_lowercase();
         let names: Vec<String> = self
             .vars
@@ -55,6 +66,7 @@ impl Table {
             .map(|(n, _)| n.to_ascii_lowercase())
             .collect();
         let mut out = String::with_capacity(text.len());
+        let mut used = Vec::new();
         let mut at = 0;
         while at < text.len() {
             let mut nearest: Option<(usize, usize)> = None;
@@ -74,14 +86,27 @@ impl Table {
             };
             out.push_str(&text[at..at + found]);
             out.push_str(&self.vars[index].1);
+            used.push(index);
             at += found + self.vars[index].0.len();
         }
-        out
+        (out, used)
     }
 
     /// Replaces the variables in `text` as sway does.
     pub fn expand_sway(&self, text: &str) -> String {
+        self.replace_sway(text).0
+    }
+
+    /// The names (with their `$`) whose values replace text in `text` under
+    /// sway's rule, each once, in the order they first replace.
+    pub fn uses_sway(&self, text: &str) -> Vec<String> {
+        self.names(self.replace_sway(text).1)
+    }
+
+    /// sway's replacement, with the index of every variable that replaced.
+    fn replace_sway(&self, text: &str) -> (String, Vec<usize>) {
         let mut s = text.to_owned();
+        let mut used = Vec::new();
         let mut find = 0;
         while let Some(off) = s[find..].find('$') {
             let at = find + off;
@@ -99,16 +124,30 @@ impl Table {
             match self
                 .vars
                 .iter()
-                .find(|(n, _)| s[at..].starts_with(n.as_str()))
+                .position(|(n, _)| s[at..].starts_with(n.as_str()))
             {
-                Some((name, value)) => {
+                Some(index) => {
+                    let (name, value) = &self.vars[index];
                     s.replace_range(at..at + name.len(), value);
+                    used.push(index);
                     find = at + value.len();
                 }
                 None => find = at + 1,
             }
         }
-        s
+        (s, used)
+    }
+
+    /// The names of the variables at `indexes`, each once, in order.
+    fn names(&self, indexes: Vec<usize>) -> Vec<String> {
+        let mut names: Vec<String> = Vec::new();
+        for index in indexes {
+            let name = &self.vars[index].0;
+            if !names.contains(name) {
+                names.push(name.clone());
+            }
+        }
+        names
     }
 }
 
@@ -173,6 +212,20 @@ mod tests {
         assert_eq!(t.expand_sway("$$a \\$a \\\\$a"), "$a \\$a \\\\A");
         t.define_sway("$a", "new");
         assert_eq!(t.expand_sway("$a"), "new");
+    }
+
+    #[test]
+    fn the_names_that_replace_are_listed_in_order() {
+        let mut t = Table::default();
+        t.define_i3("$a", "A");
+        t.define_i3("$ab", "AB");
+        t.define_i3("$c", "$a");
+        assert_eq!(t.uses_i3("$C $AB $a $ab x"), ["$c", "$ab", "$a"]);
+        assert!(t.uses_i3("nothing").is_empty());
+        let mut t = Table::default();
+        t.define_sway("$a", "A");
+        t.define_sway("$ab", "AB");
+        assert_eq!(t.uses_sway("$ab $A \\$a $$a $a"), ["$ab", "$a"]);
     }
 
     #[test]

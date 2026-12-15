@@ -21,7 +21,10 @@
 //!   `set_from_resource` takes the session's resource value from the
 //!   resolver of [`xres::session`](crate::xres::session), or the line's
 //!   default when the session falls back to it.
-//! - Bindings are parsed per window manager ([`bind`]); `same_as` points at
+//! - Bindings are parsed per window manager ([`bind`]); each remembers the
+//!   variables its command uses. [`commands`] reads a binding's command
+//!   the way each window manager reads it when the key is pressed.
+//!   `same_as` points at
 //!   the earlier binding of the same key: for i3, the first one outside
 //!   modes (the one that keeps the key); for sway, the latest one in the
 //!   same mode (the one replaced).
@@ -31,6 +34,7 @@
 //!   and maps what they print back to files and lines of this model.
 
 pub mod bind;
+pub mod commands;
 pub mod lines;
 pub mod partials;
 pub mod terminal_alt;
@@ -228,6 +232,9 @@ pub struct ResourceUse {
     pub key: String,
     /// Whether the session falls back to the line's default.
     pub uses_default: bool,
+    /// Where the resolver found the value, when it is not the default.
+    #[serde(skip)]
+    pub source: Option<Origin>,
 }
 
 /// One variable definition.
@@ -280,6 +287,11 @@ pub struct Binding {
     /// What decides equality.
     #[serde(skip)]
     pub identity: Identity,
+    /// The variables the command uses, as indexes into
+    /// [`Config::variables`] (the definition in force), in the order they
+    /// first appear in the command as written.
+    #[serde(skip)]
+    pub uses: Vec<usize>,
 }
 
 impl Binding {
@@ -841,19 +853,23 @@ impl Walker<'_> {
         }
     }
 
-    /// The value a `set_from_resource` line gives, and whether it is the
-    /// default.
-    fn resource(&self, key: &str, default: &str) -> (String, bool) {
+    /// The value a `set_from_resource` line gives, whether it is the default,
+    /// and the origin of a resolved resource value.
+    fn resource(&self, key: &str, default: &str) -> (String, bool, Option<Origin>) {
         if let Some((_, value)) = self.overrides.iter().find(|(k, _)| k == key) {
-            return (value.clone(), false);
+            return (value.clone(), false, None);
         }
         let key_bytes = key.as_bytes();
         match self.resolved.lookup(key_bytes) {
             Some(entry) if !self.defaults && !self.resolved.uses_default(key_bytes) => (
                 String::from_utf8_lossy(&entry.definition.value).into_owned(),
                 false,
+                Some(Origin {
+                    path: entry.definition.path.clone(),
+                    line: entry.definition.line,
+                }),
             ),
-            _ => (default.to_owned(), true),
+            _ => (default.to_owned(), true, None),
         }
     }
 
@@ -863,16 +879,20 @@ impl Walker<'_> {
         line: usize,
         name: &str,
         value: String,
-        sfr: Option<(String, String, bool)>,
+        sfr: Option<(String, String, bool, Option<Origin>)>,
     ) {
         match self.wm {
             Wm::I3 => self.table.define_i3(name, &value),
             Wm::Sway => self.table.define_sway(name, &value),
         }
         let (kind, resource, default) = match sfr {
-            Some((key, default, uses_default)) => (
+            Some((key, default, uses_default, source)) => (
                 VarKind::SetFromResource,
-                Some(ResourceUse { key, uses_default }),
+                Some(ResourceUse {
+                    key,
+                    uses_default,
+                    source,
+                }),
                 Some(default),
             ),
             None => (VarKind::Set, None, None),
@@ -908,8 +928,8 @@ impl Walker<'_> {
                 let (name, rest) = first_word(rest);
                 let (key, default) = first_word(rest);
                 if name.starts_with('$') {
-                    let (value, uses_default) = self.resource(key, default);
-                    let sfr = Some((key.to_owned(), default.to_owned(), uses_default));
+                    let (value, uses_default, source) = self.resource(key, default);
+                    let sfr = Some((key.to_owned(), default.to_owned(), uses_default, source));
                     self.define(file, index, name, value, sfr);
                 }
             }
@@ -936,14 +956,14 @@ impl Walker<'_> {
             let rest = split_args(&rest);
             let key = rest.first().cloned().unwrap_or_default();
             let default = rest.get(1..).unwrap_or_default().join(" ");
-            let (value, uses_default) = self.resource(&key, &default);
+            let (value, uses_default, source) = self.resource(&key, &default);
             let name = args[1].clone();
             self.define(
                 file,
                 index,
                 &name,
                 value,
-                Some((key, default, uses_default)),
+                Some((key, default, uses_default, source)),
             );
             return format!("{} {name} {}", args[0], rest.join(" "));
         }
@@ -1146,6 +1166,7 @@ impl Walker<'_> {
             file,
             line: index,
             identity: parsed.identity,
+            uses: Vec::new(),
         };
         self.config
             .bindings
@@ -1177,6 +1198,7 @@ impl Walker<'_> {
         };
         let Some(parsed) = parsed else { return };
         let origin = self.config.origin(file, index);
+        let uses = self.uses(file, index, keyword);
         self.config.bindings.push(Binding {
             mode: mode.to_owned(),
             kind: parsed.kind,
@@ -1189,7 +1211,42 @@ impl Walker<'_> {
             file,
             line: index,
             identity: parsed.identity,
+            uses,
         });
+    }
+
+    /// The variables the command of the binding on a line uses, as written
+    /// on the line: the line is parsed before replacement and the names the
+    /// command holds are matched against the variables in force.
+    fn uses(&self, file: usize, index: usize, keyword: &str) -> Vec<usize> {
+        let raw = self.config.files[file].lines[index].text.trim();
+        let (word, rest) = first_word(raw);
+        let parsed = match self.wm {
+            Wm::I3 => match keyword {
+                "bindsym" => bind::parse_i3(BindKind::Bindsym, rest),
+                "bindcode" => bind::parse_i3(BindKind::Bindcode, rest),
+                _ => word.get(4..).and_then(|tail| {
+                    bind::parse_i3(BindKind::Bindcode, format!("{tail} {rest}").trim_start())
+                }),
+            },
+            Wm::Sway => bind::parse_sway(&split_args(raw)),
+        };
+        let Some(parsed) = parsed else {
+            return Vec::new();
+        };
+        let names = match self.wm {
+            Wm::I3 => self.table.uses_i3(&parsed.command),
+            Wm::Sway => self.table.uses_sway(&parsed.command),
+        };
+        names
+            .iter()
+            .filter_map(|name| {
+                self.config
+                    .variables
+                    .iter()
+                    .rposition(|v| name.strip_prefix('$') == Some(v.name.as_str()))
+            })
+            .collect()
     }
 
     fn folder_of(&self, entry: &str) -> Option<Folder> {

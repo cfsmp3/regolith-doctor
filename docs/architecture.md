@@ -101,6 +101,7 @@ The `keys` command prints the result; the resource checks judge the home's own f
 - **Lines and variables** (`wm::lines`, `wm::vars`). Comments and continuation lines per window manager; i3's per-file, case-blind variable replacement against sway's line-by-line one; `set_from_resource` values from the Xresources resolver.
 - **Bindings** (`wm::bind`). Each window manager's binding grammar, the canonical form `config` prints, and what makes two bindings hit the same key for each of them.
 - **Attribution.** Each file's owning package from the installed set.
+- **Binding commands** (`wm::commands`). What each window manager does with a binding's command at the key press, from the files alone: i3 4.25.1's command grammar, sway 1.11's command splitting and the word rules of its handlers (leaving out refusals that depend on the session's state), and the words the shell makes of an `exec` command, which CFG-018 reads for refused commands and desktop-entry field codes.
 
 The `config` command prints the model; the CFG checks, PWR-001 and KBD-004 judge it, and their fixes turn user partials off by moving them into a `disabled/` folder next to their `config.d` folder (the fix engine's `move` change) or edit single lines.
 

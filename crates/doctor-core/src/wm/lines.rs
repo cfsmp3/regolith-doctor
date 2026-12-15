@@ -138,6 +138,39 @@ pub fn split_args(text: &str) -> Vec<String> {
     args
 }
 
+/// Where the arguments [`split_args`] finds lie in `text`, as byte ranges.
+pub fn split_arg_ranges(text: &str) -> Vec<Range<usize>> {
+    let mut ranges = Vec::new();
+    let mut quote: Option<char> = None;
+    let mut start: Option<usize> = None;
+    let mut chars = text.char_indices();
+    while let Some((at, c)) = chars.next() {
+        match c {
+            '\\' => {
+                start.get_or_insert(at);
+                chars.next();
+            }
+            '"' | '\'' if quote.is_none() => {
+                quote = Some(c);
+                start.get_or_insert(at);
+            }
+            c if Some(c) == quote => quote = None,
+            ' ' | '\t' if quote.is_none() => {
+                if let Some(from) = start.take() {
+                    ranges.push(from..at);
+                }
+            }
+            _ => {
+                start.get_or_insert(at);
+            }
+        }
+    }
+    if let Some(from) = start {
+        ranges.push(from..text.len());
+    }
+    ranges
+}
+
 /// An argument with one pair of surrounding quotes removed.
 pub fn strip_quotes(arg: &str) -> &str {
     for q in ['"', '\''] {
@@ -216,6 +249,12 @@ mod tests {
             split_args(r#"exec  "a  b" c\ d 'e f'"#),
             ["exec", "\"a  b\"", "c\\ d", "'e f'"]
         );
+        let text = r#"exec  "a  b" c\ d 'e f'"#;
+        let shown: Vec<&str> = split_arg_ranges(text)
+            .into_iter()
+            .map(|r| &text[r])
+            .collect();
+        assert_eq!(shown, split_args(text));
         assert_eq!(strip_quotes("\"x y\""), "x y");
         assert_eq!(first_word("  set $a  b c "), ("set", "$a  b c "));
     }

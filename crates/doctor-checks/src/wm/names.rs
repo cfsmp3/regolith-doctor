@@ -10,7 +10,7 @@
 use doctor_core::fix::{Edit, FileEdit, Proposal};
 use doctor_core::wm::lines::split_args;
 use doctor_core::wm::vars::leftovers;
-use doctor_core::wm::{File, Role, Variable};
+use doctor_core::wm::{Config, File, Role, Variable};
 use doctor_core::{Context, Finding, FixClass, Severity};
 
 use super::{Facts, UndefinedVariable, is_home, line_evidence, proposal, session_name};
@@ -103,6 +103,16 @@ fn left_behind(text: &str) -> Vec<String> {
         .into_iter()
         .filter(|n| defined.as_deref() != Some(n.as_str()))
         .collect()
+}
+
+/// Whether CFG-007 reports an undefined name or a legacy resource on this line.
+pub(super) fn reports(config: &Config, file: usize, line: usize) -> bool {
+    is_home(config, &config.files[file])
+        && config
+            .statements
+            .iter()
+            .filter(|s| s.file == file && s.line == line)
+            .any(|s| !left_behind(&s.text).is_empty() || reads_old_key(&s.text).is_some())
 }
 
 pub(super) fn undefined(_cx: &Context, facts: &Facts) -> Vec<Proposal> {
