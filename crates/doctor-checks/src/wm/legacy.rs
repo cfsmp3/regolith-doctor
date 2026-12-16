@@ -195,6 +195,8 @@ pub(super) fn old_major(cx: &Context, facts: &Facts) -> Vec<Proposal> {
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
     use doctor_core::Check;
     use doctor_core::fix::Repair;
     use doctor_core::testutil::TempTree;
@@ -319,5 +321,29 @@ mod tests {
         let mut cx = Context::new(RootFs::new(t.root()).unwrap());
         cx.home = None;
         assert!(super::super::OldMajor.run(&cx).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_custom_root_and_unreadable_partial_get_manual_instructions() {
+        let t = tree(BOTH);
+        let old = format!("{HOME}/.config/regolith2/i3/config.d/70_bar");
+        t.file(&old, OLD).file(
+            &format!("{HOME}/.config/regolith3/i3/config"),
+            "bindsym Mod4+F9 nop\n",
+        );
+        std::fs::set_permissions(t.path(&old), std::fs::Permissions::from_mode(0o000)).unwrap();
+        let found = proposals(&t);
+        assert_eq!(paths(&found), [old]);
+        let partial = &found[0];
+        assert!(partial.finding.message.contains(
+            "your own root configuration ~/.config/regolith3/i3/config must include that folder"
+        ));
+        assert_eq!(partial.repair, Repair::None);
+        let fix = &partial.finding.fixes[0];
+        assert_eq!(fix.class, FixClass::ReportOnly);
+        assert!(
+            fix.summary
+                .contains("Copy it to ~/.config/regolith3/i3/config.d/70_bar")
+        );
     }
 }

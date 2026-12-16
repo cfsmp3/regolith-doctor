@@ -270,6 +270,24 @@ mod tests {
     }
 
     #[test]
+    fn a_default_overridden_by_the_look_suggests_adding_a_user_value() {
+        let t = tree();
+        let look = "/usr/share/regolith-look/default/root";
+        t.file(XR, "regolith.look.path: /usr/share/regolith-look/default\n")
+            .file(look, "wm.gaps.inner.size: 7\n")
+            .file(
+                &format!("{UC}/36_gaps"),
+                "set_from_resource $gap wm.gaps.inner.size 20\n",
+            );
+        let edited = found(&EditedDefault, &t);
+        assert_eq!(edited.len(), 2);
+        for finding in edited {
+            assert_eq!(finding.evidence[1].path.as_deref(), Some(look));
+            assert!(finding.message.contains("add `wm.gaps.inner.size: 20`"));
+        }
+    }
+
+    #[test]
     fn stock_defaults_used_defaults_and_old_keys_are_not_reported() {
         // The stock default, and a default equal to the value in effect.
         let t = tree();

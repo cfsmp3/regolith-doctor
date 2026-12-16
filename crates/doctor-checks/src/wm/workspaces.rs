@@ -949,6 +949,63 @@ mod tests {
                 .file(&format!("{UC}/50_ws"), "assign [class=\"x\"] 2\n");
             assert!(found(&t).is_empty());
         }
+
+        #[test]
+        fn user_workspace_names_drive_rule_advice_and_evidence() {
+            let t = tree();
+            t.file(
+                NAV,
+                "mode resize {\n  bindsym 2 workspace number \"2: resize\"\n}\n",
+            )
+            .file(
+                &format!("{UC}/50_ws"),
+                concat!(
+                    "bindsym $mod+2 workspace number \"2: work\"\n",
+                    "for_window [class=\"x\"] workspace 2, move container to workspace 2\n",
+                    "workspace \"2: wrong\" output DP-1\n",
+                    "assign [class=\"x\"] 3\n",
+                    "assign [class=\"y\"] web\n",
+                    "workspace $ws2 gaps inner 5\n",
+                    "workspace 2: work output DP-1\n",
+                ),
+            );
+            let seen = found(&t);
+            for session in [Session::I3, Session::Sway] {
+                for (rule, kind) in [(2, "duplicate"), (3, "never-applies")] {
+                    assert_eq!(
+                        seen.iter()
+                            .filter(|(_, sessions, evidence, actual)| {
+                                sessions == &[session]
+                                    && evidence[0] == line(rule)
+                                    && actual == kind
+                            })
+                            .map(|(_, _, evidence, _)| &evidence[1])
+                            .collect::<Vec<_>>(),
+                        [&line(1)],
+                    );
+                }
+            }
+            assert!(seen.contains(&(
+                Severity::Error,
+                vec![Session::I3],
+                vec![line(6), (XR.to_owned(), Some(1))],
+                "i3-rejects".to_owned(),
+            )));
+            assert_eq!(seen.len(), 5, "{seen:?}");
+
+            let mut cx = Context::new(RootFs::new(t.root()).unwrap());
+            cx.home = Some(HOME.into());
+            let findings = WorkspaceTargets.run(&cx).unwrap();
+            assert!(findings.iter().any(|finding| {
+                finding.sessions == [Session::I3]
+                    && finding.message.contains("workspace \"2: work\" output")
+            }));
+            assert!(
+                findings
+                    .iter()
+                    .any(|finding| { finding.message.contains("workspace number \"2: work\"") })
+            );
+        }
     }
 
     #[test]
@@ -978,6 +1035,30 @@ mod tests {
             ["[title=\"x,y\"] move to workspace 2", "focus"]
         );
         assert_eq!(commands("exec 'a; b'", Wm::Sway), ["exec 'a; b'"]);
+    }
+
+    #[test]
+    fn escaped_quotes_do_not_end_a_criterion_or_workspace_name() {
+        let list =
+            r#"[title="a\";b"] workspace --no-auto-back-and-forth number "2: work\"space"; nop"#;
+        let i3 = command_targets(list, Wm::I3);
+        assert_eq!(i3.len(), 1);
+        assert_eq!(i3[0].text, "2: work\"space");
+        assert_eq!(i3[0].reach, Reach::Number);
+        let sway = command_targets(list, Wm::Sway);
+        assert_eq!(sway.len(), 1);
+        assert_eq!(sway[0].text, r#"2: work\"space"#);
+        assert_eq!(sway[0].reach, Reach::Number);
+        assert!(command_targets("[title=\"unfinished\" workspace 2", Wm::I3).is_empty());
+
+        assert_eq!(
+            output_target(r#"workspace "2: work\"space" output DP-1"#, Wm::I3)
+                .unwrap()
+                .text,
+            i3[0].text,
+        );
+        assert!(output_target("workspace \"2: unfinished output DP-1", Wm::I3).is_none());
+        assert!(output_target("workspace output DP-1", Wm::Sway).is_none());
     }
 
     #[test]
@@ -1023,6 +1104,7 @@ mod tests {
             "workspace next",
             "workspace back_and_forth",
             "move workspace to output left",
+            "move container to output DP-1",
             "move container to workspace current",
             "exec i3-msg workspace 3",
             "workspace prev_on_output",

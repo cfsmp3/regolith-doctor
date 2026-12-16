@@ -1571,6 +1571,35 @@ mod tests {
         }
 
         #[test]
+        fn a_sway_binding_rekeyed_through_an_alias_still_reports_the_pair() {
+            let t = tree(BOTH);
+            let partial = format!("{UC}/60_mine");
+            t.file(
+                &partial,
+                concat!(
+                    "set_from_resource $foo wm.binding.foo F9\n",
+                    "set $alias $foo\n",
+                    "bindsym Mod4+F11 exec a\n",
+                    "bindsym Mod4+$alias exec b\n",
+                ),
+            )
+            .file(XR, "wm.binding.foo: F11\n");
+            let pairs = found(&UserPairs, &t);
+            assert_eq!(pairs.len(), 1);
+            let pair = &pairs[0];
+            assert_eq!(pair.sessions, [Session::Sway]);
+            assert_eq!(
+                evidence(pair),
+                [(partial.clone(), Some(4)), (partial, Some(3))]
+            );
+            assert!(pair.message.contains("Mod4+F11"));
+            assert!(
+                pair.message
+                    .contains("only because of the session's resource values")
+            );
+        }
+
+        #[test]
         fn pairs_one_key_at_the_defaults_and_sway_no_warn_are_left_out() {
             // One key with every resource at its default: CFG-011's.
             let t = tree(BOTH);
