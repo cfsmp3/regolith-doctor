@@ -27,6 +27,9 @@ mod doctor;
 mod files;
 pub mod program;
 mod programs;
+pub(crate) mod scripts;
+
+pub(crate) use programs::substitute;
 #[cfg(test)]
 mod tests;
 mod version;
@@ -141,6 +144,50 @@ impl Desktop<'_> {
                 bar.get("status_command")
                     .is_some_and(|c| starts_i3status_rs(&c.value))
             }))
+    }
+}
+
+/// The bars whose blocks are in effect: each session's model when the
+/// session is installed, its model applies (the shipped i3xrocks command;
+/// an i3status-rs configuration that loads) and a `bar {}` block of its
+/// configuration runs it (or it has no root configuration).
+pub(crate) struct BarModels {
+    /// The X11 bar.
+    pub i3: Option<I3Bar>,
+    /// The Wayland bar's configuration.
+    pub sway: Option<StatusConfig>,
+}
+
+impl BarModels {
+    /// The sessions whose bar is in effect, i3 first.
+    pub(crate) fn sessions(&self) -> Vec<Session> {
+        let mut sessions = Vec::new();
+        if self.i3.is_some() {
+            sessions.push(Session::I3);
+        }
+        if self.sway.is_some() {
+            sessions.push(Session::Sway);
+        }
+        sessions
+    }
+}
+
+impl Desktop<'_> {
+    /// The bars in effect (see [`BarModels`]).
+    pub(crate) fn bar_models(&mut self) -> Result<BarModels, CheckError> {
+        let i3 = if self.installed(Session::I3) {
+            self.i3_bar()?
+        } else {
+            None
+        };
+        let sway = if self.installed(Session::Sway) && self.sway_bar_runs()? {
+            let config = self.sway_bar()?;
+            let loaded = matches!(config.outcome, doctor_core::i3status_rs::Outcome::Loaded);
+            (loaded && config.path.is_some()).then_some(config)
+        } else {
+            None
+        };
+        Ok(BarModels { i3, sway })
     }
 }
 

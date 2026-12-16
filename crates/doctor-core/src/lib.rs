@@ -47,6 +47,9 @@
 //!   configuration of the Wayland bar, located and judged the way
 //!   i3status-rs does, and the program's version and the report of its
 //!   own `--doctor`.
+//! - [`blocklet`]: what the bar's blocklet scripts read and run, found
+//!   without running them: their resource calls and the programs a shell
+//!   script runs unguarded.
 //! - [`kanshi`]: monitor profiles, judged the way kanshi reads them.
 //! - [`program`]: the program a command line starts, found inside the root.
 //! - [`invocation`]: what the doctor's programs share about their options:
@@ -89,6 +92,7 @@ pub mod apt_conf;
 pub mod apt_state;
 pub mod archive;
 pub mod atomic;
+pub mod blocklet;
 pub mod deflate;
 pub mod diff;
 pub mod dpkg;

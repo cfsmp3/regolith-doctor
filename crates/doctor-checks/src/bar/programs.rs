@@ -12,6 +12,11 @@
 //! script names its package when the enabled Regolith repositories offer
 //! it, and a bare package name such as `i3xrocks-time`, which is no
 //! command, gets the path of the package's script.
+//!
+//! A command whose program is found and draws no finding of its own has
+//! its file read when it is a shell script ([`super::scripts`]): each
+//! program the script runs unguarded that cannot be found is a warning,
+//! one per block and program.
 
 use std::cell::OnceCell;
 
@@ -23,6 +28,7 @@ use doctor_core::{CheckError, Context, Evidence, FixClass, Session, Severity};
 use toml::Value;
 
 use super::BarPrograms;
+use super::scripts::{Script, missing_in_scripts};
 use crate::desktop::{Desktop, at, finding};
 use crate::offer::{Offer, Offered};
 use crate::packager::Packager;
@@ -40,6 +46,8 @@ const DAEMON: &str = "daemon";
 /// One command a block runs.
 struct Command {
     session: Session,
+    /// The block's position in its bar.
+    index: usize,
     block: String,
     key: &'static str,
     command: String,
@@ -50,7 +58,7 @@ pub(super) fn evaluate(desktop: &mut Desktop<'_>) -> Result<Vec<Proposal>, Check
     let mut commands = Vec::new();
     if desktop.installed(Session::I3) {
         if let Some(model) = desktop.i3_bar()? {
-            for block in &model.bar.blocks {
+            for (index, block) in model.bar.blocks.iter().enumerate() {
                 let Some(command) = block.get("command") else {
                     continue;
                 };
@@ -58,6 +66,7 @@ pub(super) fn evaluate(desktop: &mut Desktop<'_>) -> Result<Vec<Proposal>, Check
                 let (path, line) = block.origin("command").unwrap_or((&block.path, block.line));
                 commands.push(Command {
                     session: Session::I3,
+                    index,
                     block: block.name.clone(),
                     key: "command",
                     command: substitute(command, &block.name, instance),
@@ -101,6 +110,7 @@ pub(super) fn evaluate(desktop: &mut Desktop<'_>) -> Result<Vec<Proposal>, Check
                 for (key, command) in found {
                     commands.push(Command {
                         session: Session::Sway,
+                        index: block.index,
                         block: block.block.clone(),
                         key,
                         command: substitute(&command, &block.block, instance),
@@ -124,6 +134,7 @@ pub(super) fn evaluate(desktop: &mut Desktop<'_>) -> Result<Vec<Proposal>, Check
     }
     let offer: OnceCell<Offer> = OnceCell::new();
     let mut out = Vec::new();
+    let mut scripts = Vec::new();
     for c in commands {
         match program::resolve(&desktop.cx.fs, &c.command, desktop.home())? {
             Program::Missing(name) if c.key == DAEMON => {
@@ -162,13 +173,24 @@ pub(super) fn evaluate(desktop: &mut Desktop<'_>) -> Result<Vec<Proposal>, Check
                 )))
             }
             Program::Found(path) => {
-                let Some(package) = desktop.owner(&path)? else {
+                let missing = match desktop.owner(&path)? {
+                    Some(package) => Some((desktop.unmet_depends(&package)?, package)),
+                    None => None,
+                };
+                let Some((missing, package)) = missing.filter(|(m, _)| !m.is_empty()) else {
+                    // A command with no finding of its own: what its script
+                    // runs is judged.
+                    if c.key != DAEMON {
+                        scripts.push(Script {
+                            session: c.session,
+                            index: c.index,
+                            block: c.block,
+                            evidence: c.evidence,
+                            path,
+                        });
+                    }
                     continue;
                 };
-                let missing = desktop.unmet_depends(&package)?;
-                if missing.is_empty() {
-                    continue;
-                }
                 let list = missing.join(", ");
                 out.push(Proposal::manual(finding(
                     BarPrograms::ID,
@@ -186,6 +208,7 @@ pub(super) fn evaluate(desktop: &mut Desktop<'_>) -> Result<Vec<Proposal>, Check
             Program::Builtin | Program::Unknown => {}
         }
     }
+    out.extend(missing_in_scripts(desktop, scripts)?);
     Ok(out)
 }
 
@@ -285,7 +308,7 @@ fn missing_advice(
 }
 
 /// Replaces the block variables i3xrocks and i3status-rs set.
-fn substitute(command: &str, name: &str, instance: &str) -> String {
+pub(crate) fn substitute(command: &str, name: &str, instance: &str) -> String {
     command
         .replace("${BLOCK_NAME}", name)
         .replace("$BLOCK_NAME", name)

@@ -20,6 +20,7 @@ use super::{
     Facts, RenamedKey, SESSIONS, UnknownKey, WrongType, XresourcesKeys, at, finding,
     first_component, key_range, proposal, splice, text, value_start,
 };
+use crate::bar::scripts::{self, BlockletKeys};
 use crate::data::{self, ProgramType, Rename};
 use crate::offer::{Offer, Offered};
 use crate::wm::debian;
@@ -83,6 +84,12 @@ impl Known {
     pub(super) fn contains(&self, key: &str) -> bool {
         self.readable.contains(key)
             || rename_of(key).is_some_and(|(_, new)| self.renamed_known(&new))
+    }
+
+    /// Adds keys something reads; XRES-001 adds the ones the bar's
+    /// blocklets read, which no other check counts.
+    fn add(&mut self, keys: impl IntoIterator<Item = String>) {
+        self.readable.extend(keys);
     }
 
     /// Whether XRES-002 reports a rename into `new`: always for a rename
@@ -172,6 +179,12 @@ fn judged(key: &str) -> bool {
     judged_name(key) || rename_of(key).is_some_and(|(_, new)| new.iter().all(|n| judged_name(n)))
 }
 
+/// Whether a key is in the `i3xrocks` namespace, which XRES-001 judges
+/// only in the sessions whose bar is in effect.
+fn is_blocklet_key(key: &str) -> bool {
+    first_component(key.as_bytes()) == b"i3xrocks"
+}
+
 /// The package whose partial reads `wm.program.1` to `wm.program.3`.
 const USER_PROGRAMS: &str = "regolith-wm-user-programs";
 
@@ -222,16 +235,39 @@ pub(super) fn unknown(cx: &Context) -> Result<Vec<Proposal>, CheckError> {
     let Some(facts) = Facts::gather(cx)? else {
         return Ok(Vec::new());
     };
-    let known = Known::gather(cx, &facts);
+    let mut known = Known::gather(cx, &facts);
     let sources = facts.home_sources();
     let defs = facts.home_definitions(Session::I3);
+    // The `i3xrocks` keys: judged in the sessions whose bar is in effect,
+    // against what the blocklets read as well.
+    let blocklets = if defs
+        .iter()
+        .any(|d| plain_key(d).is_some_and(is_blocklet_key))
+    {
+        scripts::blocklet_keys(cx)?
+    } else {
+        BlockletKeys {
+            sessions: Vec::new(),
+            keys: BTreeSet::new(),
+        }
+    };
+    if !blocklets.sessions.is_empty() {
+        known.add(blocklets.keys.iter().cloned());
+    }
     let offer: OnceCell<Offer> = OnceCell::new();
     let mut proposals = Vec::new();
     for def in &defs {
         let Some(key) = plain_key(def) else {
             continue;
         };
-        if !judged(key) || known.contains(key) {
+        let sessions = if is_blocklet_key(key) {
+            &blocklets.sessions[..]
+        } else if judged(key) {
+            SESSIONS
+        } else {
+            continue;
+        };
+        if sessions.is_empty() || known.contains(key) {
             continue;
         }
         // An old name whose new name nothing reads: the closest key to the
@@ -283,7 +319,7 @@ pub(super) fn unknown(cx: &Context) -> Result<Vec<Proposal>, CheckError> {
         let found = finding(
             UnknownKey::ID,
             Severity::Warning,
-            SESSIONS,
+            sessions,
             message,
             at(&def.path, def.line, key),
             class,
