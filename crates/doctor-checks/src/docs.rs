@@ -83,6 +83,7 @@ docs![
     "LOOK-004",
     "LOOK-005",
     "LOOK-006",
+    "LOOK-007",
     "NOTIF-001",
     "NOTIF-002",
     "PKG-001",
@@ -213,6 +214,6 @@ mod tests {
         sorted.sort_unstable();
         sorted.dedup();
         assert_eq!(ids, sorted);
-        assert_eq!(ids.len(), 111);
+        assert_eq!(ids.len(), 112);
     }
 }
