@@ -1,12 +1,16 @@
-//! CFG-001, CFG-012 and KBD-004: bindings and the resources they read.
+//! CFG-001, CFG-012, CFG-019 and KBD-004: bindings and the resources they
+//! read.
 //!
 //! - CFG-001: a user binding on a key a loaded shipped partial binds, by
 //!   the session's rule (`same_as` in `config`).
 //!   Also two shipped bindings the user's resources put on one key.
 //! - CFG-012: a change that reaches one session only: a resource default
-//!   that disagrees with the shipped one, a key bound in one session's
-//!   folder only, and `common-wm` lines i3 misreads. A program default the
-//!   system lacks is never proposed as an Xresources line.
+//!   that disagrees with the shipped one (unless CFG-017 reports the line:
+//!   the resources override it in both sessions), a key bound in one
+//!   session's folder only, and `common-wm` lines i3 misreads. A program
+//!   default the system lacks is never proposed as an Xresources line.
+//! - CFG-019: two of the user's bindings the user's resources put on one
+//!   key.
 //! - KBD-004: user bindings that spell `Mod1` or `Mod4` out while the
 //!   modifier resources are swapped, when neither `$mod` nor `$alt`
 //!   stands for that modifier.
@@ -24,8 +28,8 @@ use doctor_core::xres::session::resolve;
 use doctor_core::{Context, Evidence, Finding, FixClass, Session, Severity};
 
 use super::{
-    DuplicateBinding, Facts, LiteralModifiers, OneSession, combo, debian, is_home, line_evidence,
-    proposal, session_name, shipped_line,
+    DuplicateBinding, Facts, LiteralModifiers, OneSession, UserPairs, combo, debian, is_home,
+    line_evidence, proposal, session_name, shipped_line,
 };
 
 /// The binding of a loaded shipped file that `binding` (at `at`) hits:
@@ -953,6 +957,114 @@ fn resource_duplicates(
     proposals
 }
 
+/// CFG-019: two of the user's own bindings that the session's resources
+/// put on one key. The later binding is linked to the earlier one in the
+/// session's model (`same_as`), both come from the user's files, and with
+/// every resource at its default (the configuration the window manager's
+/// own checker sees) they are different keys. A pair with a shipped
+/// binding is CFG-001's, a pair that is one key at the defaults too is
+/// CFG-011's (`i3 -C` and `sway -C` report it), and sway does not warn
+/// about a later binding carrying `--no-warn`. One finding per pair and
+/// session: an error for i3, which reports the duplicate, a warning for
+/// sway, which replaces the earlier binding and warns.
+pub(super) fn user_pairs(cx: &Context, facts: &Facts) -> Vec<Proposal> {
+    let mut findings = Vec::new();
+    for config in &facts.configs {
+        let wm = Wm::of(config.session);
+        let user = |b: &Binding| is_home(config, &config.files[b.file]);
+        let pairs: Vec<(usize, usize)> = config
+            .bindings
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| user(b) && b.kind != BindKind::Bindswitch)
+            .filter_map(|(at, b)| {
+                let earlier = b.same_as.as_ref()?;
+                let twin = config.bindings[..at]
+                    .iter()
+                    .rposition(|a| a.origin == *earlier)?;
+                user(&config.bindings[twin]).then_some((at, twin))
+            })
+            .collect();
+        if pairs.is_empty() {
+            continue;
+        }
+        // sway-regolith binds nothing on the key `none`.
+        let none_off = wm == Wm::Sway && super::sway_switches_none_off(&cx.fs);
+        let defaults = facts.world.config_at_defaults(&cx.fs, config.session);
+        let at_defaults = |origin: &Origin| defaults.bindings.iter().find(|d| d.origin == *origin);
+        let resolved = resolve(&cx.fs, facts.world.home(), config.session);
+        for (at, twin_at) in pairs {
+            let binding = &config.bindings[at];
+            let twin = &config.bindings[twin_at];
+            if (wm == Wm::Sway && binding.has_flag("--no-warn"))
+                || (none_off && super::is_none_key(&binding.key))
+            {
+                continue;
+            }
+            let apart = match (at_defaults(&binding.origin), at_defaults(&twin.origin)) {
+                (Some(a), Some(b)) => !a.same_key(b, wm),
+                _ => true,
+            };
+            if !apart {
+                continue;
+            }
+            let mut keys = changed_resources(config, binding.file, binding.line);
+            for key in changed_resources(config, twin.file, twin.line) {
+                if !keys.contains(&key) {
+                    keys.push(key);
+                }
+            }
+            let combo = combo(binding);
+            let here = format!("{}:{}", binding.origin.path, binding.origin.line);
+            let there = format!("{}:{}", twin.origin.path, twin.origin.line);
+            let named = if keys.is_empty() {
+                "the session's resource values".to_owned()
+            } else {
+                keys.join(" and ")
+            };
+            let (severity, effect) = match wm {
+                Wm::I3 => (
+                    Severity::Error,
+                    format!(
+                        "i3 reports a configuration error (Duplicate keybinding) and shows its nagbar at every login, and the binding read first ({there}) keeps the key"
+                    ),
+                ),
+                _ => (
+                    Severity::Warning,
+                    "sway replaces the earlier binding with the later one and shows a swaynag warning about it at every login".to_owned(),
+                ),
+            };
+            let mut finding = Finding::new(
+                UserPairs::ID,
+                severity,
+                format!(
+                    "{combo} at {here} and your binding at {there} are one key only because of {named}: with every resource at its default they are different keys, so the window manager's own check sees nothing, yet {effect}"
+                ),
+            )
+            .with_sessions(&[config.session])
+            .with_evidence(line_evidence(config, binding.file, binding.line))
+            .with_evidence(line_evidence(config, twin.file, twin.line));
+            for key in &keys {
+                if let Some(entry) = resolved.lookup(key.as_bytes()) {
+                    finding = finding.with_evidence(
+                        Evidence::file(entry.definition.path.clone())
+                            .at_line(entry.definition.line)
+                            .with_note(format!(
+                                "{key}: {}",
+                                String::from_utf8_lossy(&entry.definition.value)
+                            )),
+                    );
+                }
+            }
+            findings.push(finding.with_fix(
+                FixClass::ReportOnly,
+                "Give the two bindings different keys: change one of the resource values, or bind one of them to another key.",
+            ));
+        }
+    }
+    findings.into_iter().map(Proposal::manual).collect()
+}
+
 /// Whether two bindings of different window managers bind the same key:
 /// same mode and type, the same canonical modifiers, keys equal ignoring
 /// case.
@@ -1026,6 +1138,9 @@ pub(super) fn one_session(cx: &Context, facts: &Facts) -> Vec<Proposal> {
         // its session folder's changes are not "for one session only".
         // A `common-wm` line reaches both sessions and is judged anyway.
         let both = configures(i3) && configures(sway);
+        // A user default the session's resources override anyway is
+        // CFG-017's: that default never applies in either session.
+        let overridden = super::defaults::overridden_lines(cx, facts);
         // A user default that disagrees with the shipped one, once per line
         // and session.
         for (config, other) in [(i3, sway), (sway, i3)] {
@@ -1037,6 +1152,11 @@ pub(super) fn one_session(cx: &Context, facts: &Facts) -> Vec<Proposal> {
                 if var.kind != VarKind::SetFromResource
                     || !is_home(config, file)
                     || (!both && file.folder != Some(Folder::UserCommon))
+                    || overridden.contains(&(
+                        config.session,
+                        var.origin.path.clone(),
+                        var.origin.line,
+                    ))
                 {
                     continue;
                 }
@@ -1349,6 +1469,160 @@ pub(super) fn literal_modifiers(cx: &Context, facts: &Facts) -> Vec<Proposal> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod user_pairs {
+        use doctor_core::testutil::TempTree;
+        use doctor_core::{Check, RootFs};
+
+        use super::super::super::{DuplicateBinding, UserPairs};
+        use super::*;
+
+        const HOME: &str = "/home/user";
+        const UC: &str = "/home/user/.config/regolith3/common-wm/config.d";
+        const XR: &str = "/home/user/.config/regolith3/Xresources";
+
+        fn tree(sessions: &[&str]) -> TempTree {
+            let t = TempTree::new();
+            let status: String = sessions
+                .iter()
+                .map(|p| format!("Package: {p}\nStatus: install ok installed\nArchitecture: all\nVersion: 1\n\n"))
+                .collect();
+            t.file("/var/lib/dpkg/status", status);
+            for wm in ["i3", "sway"] {
+                t.file(
+                    &format!("/etc/regolith/{wm}/config"),
+                    format!(
+                        "set_from_resource $mod wm.mod Mod4\nset_from_resource $alt wm.alt Mod1\ninclude ~/.config/regolith3/common-wm/config.d/*\ninclude ~/.config/regolith3/{wm}/config.d/*\n"
+                    ),
+                );
+            }
+            t.dir(HOME);
+            t
+        }
+
+        const BOTH: &[&str] = &["regolith-session-flashback", "regolith-session-sway"];
+
+        const PAIR: &str = "set_from_resource $foo wm.binding.foo F9\nset_from_resource $bar wm.binding.bar F10\nbindsym $mod+$foo exec a\nbindsym $mod+$bar exec b\n";
+
+        fn found(check: &dyn Check, t: &TempTree) -> Vec<Finding> {
+            let mut cx = Context::new(RootFs::new(t.root()).unwrap());
+            cx.home = Some(HOME.into());
+            check.run(&cx).unwrap()
+        }
+
+        fn evidence(f: &Finding) -> Vec<(String, Option<u32>)> {
+            f.evidence
+                .iter()
+                .map(|e| (e.path.clone().unwrap_or_default(), e.line))
+                .collect()
+        }
+
+        #[test]
+        fn a_user_pair_the_resources_join_is_reported_per_session() {
+            let t = tree(BOTH);
+            t.file(&format!("{UC}/60_mine"), PAIR)
+                .file(XR, "wm.binding.foo: F11\nwm.binding.bar: F11\n");
+            let pairs = found(&UserPairs, &t);
+            let want = vec![
+                (format!("{UC}/60_mine"), Some(4)),
+                (format!("{UC}/60_mine"), Some(3)),
+                (XR.to_owned(), Some(2)),
+                (XR.to_owned(), Some(1)),
+            ];
+            assert_eq!(pairs.len(), 2);
+            assert_eq!(
+                (pairs[0].severity, pairs[0].sessions.as_slice()),
+                (Severity::Error, &[Session::I3][..])
+            );
+            assert_eq!(
+                (pairs[1].severity, pairs[1].sessions.as_slice()),
+                (Severity::Warning, &[Session::Sway][..])
+            );
+            assert_eq!(evidence(&pairs[0]), want);
+            assert_eq!(evidence(&pairs[1]), want);
+            assert!(pairs[0].message.contains("Mod4+F11"));
+            assert!(
+                pairs[0]
+                    .message
+                    .contains("wm.binding.bar and wm.binding.foo")
+            );
+            // Not CFG-001's: no shipped binding is involved.
+            assert!(found(&DuplicateBinding, &t).is_empty());
+        }
+
+        #[test]
+        fn modifiers_set_to_one_value_join_a_user_pair() {
+            let t = tree(BOTH);
+            t.file(
+                &format!("{UC}/60_mine"),
+                "bindsym $mod+F9 exec a\nbindsym $alt+F9 exec b\n",
+            )
+            .file(XR, "wm.mod: Mod4\nwm.alt: Mod4\n");
+            let pairs = found(&UserPairs, &t);
+            assert_eq!(pairs.len(), 2);
+            assert_eq!(
+                evidence(&pairs[0]),
+                [
+                    (format!("{UC}/60_mine"), Some(2)),
+                    (format!("{UC}/60_mine"), Some(1)),
+                    (XR.to_owned(), Some(2)),
+                ]
+            );
+        }
+
+        #[test]
+        fn a_sway_binding_rekeyed_through_an_alias_still_reports_the_pair() {
+            let t = tree(BOTH);
+            let partial = format!("{UC}/60_mine");
+            t.file(
+                &partial,
+                concat!(
+                    "set_from_resource $foo wm.binding.foo F9\n",
+                    "set $alias $foo\n",
+                    "bindsym Mod4+F11 exec a\n",
+                    "bindsym Mod4+$alias exec b\n",
+                ),
+            )
+            .file(XR, "wm.binding.foo: F11\n");
+            let pairs = found(&UserPairs, &t);
+            assert_eq!(pairs.len(), 1);
+            let pair = &pairs[0];
+            assert_eq!(pair.sessions, [Session::Sway]);
+            assert_eq!(
+                evidence(pair),
+                [(partial.clone(), Some(4)), (partial, Some(3))]
+            );
+            assert!(pair.message.contains("Mod4+F11"));
+            assert!(
+                pair.message
+                    .contains("only because of the session's resource values")
+            );
+        }
+
+        #[test]
+        fn pairs_one_key_at_the_defaults_and_sway_no_warn_are_left_out() {
+            // One key with every resource at its default: CFG-011's.
+            let t = tree(BOTH);
+            t.file(
+                &format!("{UC}/60_mine"),
+                "bindsym $mod+F9 exec a\nbindsym $mod+F9 exec b\n",
+            );
+            assert!(found(&UserPairs, &t).is_empty());
+            // A later sway binding with --no-warn replaces without a warning.
+            let t = tree(BOTH);
+            t.file(
+                "/home/user/.config/regolith3/sway/config.d/60_mine",
+                PAIR.replace("bindsym $mod+$bar", "bindsym --no-warn $mod+$bar"),
+            )
+            .file(XR, "wm.binding.foo: F11\nwm.binding.bar: F11\n");
+            assert!(found(&UserPairs, &t).is_empty());
+            // Different values: no pair.
+            let t = tree(&["regolith-session-flashback"]);
+            t.file(&format!("{UC}/60_mine"), PAIR)
+                .file(XR, "wm.binding.foo: F11\nwm.binding.bar: F12\n");
+            assert!(found(&UserPairs, &t).is_empty());
+        }
+    }
 
     #[test]
     fn literal_modifiers_come_from_the_key_combination() {

@@ -7,10 +7,12 @@
 //! line that uses, inside shell quotes, a variable whose value holds that
 //! quote has its quoting broken before the shell reads it.
 
+use std::ops::Range;
+
 use doctor_core::fix::{Edit, FileEdit, Proposal};
-use doctor_core::wm::lines::split_args;
+use doctor_core::wm::lines::{Line, logical, split_args};
 use doctor_core::wm::vars::leftovers;
-use doctor_core::wm::{Config, File, Role, Variable};
+use doctor_core::wm::{Config, File, Role, Variable, Wm};
 use doctor_core::{Context, Finding, FixClass, Severity};
 
 use super::{Facts, UndefinedVariable, is_home, line_evidence, proposal, session_name};
@@ -39,34 +41,60 @@ fn renamed(name: &str) -> Option<String> {
         .map(|rest| format!("{NEW_PREFIX}{rest}"))
 }
 
-/// The edits that rename `i3-wm.` to `wm.` on every line of a file that
-/// uses a `$i3-wm.` variable or reads an `i3-wm.` resource.
-fn rename_edits(file: &File) -> Vec<FileEdit> {
-    let mut edits = Vec::new();
-    for line in &file.lines {
+/// Where the rename turns `i3-wm.` into `wm.`: every `i3-wm.` of each line
+/// that uses a `$i3-wm.` variable or reads an `i3-wm.` resource, as byte
+/// ranges of `bytes`, in order.
+fn rename_ranges(bytes: &[u8], lines: &[Line]) -> Vec<Range<usize>> {
+    let mut ranges = Vec::new();
+    for line in lines {
         if line.comment
             || (!line.text.contains(&format!("${OLD_PREFIX}"))
                 && reads_old_key(&line.text).is_none())
         {
             continue;
         }
-        let bytes = &file.bytes[line.range.clone()];
+        let held = &bytes[line.range.clone()];
         let needle = OLD_PREFIX.as_bytes();
         let mut at = 0;
-        while let Some(found) = bytes[at..].windows(needle.len()).position(|w| w == needle) {
+        while let Some(found) = held[at..].windows(needle.len()).position(|w| w == needle) {
             let start = line.range.start + at + found;
-            edits.push(FileEdit {
-                path: file.path.clone(),
-                edit: Edit::Splice {
-                    range: start..start + needle.len(),
-                    expect: needle.to_vec(),
-                    with: NEW_PREFIX.as_bytes().to_vec(),
-                },
-            });
+            ranges.push(start..start + needle.len());
             at += found + needle.len();
         }
     }
-    edits
+    ranges
+}
+
+/// The edits that rename `i3-wm.` to `wm.` on every line of a file that
+/// uses a `$i3-wm.` variable or reads an `i3-wm.` resource.
+fn rename_edits(file: &File) -> Vec<FileEdit> {
+    rename_ranges(&file.bytes, &file.lines)
+        .into_iter()
+        .map(|range| FileEdit {
+            path: file.path.clone(),
+            edit: Edit::Splice {
+                range,
+                expect: OLD_PREFIX.as_bytes().to_vec(),
+                with: NEW_PREFIX.as_bytes().to_vec(),
+            },
+        })
+        .collect()
+}
+
+/// A copy of a file `wm` reads with the same rename made: the bytes are
+/// kept, apart from `i3-wm.` becoming `wm.` on the lines CFG-007's rename
+/// changes.
+pub(super) fn renamed_copy(bytes: &[u8], wm: Wm) -> Vec<u8> {
+    let lines = logical(bytes, wm);
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    for range in rename_ranges(bytes, &lines) {
+        out.extend_from_slice(&bytes[at..range.start]);
+        out.extend_from_slice(NEW_PREFIX.as_bytes());
+        at = range.end;
+    }
+    out.extend_from_slice(&bytes[at..]);
+    out
 }
 
 /// The names a statement defines (`set` and `set_from_resource`), which

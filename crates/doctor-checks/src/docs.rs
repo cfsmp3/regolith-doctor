@@ -48,7 +48,9 @@ docs![
     "CFG-014",
     "CFG-015",
     "CFG-016",
+    "CFG-017",
     "CFG-018",
+    "CFG-019",
     "COMP-001",
     "COMP-002",
     "COMP-003",
@@ -211,6 +213,6 @@ mod tests {
         sorted.sort_unstable();
         sorted.dedup();
         assert_eq!(ids, sorted);
-        assert_eq!(ids.len(), 109);
+        assert_eq!(ids.len(), 111);
     }
 }
