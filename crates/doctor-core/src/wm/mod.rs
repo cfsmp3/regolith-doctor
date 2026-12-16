@@ -470,7 +470,7 @@ pub const GENERIC_LAUNCHERS: [&str; 11] = [
 /// The words of an exec command from its program on: a leading
 /// `--no-startup-id`, then a leading `env` with its `NAME=value` words,
 /// then a leading `systemd-run --user --scope` dropped, quotes removed.
-fn program_words(command: &str) -> Vec<String> {
+pub fn program_words(command: &str) -> Vec<String> {
     let words: Vec<String> = split_args(command)
         .iter()
         .map(|w| strip_quotes(w).to_owned())
@@ -495,7 +495,8 @@ fn program_words(command: &str) -> Vec<String> {
     rest.to_vec()
 }
 
-fn base_name(word: &str) -> &str {
+/// The last `/`-separated part of a word: a program's base name.
+pub fn base_name(word: &str) -> &str {
     word.rsplit('/').next().unwrap_or_default()
 }
 

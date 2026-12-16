@@ -17,10 +17,12 @@
 mod alternatives;
 mod autoremove;
 mod conflicts;
+mod features;
 mod leftovers;
 mod mixed;
 mod rpm;
 mod tables;
+mod third_party;
 mod upgrade;
 mod verify;
 
@@ -62,7 +64,7 @@ fn is_rpm(cx: &Context) -> Result<bool, CheckError> {
 }
 
 macro_rules! pkg_checks {
-    ($($(#[$doc:meta])* $name:ident = $number:literal, $class:ident, $systems:ident, $title:literal, $run:path $(, fixes: $fixes:path)?;)*) => {
+    ($($(#[$doc:meta])* $name:ident = $number:literal, $class:ident, $systems:ident, $title:literal, $run:path $(, fixes: $fixes:path)? $(, commands: $commands:path)?;)*) => {
         $(
             $(#[$doc])*
             #[derive(Debug, Clone, Copy, Default)]
@@ -102,6 +104,16 @@ macro_rules! pkg_checks {
                         $fixes(cx)
                     }
                 )?
+
+                $(
+                    fn has_commands(&self) -> bool {
+                        true
+                    }
+
+                    fn fixes(&self, cx: &Context) -> Result<Vec<Proposal>, CheckError> {
+                        $commands(cx)
+                    }
+                )?
             }
         )*
 
@@ -122,6 +134,9 @@ pkg_checks! {
     /// PKG-003: held Regolith packages and upgrades `apt upgrade` keeps
     /// back. See `docs/checks/PKG-003.md`.
     KeptBack = 3, Guided, Both, "Regolith upgrades kept back or held", upgrade::run;
+    /// PKG-004: a feature nothing in a session's configuration provides
+    /// any more. See `docs/checks/PKG-004.md`.
+    MissingProvider = 4, Guided, Dpkg, "A feature has no provider: its package was removed and nothing replaces it", features::run, commands: features::fixes;
     /// PKG-005: declared conflicts and files claimed twice. See
     /// `docs/checks/PKG-005.md`.
     Conflicting = 5, Guided, Both, "Two packages installed that should not be installed together", conflicts::run;
@@ -134,6 +149,9 @@ pkg_checks! {
     /// PKG-008: installed versions with a known, fixed bug. See
     /// `docs/checks/PKG-008.md`.
     KnownBug = 8, ReportOnly, Both, "Installed version has a known, fixed bug", tables::run_known_bugs;
+    /// PKG-009: packages from outside Regolith known to break it. See
+    /// `docs/checks/PKG-009.md`.
+    ThirdParty = 9, ReportOnly, Dpkg, "Third-party package known to break Regolith", third_party::run;
     /// PKG-010: obsolete packages of old Regolith releases. See
     /// `docs/checks/PKG-010.md`.
     Obsolete = 10, Guided, Dpkg, "Obsolete packages from Regolith 1.x/2.x still installed", tables::run_obsolete;
@@ -311,13 +329,13 @@ mod tests {
     }
 
     #[test]
-    fn eleven_checks() {
+    fn thirteen_checks() {
         let ids: Vec<String> = checks().iter().map(|c| c.info().id.to_string()).collect();
         assert_eq!(
             ids,
             [
-                "PKG-001", "PKG-002", "PKG-003", "PKG-005", "PKG-006", "PKG-007", "PKG-008",
-                "PKG-010", "PKG-011", "PKG-012", "PKG-013"
+                "PKG-001", "PKG-002", "PKG-003", "PKG-004", "PKG-005", "PKG-006", "PKG-007",
+                "PKG-008", "PKG-009", "PKG-010", "PKG-011", "PKG-012", "PKG-013"
             ]
         );
     }
