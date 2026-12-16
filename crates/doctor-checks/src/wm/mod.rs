@@ -1,6 +1,8 @@
 //! The checks that read the window manager configuration: CFG (CFG-016 on
-//! rpm systems only), and the lid switch (PWR-001) and modifier (KBD-004)
-//! checks.
+//! rpm systems only; CFG-003, which looks for the folders of older Regolith
+//! majors, for the i3 session only), and the lid switch (PWR-001) and
+//! modifier (KBD-004) checks.
+//!
 //! CFG-018 reads each binding's command the way the session's window
 //! manager reads it when the key is pressed.
 //!
@@ -18,10 +20,13 @@
 mod bars;
 mod commands;
 pub(crate) mod debian;
+mod defaults;
 mod files;
 mod keys;
+mod legacy;
 mod lid;
 mod names;
+mod workspaces;
 
 use std::path::Path;
 
@@ -37,6 +42,9 @@ use doctor_core::{
 
 /// Sessions most checks are about.
 const BOTH: &[Session] = &[Session::I3, Session::Sway];
+
+/// The i3 session alone.
+const I3: &[Session] = &[Session::I3];
 
 /// The sway session alone.
 const SWAY: &[Session] = &[Session::Sway];
@@ -93,6 +101,9 @@ wm_checks! {
     /// CFG-002: a user partial named like a shipped one. See
     /// `docs/checks/CFG-002.md`.
     SameName = Cfg 2, Guided, BOTH, true, "User partial with a shipped partial's name: adds or replaces", files::same_name;
+    /// CFG-003: configuration of an older Regolith major that nothing
+    /// reads. See `docs/checks/CFG-003.md`.
+    OldMajor = Cfg 3, Guided, I3, true, "Config from an older Regolith major is still around and ignored", legacy::old_major;
     /// CFG-004: configuration Regolith never reads. See
     /// `docs/checks/CFG-004.md`.
     NeverRead = Cfg 4, ReportOnly, BOTH, false, "WM config in a place Regolith does not read, or a root config that hides the shipped partials", files::never_read;
@@ -103,6 +114,9 @@ wm_checks! {
     /// CFG-007: Regolith 2 names and variables nothing defines. See
     /// `docs/checks/CFG-007.md`.
     UndefinedVariable = Cfg 7, Guided, BOTH, true, "Regolith 2 names in user partials, or variables that are never defined or break a command's quoting", names::undefined;
+    /// CFG-009: workspace targets that cannot take effect. See
+    /// `docs/checks/CFG-009.md`.
+    WorkspaceTargets = Cfg 9, ReportOnly, BOTH, false, "Workspace assignment rules that cannot work", workspaces::workspace_targets;
     /// CFG-012: a change that reaches one session only. See
     /// `docs/checks/CFG-012.md`.
     OneSession = Cfg 12, ReportOnly, BOTH, false, "Session parity: a change made for one session only", keys::one_session;
@@ -112,10 +126,16 @@ wm_checks! {
     /// CFG-016: Debian-only commands on an rpm system. See
     /// `docs/checks/CFG-016.md`.
     DebianCommands = Cfg 16, ReportOnly, BOTH, false, "Debian-only commands in the user's configuration on an rpm system", debian::debian_commands;
+    /// CFG-017: a `set_from_resource` default the user edited that the
+    /// session's resources override. See `docs/checks/CFG-017.md`.
+    EditedDefault = Cfg 17, ReportOnly, BOTH, false, "A default edited in a user file never applies", defaults::edited_defaults;
     /// CFG-018: binding commands the window manager refuses when the key is
     /// pressed, and desktop-entry field codes reaching programs. See
     /// `docs/checks/CFG-018.md`.
     BindingCommands = Cfg 18, Guided, BOTH, true, "A binding runs a command the window manager refuses at the key press, or hands a program field codes", commands::binding_commands;
+    /// CFG-019: two user bindings the session's resource values put on one
+    /// key. See `docs/checks/CFG-019.md`.
+    UserPairs = Cfg 19, ReportOnly, BOTH, false, "Two of the user's bindings become one key only under the session's resource values", keys::user_pairs;
     /// KBD-004: literal modifiers against swapped modifier resources. See
     /// `docs/checks/KBD-004.md`.
     LiteralModifiers = Kbd 4, ReportOnly, BOTH, false, "Swapped modifiers break user bindings", keys::literal_modifiers;
