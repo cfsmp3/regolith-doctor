@@ -51,16 +51,20 @@ fn clean_system_exits_zero_with_an_empty_report() {
             "BAR-007",
             "CFG-001",
             "CFG-002",
+            "CFG-003",
             "CFG-004",
             "CFG-005",
             "CFG-006",
             "CFG-007",
+            "CFG-009",
             "CFG-011",
             "CFG-012",
             "CFG-014",
             "CFG-015",
             "CFG-016",
+            "CFG-017",
             "CFG-018",
+            "CFG-019",
             "COMP-002",
             "COMP-003",
             "COMP-004",
@@ -207,7 +211,7 @@ fn text_output_names_the_check_and_the_file() {
     assert!(text.contains("ENV-001 error [i3, sway]:"), "{text}");
     assert!(text.contains("at /proc/sys/kernel/arch"), "{text}");
     assert!(
-        text.contains("103 checks run: 1 error, 0 warnings, 0 info"),
+        text.contains("107 checks run: 1 error, 0 warnings, 0 info"),
         "{text}"
     );
 }
@@ -229,7 +233,7 @@ fn area_filter_runs_only_that_area() {
 #[test]
 fn asking_for_a_planned_check_is_not_implemented() {
     let root = fixture("ubuntu-noble");
-    let out = doctor(&["check", "--root", root.to_str().unwrap(), "--id", "CFG-003"]);
+    let out = doctor(&["check", "--root", root.to_str().unwrap(), "--id", "CFG-008"]);
     assert_eq!(out.status.code(), Some(4));
     let out = doctor(&["check", "--root", root.to_str().unwrap(), "--id", "APT-999"]);
     assert_eq!(out.status.code(), Some(3));
@@ -247,8 +251,8 @@ fn apt_checks_can_be_selected_by_id_and_session() {
     assert_eq!(json["checks"], serde_json::json!(["APT-001", "APT-010"]));
     // Ten checks concern one session only: SES-003, PWR-001, DISP-001,
     // BAR-006 and BAR-007 sway, COMP-003, COMP-004, INPUT-001, BAR-001 and
-    // DISP-005 i3; LOOK-006 concerns the GNOME session, neither of these.
-    for (session, count) in [("i3", 97), ("sway", 97)] {
+    // DISP-005 i3; LOOK-006 concerns GNOME. CFG-003 is also i3-only.
+    for (session, count) in [("i3", 101), ("sway", 100)] {
         let out = doctor(&["--json", "check", "--root", root, "--session", session]);
         let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
         assert_eq!(json["checks"].as_array().unwrap().len(), count, "{session}");
@@ -263,7 +267,7 @@ fn explain_prints_the_check_doc() {
     assert!(text.starts_with("# ENV-001: Platform Regolith does not support"));
     assert!(!text.contains("does not run this check yet"));
 
-    let out = doctor(&["explain", "CFG-003"]);
+    let out = doctor(&["explain", "CFG-008"]);
     assert_eq!(out.status.code(), Some(0));
     assert!(
         String::from_utf8(out.stdout)
@@ -499,7 +503,7 @@ fn link_loops_fail_only_the_checks_that_need_the_file() {
             "SES-015"
         ]
     );
-    assert_eq!(json["checks"].as_array().unwrap().len(), 103);
+    assert_eq!(json["checks"].as_array().unwrap().len(), 107);
     assert_eq!(json["findings"][0]["id"], "APT-002");
 }
 
