@@ -7,7 +7,7 @@ use std::io::ErrorKind;
 use doctor_core::installed::{self, PackageSystem};
 use doctor_core::session::desktop::{KeyFile, exec_program, unescape};
 use doctor_core::session::programs::{self, Resolution};
-use doctor_core::session::{SessionType, abrt, apport, coredump, join, pam};
+use doctor_core::session::{SessionType, Spec, abrt, apport, coredump, join, pam};
 use doctor_core::utc::Utc;
 use doctor_core::{CheckError, Evidence, FileKind, Finding, FsError, Session, Severity};
 
@@ -31,7 +31,7 @@ const SYSTEMD_EXEC_PATH: [&str; 4] = ["/usr/local/sbin", "/usr/local/bin", "/usr
 const DM_DEFAULT_PATH: &str = "/usr/local/bin:/usr/bin:/bin";
 
 /// The display manager's `PATH`: the one `/etc/environment` sets.
-fn dm_path(world: &World) -> Result<Vec<String>, CheckError> {
+pub(super) fn dm_path(world: &World) -> Result<Vec<String>, CheckError> {
     let text = world
         .inputs
         .fs
@@ -70,6 +70,37 @@ fn exec_start(world: &World, unit: &str) -> Result<Option<(String, u32)>, CheckE
         let program = value.split_whitespace().next()?;
         Some((program.to_owned(), i as u32 + 1))
     }))
+}
+
+/// The launchers SES-001 reports missing for a session: the programs its
+/// session file's `Exec` and `TryExec` name that are not found on the
+/// display manager's `PATH`.
+pub(super) fn missing_launchers(world: &World, spec: &Spec) -> Result<Vec<String>, CheckError> {
+    let fs = &world.inputs.fs;
+    let Some(bytes) = fs.read(spec.session_file)? else {
+        return Ok(Vec::new());
+    };
+    let dm_path = dm_path(world)?;
+    let keys = KeyFile::parse(&bytes);
+    let mut out = Vec::new();
+    for key in ["Exec", "TryExec"] {
+        let Some(entry) = keys.get(key) else {
+            continue;
+        };
+        let value = unescape(&entry.value);
+        let name = if key == "Exec" {
+            exec_program(&value)
+        } else {
+            Some(value.trim().to_owned())
+        };
+        let Some(name) = name.filter(|n| !n.is_empty()) else {
+            continue;
+        };
+        if programs::resolve(fs, &name, Some(&dm_path))? == Resolution::Missing {
+            out.push(name);
+        }
+    }
+    Ok(out)
 }
 
 /// One thing a session needs that is missing.
@@ -372,7 +403,8 @@ pub(super) fn polkit(world: &World) -> Result<Vec<Finding>, CheckError> {
     Ok(out)
 }
 
-/// SES-006.
+/// SES-006's rule where the display manager cannot be told (and on rpm
+/// systems): AccountsService's `Session=` and `XSession=` keys alone.
 pub(super) fn accounts(world: &World) -> Result<Vec<Finding>, CheckError> {
     let fs = &world.inputs.fs;
     let Some(user) = &world.inputs.user else {

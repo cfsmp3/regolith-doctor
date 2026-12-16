@@ -9,6 +9,7 @@
 
 mod compositor;
 mod cotenants;
+mod dm;
 mod env_vars;
 mod input;
 mod launch;
@@ -96,9 +97,9 @@ session_checks! {
     NvidiaSway = Ses 3, SWAY, Guided, "Proprietary NVIDIA driver with the sway session", ses::nvidia;
     /// SES-004: no polkit agent. See `docs/checks/SES-004.md`.
     PolkitAgent = Ses 4, BOTH, Guided, "No polkit agent in the session", ses::polkit;
-    /// SES-006: AccountsService names another session. See
+    /// SES-006: the display manager starts another session. See
     /// `docs/checks/SES-006.md`.
-    AccountsSession = Ses 6, BOTH, ReportOnly, "The display manager starts another session by default", ses::accounts;
+    AccountsSession = Ses 6, BOTH, ReportOnly, "The display manager starts another session by default", dm::choice;
     /// SES-008: Regolith state linked into a git checkout. See
     /// `docs/checks/SES-008.md`.
     LinkedState = Ses 8, BOTH, ReportOnly, "Regolith runtime state is a symlink into a version-controlled checkout", ses::linked_state;
@@ -111,6 +112,12 @@ session_checks! {
     /// SES-013: another desktop's programs start in the session. See
     /// `docs/checks/SES-013.md`.
     Cotenants = Ses 13, BOTH, Auto, "Another desktop's programs start in the Regolith session", cotenants::run, fixes: cotenants::fixes;
+    /// SES-014: the login screen does not list a Regolith session. See
+    /// `docs/checks/SES-014.md`.
+    LoginOffer = Ses 14, BOTH, ReportOnly, "The login screen does not offer a Regolith session", dm::offer;
+    /// SES-015: another display manager starts than the chosen one, or none.
+    /// See `docs/checks/SES-015.md`.
+    DisplayManagerStart = Ses 15, BOTH, ReportOnly, "The display manager that starts is not the one chosen, or none starts", dm::start;
     /// LNCH-001: programs not on the session's PATH. See
     /// `docs/checks/LNCH-001.md`.
     SessionPath = Lnch 1, BOTH, Guided, "Programs on the user's PATH are not on the session's PATH", launch::path, fixes: launch::path_fixes;
@@ -275,7 +282,7 @@ mod tests {
     }
 
     #[test]
-    fn eighteen_checks() {
+    fn twenty_checks() {
         let ids: Vec<String> = checks().iter().map(|c| c.info().id.to_string()).collect();
         assert_eq!(
             ids,
@@ -289,6 +296,8 @@ mod tests {
                 "SES-009",
                 "SES-010",
                 "SES-013",
+                "SES-014",
+                "SES-015",
                 "LNCH-001",
                 "LNCH-002",
                 "LNCH-003",

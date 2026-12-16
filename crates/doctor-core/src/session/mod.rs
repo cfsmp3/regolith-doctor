@@ -10,6 +10,8 @@
 //! - [`env`]: the layers of a session's environment and its two scopes.
 //! - [`desktop`]: desktop entries as GLib reads them; [`autostart`] and
 //!   [`apps`]: what a session starts and lists.
+//! - [`dm`]: the display manager: which one starts, which sessions its
+//!   login screen offers and which one it starts for the user.
 //! - [`portal`]: portal configuration search and backend choice.
 //! - [`dbus`]: D-Bus service files; [`notify`]: who can own the
 //!   notification name; [`apport`]: Debian's and Ubuntu's crash reports;
@@ -27,6 +29,7 @@ pub mod autostart;
 pub mod coredump;
 pub mod dbus;
 pub mod desktop;
+pub mod dm;
 pub mod env;
 pub mod envd;
 pub mod envfile;
