@@ -89,11 +89,22 @@ pub enum Program {
     Missing(String),
 }
 
+/// Whether a word is one of the shell builtins and keywords a command line
+/// is judged with.
+pub fn is_builtin(word: &str) -> bool {
+    BUILTINS.contains(&word)
+}
+
 /// Resolves the program `command` starts.
 pub fn resolve(fs: &RootFs, command: &str, home: Option<&str>) -> Result<Program, FsError> {
     let Some(word) = split_words(command).into_iter().next() else {
         return Ok(Program::Builtin);
     };
+    resolve_word(fs, word, home)
+}
+
+/// Resolves a program word, quotes already removed.
+pub fn resolve_word(fs: &RootFs, word: String, home: Option<&str>) -> Result<Program, FsError> {
     if BUILTINS.contains(&word.as_str()) {
         return Ok(Program::Builtin);
     }

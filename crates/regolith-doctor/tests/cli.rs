@@ -96,6 +96,7 @@ fn clean_system_exits_zero_with_an_empty_report() {
             "LOOK-004",
             "LOOK-005",
             "LOOK-006",
+            "LOOK-007",
             "NOTIF-001",
             "NOTIF-002",
             "PKG-001",
@@ -155,7 +156,7 @@ fn clean_system_exits_zero_with_an_empty_report() {
             .map(|s| s["id"].as_str().unwrap())
             .collect()
     };
-    assert_eq!(json["skipped"].as_array().unwrap().len(), 20);
+    assert_eq!(json["skipped"].as_array().unwrap().len(), 21);
     assert_eq!(
         skipped("needs-rpm"),
         [
@@ -179,7 +180,7 @@ fn clean_system_exits_zero_with_an_empty_report() {
     );
     assert_eq!(
         skipped("needs-programs"),
-        ["BAR-006", "CFG-011", "LOOK-004", "SES-005"]
+        ["BAR-006", "CFG-011", "LOOK-004", "LOOK-007", "SES-005"]
     );
 }
 
@@ -211,7 +212,7 @@ fn text_output_names_the_check_and_the_file() {
     assert!(text.contains("ENV-001 error [i3, sway]:"), "{text}");
     assert!(text.contains("at /proc/sys/kernel/arch"), "{text}");
     assert!(
-        text.contains("107 checks run: 1 error, 0 warnings, 0 info"),
+        text.contains("108 checks run: 1 error, 0 warnings, 0 info"),
         "{text}"
     );
 }
@@ -252,7 +253,7 @@ fn apt_checks_can_be_selected_by_id_and_session() {
     // Ten checks concern one session only: SES-003, PWR-001, DISP-001,
     // BAR-006 and BAR-007 sway, COMP-003, COMP-004, INPUT-001, BAR-001 and
     // DISP-005 i3; LOOK-006 concerns GNOME. CFG-003 is also i3-only.
-    for (session, count) in [("i3", 101), ("sway", 100)] {
+    for (session, count) in [("i3", 102), ("sway", 101)] {
         let out = doctor(&["--json", "check", "--root", root, "--session", session]);
         let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
         assert_eq!(json["checks"].as_array().unwrap().len(), count, "{session}");
@@ -503,7 +504,7 @@ fn link_loops_fail_only_the_checks_that_need_the_file() {
             "SES-015"
         ]
     );
-    assert_eq!(json["checks"].as_array().unwrap().len(), 107);
+    assert_eq!(json["checks"].as_array().unwrap().len(), 108);
     assert_eq!(json["findings"][0]["id"], "APT-002");
 }
 
@@ -738,6 +739,83 @@ fn findings_name_only_the_installed_sessions() {
     let text =
         String::from_utf8(doctor(&["--root", root, "check", "--session", "i3"]).stdout).unwrap();
     assert!(text.contains("0 errors, 0 warnings, 0 info"), "{text}");
+}
+
+#[test]
+fn bar_reports_script_dependencies_and_an_unguarded_daemon() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tree = doctor_core::testutil::TempTree::new();
+    let path = "/etc/regolith/i3status-rust/config.toml";
+    let script = "/opt/volume";
+    tree.file("/etc/os-release", "ID=ubuntu\nVERSION_ID=26.04\n")
+        .file(
+            "/usr/share/wayland-sessions/regolith-wayland.desktop",
+            "[Desktop Entry]\nName=Regolith on Wayland\n",
+        )
+        .file(
+            path,
+            concat!(
+                "[[block]]\nblock = 'rofication'\n",
+                "[[block]]\nblock = 'custom'\ncommand = '/opt/volume'\n"
+            ),
+        )
+        .file(
+            script,
+            "#!/bin/sh\nmissing-mixer\ncommand -v optional && optional\n",
+        );
+    std::fs::set_permissions(tree.path(script), std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let out = doctor(&[
+        "--root",
+        tree.root().to_str().unwrap(),
+        "--json",
+        "check",
+        "--area",
+        "bar",
+    ]);
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(out.status.code(), Some(2), "{json}");
+    let findings: Vec<_> = json["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|finding| finding["id"] == "BAR-002")
+        .collect();
+    assert_eq!(findings.len(), 2, "{json}");
+
+    let daemon = findings
+        .iter()
+        .find(|finding| finding["severity"] == "error")
+        .unwrap();
+    assert_eq!(daemon["sessions"], serde_json::json!(["sway"]));
+    assert_eq!(
+        daemon["message"],
+        "The bar block rofication needs rofication-daemon, which is not installed: the bar shows \"Failed to connect to socket\" in its place"
+    );
+    assert_eq!(daemon["evidence"][0]["path"], path);
+    assert_eq!(
+        daemon["evidence"][0]["note"],
+        "the block rofication (number 1)"
+    );
+
+    let dependency = findings
+        .iter()
+        .find(|finding| finding["severity"] == "warning")
+        .unwrap();
+    assert_eq!(dependency["sessions"], serde_json::json!(["sway"]));
+    assert_eq!(
+        dependency["message"],
+        "The script /opt/volume of the bar block custom runs missing-mixer, which is not installed"
+    );
+    assert_eq!(dependency["evidence"][0]["path"], path);
+    assert_eq!(
+        dependency["evidence"][0]["note"],
+        "the command of the block custom (number 2)"
+    );
+    assert_eq!(dependency["evidence"][1]["path"], script);
+    assert_eq!(dependency["evidence"][1]["line"], 2);
+    assert_eq!(dependency["evidence"][1]["note"], "runs missing-mixer");
 }
 
 const DNF_IDS: [&str; 6] = [

@@ -1,6 +1,7 @@
 //! The checks that ask the real programs: what the window managers' own
 //! checkers say (CFG-011), login scripts parsed by the shell that reads
-//! them (SES-005) and font families fontconfig does not have (LOOK-004).
+//! them (SES-005), font families fontconfig does not have (LOOK-004) and
+//! characters no installed font has (LOOK-007).
 //!
 //! The programs run only for the root `/` and never for a snapshot (see
 //! [`doctor_core::spawn`]); elsewhere these checks are skipped with the
@@ -10,8 +11,11 @@
 //! because an include line would run a command.
 
 mod fonts;
+mod glyphs;
 mod login;
 mod wm;
+
+pub use glyphs::MissingGlyph;
 
 use doctor_core::fix::Proposal;
 use doctor_core::spawn::RunError;
@@ -112,7 +116,7 @@ macro_rules! program_checks {
 
         /// Every check of this module, boxed for the registry.
         pub fn checks() -> Vec<Box<dyn Check>> {
-            vec![$(Box::new($name)),*]
+            vec![$(Box::new($name),)* Box::new(MissingGlyph)]
         }
     };
 }
@@ -165,7 +169,15 @@ mod tests {
         assert!(!cx.programs_allowed());
         let checks = checks();
         let ids: Vec<CheckId> = checks.iter().map(|c| c.info().id).collect();
-        assert_eq!(ids, [WmRejects::ID, LoginScripts::ID, MissingFont::ID]);
+        assert_eq!(
+            ids,
+            [
+                WmRejects::ID,
+                LoginScripts::ID,
+                MissingFont::ID,
+                MissingGlyph::ID
+            ]
+        );
         for check in &checks {
             assert!(check.needs_programs());
             assert_eq!(check.info().sessions, BOTH);

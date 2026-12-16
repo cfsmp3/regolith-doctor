@@ -20,6 +20,7 @@ use super::{
     Facts, RenamedKey, SESSIONS, UnknownKey, WrongType, XresourcesKeys, at, finding,
     first_component, key_range, proposal, splice, text, value_start,
 };
+use crate::bar::scripts::{self, BlockletKeys};
 use crate::data::{self, ProgramType, Rename};
 use crate::offer::{Offer, Offered};
 use crate::wm::debian;
@@ -83,6 +84,12 @@ impl Known {
     pub(super) fn contains(&self, key: &str) -> bool {
         self.readable.contains(key)
             || rename_of(key).is_some_and(|(_, new)| self.renamed_known(&new))
+    }
+
+    /// Adds keys something reads; XRES-001 adds the ones the bar's
+    /// blocklets read, which no other check counts.
+    fn add(&mut self, keys: impl IntoIterator<Item = String>) {
+        self.readable.extend(keys);
     }
 
     /// Whether XRES-002 reports a rename into `new`: always for a rename
@@ -172,6 +179,12 @@ fn judged(key: &str) -> bool {
     judged_name(key) || rename_of(key).is_some_and(|(_, new)| new.iter().all(|n| judged_name(n)))
 }
 
+/// Whether a key is in the `i3xrocks` namespace, which XRES-001 judges
+/// only in the sessions whose bar is in effect.
+fn is_blocklet_key(key: &str) -> bool {
+    first_component(key.as_bytes()) == b"i3xrocks"
+}
+
 /// The package whose partial reads `wm.program.1` to `wm.program.3`.
 const USER_PROGRAMS: &str = "regolith-wm-user-programs";
 
@@ -222,16 +235,39 @@ pub(super) fn unknown(cx: &Context) -> Result<Vec<Proposal>, CheckError> {
     let Some(facts) = Facts::gather(cx)? else {
         return Ok(Vec::new());
     };
-    let known = Known::gather(cx, &facts);
+    let mut known = Known::gather(cx, &facts);
     let sources = facts.home_sources();
     let defs = facts.home_definitions(Session::I3);
+    // The `i3xrocks` keys: judged in the sessions whose bar is in effect,
+    // against what the blocklets read as well.
+    let blocklets = if defs
+        .iter()
+        .any(|d| plain_key(d).is_some_and(is_blocklet_key))
+    {
+        scripts::blocklet_keys(cx)?
+    } else {
+        BlockletKeys {
+            sessions: Vec::new(),
+            keys: BTreeSet::new(),
+        }
+    };
+    if !blocklets.sessions.is_empty() {
+        known.add(blocklets.keys.iter().cloned());
+    }
     let offer: OnceCell<Offer> = OnceCell::new();
     let mut proposals = Vec::new();
     for def in &defs {
         let Some(key) = plain_key(def) else {
             continue;
         };
-        if !judged(key) || known.contains(key) {
+        let sessions = if is_blocklet_key(key) {
+            &blocklets.sessions[..]
+        } else if judged(key) {
+            SESSIONS
+        } else {
+            continue;
+        };
+        if sessions.is_empty() || known.contains(key) {
             continue;
         }
         // An old name whose new name nothing reads: the closest key to the
@@ -283,7 +319,7 @@ pub(super) fn unknown(cx: &Context) -> Result<Vec<Proposal>, CheckError> {
         let found = finding(
             UnknownKey::ID,
             Severity::Warning,
-            SESSIONS,
+            sessions,
             message,
             at(&def.path, def.line, key),
             class,
@@ -1101,6 +1137,94 @@ mod tests {
                 )
             })
             .collect()
+    }
+
+    #[test]
+    fn blocklet_keys_are_checked_only_in_sessions_running_the_bar() {
+        let tree = judged_tree(
+            false,
+            "i3xrocks.clock.format: %T\ni3xrocks.clock.formt: %H\n",
+        );
+        tree.file(
+            "/usr/share/i3xrocks/scripts/clock",
+            "#!/bin/sh\nxrescat i3xrocks.clock.format '%H:%M'\n",
+        );
+        let mut cx = Context::new(RootFs::new(tree.root()).unwrap());
+        cx.home = Some("/home/user".into());
+        assert!(unknown(&cx).unwrap().is_empty());
+
+        tree.file(
+            "/usr/share/xsessions/regolith-x11.desktop",
+            "[Desktop Entry]\n",
+        );
+        let proposals = unknown(&cx).unwrap();
+        assert_eq!(proposals.len(), 1);
+        let finding = &proposals[0].finding;
+        assert_eq!(finding.id, UnknownKey::ID);
+        assert_eq!(finding.sessions, [Session::I3]);
+        assert_eq!(finding.evidence[0].line, Some(2));
+        assert_eq!(
+            finding.evidence[0].note.as_deref(),
+            Some("i3xrocks.clock.formt")
+        );
+        assert!(finding.message.contains("i3xrocks.clock.format"));
+
+        tree.file(
+            "/home/user/.config/regolith3/Xresources",
+            "i3xrocks.clock.formt: %H\n",
+        );
+        let proposals = unknown(&cx).unwrap();
+        assert_eq!(proposals.len(), 1);
+        assert_eq!(proposals[0].finding.fixes[0].class, FixClass::Guided);
+        assert_eq!(
+            proposals[0].finding.fixes[0].summary,
+            "Rename the key to `i3xrocks.clock.format`."
+        );
+
+        tree.file(
+            "/etc/regolith/i3/config",
+            "bar {\n  status_command other-bar\n}\n",
+        );
+        assert!(unknown(&cx).unwrap().is_empty());
+    }
+
+    #[test]
+    fn invalid_terminal_profile_values_follow_when_the_look_loader_runs() {
+        let value = "gnome.terminal.use-transparent-background: yes";
+        let path = "/home/user/.config/regolith3/Xresources";
+        let tree = judged_tree(false, value);
+        tree.file(TermProfile::SCRIPT, "")
+            .file(TermProfile::TERMINAL, "");
+        let mut cx = Context::new(RootFs::new(tree.root()).unwrap());
+        cx.home = Some("/home/user".into());
+
+        let at_login = wrong_type(&cx).unwrap();
+        assert_eq!(at_login.len(), 1);
+        let finding = &at_login[0].finding;
+        assert_eq!(finding.id, WrongType::ID);
+        assert_eq!(finding.severity, Severity::Error);
+        assert!(finding.message.contains("the session start script stops"));
+        assert_eq!(finding.evidence[0], at(path, 1, value));
+        assert_eq!(finding.fixes[0].class, FixClass::Guided);
+        assert!(finding.fixes[0].summary.starts_with("Remove the line"));
+
+        tree.dir("/home/user/.config/regolith3/flags")
+            .file(path, format!("{value}\r\n"));
+        let on_refresh = wrong_type(&cx).unwrap();
+        assert_eq!(on_refresh.len(), 1);
+        let finding = &on_refresh[0].finding;
+        assert_eq!(finding.severity, Severity::Warning);
+        assert!(finding.message.contains("regolith-look refresh"));
+        assert_eq!(finding.evidence[0], at(path, 1, value));
+        assert_eq!(finding.fixes[0].class, FixClass::Guided);
+
+        tree.file(path, format!("gnome.terminal.update: false\n{value}\n"));
+        let disabled = wrong_type(&cx).unwrap();
+        assert_eq!(disabled.len(), 1);
+        let finding = &disabled[0].finding;
+        assert_eq!(finding.severity, Severity::Warning);
+        assert_eq!(finding.evidence[0], at(path, 2, value));
+        assert!(!finding.message.contains("regolith-init-term-profile"));
     }
 
     const DEBIAN_PROGRAMS: &str = "\
