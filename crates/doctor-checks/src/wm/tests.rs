@@ -2424,3 +2424,214 @@ fn a_shipped_binding_stays_when_moving_it_is_not_the_users_choice_or_cannot_help
     t.file("/usr/share/regolith/common/config.d/10_taken", &taken);
     report_only(&t);
 }
+
+/// The file's bytes after the splices of these proposals, each distinct
+/// splice applied once.
+fn spliced(t: &TempTree, path: &str, proposals: &[&Proposal]) -> Vec<u8> {
+    let mut bytes = std::fs::read(t.path(path)).unwrap();
+    let mut splices: Vec<(std::ops::Range<usize>, Vec<u8>, Vec<u8>)> = Vec::new();
+    for proposal in proposals {
+        let Repair::Edits(edits) = &proposal.repair else {
+            panic!("{:?}", proposal.repair);
+        };
+        for edit in edits {
+            assert_eq!(edit.path, path);
+            let Edit::Splice {
+                range,
+                expect,
+                with,
+            } = &edit.edit
+            else {
+                panic!("{:?}", edit.edit);
+            };
+            let splice = (range.clone(), expect.clone(), with.clone());
+            if !splices.contains(&splice) {
+                splices.push(splice);
+            }
+        }
+    }
+    splices.sort_by_key(|(range, _, _)| std::cmp::Reverse(range.start));
+    for (range, expect, with) in splices {
+        assert_eq!(bytes[range.clone()], expect[..]);
+        bytes.splice(range, with);
+    }
+    bytes
+}
+
+#[test]
+fn binding_commands_are_judged_per_session() {
+    let t = tree(BOTH_INSTALLED);
+    t.file(
+        &format!("{UC}/50_keys"),
+        "bindsym $mod+s exec \"/opt/Simplenote/simplenote\" %U\n\
+         bindsym $mod+r restart\n\
+         bindsym $mod+o opacity 0.8\n\
+         bindsym $mod+t exec sh -c 'notify-send %U'\n\
+         bindsym $mod+l focus leftt; kill\n\
+         bindsym $mod+m nop one, include x\n",
+    );
+    let found = findings(&BindingCommands, &t);
+    let file = format!("{UC}/50_keys");
+    assert_eq!(
+        summary(&found),
+        [
+            (Severity::Error, vec![Session::I3], file.clone(), Some(1)),
+            (Severity::Error, vec![Session::I3], file.clone(), Some(3)),
+            (Severity::Error, vec![Session::I3], file.clone(), Some(5)),
+            (Severity::Error, vec![Session::I3], file.clone(), Some(6)),
+            (
+                Severity::Warning,
+                vec![Session::Sway],
+                file.clone(),
+                Some(1)
+            ),
+            (Severity::Error, vec![Session::Sway], file.clone(), Some(2)),
+            (Severity::Error, vec![Session::Sway], file.clone(), Some(5)),
+            (Severity::Error, vec![Session::Sway], file.clone(), Some(6)),
+        ]
+    );
+    let messages: Vec<&str> = found.iter().map(|f| f.message.as_str()).collect();
+    assert!(messages[0].contains("refused") && messages[0].contains("\"%U\""));
+    assert!(messages[0].contains("i3-nagbar"));
+    assert!(messages[1].contains("\"opacity\""), "{}", messages[1]);
+    assert!(messages[2].contains("\"t\""), "{}", messages[2]);
+    // i3 has no `include` command either.
+    assert!(messages[3].contains("\"include\""), "{}", messages[3]);
+    assert!(messages[4].contains("field-code") && messages[4].contains("%U"));
+    assert!(messages[5].contains("\"restart\""), "{}", messages[5]);
+    assert!(messages[6].contains("\"focus leftt\""), "{}", messages[6]);
+    assert!(messages[6].contains("sway shows nothing"));
+    // Configuration words are unknown commands at run time.
+    assert!(messages[7].contains("\"include x\""), "{}", messages[7]);
+    // Every finding names the binding line alone: no variable from the home.
+    assert!(found.iter().all(|f| f.evidence.len() == 1));
+}
+
+#[test]
+fn a_literal_code_is_removed_once_for_both_sessions() {
+    let t = tree(BOTH_INSTALLED);
+    let path = format!("{UC}/50_keys");
+    t.file(
+        &path,
+        "bindsym $mod+s exec \"/opt/Simplenote/simplenote\"  %U %F\n\
+         bindsym $mod+e exec /usr/bin/editor %f\n",
+    );
+    let proposals = BindingCommands.fixes(&context(&t)).unwrap();
+    assert_eq!(proposals.len(), 4);
+    assert!(
+        proposals
+            .iter()
+            .all(|p| p.finding.fixes[0].class == FixClass::Guided)
+    );
+    // The i3 refusal and the sway field-code of the first line take the
+    // same edits, one per code.
+    let Repair::Edits(edits) = &proposals[0].repair else {
+        panic!("{:?}", proposals[0].repair);
+    };
+    assert_eq!(edits.len(), 2);
+    assert_eq!(proposals[0].repair, proposals[2].repair);
+    let all: Vec<&Proposal> = proposals.iter().collect();
+    let fixed = spliced(&t, &path, &all);
+    assert_eq!(
+        String::from_utf8(fixed.clone()).unwrap(),
+        "bindsym $mod+s exec \"/opt/Simplenote/simplenote\"\n\
+         bindsym $mod+e exec /usr/bin/editor\n"
+    );
+    t.file(&path, fixed);
+    assert!(findings(&BindingCommands, &t).is_empty());
+}
+
+#[test]
+fn codes_from_variables_or_after_a_separator_are_left_to_the_user() {
+    let t = tree(BOTH_INSTALLED);
+    t.file(
+        "/home/user/.config/regolith3/Xresources",
+        "wm.program.terminal: /usr/bin/foot %u\n",
+    )
+    .file(
+        &format!("{UC}/50_keys"),
+        "set $launch /opt/app/run %F\n\
+         bindsym $mod+a exec $launch\n\
+         bindsym $mod+b nop; exec /opt/b %f\n",
+    );
+    let proposals = BindingCommands.fixes(&context(&t)).unwrap();
+    let lines: Vec<(Severity, Vec<Session>, Option<u32>, usize)> = proposals
+        .iter()
+        .map(|p| {
+            (
+                p.finding.severity,
+                p.finding.sessions.clone(),
+                p.finding.evidence[0].line,
+                p.finding.evidence.len(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        lines,
+        [
+            (Severity::Warning, vec![Session::I3], Some(2), 2),
+            (Severity::Warning, vec![Session::I3], Some(2), 2),
+            (Severity::Warning, vec![Session::I3], Some(3), 1),
+            (Severity::Warning, vec![Session::Sway], Some(2), 2),
+            (Severity::Warning, vec![Session::Sway], Some(2), 2),
+            (Severity::Warning, vec![Session::Sway], Some(3), 1),
+        ]
+    );
+    assert!(proposals.iter().all(|p| p.repair == Repair::None));
+    assert!(
+        proposals
+            .iter()
+            .all(|p| p.finding.fixes[0].class == FixClass::ReportOnly)
+    );
+    // The shipped terminal binding takes the resource value: the evidence
+    // names where the resolver read it.
+    let terminal = &proposals[0].finding;
+    assert_eq!(
+        terminal.evidence[0].path.as_deref(),
+        Some("/usr/share/regolith/common/config.d/15_base")
+    );
+    assert_eq!(
+        terminal.evidence[1].path.as_deref(),
+        Some("/home/user/.config/regolith3/Xresources")
+    );
+    assert_eq!(terminal.evidence[1].line, Some(1));
+    let launch = &proposals[1].finding;
+    assert_eq!(
+        (launch.evidence[1].path.as_deref(), launch.evidence[1].line),
+        (Some(format!("{UC}/50_keys").as_str()), Some(1))
+    );
+}
+
+#[test]
+fn binding_commands_leave_undefined_names_to_cfg_007() {
+    let t = tree(BOTH_INSTALLED);
+    t.file(
+        &format!("{UC}/50_keys"),
+        "bindsym $mod+n exec $nothing %U\nbindsym $mod+g exec \"/opt/g\" %U\n",
+    );
+    let found = findings(&BindingCommands, &t);
+    assert!(
+        found.iter().all(|f| f.evidence[0].line == Some(2)),
+        "{found:?}"
+    );
+    assert_eq!(found.len(), 2);
+}
+
+#[test]
+fn sway_modes_count_with_or_without_bindings() {
+    let t = tree(BOTH_INSTALLED);
+    t.file(
+        &format!("{US}/50_modes"),
+        "mode \"Resize Mode\" {\n}\nmode --pango_markup \"<b>m</b>\" {\n  bindsym Escape mode default\n}\n\
+         bindsym Mod4+r mode \"Resize Mode\"\nbindsym Mod4+m mode \"<b>m</b>\"\nbindsym Mod4+x mode gone\n",
+    );
+    assert_eq!(
+        summary(&findings(&BindingCommands, &t)),
+        [(
+            Severity::Error,
+            vec![Session::Sway],
+            format!("{US}/50_modes"),
+            Some(8)
+        )]
+    );
+}

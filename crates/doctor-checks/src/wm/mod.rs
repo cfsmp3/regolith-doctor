@@ -1,6 +1,8 @@
 //! The checks that read the window manager configuration: CFG (CFG-016 on
 //! rpm systems only), and the lid switch (PWR-001) and modifier (KBD-004)
 //! checks.
+//! CFG-018 reads each binding's command the way the session's window
+//! manager reads it when the key is pressed.
 //!
 //! Each session's configuration is worked out from the files by
 //! [`doctor_core::wm`]. Only the sessions dpkg's status marks installed
@@ -14,6 +16,7 @@
 //! nothing loads, and lines are changed by edits.
 
 mod bars;
+mod commands;
 pub(crate) mod debian;
 mod files;
 mod keys;
@@ -109,6 +112,10 @@ wm_checks! {
     /// CFG-016: Debian-only commands on an rpm system. See
     /// `docs/checks/CFG-016.md`.
     DebianCommands = Cfg 16, ReportOnly, BOTH, false, "Debian-only commands in the user's configuration on an rpm system", debian::debian_commands;
+    /// CFG-018: binding commands the window manager refuses when the key is
+    /// pressed, and desktop-entry field codes reaching programs. See
+    /// `docs/checks/CFG-018.md`.
+    BindingCommands = Cfg 18, Guided, BOTH, true, "A binding runs a command the window manager refuses at the key press, or hands a program field codes", commands::binding_commands;
     /// KBD-004: literal modifiers against swapped modifier resources. See
     /// `docs/checks/KBD-004.md`.
     LiteralModifiers = Kbd 4, ReportOnly, BOTH, false, "Swapped modifiers break user bindings", keys::literal_modifiers;

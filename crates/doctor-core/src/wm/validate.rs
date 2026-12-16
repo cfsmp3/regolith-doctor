@@ -590,6 +590,7 @@ impl TerminalAlt {
                 file: statement.file,
                 line: statement.line,
                 identity: parsed.identity,
+                uses: Vec::new(),
             },
         );
         link_same_keys(&mut judged, wm);
