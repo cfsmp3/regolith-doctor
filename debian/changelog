@@ -1,3 +1,29 @@
+regolith-doctor (0.1.2) focal; urgency=medium
+
+  * New check for key bindings whose command i3 or sway refuses when the
+    key is pressed, although the configuration loads, and for launch
+    commands that pass a desktop-entry field code such as %U to a program;
+    the fix removes those field codes (CFG-018, #158).
+  * Fedora: new checks for conflicting or obsoleted packages, files claimed
+    by two packages with different contents (PKG-005), unmet requirements
+    and duplicate installs (PKG-013) (#159).
+  * Fedora: build with Packit, so COPR builds follow pull requests, main and
+    releases; the RPM version comes from debian/changelog (#160).
+  * The login screen checks follow how GDM and LightDM pick a session
+    (SES-006) and report Regolith sessions missing from the login menu
+    (SES-014) and a different display manager starting at boot (SES-015)
+    (#162).
+  * New checks for a missing bar, launcher, terminal, settings, compositor
+    or clock provider (PKG-004), and for mixed Mesa versions or traditional
+    netcat breaking the session (PKG-009) (#163).
+  * New checks for configuration left in older i3 folders after an upgrade,
+    with a fix that copies Regolith 2 partials (CFG-003), workspace rules
+    that miss Regolith's workspace names (CFG-009), edited defaults that
+    the look overrides (CFG-017), and user bindings that collide only under
+    the loaded resources (CFG-019) (#164).
+
+ -- Regolith Linux <regolith.linux@gmail.com>  Wed, 16 Dec 2026 09:40:25 -0800
+
 regolith-doctor (0.1.1) focal; urgency=medium
 
   * A stock Regolith 3.5 no longer warns about the media keys its own
