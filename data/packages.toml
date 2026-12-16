@@ -1,8 +1,10 @@
 # Package facts the package checks use: versions with a known bug that a
-# later version fixed, and packages from old Regolith releases that newer
-# packages replace.
+# later version fixed, packages from old Regolith releases that newer
+# packages replace, the packages that usually provide each Regolith
+# feature, and packages from outside Regolith known to break it.
 #
-# Used by PKG-008 (known_bugs) and PKG-010 (obsolete).
+# Used by PKG-008 (known_bugs), PKG-010 (obsolete), PKG-004 (features) and
+# PKG-009 (third_party).
 
 # An installed package whose version lies in `affected` (every relation
 # holds, compared as Debian versions) has the bug. `fixed` is the first
@@ -124,3 +126,58 @@ replaced_by = "regolith-wm-config"
 [[obsolete]]
 package = "regolith-styles"
 replaced_by = "regolith-look-default"
+
+# The package that usually provides each Regolith feature PKG-004 looks
+# for, per window manager (`i3`, `sway`; a feature without one does not
+# apply to that session), and the shipped partials through which it does.
+# The names are the same in Regolith 3.4 (noble) and 3.5 (questing,
+# resolute and trixie). `gnome_i3` and `gnome_sway` provide the settings
+# keys when regolith-control-center is not installed (GNOME's own settings
+# application then opens them); `init` is the package that ships
+# /usr/share/regolith-compositor/init, the compositor's start script.
+
+[features.bar]
+i3 = "regolith-i3-i3xrocks"
+sway = "regolith-sway-i3status-rs"
+partials = ["70_bar", "70_bar_i3status-rs"]
+
+[features.launcher]
+i3 = "regolith-i3-ilia"
+sway = "regolith-sway-ilia"
+partials = ["20_ilia"]
+
+[features.terminal]
+i3 = "regolith-wm-base-launchers"
+sway = "regolith-wm-base-launchers"
+partials = ["15_base_launchers"]
+
+[features.settings]
+i3 = "regolith-i3-control-center-regolith"
+sway = "regolith-sway-control-center-regolith"
+gnome_i3 = "regolith-i3-control-center-gnome"
+gnome_sway = "regolith-sway-control-center-gnome"
+partials = ["60_config_keybindings"]
+
+[features.compositor]
+i3 = "regolith-i3-compositor"
+init = "regolith-compositor-picom-glx"
+partials = ["80_compositor"]
+
+[features.clock]
+i3 = "i3xrocks-time"
+
+# Packages from outside Regolith that break it, for PKG-009. Mesa: the
+# packages built from one `source`, installed at more than one version for
+# one architecture (the loader then refuses the DRI driver: "DRI driver
+# not from this Mesa build"). Netcat: `path` leading to a file of
+# `package` while `needed_by` is installed: the rofication block of
+# i3xrocks-rofication runs `nc -U` on the notification daemon's socket,
+# and traditional netcat has no `-U`.
+
+[third_party.mesa]
+source = "mesa"
+
+[third_party.netcat]
+path = "/usr/bin/nc"
+package = "netcat-traditional"
+needed_by = "i3xrocks-rofication"

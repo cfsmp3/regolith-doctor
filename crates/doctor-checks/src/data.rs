@@ -259,8 +259,9 @@ pub fn copr_packages() -> &'static CoprPackages {
     &TABLE
 }
 
-/// `data/packages.toml`: package versions with known bugs and obsolete
-/// packages.
+/// `data/packages.toml`: package versions with known bugs, obsolete
+/// packages, the providers of Regolith's features and the packages from
+/// outside Regolith known to break it.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Packages {
@@ -268,6 +269,87 @@ pub struct Packages {
     pub known_bugs: Vec<KnownBugEntry>,
     /// Packages from old releases and what replaces them.
     pub obsolete: Vec<ObsoleteEntry>,
+    /// The package that usually provides each feature (PKG-004).
+    pub features: Features,
+    /// Packages from outside Regolith known to break it (PKG-009).
+    pub third_party: ThirdParty,
+}
+
+/// The features PKG-004 looks for.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Features {
+    /// A bar.
+    pub bar: Feature,
+    /// A key that opens the application launcher.
+    pub launcher: Feature,
+    /// A key that opens a terminal.
+    pub terminal: Feature,
+    /// The keys that open the settings application.
+    pub settings: Feature,
+    /// A compositor (X11).
+    pub compositor: Feature,
+    /// The clock block of the X11 bar.
+    pub clock: Feature,
+}
+
+/// The providers of one feature.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Feature {
+    /// The provider in the i3 session; `None` when the feature is not the
+    /// i3 session's.
+    #[serde(default)]
+    pub i3: Option<String>,
+    /// The provider in the sway session; `None` when the feature is not
+    /// the sway session's.
+    #[serde(default)]
+    pub sway: Option<String>,
+    /// The i3 provider when GNOME's settings application is the one
+    /// installed.
+    #[serde(default)]
+    pub gnome_i3: Option<String>,
+    /// The sway provider when GNOME's settings application is the one
+    /// installed.
+    #[serde(default)]
+    pub gnome_sway: Option<String>,
+    /// The package shipping the start script the provider's partial runs.
+    #[serde(default)]
+    pub init: Option<String>,
+    /// The names of the shipped partials through which it is provided.
+    #[serde(default)]
+    pub partials: Vec<String>,
+}
+
+/// The packages from outside Regolith known to break it.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ThirdParty {
+    /// A source package whose binaries must share one version.
+    pub mesa: SplitSource,
+    /// A program path that must not lead to a package's file.
+    pub netcat: OwnedPath,
+}
+
+/// The binaries of one source package, all installed at one version.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SplitSource {
+    /// The source package.
+    pub source: String,
+}
+
+/// A path that breaks a Regolith package when it leads to a file of
+/// another package.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OwnedPath {
+    /// The path, inside the root.
+    pub path: String,
+    /// The package whose file breaks it.
+    pub package: String,
+    /// The Regolith package that needs something else at the path.
+    pub needed_by: String,
 }
 
 /// One known-bug entry.
@@ -1160,6 +1242,64 @@ mod tests {
                 ("regolith-i3-gaps-config", "regolith-wm-config"),
                 ("regolith-styles", "regolith-look-default"),
             ]
+        );
+    }
+
+    #[test]
+    fn feature_providers_and_third_party_rows_parse() {
+        let f = &packages().features;
+        let per_wm = |feature: &Feature| (feature.i3.clone(), feature.sway.clone());
+        let both = |i3: &str, sway: &str| (Some(i3.to_owned()), Some(sway.to_owned()));
+        assert_eq!(
+            per_wm(&f.bar),
+            both("regolith-i3-i3xrocks", "regolith-sway-i3status-rs")
+        );
+        assert_eq!(
+            per_wm(&f.launcher),
+            both("regolith-i3-ilia", "regolith-sway-ilia")
+        );
+        assert_eq!(
+            per_wm(&f.terminal),
+            both("regolith-wm-base-launchers", "regolith-wm-base-launchers")
+        );
+        assert_eq!(
+            per_wm(&f.settings),
+            both(
+                "regolith-i3-control-center-regolith",
+                "regolith-sway-control-center-regolith"
+            )
+        );
+        assert_eq!(
+            (
+                f.settings.gnome_i3.as_deref(),
+                f.settings.gnome_sway.as_deref()
+            ),
+            (
+                Some("regolith-i3-control-center-gnome"),
+                Some("regolith-sway-control-center-gnome")
+            )
+        );
+        assert_eq!(
+            (f.compositor.i3.as_deref(), f.compositor.sway.as_deref()),
+            (Some("regolith-i3-compositor"), None)
+        );
+        assert_eq!(
+            f.compositor.init.as_deref(),
+            Some("regolith-compositor-picom-glx")
+        );
+        assert_eq!(
+            (f.clock.i3.as_deref(), f.clock.sway.as_deref()),
+            (Some("i3xrocks-time"), None)
+        );
+        let t = &packages().third_party;
+        assert_eq!(t.mesa.source, "mesa");
+        assert_eq!(
+            (
+                t.netcat.path.as_str(),
+                t.netcat.package.as_str(),
+                t.netcat.needed_by.as_str()
+            ),
+            ("/usr/bin/nc", "netcat-traditional", "i3xrocks-rofication")
         );
     }
 
