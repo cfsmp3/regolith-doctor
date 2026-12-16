@@ -7,8 +7,11 @@
 //! name, epoch, version, release, architecture, vendor, install time, what
 //! the package provides, requires, recommends and supplements, and the
 //! files it installed; [`read_files`] adds, for the packages a caller
-//! picks, what rpm recorded of each file (flags, mode, digest, link
-//! target), which `rpm -V` compares with the disk.
+//! picks, what rpm recorded of each file (flags, mode, owner, group,
+//! digest, link target), which `rpm -V` compares with the disk. Each
+//! package also carries its requires, provides, conflicts and obsoletes
+//! with their flags and versions ([`Dependencies`]), which
+//! [`rpmdep`](crate::rpmdep) matches the way dnf does.
 
 use std::cmp::Ordering;
 use std::io;
@@ -34,11 +37,21 @@ const TAG_FILESTATES: u32 = 1029;
 const TAG_FILEDIGESTS: u32 = 1035;
 const TAG_FILELINKTOS: u32 = 1036;
 const TAG_FILEFLAGS: u32 = 1037;
+const TAG_FILEUSERNAME: u32 = 1039;
+const TAG_FILEGROUPNAME: u32 = 1040;
 const TAG_ARCH: u32 = 1022;
 const TAG_PROVIDENAME: u32 = 1047;
+const TAG_REQUIREFLAGS: u32 = 1048;
 const TAG_REQUIRENAME: u32 = 1049;
+const TAG_REQUIREVERSION: u32 = 1050;
+const TAG_CONFLICTFLAGS: u32 = 1053;
+const TAG_CONFLICTNAME: u32 = 1054;
+const TAG_CONFLICTVERSION: u32 = 1055;
+const TAG_OBSOLETENAME: u32 = 1090;
 const TAG_PROVIDEFLAGS: u32 = 1112;
 const TAG_PROVIDEVERSION: u32 = 1113;
+const TAG_OBSOLETEFLAGS: u32 = 1114;
+const TAG_OBSOLETEVERSION: u32 = 1115;
 const TAG_DIRINDEXES: u32 = 1116;
 const TAG_BASENAMES: u32 = 1117;
 const TAG_DIRNAMES: u32 = 1118;
@@ -68,6 +81,129 @@ pub const FILE_CONFIG: u32 = 1 << 0;
 pub const FILE_MISSINGOK: u32 = 1 << 3;
 /// `RPMFILE_GHOST`: a file the package owns but does not ship (`%ghost`).
 pub const FILE_GHOST: u32 = 1 << 6;
+
+/// `RPMSENSE_LESS`: the dependency's version bound includes older versions.
+pub const SENSE_LESS: u32 = 1 << 1;
+/// `RPMSENSE_GREATER`: … newer versions.
+pub const SENSE_GREATER: u32 = 1 << 2;
+/// `RPMSENSE_EQUAL`: … the version itself.
+pub const SENSE_EQ: u32 = 1 << 3;
+/// `RPMSENSE_POSTTRANS`: needed by the `%posttrans` scriptlet.
+pub const SENSE_POSTTRANS: u32 = 1 << 5;
+/// `RPMSENSE_PRETRANS`: needed by the `%pretrans` scriptlet.
+pub const SENSE_PRETRANS: u32 = 1 << 7;
+/// `RPMSENSE_INTERP`: the interpreter of a scriptlet.
+pub const SENSE_INTERP: u32 = 1 << 8;
+/// `RPMSENSE_SCRIPT_PRE`: needed by `%pre`.
+pub const SENSE_PRE: u32 = 1 << 9;
+/// `RPMSENSE_SCRIPT_POST`: needed by `%post`.
+pub const SENSE_POST: u32 = 1 << 10;
+/// `RPMSENSE_SCRIPT_PREUN`: needed by `%preun`.
+pub const SENSE_PREUN: u32 = 1 << 11;
+/// `RPMSENSE_SCRIPT_POSTUN`: needed by `%postun`.
+pub const SENSE_POSTUN: u32 = 1 << 12;
+/// `RPMSENSE_PREUNTRANS`: needed by `%preuntrans`.
+pub const SENSE_PREUNTRANS: u32 = 1 << 20;
+/// `RPMSENSE_POSTUNTRANS`: needed by `%postuntrans`.
+pub const SENSE_POSTUNTRANS: u32 = 1 << 21;
+/// `RPMSENSE_RPMLIB`: a feature of rpm itself (`rpmlib(…)`).
+pub const SENSE_RPMLIB: u32 = 1 << 24;
+/// `RPMSENSE_META`: a dependency of the installed package as a whole
+/// (`Requires(meta)`).
+pub const SENSE_META: u32 = 1 << 29;
+
+/// The scriptlet contexts that make a requirement needed only while the
+/// package is installed.
+const INSTALL_CONTEXTS: u32 = SENSE_PRE | SENSE_POST | SENSE_PRETRANS | SENSE_POSTTRANS;
+/// The contexts that keep a requirement needed after installation.
+const INSTALLED_CONTEXTS: u32 =
+    SENSE_PREUN | SENSE_POSTUN | SENSE_PREUNTRANS | SENSE_POSTUNTRANS | SENSE_META;
+
+/// One dependency entry of a header: a name (a package or capability
+/// name, a path, or a rich dependency such as `(a or b)`), its
+/// `RPMSENSE_*` flags and its version, `[epoch:]version[-release]` or
+/// empty.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Dependency {
+    /// The name as written.
+    pub name: String,
+    /// `RPMSENSE_*` flags: the comparison and the context.
+    pub flags: u32,
+    /// The version as written; empty when there is none.
+    pub version: String,
+}
+
+impl Dependency {
+    /// The comparison: `<`, `<=`, `=`, `>=` or `>`; `None` when the entry
+    /// has no version or no comparison.
+    pub fn operator(&self) -> Option<&'static str> {
+        if self.version.is_empty() {
+            return None;
+        }
+        operator(self.flags)
+    }
+
+    /// The entry as rpm prints it: `<name> <op> <version>`, or the name
+    /// alone when it has no version (a rich dependency included).
+    pub fn text(&self) -> String {
+        match self.operator() {
+            Some(op) => format!("{} {op} {}", self.name, self.version),
+            None => self.name.clone(),
+        }
+    }
+
+    /// Whether it is a rich dependency: a parenthesised expression.
+    pub fn is_rich(&self) -> bool {
+        self.name.starts_with('(')
+    }
+
+    /// Whether it is one of rpm's own features (`rpmlib(…)`).
+    pub fn is_rpmlib(&self) -> bool {
+        self.flags & SENSE_RPMLIB != 0
+    }
+
+    /// Whether a requirement is needed only while the package is
+    /// installed: one of its contexts is a `%pre`, `%post`, `%pretrans` or
+    /// `%posttrans` scriptlet and none keeps it needed afterwards
+    /// (`%preun`, `%postun`, `%preuntrans`, `%postuntrans` or `meta`).
+    /// `interp` plays no part.
+    pub fn install_time_only(&self) -> bool {
+        self.flags & INSTALL_CONTEXTS != 0 && self.flags & INSTALLED_CONTEXTS == 0
+    }
+}
+
+/// The comparison of `RPMSENSE_*` flags: `<`, `<=`, `=`, `>=` or `>`;
+/// `None` without one (or with both `<` and `>`).
+pub fn operator(flags: u32) -> Option<&'static str> {
+    let less = flags & SENSE_LESS != 0;
+    let greater = flags & SENSE_GREATER != 0;
+    let equal = flags & SENSE_EQ != 0;
+    match (less, greater, equal) {
+        (true, false, false) => Some("<"),
+        (true, false, true) => Some("<="),
+        (false, false, true) => Some("="),
+        (false, true, true) => Some(">="),
+        (false, true, false) => Some(">"),
+        _ => None,
+    }
+}
+
+/// A package's dependency entries with their flags and versions, in
+/// header order.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Dependencies {
+    /// `Requires`, every entry (rpm's own features and scriptlet
+    /// contexts included: see [`Dependency::is_rpmlib`] and
+    /// [`Dependency::install_time_only`]).
+    pub requires: Vec<Dependency>,
+    /// `Provides`, the package's own `name = [epoch:]version-release`
+    /// included.
+    pub provides: Vec<Dependency>,
+    /// `Conflicts`.
+    pub conflicts: Vec<Dependency>,
+    /// `Obsoletes`.
+    pub obsoletes: Vec<Dependency>,
+}
 
 /// One installed package.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -99,6 +235,9 @@ pub struct RpmPackage {
     pub supplements: Vec<String>,
     /// The paths of the files it put on disk, directories left out.
     pub files: Vec<String>,
+    /// Its requires, provides, conflicts and obsoletes with their flags
+    /// and versions.
+    pub dependencies: Dependencies,
 }
 
 impl RpmPackage {
@@ -258,9 +397,23 @@ pub struct RpmFile {
     /// 2 not installed (`--excludedocs`, `%_install_langs`), 3 netshared,
     /// 4 of the wrong colour (the other architecture of a multilib pair).
     pub state: i64,
+    /// The owner's user name; empty when the header has none.
+    pub user: String,
+    /// The owner's group name; empty when the header has none.
+    pub group: String,
 }
 
 impl RpmFile {
+    /// Whether rpm recorded a directory.
+    pub fn is_dir(&self) -> bool {
+        self.mode & 0o170_000 == 0o040_000
+    }
+
+    /// Whether it is a `%ghost` file.
+    pub fn is_ghost(&self) -> bool {
+        self.flags & FILE_GHOST != 0
+    }
+
     /// Whether rpm recorded a regular file.
     pub fn is_regular(&self) -> bool {
         self.mode & 0o170_000 == 0o100_000
@@ -376,6 +529,23 @@ impl<'a> Header<'a> {
         self.entry(tag).and_then(|e| e.string())
     }
 
+    /// The dependency entries of a (name, flags, version) tag triple, in
+    /// header order. A missing flag reads as 0, a missing version as
+    /// empty.
+    fn dependencies(&self, names: u32, flags: u32, versions: u32) -> Vec<Dependency> {
+        let flags = self.integers(flags);
+        let versions = self.strings(versions);
+        self.strings(names)
+            .into_iter()
+            .enumerate()
+            .map(|(i, name)| Dependency {
+                name,
+                flags: flags.get(i).map_or(0, |&f| f as u32),
+                version: versions.get(i).cloned().unwrap_or_default(),
+            })
+            .collect()
+    }
+
     /// The full paths of the header's files, in header order.
     fn paths(&self) -> Vec<Option<String>> {
         let dirs = self.strings(TAG_DIRNAMES);
@@ -450,6 +620,20 @@ pub fn parse_header(blob: &[u8]) -> Option<RpmPackage> {
         recommends: header.strings(TAG_RECOMMENDNAME),
         supplements: header.strings(TAG_SUPPLEMENTNAME),
         files,
+        dependencies: Dependencies {
+            requires: header.dependencies(TAG_REQUIRENAME, TAG_REQUIREFLAGS, TAG_REQUIREVERSION),
+            provides: header.dependencies(TAG_PROVIDENAME, TAG_PROVIDEFLAGS, TAG_PROVIDEVERSION),
+            conflicts: header.dependencies(
+                TAG_CONFLICTNAME,
+                TAG_CONFLICTFLAGS,
+                TAG_CONFLICTVERSION,
+            ),
+            obsoletes: header.dependencies(
+                TAG_OBSOLETENAME,
+                TAG_OBSOLETEFLAGS,
+                TAG_OBSOLETEVERSION,
+            ),
+        },
     })
 }
 
@@ -467,6 +651,8 @@ pub fn parse_files(blob: &[u8]) -> Option<(DigestAlgo, Vec<RpmFile>)> {
     let states = header.integers(TAG_FILESTATES);
     let digests = header.strings(TAG_FILEDIGESTS);
     let links = header.strings(TAG_FILELINKTOS);
+    let users = header.strings(TAG_FILEUSERNAME);
+    let groups = header.strings(TAG_FILEGROUPNAME);
     let files = header
         .paths()
         .into_iter()
@@ -483,6 +669,8 @@ pub fn parse_files(blob: &[u8]) -> Option<(DigestAlgo, Vec<RpmFile>)> {
                     .unwrap_or_default(),
                 link: links.get(i).cloned().unwrap_or_default(),
                 state: states.get(i).copied().unwrap_or(0),
+                user: users.get(i).cloned().unwrap_or_default(),
+                group: groups.get(i).cloned().unwrap_or_default(),
             })
         })
         .collect();
@@ -828,6 +1016,50 @@ pub(crate) mod tests {
         assert_eq!(detailed[1].1, DigestAlgo::Md5);
         std::fs::remove_file(tree.path(PATHS[0])).unwrap();
         assert!(read_files(&fs, |_| true).unwrap().is_empty());
+    }
+
+    #[test]
+    fn dependency_triples_and_file_owners() {
+        let blob = header(&[
+            tagged(TAG_NAME, string("p")),
+            tagged(TAG_REQUIRENAME, strings(&["a", "rpmlib(X)", "b", "c"])),
+            tagged(
+                TAG_REQUIREFLAGS,
+                int32(&[12, 1 << 24 | 8, 1 << 10, 1 << 10 | 1 << 29]),
+            ),
+            tagged(TAG_REQUIREVERSION, strings(&["1:2-3", "4", "", ""])),
+            tagged(TAG_CONFLICTNAME, strings(&["c", "(x and y)"])),
+            tagged(TAG_CONFLICTFLAGS, int32(&[2, 0])),
+            tagged(TAG_CONFLICTVERSION, strings(&["2", ""])),
+            tagged(TAG_OBSOLETENAME, strings(&["o"])),
+            tagged(TAG_BASENAMES, strings(&["f"])),
+            tagged(TAG_DIRNAMES, strings(&["/d/"])),
+            tagged(TAG_DIRINDEXES, int32(&[0])),
+            tagged(TAG_FILEUSERNAME, strings(&["root"])),
+            tagged(TAG_FILEGROUPNAME, strings(&["adm"])),
+        ]);
+        let p = parse_header(&blob).unwrap();
+        let requires = &p.dependencies.requires;
+        let texts: Vec<String> = requires.iter().map(Dependency::text).collect();
+        assert_eq!(texts, ["a >= 1:2-3", "rpmlib(X) = 4", "b", "c"]);
+        assert!(requires[1].is_rpmlib() && !requires[0].is_rpmlib());
+        // `post` alone is needed only while installing; `meta` keeps it.
+        assert!(requires[2].install_time_only());
+        assert!(!requires[3].install_time_only());
+        // The unversioned list is as before.
+        assert_eq!(p.requires, ["a", "b", "c"]);
+        let conflicts = &p.dependencies.conflicts;
+        assert_eq!(conflicts[0].text(), "c < 2");
+        assert!(conflicts[1].is_rich() && conflicts[1].text() == "(x and y)");
+        // Missing flags and versions read as none.
+        assert_eq!(p.dependencies.obsoletes[0].text(), "o");
+        assert!(p.dependencies.provides.is_empty());
+        let (_, files) = parse_files(&blob).unwrap();
+        assert_eq!(
+            (files[0].user.as_str(), files[0].group.as_str()),
+            ("root", "adm")
+        );
+        assert_eq!(operator(SENSE_LESS | SENSE_GREATER), None);
     }
 
     #[test]

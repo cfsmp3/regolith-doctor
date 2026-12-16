@@ -18,6 +18,8 @@
 //!   diversions and alternatives.
 //! - [`sqlite`]: a read-only reader of SQLite database files.
 //! - [`rpmdb`]: rpm's database of installed packages, read with [`sqlite`].
+//! - [`rpmdep`]: rpm dependencies (versioned, rich and file ones) judged
+//!   against the installed packages, as dnf judges them.
 //! - [`inflate`]: a gzip reader, for the repository metadata in dnf's
 //!   cache.
 //! - [`journal`]: entries of systemd's journal files, read without journalctl.
@@ -119,6 +121,7 @@ pub mod report;
 pub mod resources;
 pub mod rootfs;
 pub mod rpmdb;
+pub mod rpmdep;
 pub mod session;
 pub mod sha256;
 pub mod sources;

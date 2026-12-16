@@ -1,18 +1,22 @@
 //! PKG-005: installed packages that declare a conflict with each other,
 //! and non-directory paths two installed packages both claim. At least one
-//! of the two packages must be a Regolith package.
+//! of the two packages must be a Regolith package. On rpm systems rpm's
+//! database is read instead ([`super::rpm::conflicts`]).
 
 use std::collections::BTreeMap;
 
 use doctor_core::installed::{InstalledSet, OwnedFiles};
 use doctor_core::{CheckError, Context, Evidence, FileKind, Finding, Severity};
 
-use super::{Conflicting, at_stanza, finding, is_regolith, of_package, read_status};
+use super::{Conflicting, at_stanza, finding, is_regolith, is_rpm, of_package, read_status};
 
 /// The fields that declare a conflict.
 const DECLARING: [&str; 2] = ["Conflicts", "Breaks"];
 
 pub(super) fn run(cx: &Context) -> Result<Vec<Finding>, CheckError> {
+    if is_rpm(cx)? {
+        return super::rpm::conflicts::run(cx);
+    }
     let packages = read_status(cx)?;
     let set = InstalledSet::new(&packages);
     let files = set.files(&cx.fs, |_| true)?;

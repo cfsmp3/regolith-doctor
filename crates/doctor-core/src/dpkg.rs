@@ -801,6 +801,7 @@ Version: 1..2-
             recommends: Vec::new(),
             supplements: Vec::new(),
             files: Vec::new(),
+            dependencies: Default::default(),
         };
         let stanza = Package::from_rpm(&key);
         assert_eq!(stanza.architecture, None);
