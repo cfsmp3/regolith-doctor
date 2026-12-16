@@ -91,9 +91,12 @@ fn rpm_database(fs: &RootFs) -> Result<Option<RpmSets>, FsError> {
     let modified = |p: &str| -> Result<Option<SystemTime>, FsError> {
         Ok(fs.stat(p)?.and_then(|s| s.modified))
     };
+    let Some(database) = fs.stat(path)?.filter(|stat| stat.kind == FileKind::File) else {
+        return Ok(None);
+    };
     let key = (
         fs.host_path(path)?,
-        modified(path)?,
+        database.modified,
         modified(&format!("{path}-wal"))?,
     );
     let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
@@ -534,6 +537,30 @@ Version: 2.0
         // A database path that is not a file: no database.
         std::fs::remove_file(tree.path(rpmdb::PATHS[0])).unwrap();
         tree.dir(rpmdb::PATHS[0]);
+        assert!(rpm_packages(&fs).unwrap().is_none());
+    }
+
+    #[test]
+    fn rpm_database_cache_rejects_a_directory_with_the_same_mtime() {
+        use crate::rpmdb::tests::{database, package};
+        let tree = TempTree::new();
+        let fs = RootFs::new(tree.root()).unwrap();
+        let path = tree.path(rpmdb::PATHS[0]);
+        tree.file(rpmdb::PATHS[0], database(&[package("first", None, &[])]));
+        let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+        let cached = rpm_packages(&fs).unwrap().unwrap();
+        assert_eq!(cached.len(), 1);
+
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        std::fs::File::open(&path)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().modified().unwrap(),
+            modified
+        );
         assert!(rpm_packages(&fs).unwrap().is_none());
     }
 }

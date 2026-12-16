@@ -11,8 +11,8 @@
 //!
 //! The checks with an honest rpm counterpart also run on rpm systems
 //! (Fedora), from rpm's database and dnf's state ([`rpm`]); the others
-//! are skipped there. PKG-012 is about rpm systems only and reports
-//! nothing on dpkg systems.
+//! are skipped there. PKG-012 and PKG-013 are about rpm systems only and
+//! report nothing on dpkg systems.
 
 mod alternatives;
 mod autoremove;
@@ -124,7 +124,7 @@ pkg_checks! {
     KeptBack = 3, Guided, Both, "Regolith upgrades kept back or held", upgrade::run;
     /// PKG-005: declared conflicts and files claimed twice. See
     /// `docs/checks/PKG-005.md`.
-    Conflicting = 5, Guided, Dpkg, "Two packages installed that should not be installed together", conflicts::run;
+    Conflicting = 5, Guided, Both, "Two packages installed that should not be installed together", conflicts::run;
     /// PKG-006: removed Regolith packages whose conffiles remain. See
     /// `docs/checks/PKG-006.md`.
     LeftoverConfig = 6, Guided, Dpkg, "Removed but not purged Regolith packages leave active config", leftovers::run;
@@ -143,6 +143,10 @@ pkg_checks! {
     /// PKG-012: Regolith packages another COPR or source built; reports
     /// on rpm systems only. See `docs/checks/PKG-012.md`.
     ForeignBuild = 12, Guided, Both, "Regolith packages installed from another COPR or source", rpm::foreign::run;
+    /// PKG-013: Regolith packages with unmet requirements, and packages
+    /// installed twice; reports on rpm systems only. See
+    /// `docs/checks/PKG-013.md`.
+    Unsatisfied = 13, Guided, Both, "Regolith packages with unmet dependencies or installed twice", rpm::deps::run;
 }
 
 /// The codename a Regolith package was built for: what follows the last
@@ -307,13 +311,13 @@ mod tests {
     }
 
     #[test]
-    fn ten_checks() {
+    fn eleven_checks() {
         let ids: Vec<String> = checks().iter().map(|c| c.info().id.to_string()).collect();
         assert_eq!(
             ids,
             [
                 "PKG-001", "PKG-002", "PKG-003", "PKG-005", "PKG-006", "PKG-007", "PKG-008",
-                "PKG-010", "PKG-011", "PKG-012"
+                "PKG-010", "PKG-011", "PKG-012", "PKG-013"
             ]
         );
     }
