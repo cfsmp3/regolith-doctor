@@ -1145,6 +1145,41 @@ mod tests {
             chosen_unit(&fs).unwrap().as_deref(),
             Some("lightdm.service")
         );
+        t.file(CHOSEN, "\n/usr/sbin/gdm3\n");
+        assert_eq!(chosen_unit(&fs).unwrap(), None);
+    }
+
+    #[test]
+    fn a_regular_unit_needs_execstart_and_a_mask_can_be_indirect() {
+        let t = tree();
+        let fs = t.fs();
+        t.file(LINK, "[Service]\nExecStartPre=/usr/bin/preflight\n");
+        assert_eq!(
+            Starter::read(&fs).unwrap(),
+            Starter::Unit {
+                target: None,
+                name: "display-manager.service".to_owned(),
+                path: LINK.to_owned(),
+                program: None,
+                present: false,
+                kind: Kind::Other,
+            }
+        );
+        t.file(LINK, "[Service]\nExecStart=-gdm3 --debug\n")
+            .exe("/usr/sbin/gdm3");
+        assert_eq!(Starter::read(&fs).unwrap().kind(), Some(Kind::Gdm));
+
+        let alias = "/etc/systemd/system/gdm3.service";
+        t.remove(LINK)
+            .file("/dev/null", "")
+            .link(alias, "/dev/null")
+            .link(LINK, alias);
+        assert_eq!(
+            Starter::read(&fs).unwrap(),
+            Starter::Masked {
+                target: alias.to_owned()
+            }
+        );
     }
 
     fn installed(version: &str) -> BTreeMap<String, String> {
@@ -1245,6 +1280,29 @@ mod tests {
         );
         let types = gdm(&t).types(&t.fs()).unwrap().unwrap();
         assert_eq!(types.offered, [SessionKind::Wayland]);
+    }
+
+    #[test]
+    fn legacy_gdm_ignores_non_utf8_runtime_and_honors_a_wayland_only_config() {
+        let t = tree();
+        let fs = t.fs();
+        t.0.file(GDM_RUNTIME, b"[daemon]\nXorgEnable=true\n\xff");
+        t.file(GDM_UBUNTU_CONFIG, "[daemon]\nXorgEnable=false\n")
+            .exe("/usr/bin/Xwayland")
+            .exe("/usr/bin/Xorg");
+        assert!(Gdm::read(&fs, &installed("unversioned")).unwrap().is_none());
+        let gdm = Gdm::read(&fs, &installed("46.2-1ubuntu1"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            gdm.types(&fs).unwrap().unwrap().offered,
+            [SessionKind::Wayland]
+        );
+        let disabled = gdm.assignment("XorgEnable").unwrap();
+        assert_eq!(
+            (disabled.path.as_str(), disabled.line),
+            (GDM_UBUNTU_CONFIG, 2)
+        );
     }
 
     #[test]
@@ -1374,6 +1432,25 @@ mod tests {
     }
 
     #[test]
+    fn lightdm_ignores_non_utf8_files_and_localized_seat_keys() {
+        let t = tree();
+        t.0.file(
+            "/etc/lightdm/lightdm.conf.d/90-broken.conf",
+            b"[Seat:*]\nuser-session=bad\n\xff",
+        );
+        t.file(
+            LIGHTDM_CONF,
+            "[LightDM]\nuser-session=global\n[Seat:seat0*]\nuser-session=xfce\nuser-session[fr]=translated\n",
+        );
+        let config = LightDm::read(&t.fs()).unwrap();
+        let (name, source) = config.user_session();
+        assert_eq!(name, "xfce");
+        let source = source.unwrap();
+        assert_eq!((source.path.as_str(), source.line), (LIGHTDM_CONF, 4));
+        assert!(config.seat("user-session[fr]").is_none());
+    }
+
+    #[test]
     fn slick_greeter_lists() {
         let t = tree();
         let fs = t.fs();
@@ -1408,10 +1485,29 @@ mod tests {
     }
 
     #[test]
+    fn slick_greeter_unknown_version_uses_only_original_list_entries() {
+        let t = tree();
+        let fs = t.fs();
+        let icewm = "/usr/share/xsessions/icewm.desktop";
+        let xfce = "/usr/share/xsessions/xfce.desktop";
+        t.file(icewm, "[Desktop Entry]\n");
+        assert_eq!(
+            slick_greeter_choice(&fs, "", "gone").unwrap(),
+            SlickChoice::Nothing
+        );
+        t.file(xfce, "[Desktop Entry]\n");
+        assert_eq!(
+            slick_greeter_choice(&fs, "", "gone").unwrap(),
+            SlickChoice::Listed("xfce".to_owned(), xfce.to_owned())
+        );
+    }
+
+    #[test]
     fn remembered_sessions() {
         let t = tree();
         let fs = t.fs();
         assert_eq!(Accounts::read(&fs, "u").unwrap(), Accounts::Missing);
+        assert!(Accounts::Missing.xsession().is_none());
         t.file(&accounts_path("u"), "[User]\nXSession=ubuntu\nSession=\n");
         let a = Accounts::read(&fs, "u").unwrap();
         assert_eq!(a.session().unwrap().name, "ubuntu");

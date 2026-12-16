@@ -597,3 +597,680 @@ fn lightdm_choice(world: &World, lightdm: &LightDm) -> Result<Vec<Finding>, Chec
         vec![first(given_kind, &file.path)],
     )])
 }
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    use doctor_core::testutil::TempTree;
+    use doctor_core::{Check, Context, FixClass, RootFs};
+
+    use super::*;
+
+    const GDM_UNIT: &str = "/usr/lib/systemd/system/gdm3.service";
+    const LIGHTDM_UNIT: &str = "/usr/lib/systemd/system/lightdm.service";
+    const ACCOUNTS: &str = "/var/lib/AccountsService/users/lee";
+    const DMRC: &str = "/home/lee/.dmrc";
+    const CACHE: &str = "/var/cache/lightdm/dmrc/lee.dmrc";
+    const LIGHTDM_CONF: &str = "/etc/lightdm/lightdm.conf";
+    const X11: &str = "/usr/share/xsessions/regolith-x11.desktop";
+    const WAYLAND: &str = "/usr/share/wayland-sessions/regolith-wayland.desktop";
+    const UBUNTU: &str = "/usr/share/wayland-sessions/ubuntu.desktop";
+    const GNOME: &str = "/usr/share/wayland-sessions/gnome.desktop";
+    const XFCE: &str = "/usr/share/xsessions/xfce.desktop";
+    const BUILTIN: &str = "/usr/share/xsessions/lightdm-xsession.desktop";
+
+    fn program(tree: &TempTree, path: &str) {
+        tree.file(path, "");
+        std::fs::set_permissions(tree.path(path), std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    fn desktop(tree: &TempTree, path: &str, extra: &str) {
+        tree.file(path, format!("[Desktop Entry]\nName=Desktop\n{extra}"));
+    }
+
+    fn system(packages: &[(&str, &str)]) -> TempTree {
+        let tree = TempTree::new();
+        let mut status = String::new();
+        for (name, version) in [
+            ("regolith-session-flashback", "1.0"),
+            ("regolith-session-sway", "1.0"),
+        ]
+        .into_iter()
+        .chain(packages.iter().copied())
+        {
+            use std::fmt::Write as _;
+            writeln!(
+                status,
+                "Package: {name}\nStatus: install ok installed\nArchitecture: amd64\nVersion: {version}\n"
+            )
+            .unwrap();
+        }
+        tree.file("/var/lib/dpkg/status", status)
+            .file("/etc/os-release", "ID=ubuntu\nVERSION_CODENAME=resolute\n")
+            .file("/etc/passwd", "lee:x:1000:1000:Lee:/home/lee:/bin/sh\n")
+            .dir("/home/lee");
+        desktop(&tree, X11, "");
+        desktop(&tree, WAYLAND, "");
+        tree
+    }
+
+    fn manager(tree: &TempTree, unit: &str, executable: &str) {
+        tree.file(unit, format!("[Service]\nExecStart={executable}\n"))
+            .link(LINK, unit)
+            .file(CHOSEN, format!("{executable}\n"));
+        program(tree, executable);
+    }
+
+    fn gdm(version: &str) -> TempTree {
+        let tree = system(&[("gdm3", version)]);
+        manager(&tree, GDM_UNIT, "/usr/sbin/gdm3");
+        program(&tree, "/usr/bin/Xorg");
+        program(&tree, "/usr/bin/Xwayland");
+        tree
+    }
+
+    fn lightdm(extra: &[(&str, &str)]) -> TempTree {
+        let mut packages = vec![("lightdm", "1.32.0")];
+        packages.extend_from_slice(extra);
+        let tree = system(&packages);
+        manager(&tree, LIGHTDM_UNIT, "/usr/sbin/lightdm");
+        tree
+    }
+
+    fn context(tree: &TempTree) -> Context {
+        let mut cx = Context::new(RootFs::new(tree.root()).unwrap());
+        cx.user = Some("lee".to_owned());
+        cx
+    }
+
+    fn run(check: &impl Check, tree: &TempTree) -> Vec<Finding> {
+        check.run(&context(tree)).unwrap()
+    }
+
+    fn finding_is(
+        row: &Finding,
+        id: &str,
+        severity: Severity,
+        facts: &[&str],
+        evidence: &[Evidence],
+    ) {
+        assert_eq!(row.id.to_string(), id);
+        assert_eq!(row.severity, severity);
+        for word in facts {
+            assert!(
+                row.message.contains(word),
+                "{}: missing {word}",
+                row.message
+            );
+        }
+        assert_eq!(row.evidence, evidence, "{}", row.message);
+        assert_eq!(row.fixes.len(), 1);
+        assert_eq!(row.fixes[0].class, FixClass::ReportOnly);
+    }
+
+    fn only(rows: &[Finding]) -> &Finding {
+        let [row] = rows else {
+            panic!("expected one finding, got {rows:?}");
+        };
+        row
+    }
+
+    #[test]
+    fn installed_manager_without_a_link_and_masked_link() {
+        let tree = system(&[("lightdm", "1.32.0")]);
+        let rows = run(&DisplayManagerStart, &tree);
+        finding_is(
+            only(&rows),
+            "SES-015",
+            Severity::Warning,
+            &["does not exist", "lightdm is installed"],
+            &[at(LINK, None).with_note("none")],
+        );
+        assert_eq!(rows[0].sessions, [Session::I3, Session::Sway]);
+        tree.link(LINK, "/dev/null");
+        finding_is(
+            only(&run(&DisplayManagerStart, &tree)),
+            "SES-015",
+            Severity::Warning,
+            &["masked", "/dev/null"],
+            &[at(LINK, None).with_note("none"), note("/dev/null")],
+        );
+        assert!(run(&DisplayManagerStart, &system(&[])).is_empty());
+    }
+
+    #[test]
+    fn dangling_unit_and_missing_daemon_have_distinct_evidence() {
+        let tree = system(&[("lightdm", "1.32.0")]);
+        tree.link(LINK, LIGHTDM_UNIT);
+        let evidence = [at(LINK, None).with_note("missing"), note(LIGHTDM_UNIT)];
+        finding_is(
+            only(&run(&DisplayManagerStart, &tree)),
+            "SES-015",
+            Severity::Error,
+            &[LIGHTDM_UNIT, "which is missing"],
+            &evidence,
+        );
+        tree.file(LIGHTDM_UNIT, "[Service]\nExecStart=/usr/sbin/lightdm\n");
+        finding_is(
+            only(&run(&DisplayManagerStart, &tree)),
+            "SES-015",
+            Severity::Error,
+            &[
+                "lightdm.service",
+                "whose program /usr/sbin/lightdm is missing",
+            ],
+            &evidence,
+        );
+    }
+
+    #[test]
+    fn startup_mismatch_cites_the_raw_link_and_chosen_line() {
+        let tree = gdm("50.0-1ubuntu1");
+        tree.file(CHOSEN, "/usr/sbin/lightdm\n/usr/sbin/gdm3\n");
+        finding_is(
+            only(&run(&DisplayManagerStart, &tree)),
+            "SES-015",
+            Severity::Warning,
+            &[
+                "starts gdm3.service",
+                "chooses lightdm.service",
+                "next configure",
+            ],
+            &[
+                at(LINK, None).with_note("mismatch"),
+                note(GDM_UNIT),
+                at(CHOSEN, Some(1)),
+            ],
+        );
+    }
+
+    #[test]
+    fn sddm_with_a_matching_unit_leaves_all_three_checks_quiet() {
+        let tree = system(&[("sddm", "0.21.0")]);
+        manager(
+            &tree,
+            "/usr/lib/systemd/system/sddm.service",
+            "/usr/bin/sddm",
+        );
+        tree.file(ACCOUNTS, "[User]\nXSession=plasma\n");
+        assert!(run(&DisplayManagerStart, &tree).is_empty());
+        assert!(run(&LoginOffer, &tree).is_empty());
+        assert!(run(&AccountsSession, &tree).is_empty());
+    }
+
+    #[test]
+    fn legacy_gdm_uses_runtime_values_and_requires_display_servers() {
+        let tree = gdm("46.2-1ubuntu1");
+        let runtime = "/run/gdm3/custom.conf";
+        tree.file("/etc/gdm3/custom.conf", "[daemon]\nWaylandEnable=true\n")
+            .file(runtime, "[daemon]\nWaylandEnable=false\n");
+        std::fs::remove_file(tree.path("/usr/bin/Xorg")).unwrap();
+        let rows = run(&LoginOffer, &tree);
+        assert_eq!(rows.len(), 2);
+        finding_is(
+            &rows[0],
+            "SES-014",
+            Severity::Warning,
+            &["GDM 46", "X11", "Xorg is not installed"],
+            &[at("/usr/bin/Xorg", None).with_note("type-disabled")],
+        );
+        finding_is(
+            &rows[1],
+            "SES-014",
+            Severity::Warning,
+            &["GDM 46", "WaylandEnable=false"],
+            &[at(runtime, Some(2)).with_note("type-disabled")],
+        );
+        assert_eq!(rows[0].sessions, [Session::I3]);
+        assert_eq!(rows[1].sessions, [Session::Sway]);
+        tree.file(runtime, "[daemon]\nPreferredDisplayServer=legacy-xorg\n");
+        assert!(run(&LoginOffer, &tree).is_empty());
+        assert!(run(&AccountsSession, &tree).is_empty());
+    }
+
+    #[test]
+    fn modern_gdm_reports_obsolete_keys_and_uses_the_x_server_alias() {
+        let tree = gdm("1:50.0-1ubuntu1");
+        let config = "/etc/gdm3/custom.conf";
+        tree.file(
+            config,
+            "[daemon]\nWaylandEnable=false\nPreferredDisplayServer=xorg\n",
+        );
+        std::fs::remove_file(tree.path("/usr/bin/Xorg")).unwrap();
+        std::fs::remove_file(tree.path("/usr/bin/Xwayland")).unwrap();
+        program(&tree, "/usr/bin/X");
+        let rows = run(&LoginOffer, &tree);
+        assert_eq!(rows.len(), 2);
+        for (row, key, line) in [
+            (&rows[0], "WaylandEnable=false", 2),
+            (&rows[1], "PreferredDisplayServer=xorg", 3),
+        ] {
+            finding_is(
+                row,
+                "SES-014",
+                Severity::Info,
+                &[key, "GDM 50 always offers Wayland"],
+                &[at(config, Some(line)).with_note("no-effect")],
+            );
+            assert_eq!(row.sessions, [Session::I3, Session::Sway]);
+        }
+        tree.file(config, "[daemon]\nXorgEnable=false\n");
+        finding_is(
+            only(&run(&LoginOffer, &tree)),
+            "SES-014",
+            Severity::Warning,
+            &["X11", "XorgEnable=false"],
+            &[at(config, Some(2)).with_note("type-disabled")],
+        );
+    }
+
+    #[test]
+    fn gdm_finds_the_greeter_copy_before_the_regular_desktop_file() {
+        let tree = gdm("50.0-1ubuntu1");
+        let shadow = "/usr/share/gdm/greeter/wayland-sessions/regolith-wayland.desktop";
+        desktop(&tree, shadow, "Hidden=true\n");
+        finding_is(
+            only(&run(&LoginOffer, &tree)),
+            "SES-014",
+            Severity::Warning,
+            &[shadow, "first", "Hidden=true"],
+            &[at(shadow, Some(3)).with_note("hidden")],
+        );
+        desktop(&tree, shadow, "NoDisplay=true\n");
+        assert!(run(&LoginOffer, &tree).is_empty());
+        desktop(&tree, shadow, "TryExec=missing-launcher\n");
+        finding_is(
+            only(&run(&LoginOffer, &tree)),
+            "SES-014",
+            Severity::Warning,
+            &["TryExec=missing-launcher", "GDM's PATH"],
+            &[at(shadow, Some(3)).with_note("tryexec")],
+        );
+        std::fs::remove_file(tree.path(shadow)).unwrap();
+        desktop(&tree, WAYLAND, "TryExec=missing-launcher\n");
+        assert!(
+            run(&LoginOffer, &tree).is_empty(),
+            "SES-001 owns the missing launcher"
+        );
+    }
+
+    #[test]
+    fn gdm_leaves_a_missing_desktop_file_to_the_session_file_check() {
+        let tree = gdm("50.0-1ubuntu1");
+        std::fs::remove_file(tree.path(WAYLAND)).unwrap();
+        assert!(run(&LoginOffer, &tree).is_empty());
+    }
+
+    #[test]
+    fn gdm_remembers_session_over_xsession_and_accepts_regolith() {
+        let tree = gdm("50.0-1ubuntu1");
+        desktop(&tree, UBUNTU, "");
+        tree.file(
+            ACCOUNTS,
+            "[User]\nXSession=regolith-wayland\nSession=ubuntu\n",
+        );
+        finding_is(
+            only(&run(&AccountsSession, &tree)),
+            "SES-006",
+            Severity::Info,
+            &["GDM starts ubuntu for lee", "AccountsService remembers"],
+            &[at(ACCOUNTS, Some(3)).with_note("remembered")],
+        );
+        tree.file(
+            ACCOUNTS,
+            "[User]\nXSession=ubuntu\nSession=regolith-wayland\n",
+        );
+        assert!(run(&AccountsSession, &tree).is_empty());
+    }
+
+    #[test]
+    fn gdm_falls_back_in_distro_order_and_cites_what_was_remembered() {
+        let tree = gdm("50.0-1ubuntu1");
+        desktop(&tree, UBUNTU, "");
+        desktop(&tree, GNOME, "");
+        tree.file(ACCOUNTS, "[User]\nSession=vanished\n");
+        finding_is(
+            only(&run(&AccountsSession, &tree)),
+            "SES-006",
+            Severity::Info,
+            &["GDM starts ubuntu", "vanished", "ubuntu, then gnome"],
+            &[
+                at(ACCOUNTS, Some(2)).with_note("fallback"),
+                at(UBUNTU, None),
+            ],
+        );
+        let tree = gdm("48.0-1");
+        desktop(&tree, UBUNTU, "");
+        desktop(&tree, GNOME, "");
+        finding_is(
+            only(&run(&AccountsSession, &tree)),
+            "SES-006",
+            Severity::Info,
+            &[
+                "GDM starts gnome",
+                "no session is remembered",
+                "gnome, then the first session name",
+            ],
+            &[at(GNOME, None).with_note("fallback")],
+        );
+    }
+
+    #[test]
+    fn gdm_choice_is_quiet_without_another_usable_session_or_known_user() {
+        let tree = gdm("50.0-1ubuntu1");
+        assert!(
+            run(&AccountsSession, &tree).is_empty(),
+            "fallback is Regolith"
+        );
+        std::fs::remove_file(tree.path(X11)).unwrap();
+        std::fs::remove_file(tree.path(WAYLAND)).unwrap();
+        assert!(
+            run(&AccountsSession, &tree).is_empty(),
+            "no session can start"
+        );
+        desktop(&tree, UBUNTU, "");
+        assert!(
+            AccountsSession
+                .run(&Context::new(RootFs::new(tree.root()).unwrap()))
+                .unwrap()
+                .is_empty(),
+            "no user can be identified",
+        );
+    }
+
+    #[test]
+    fn lightdm_cites_the_sessions_directory_when_it_omits_wayland() {
+        let tree = lightdm(&[]);
+        tree.file(
+            LIGHTDM_CONF,
+            "[LightDM]\nsessions-directory=/usr/share/xsessions\n",
+        );
+        finding_is(
+            only(&run(&LoginOffer, &tree)),
+            "SES-014",
+            Severity::Warning,
+            &["sessions-directory=/usr/share/xsessions", WAYLAND],
+            &[at(LIGHTDM_CONF, Some(2)).with_note("not-in-directories")],
+        );
+        std::fs::remove_file(tree.path(WAYLAND)).unwrap();
+        assert!(
+            run(&LoginOffer, &tree).is_empty(),
+            "SES-001 owns absent desktop files"
+        );
+    }
+
+    #[test]
+    fn lightdm_uses_visible_duplicates_and_reports_hidden_or_no_display() {
+        let tree = lightdm(&[]);
+        let duplicate = "/usr/share/lightdm/sessions/regolith-x11.desktop";
+        desktop(&tree, duplicate, "NoDisplay=true\n");
+        assert!(run(&LoginOffer, &tree).is_empty());
+        std::fs::remove_file(tree.path(X11)).unwrap();
+        for key in ["NoDisplay", "Hidden"] {
+            desktop(&tree, duplicate, &format!("{key}=true\n"));
+            finding_is(
+                only(&run(&LoginOffer, &tree)),
+                "SES-014",
+                Severity::Warning,
+                &[&format!("{key}=true"), "the greeter leaves it out"],
+                &[at(duplicate, Some(3)).with_note("hidden")],
+            );
+        }
+        tree.file(duplicate, "[Desktop Entry]\nNoDisplay=true\n");
+        assert!(
+            run(&LoginOffer, &tree).is_empty(),
+            "a nameless file has no hidden entry to report"
+        );
+    }
+
+    #[test]
+    fn lightdm_tryexec_uses_the_greeter_path() {
+        let tree = lightdm(&[]);
+        let duplicate = "/usr/share/lightdm/sessions/regolith-x11.desktop";
+        desktop(&tree, duplicate, "TryExec=session-wrapper\n");
+        std::fs::remove_file(tree.path(X11)).unwrap();
+        finding_is(
+            only(&run(&LoginOffer, &tree)),
+            "SES-014",
+            Severity::Warning,
+            &["TryExec=session-wrapper", "the greeter's PATH"],
+            &[at(duplicate, Some(3)).with_note("tryexec")],
+        );
+        tree.file("/etc/environment", "PATH=/opt/session/bin:/usr/bin\n");
+        program(&tree, "/opt/session/bin/session-wrapper");
+        assert!(run(&LoginOffer, &tree).is_empty());
+    }
+
+    #[test]
+    fn lightdm_checks_other_omissions_after_the_session_file_check_owns_tryexec() {
+        let tree = lightdm(&[]);
+        let duplicate = "/usr/share/lightdm/sessions/regolith-x11.desktop";
+        desktop(&tree, duplicate, "TryExec=missing-launcher\n");
+        desktop(&tree, X11, "TryExec=missing-launcher\n");
+        assert!(run(&LoginOffer, &tree).is_empty());
+        desktop(&tree, X11, "Hidden=true\n");
+        desktop(&tree, duplicate, "TryExec=other-launcher\n");
+        finding_is(
+            only(&run(&LoginOffer, &tree)),
+            "SES-014",
+            Severity::Warning,
+            &["TryExec=other-launcher", duplicate],
+            &[at(duplicate, Some(3)).with_note("tryexec")],
+        );
+    }
+
+    #[test]
+    fn lightdm_uses_accountsservice_xsession_instead_of_session_or_dmrc() {
+        let tree = lightdm(&[("accountsservice", "23.13.9")]);
+        desktop(&tree, XFCE, "Hidden=true\nTryExec=missing\n");
+        desktop(&tree, BUILTIN, "");
+        tree.file(DMRC, "[Desktop]\nSession=regolith-x11\n").file(
+            ACCOUNTS,
+            "[User]\nSession=regolith-wayland\nXSession=xfce\n",
+        );
+        finding_is(
+            only(&run(&AccountsSession, &tree)),
+            "SES-006",
+            Severity::Info,
+            &["LightDM starts xfce", XFCE, "AccountsService remembers"],
+            &[at(ACCOUNTS, Some(3)).with_note("remembered")],
+        );
+        tree.file(ACCOUNTS, "[User]\nSession=xfce\nXSession=\n");
+        finding_is(
+            only(&run(&AccountsSession, &tree)),
+            "SES-006",
+            Severity::Info,
+            &["LightDM starts lightdm-xsession", "built-in default"],
+            &[at(BUILTIN, None).with_note("default")],
+        );
+    }
+
+    #[test]
+    fn lightdm_prefers_home_dmrc_then_the_cached_value() {
+        let tree = lightdm(&[]);
+        desktop(&tree, XFCE, "");
+        tree.file(DMRC, "[Desktop]\nSession=regolith-x11\n")
+            .file(CACHE, "[Desktop]\nSession=xfce\n");
+        assert!(run(&AccountsSession, &tree).is_empty());
+        std::fs::remove_file(tree.path(DMRC)).unwrap();
+        finding_is(
+            only(&run(&AccountsSession, &tree)),
+            "SES-006",
+            Severity::Info,
+            &["LightDM starts xfce", CACHE, "remembers"],
+            &[at(CACHE, Some(2)).with_note("remembered")],
+        );
+        tree.file(CACHE, "[Desktop]\nSession=missing\n");
+        assert!(
+            run(&AccountsSession, &tree).is_empty(),
+            "the daemon has no matching session"
+        );
+    }
+
+    #[test]
+    fn lightdm_without_an_identified_user_makes_no_choice_finding() {
+        let tree = lightdm(&[]);
+        desktop(&tree, XFCE, "");
+        tree.file(LIGHTDM_CONF, "[Seat:*]\nuser-session=xfce\n");
+        assert!(!run(&AccountsSession, &tree).is_empty());
+        let cx = Context::new(RootFs::new(tree.root()).unwrap());
+        assert!(AccountsSession.run(&cx).unwrap().is_empty());
+    }
+
+    #[test]
+    fn absent_greeter_desktop_file_uses_the_lightdm_daemon_choice() {
+        let tree = lightdm(&[("slick-greeter", "2.2.5")]);
+        desktop(&tree, XFCE, "");
+        tree.file(
+            LIGHTDM_CONF,
+            "[Seat:*]\ngreeter-session=missing\nuser-session=xfce\n",
+        );
+        finding_is(
+            only(&run(&AccountsSession, &tree)),
+            "SES-006",
+            Severity::Info,
+            &["LightDM starts xfce", "user-session=xfce"],
+            &[at(LIGHTDM_CONF, Some(3)).with_note("default")],
+        );
+    }
+
+    #[test]
+    fn lightdm_cites_the_winning_seat_assignment() {
+        let tree = lightdm(&[]);
+        let drop_in = "/etc/lightdm/lightdm.conf.d/90-seat.conf";
+        desktop(&tree, XFCE, "");
+        tree.file(
+            "/usr/share/lightdm/lightdm.conf.d/50-dist.conf",
+            "[Seat:*]\nuser-session=regolith-x11\n",
+        )
+        .file(drop_in, "[Seat:seat?]\nuser-session=xfce\n")
+        .file(LIGHTDM_CONF, "[Seat:seat1]\nuser-session=other\n");
+        finding_is(
+            only(&run(&AccountsSession, &tree)),
+            "SES-006",
+            Severity::Info,
+            &["LightDM starts xfce", "user-session=xfce", drop_in],
+            &[at(drop_in, Some(2)).with_note("default")],
+        );
+    }
+
+    #[test]
+    fn slick_greeter_uses_the_given_name_when_its_file_exists() {
+        let tree = lightdm(&[("slick-greeter", "2.2.5")]);
+        let greeter = "/usr/share/xgreeters/custom.desktop";
+        desktop(&tree, greeter, "Exec=/usr/sbin/slick-greeter --debug\n");
+        desktop(&tree, XFCE, "");
+        tree.file(
+            LIGHTDM_CONF,
+            "[Seat:*]\ngreeter-session=custom\nuser-session=xfce\n",
+        );
+        finding_is(
+            only(&run(&AccountsSession, &tree)),
+            "SES-006",
+            Severity::Info,
+            &["slick-greeter preselects xfce", "user-session=xfce"],
+            &[at(LIGHTDM_CONF, Some(3)).with_note("default")],
+        );
+        tree.file(DMRC, "[Desktop]\nSession=regolith-x11\n");
+        assert!(run(&AccountsSession, &tree).is_empty());
+        desktop(&tree, greeter, "Exec=/usr/sbin/lightdm-gtk-greeter\n");
+        std::fs::remove_file(tree.path(DMRC)).unwrap();
+        finding_is(
+            only(&run(&AccountsSession, &tree)),
+            "SES-006",
+            Severity::Info,
+            &["LightDM starts xfce"],
+            &[at(LIGHTDM_CONF, Some(3)).with_note("default")],
+        );
+    }
+
+    #[test]
+    fn slick_greeter_fallback_cites_the_lost_assignment_and_replacement() {
+        let tree = lightdm(&[("slick-greeter", "2.2.5")]);
+        tree.file(LIGHTDM_CONF, "[Seat:*]\ngreeter-session=custom\n")
+            .link(
+                "/usr/share/xgreeters/custom.desktop",
+                "slick-greeter.desktop",
+            );
+        desktop(&tree, "/usr/share/xgreeters/slick-greeter.desktop", "");
+        tree.file(DMRC, "[Desktop]\nSession=vanished\n");
+        assert!(
+            run(&AccountsSession, &tree).is_empty(),
+            "no session from the list is installed"
+        );
+        desktop(&tree, XFCE, "");
+        finding_is(
+            only(&run(&AccountsSession, &tree)),
+            "SES-006",
+            Severity::Info,
+            &["slick-greeter preselects xfce", "vanished", "built-in list"],
+            &[at(DMRC, Some(2)).with_note("fallback"), at(XFCE, None)],
+        );
+        std::fs::remove_file(tree.path(DMRC)).unwrap();
+        tree.file(LIGHTDM_CONF, "[Seat:*]\ngreeter-session=slick-greeter\n");
+        finding_is(
+            only(&run(&AccountsSession, &tree)),
+            "SES-006",
+            Severity::Info,
+            &["slick-greeter preselects xfce", "built-in default"],
+            &[at(XFCE, None).with_note("fallback")],
+        );
+    }
+
+    #[test]
+    fn unreadable_accountsservice_does_not_guess_a_session() {
+        for tree in [
+            gdm("50.0-1ubuntu1"),
+            lightdm(&[("accountsservice", "23.13.9")]),
+        ] {
+            desktop(&tree, UBUNTU, "");
+            desktop(&tree, XFCE, "");
+            tree.file(ACCOUNTS, "[User]\nXSession=xfce\n");
+            assert!(!run(&AccountsSession, &tree).is_empty());
+            let directory = tree.path("/var/lib/AccountsService/users");
+            std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o000)).unwrap();
+            let denied = std::fs::read(tree.path(ACCOUNTS)).is_err();
+            let rows = AccountsSession.run(&context(&tree));
+            std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o755)).unwrap();
+            if denied {
+                assert!(rows.unwrap().is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn an_unknown_display_manager_keeps_the_legacy_accountsservice_check() {
+        let tree = system(&[]);
+        manager(&tree, GDM_UNIT, "/usr/sbin/gdm3");
+        tree.file(ACCOUNTS, "[User]\nXSession=xfce\n");
+        assert!(run(&LoginOffer, &tree).is_empty());
+        finding_is(
+            only(&run(&AccountsSession, &tree)),
+            "SES-006",
+            Severity::Info,
+            &["XSession=xfce", "by default"],
+            &[at(ACCOUNTS, Some(2))],
+        );
+    }
+
+    #[test]
+    fn legacy_accountsservice_distinguishes_inaccessible_and_invalid_paths() {
+        let tree = system(&[]);
+        tree.file(ACCOUNTS, "[User]\nXSession=xfce\n");
+        assert!(!run(&AccountsSession, &tree).is_empty());
+        let directory = tree.path("/var/lib/AccountsService/users");
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let denied = std::fs::read(tree.path(ACCOUNTS)).is_err();
+        let result = AccountsSession.run(&context(&tree));
+        std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o755)).unwrap();
+        if denied {
+            assert!(result.unwrap().is_empty());
+        }
+
+        std::fs::remove_file(tree.path(ACCOUNTS)).unwrap();
+        tree.link(ACCOUNTS, "lee");
+        let err = AccountsSession.run(&context(&tree)).unwrap_err();
+        assert!(err.to_string().contains(ACCOUNTS), "{err}");
+    }
+}
