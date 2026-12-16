@@ -1139,6 +1139,94 @@ mod tests {
             .collect()
     }
 
+    #[test]
+    fn blocklet_keys_are_checked_only_in_sessions_running_the_bar() {
+        let tree = judged_tree(
+            false,
+            "i3xrocks.clock.format: %T\ni3xrocks.clock.formt: %H\n",
+        );
+        tree.file(
+            "/usr/share/i3xrocks/scripts/clock",
+            "#!/bin/sh\nxrescat i3xrocks.clock.format '%H:%M'\n",
+        );
+        let mut cx = Context::new(RootFs::new(tree.root()).unwrap());
+        cx.home = Some("/home/user".into());
+        assert!(unknown(&cx).unwrap().is_empty());
+
+        tree.file(
+            "/usr/share/xsessions/regolith-x11.desktop",
+            "[Desktop Entry]\n",
+        );
+        let proposals = unknown(&cx).unwrap();
+        assert_eq!(proposals.len(), 1);
+        let finding = &proposals[0].finding;
+        assert_eq!(finding.id, UnknownKey::ID);
+        assert_eq!(finding.sessions, [Session::I3]);
+        assert_eq!(finding.evidence[0].line, Some(2));
+        assert_eq!(
+            finding.evidence[0].note.as_deref(),
+            Some("i3xrocks.clock.formt")
+        );
+        assert!(finding.message.contains("i3xrocks.clock.format"));
+
+        tree.file(
+            "/home/user/.config/regolith3/Xresources",
+            "i3xrocks.clock.formt: %H\n",
+        );
+        let proposals = unknown(&cx).unwrap();
+        assert_eq!(proposals.len(), 1);
+        assert_eq!(proposals[0].finding.fixes[0].class, FixClass::Guided);
+        assert_eq!(
+            proposals[0].finding.fixes[0].summary,
+            "Rename the key to `i3xrocks.clock.format`."
+        );
+
+        tree.file(
+            "/etc/regolith/i3/config",
+            "bar {\n  status_command other-bar\n}\n",
+        );
+        assert!(unknown(&cx).unwrap().is_empty());
+    }
+
+    #[test]
+    fn invalid_terminal_profile_values_follow_when_the_look_loader_runs() {
+        let value = "gnome.terminal.use-transparent-background: yes";
+        let path = "/home/user/.config/regolith3/Xresources";
+        let tree = judged_tree(false, value);
+        tree.file(TermProfile::SCRIPT, "")
+            .file(TermProfile::TERMINAL, "");
+        let mut cx = Context::new(RootFs::new(tree.root()).unwrap());
+        cx.home = Some("/home/user".into());
+
+        let at_login = wrong_type(&cx).unwrap();
+        assert_eq!(at_login.len(), 1);
+        let finding = &at_login[0].finding;
+        assert_eq!(finding.id, WrongType::ID);
+        assert_eq!(finding.severity, Severity::Error);
+        assert!(finding.message.contains("the session start script stops"));
+        assert_eq!(finding.evidence[0], at(path, 1, value));
+        assert_eq!(finding.fixes[0].class, FixClass::Guided);
+        assert!(finding.fixes[0].summary.starts_with("Remove the line"));
+
+        tree.dir("/home/user/.config/regolith3/flags")
+            .file(path, format!("{value}\r\n"));
+        let on_refresh = wrong_type(&cx).unwrap();
+        assert_eq!(on_refresh.len(), 1);
+        let finding = &on_refresh[0].finding;
+        assert_eq!(finding.severity, Severity::Warning);
+        assert!(finding.message.contains("regolith-look refresh"));
+        assert_eq!(finding.evidence[0], at(path, 1, value));
+        assert_eq!(finding.fixes[0].class, FixClass::Guided);
+
+        tree.file(path, format!("gnome.terminal.update: false\n{value}\n"));
+        let disabled = wrong_type(&cx).unwrap();
+        assert_eq!(disabled.len(), 1);
+        let finding = &disabled[0].finding;
+        assert_eq!(finding.severity, Severity::Warning);
+        assert_eq!(finding.evidence[0], at(path, 2, value));
+        assert!(!finding.message.contains("regolith-init-term-profile"));
+    }
+
     const DEBIAN_PROGRAMS: &str = "\
 wm.program.1: /usr/lib/policykit-1-gnome/polkit-gnome-authentication-agent-1
 wm.program.2: x-terminal-emulator -e htop

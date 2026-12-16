@@ -741,6 +741,83 @@ fn findings_name_only_the_installed_sessions() {
     assert!(text.contains("0 errors, 0 warnings, 0 info"), "{text}");
 }
 
+#[test]
+fn bar_reports_script_dependencies_and_an_unguarded_daemon() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tree = doctor_core::testutil::TempTree::new();
+    let path = "/etc/regolith/i3status-rust/config.toml";
+    let script = "/opt/volume";
+    tree.file("/etc/os-release", "ID=ubuntu\nVERSION_ID=26.04\n")
+        .file(
+            "/usr/share/wayland-sessions/regolith-wayland.desktop",
+            "[Desktop Entry]\nName=Regolith on Wayland\n",
+        )
+        .file(
+            path,
+            concat!(
+                "[[block]]\nblock = 'rofication'\n",
+                "[[block]]\nblock = 'custom'\ncommand = '/opt/volume'\n"
+            ),
+        )
+        .file(
+            script,
+            "#!/bin/sh\nmissing-mixer\ncommand -v optional && optional\n",
+        );
+    std::fs::set_permissions(tree.path(script), std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let out = doctor(&[
+        "--root",
+        tree.root().to_str().unwrap(),
+        "--json",
+        "check",
+        "--area",
+        "bar",
+    ]);
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(out.status.code(), Some(2), "{json}");
+    let findings: Vec<_> = json["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|finding| finding["id"] == "BAR-002")
+        .collect();
+    assert_eq!(findings.len(), 2, "{json}");
+
+    let daemon = findings
+        .iter()
+        .find(|finding| finding["severity"] == "error")
+        .unwrap();
+    assert_eq!(daemon["sessions"], serde_json::json!(["sway"]));
+    assert_eq!(
+        daemon["message"],
+        "The bar block rofication needs rofication-daemon, which is not installed: the bar shows \"Failed to connect to socket\" in its place"
+    );
+    assert_eq!(daemon["evidence"][0]["path"], path);
+    assert_eq!(
+        daemon["evidence"][0]["note"],
+        "the block rofication (number 1)"
+    );
+
+    let dependency = findings
+        .iter()
+        .find(|finding| finding["severity"] == "warning")
+        .unwrap();
+    assert_eq!(dependency["sessions"], serde_json::json!(["sway"]));
+    assert_eq!(
+        dependency["message"],
+        "The script /opt/volume of the bar block custom runs missing-mixer, which is not installed"
+    );
+    assert_eq!(dependency["evidence"][0]["path"], path);
+    assert_eq!(
+        dependency["evidence"][0]["note"],
+        "the command of the block custom (number 2)"
+    );
+    assert_eq!(dependency["evidence"][1]["path"], script);
+    assert_eq!(dependency["evidence"][1]["line"], 2);
+    assert_eq!(dependency["evidence"][1]["note"], "runs missing-mixer");
+}
+
 const DNF_IDS: [&str; 6] = [
     "DNF-001", "DNF-002", "DNF-003", "DNF-004", "DNF-005", "DNF-006",
 ];

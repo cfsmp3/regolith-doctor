@@ -318,11 +318,58 @@ pub(crate) fn substitute(command: &str, name: &str, instance: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use doctor_core::RootFs;
     use doctor_core::testutil::TempTree;
+    use doctor_core::{Check, RootFs};
 
     use super::*;
     use crate::offer::tests::fedora_with_copr;
+
+    #[test]
+    fn sway_daemon_is_checked_for_presence_and_covered_by_its_guard() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tree = TempTree::new();
+        let path = "/etc/regolith/i3status-rust/config.toml";
+        let daemon = "/usr/bin/rofication-daemon";
+        let unguarded = "[[block]]\nblock = 'rofication'\n";
+        tree.file(
+            "/usr/share/wayland-sessions/regolith-wayland.desktop",
+            "[Desktop Entry]\nName=Regolith on Wayland\n",
+        )
+        .file(path, unguarded);
+        let cx = Context::new(RootFs::new(tree.root()).unwrap());
+        let findings = || BarPrograms.fixes(&cx).unwrap();
+
+        let missing = findings();
+        assert_eq!(missing.len(), 1);
+        assert_eq!(missing[0].finding.id, BarPrograms::ID);
+        assert_eq!(missing[0].finding.severity, Severity::Error);
+        assert_eq!(missing[0].finding.sessions, [Session::Sway]);
+        assert_eq!(
+            missing[0].finding.evidence,
+            [Evidence::file(path)
+                .at_line(1)
+                .with_note("the block rofication (number 1)")]
+        );
+        assert!(
+            missing[0]
+                .finding
+                .message
+                .contains("Failed to connect to socket")
+        );
+
+        tree.file(
+            path,
+            format!("{unguarded}if_command = 'command -v rofication-daemon'\n"),
+        );
+        assert!(findings().is_empty());
+
+        tree.file(path, unguarded)
+            .file(daemon, "#!/bin/sh\nmissing-helper\n");
+        std::fs::set_permissions(tree.path(daemon), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+        assert!(findings().is_empty());
+    }
 
     #[test]
     fn i3xrocks_scripts_name_their_package() {

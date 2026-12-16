@@ -1627,4 +1627,169 @@ mod tests {
             [run("a", 1), run("d", 4), run("e", 5), run("f", 6)]
         );
     }
+
+    #[test]
+    fn timed_and_background_pipelines_keep_command_positions() {
+        assert_eq!(
+            runs("time -p collect |&\n  filter &\n\\\nfinish"),
+            [run("collect", 1), run("filter", 2), run("finish", 4)]
+        );
+    }
+
+    #[test]
+    fn combined_redirects_read_substitutions_but_skip_plain_targets() {
+        assert_eq!(
+            runs("collect &> log\nappend &>> \"$(log-path)\"\n{ generate; } 2>> \"$(error-path)\""),
+            [
+                run("collect", 1),
+                run("log-path", 2),
+                run("append", 2),
+                run("generate", 3),
+                run("error-path", 3),
+            ]
+        );
+    }
+
+    #[test]
+    fn escapes_preserve_literal_program_words() {
+        assert_eq!(
+            names(r#"my\ tool; "quoted\$tool"; "dir\tool"; \[literal"#),
+            ["my tool", "quoted$tool", r"dir\tool", "[literal"]
+        );
+        assert_eq!(names("\"line\\\njoin\""), ["linejoin"]);
+    }
+
+    #[test]
+    fn data_expansions_keep_only_command_substitutions() {
+        assert_eq!(
+            names(r#"echo $'data\' text' ${v:-'single'\} "`quoted\$name`" `other\q`}"#),
+            ["otherq"]
+        );
+        assert_eq!(
+            names("items=(\n # ignored\n $(list-items)\n)"),
+            ["list-items"]
+        );
+    }
+
+    #[test]
+    fn for_and_case_variants_read_only_commands() {
+        assert_eq!(
+            names("for ((i=0; i<2; i++)); do render; done\nselect x in first; { choose; }"),
+            ["render", "choose"]
+        );
+        assert_eq!(
+            names("case $(mode) in (a|b) one ;& c) two ;;& *) three ;; esac"),
+            ["mode", "one", "two", "three"]
+        );
+    }
+
+    #[test]
+    fn elif_uses_its_own_probe_and_reads_the_clause_redirect() {
+        assert_eq!(
+            names(
+                "if probe; then render; elif hash optional; then optional; fallback; fi > \"$(out)\""
+            ),
+            ["render", "fallback", "out"]
+        );
+    }
+
+    #[test]
+    fn wrapper_options_keep_the_program_and_drop_dynamic_targets() {
+        assert_eq!(
+            names("exec -c -a nickname /opt/actual; command -p wrapped; exec -a name \"$target\""),
+            ["/opt/actual", "wrapped"]
+        );
+        assert_eq!(
+            names(
+                "env --ignore-environment VAR_2=v nohup worker; env \"$target\"; command -V worker"
+            ),
+            ["env", "nohup", "worker", "env"]
+        );
+    }
+
+    #[test]
+    fn only_a_direct_probe_and_exit_guard_the_rest_of_a_body() {
+        assert_eq!(names("command -v x | cat || exit; x"), ["x"]);
+        assert_eq!(names("command -v x || { exit; }; x"), ["x"]);
+        assert_eq!(names("command -v x || ! exit; x"), ["x"]);
+        assert_eq!(names("{ command -v x; } && x"), ["x"]);
+        assert_eq!(names("command -v \"$target\" && x"), ["x"]);
+        assert_eq!(names("f() { hash x || return; x; y; }; f"), ["y"]);
+    }
+
+    #[test]
+    fn deep_substitutions_skip_the_inner_command_and_resume_after_it() {
+        let text = format!(
+            "echo {}discarded (ignored){}; after",
+            "$(echo ".repeat(MAX_DEPTH + 1),
+            ")".repeat(MAX_DEPTH + 1)
+        );
+        assert_eq!(names(&text), ["after"]);
+
+        let text = format!(
+            "echo {}`discarded`{}; after",
+            "$(echo ".repeat(MAX_DEPTH),
+            ")".repeat(MAX_DEPTH)
+        );
+        assert_eq!(names(&text), ["after"]);
+    }
+
+    #[test]
+    fn unfinished_constructs_keep_commands_parsed_so_far() {
+        assert_eq!(names("first; ) next; final >"), ["first", "next", "final"]);
+        assert_eq!(
+            names("first; [[ $(left) < $(right)"),
+            ["first", "left", "right"]
+        );
+        assert_eq!(
+            names("first; case mode in one) second ;;"),
+            ["first", "second"]
+        );
+        assert_eq!(names("first; array=( $(second)"), ["first", "second"]);
+        assert_eq!(
+            names("first; function helper() remote; helper"),
+            ["first", "remote"]
+        );
+    }
+
+    #[test]
+    fn group_redirects_skip_heredoc_data_and_resume_at_the_next_line() {
+        assert_eq!(
+            runs("{ collect; } <<EOF\nignored\nEOF\nfinish"),
+            [run("collect", 1), run("finish", 4)]
+        );
+        assert_eq!(names("collect <<"), ["collect"]);
+    }
+
+    #[test]
+    fn continuation_inside_a_program_word_preserves_its_start_line() {
+        assert_eq!(
+            runs("col\\\nlect | filter\nfinish\\"),
+            [run("collect", 1), run("filter", 2), run("finish", 3)]
+        );
+        assert_eq!(
+            names("collect>\"$(log-path)\"; time finish"),
+            ["log-path", "collect", "finish"]
+        );
+    }
+
+    #[test]
+    fn incomplete_nested_commands_keep_their_visible_programs() {
+        assert_eq!(names("echo $(discover"), ["discover"]);
+        assert_eq!(names("(collect; filter"), ["collect", "filter"]);
+        assert_eq!(names("collect |"), ["collect"]);
+        assert_eq!(names("if true; then collect"), ["collect"]);
+        assert_eq!(names("for; do collect; done"), ["collect"]);
+        assert_eq!(names("case\nin *) collect ;; esac"), ["collect"]);
+        assert_eq!(names("function (collect); finish"), ["finish"]);
+    }
+
+    #[test]
+    fn punctuation_inside_data_and_dynamic_probes_keeps_following_commands() {
+        assert_eq!(
+            names("items=(<literal)\n[[ ( $(probe) ) ]]\n\"$probe\" && finish"),
+            ["probe", "finish"]
+        );
+        assert_eq!(names("unfinished[subscript; finish"), ["finish"]);
+    }
 }

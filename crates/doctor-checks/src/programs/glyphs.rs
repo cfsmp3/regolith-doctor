@@ -403,7 +403,206 @@ fn proposal(session: Session, code: u32, family: &str, evidence: Vec<Evidence>) 
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    use doctor_core::RootFs;
+    use doctor_core::testutil::TempTree;
+
     use super::*;
+
+    #[test]
+    fn missing_glyphs_report_each_session_with_ordered_source_evidence() {
+        let tree = TempTree::new();
+        let blocks = "/usr/share/i3xrocks/conf.d/01_clock";
+        let script_path = "/opt/clock";
+        let resources = "/home/user/.config/regolith3/Xresources";
+        let i3 = "/etc/regolith/i3/config";
+        let sway = "/etc/regolith/sway/config";
+        tree.file("/etc/os-release", "ID=ubuntu\n")
+        .file("/var/lib/dpkg/status", concat!(
+            "Package: regolith-session-flashback\nStatus: install ok installed\nArchitecture: all\nVersion: 1\n\n",
+            "Package: regolith-session-sway\nStatus: install ok installed\nArchitecture: all\nVersion: 1\n\n"
+        ))
+        .file(
+            "/usr/share/xsessions/regolith-x11.desktop",
+            "[Desktop Entry]\nName=Regolith on X11\n",
+        )
+        .file(
+            "/usr/share/wayland-sessions/regolith-wayland.desktop",
+            "[Desktop Entry]\nName=Regolith on Wayland\n",
+        )
+        .file(
+            i3,
+            format!(
+                "bar {{\n  status_command {}\n}}\n  ## \u{e001}\n## no icon\n# \u{e00f}\n",
+                crate::bar::I3_STATUS_COMMAND
+            ),
+        )
+        .file(sway, "\t## \u{e001}\n## \u{e004}\n")
+        .file(resources, "i3xrocks.clock: \u{e001}\n")
+        .file(
+            blocks,
+            concat!(
+                "[clock]\n",
+                "label=xresource:i3xrocks.clock \u{e00f}\n",
+                "format=xresource:i3xrocks.unset \u{e002}\n",
+                "separator=xresource:i3xrocks.unset\n",
+                "command=/opt/$BLOCK_NAME\n",
+                "[another]\nlabel=\u{e005}\n",
+                "[uninstalled]\ncommand=/opt/missing-script\n"
+            ),
+        )
+        .file(
+            script_path,
+            concat!(
+                "#!/bin/sh\n",
+                "# \u{e00f}\n",
+                "xrescat i3xrocks.clock '\u{e00f}'; echo \u{e001}\n",
+                "trawlcat i3xrocks.unset '\u{e003}'\n",
+                "xrescat i3xrocks.without_default\n"
+            ),
+        );
+        std::fs::set_permissions(
+            tree.path(script_path),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        let mut cx = Context::new(RootFs::new(tree.root()).unwrap());
+        cx.home = Some("/home/user".into());
+        assert!(MissingGlyph.run(&cx).unwrap().is_empty());
+
+        let mut asked = Vec::new();
+        let proposals = missing(&cx, |code| {
+            asked.push(code);
+            Ok(match code {
+                0xe003 => Some(("Fixture Font".to_owned(), true)),
+                0xe004 | 0xe005 => None,
+                _ => Some(("Fixture Font".to_owned(), false)),
+            })
+        })
+        .unwrap();
+        assert_eq!(asked, [0xe001, 0xe002, 0xe003, 0xe004, 0xe005]);
+        let findings = findings(proposals);
+        assert_eq!(findings.len(), 3);
+        assert_eq!(findings[0].id, MissingGlyph::ID);
+        assert_eq!(findings[0].sessions, [Session::I3]);
+        assert_eq!(
+            findings[0].message,
+            "U+E001 is in no installed font: fontconfig falls back to Fixture Font, which shows it as an empty box"
+        );
+        assert_eq!(
+            findings[0].evidence,
+            [
+                Evidence::file(blocks)
+                    .at_line(2)
+                    .with_note("the label of the block [clock]"),
+                Evidence::file(resources)
+                    .at_line(1)
+                    .with_note("where i3xrocks.clock is set"),
+                Evidence::file(script_path)
+                    .at_line(3)
+                    .with_note("printed by the script of the block [clock]"),
+                Evidence::file(i3)
+                    .at_line(4)
+                    .with_note("a remark line the keybinding viewer shows"),
+            ]
+        );
+        assert_eq!(findings[1].sessions, [Session::I3]);
+        assert!(findings[1].message.starts_with("U+E002 "));
+        assert_eq!(
+            findings[1].evidence,
+            [Evidence::file(blocks)
+                .at_line(3)
+                .with_note("the format of the block [clock]"),]
+        );
+        assert_eq!(findings[2].sessions, [Session::Sway]);
+        assert_eq!(findings[2].message, findings[0].message);
+        assert_eq!(
+            findings[2].evidence,
+            [Evidence::file(sway)
+                .at_line(1)
+                .with_note("a remark line the keybinding viewer shows"),]
+        );
+    }
+
+    #[test]
+    fn fontconfig_answers_use_the_cached_exit_status_and_charset() {
+        let tree = TempTree::new();
+        let cx = Context::new(RootFs::new(tree.root()).unwrap());
+        for (code, status, timed_out, expected) in [
+            (
+                0xe000,
+                Some(0),
+                false,
+                Some(("Fixture Font".to_owned(), true)),
+            ),
+            (
+                0xe001,
+                Some(0),
+                false,
+                Some(("Fixture Font".to_owned(), false)),
+            ),
+            (0xe002, Some(1), false, None),
+            (0xe003, None, true, None),
+        ] {
+            let key = [
+                spawn::Program::FcMatch.path(),
+                "-f",
+                "%{family[0]}\n%{charset}\n",
+                &format!(":charset={code:x}"),
+            ]
+            .map(str::to_owned)
+            .to_vec();
+            cx.runs
+                .once(key, || {
+                    Ok(spawn::Output {
+                        status,
+                        timed_out,
+                        stdout: b"Fixture Font\ne000\n".to_vec(),
+                        stderr: Vec::new(),
+                        private: tree.root().to_owned(),
+                    })
+                })
+                .unwrap();
+            assert_eq!(ask(&cx, code, None).unwrap(), expected);
+        }
+        let key = [
+            spawn::Program::FcMatch.path(),
+            "-f",
+            FORMAT,
+            ":charset=e004",
+        ]
+        .map(str::to_owned)
+        .to_vec();
+        let answer = cx.runs.once(key, || {
+            Err(RunError::Spawn {
+                program: spawn::Program::FcMatch.path().into(),
+                error: std::io::ErrorKind::NotFound.into(),
+            })
+        });
+        assert!(matches!(answer, Err(RunError::Spawn { .. })));
+        assert_eq!(ask(&cx, 0xe004, None).unwrap(), None);
+    }
+
+    #[test]
+    fn missing_glyphs_propagate_a_failed_font_query() {
+        let tree = TempTree::new();
+        tree.file(
+            "/var/lib/dpkg/status",
+            "Package: regolith-session-sway\nStatus: install ok installed\nArchitecture: all\nVersion: 1\n\n",
+        )
+        .file("/etc/regolith/sway/config", "## \u{e001}\n");
+        let cx = Context::new(RootFs::new(tree.root()).unwrap());
+
+        let result = missing(&cx, |code| {
+            assert_eq!(code, 0xe001);
+            Err(run_error(RunError::NoTmp(std::io::Error::other("no room"))))
+        });
+        assert!(matches!(
+            result,
+            Err(CheckError::Other(message)) if message.contains("no room")
+        ));
+    }
 
     #[test]
     fn judged_characters() {
