@@ -19,9 +19,11 @@
 
 mod bars;
 mod commands;
+mod dead;
 pub(crate) mod debian;
 mod defaults;
 mod files;
+mod help;
 mod keys;
 mod legacy;
 mod lid;
@@ -117,9 +119,15 @@ wm_checks! {
     /// CFG-009: workspace targets that cannot take effect. See
     /// `docs/checks/CFG-009.md`.
     WorkspaceTargets = Cfg 9, ReportOnly, BOTH, false, "Workspace assignment rules that cannot work", workspaces::workspace_targets;
+    /// CFG-010: keybinding help rows that empty the keybinding page, and
+    /// user bindings it does not list. See `docs/checks/CFG-010.md`.
+    HelpRows = Cfg 10, ReportOnly, BOTH, false, "Keybinding help cannot show a binding", help::help_rows;
     /// CFG-012: a change that reaches one session only. See
     /// `docs/checks/CFG-012.md`.
     OneSession = Cfg 12, ReportOnly, BOTH, false, "Session parity: a change made for one session only", keys::one_session;
+    /// CFG-013: lines in the user's files that have no effect. See
+    /// `docs/checks/CFG-013.md`.
+    DeadLines = Cfg 13, ReportOnly, BOTH, false, "Dead lines in user partials", dead::dead_lines;
     /// CFG-014: editor and package-manager leftovers that load. See
     /// `docs/checks/CFG-014.md`.
     Leftovers = Cfg 14, Auto, BOTH, true, "Editor and package-manager leftovers load as partials", files::leftovers;
