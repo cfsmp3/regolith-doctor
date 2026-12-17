@@ -730,6 +730,73 @@ mod tests {
         read(&RootFs::new(tree.root()).unwrap(), "/etc/p/config", &dirs())
     }
 
+    #[test]
+    fn string_escapes_and_physical_newlines_keep_values_and_line_numbers() {
+        let config = parse(r#"backend = "\n\r\t\f\x47\q";"#).unwrap();
+        assert_eq!(config.string("backend"), Some("\n\r\t\u{c}Gq"));
+        let config = parse("backend = \"G\nL\\\nX\";\nnext = true;").unwrap();
+        assert_eq!(config.string("backend"), Some("G\nL\nX"));
+        assert_eq!(config.setting("next").unwrap().line, 4);
+        assert_eq!(config.string("next"), None);
+    }
+
+    #[test]
+    fn numeric_and_aggregate_values_do_not_hide_the_next_setting() {
+        let config = parse(concat!(
+            "scale = [+.5, -2.0, 1e-9, 8e3]; bits = 0x10LL; ",
+            "empty = []; list = (); backend = \"glx\";"
+        ))
+        .unwrap();
+        assert_eq!(config.setting("scale").unwrap().value, Value::Array);
+        assert_eq!(config.setting("bits").unwrap().value, Value::Number);
+        assert_eq!(config.setting("empty").unwrap().value, Value::Array);
+        assert_eq!(config.setting("list").unwrap().value, Value::List);
+        assert_eq!(config.string("backend"), Some("glx"));
+        for invalid in [
+            "a =",
+            "a = +;",
+            "a = 0x;",
+            "a = [1.0 2.0];",
+            "a = [{ k = true; }];",
+            "a = (1 2);",
+        ] {
+            assert!(parse(invalid).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn unusable_includes_report_the_including_file_and_line() {
+        let tree = TempTree::new();
+        tree.dir("/cfg/folder")
+            .file("/cfg/main.conf", "\n@include \"folder\"\n");
+        let fs = RootFs::new(tree.root()).unwrap();
+        for name in ["folder", ""] {
+            tree.file("/cfg/main.conf", format!("\n@include \"{name}\"\n"));
+            assert_eq!(
+                read(&fs, "/cfg/main.conf", &dirs()),
+                Err(ReadError::Include {
+                    path: "/cfg/main.conf".to_owned(),
+                    line: 2,
+                    file: name.to_owned(),
+                })
+            );
+        }
+        let error = parse("\n@include \"open").unwrap_err();
+        assert!(matches!(error, ReadError::Syntax { line: 2, .. }));
+    }
+
+    #[test]
+    fn a_directory_at_the_first_picom_candidate_stops_config_search() {
+        let tree = TempTree::new();
+        tree.dir("/home/user/.config/picom.conf")
+            .file("/etc/xdg/picom.conf", "backend = \"glx\";");
+        let fs = RootFs::new(tree.root()).unwrap();
+        let dirs = Dirs::new(Some("/home/user"), None, None);
+        let path = find(&fs, Some("/home/user"), &dirs).unwrap();
+        assert_eq!(path, "/home/user/.config/picom.conf");
+        assert_eq!(read(&fs, &path, &dirs), Err(ReadError::Open(path)));
+    }
+
     fn backend(text: &str) -> Option<String> {
         parse(text).unwrap().string("backend").map(str::to_owned)
     }

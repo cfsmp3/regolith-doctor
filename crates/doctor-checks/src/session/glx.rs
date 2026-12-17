@@ -1162,4 +1162,38 @@ mod tests {
         std::fs::remove_file(t.path(INIT)).unwrap();
         assert!(proposals(&t).is_empty());
     }
+
+    #[test]
+    fn manual_repairs_name_the_direct_config_and_invocation() {
+        let t = tree("1.4.0-1-1regolith-noble");
+        t.file(SYSTEM_CONFIG, "backend = \"glx\";\n").file(
+            PARTIAL,
+            "exec picom --config=/etc/regolith/picom/config; \
+                 picom --config=/etc/regolith/picom/config --backend glx\n",
+        );
+        log(&t, HOME_LOG, NVIDIA_LOG, 1000);
+        let found = proposals(&t);
+        assert_eq!(found.len(), 2);
+        assert!(found.iter().all(|p| p.repair == Repair::None));
+        assert!(found[0].finding.message.contains(SYSTEM_CONFIG));
+        assert!(found[1].finding.message.contains("--xrender-sync-fence"));
+        assert!(found[1].finding.message.contains(SYSTEM_CONFIG));
+    }
+
+    #[test]
+    fn multiple_direct_starts_in_a_vm_reuse_the_renderer_and_dmi_result() {
+        let t = tree("1.4.1");
+        t.file("/sys/class/dmi/id/product_name", "QEMU\n")
+            .file(PARTIAL, "exec picom --backend glx; picom --backend glx\n")
+            .dir("/var/log/Xorg.1.log")
+            .link("/var/log/Xorg.2.log", "missing");
+        let cx = Context::new(RootFs::new(t.root()).unwrap());
+        let found = GlxCompositor.fixes(&cx).unwrap();
+        assert_eq!(found.len(), 2);
+        for proposal in found {
+            assert_eq!(proposal.finding.severity, Severity::Info);
+            assert!(proposal.finding.message.contains("QEMU"));
+            assert!(proposal.finding.message.contains("~/.config/picom.conf"));
+        }
+    }
 }
