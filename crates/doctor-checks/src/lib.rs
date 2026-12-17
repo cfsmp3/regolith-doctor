@@ -12,6 +12,7 @@
 
 pub mod apt;
 pub mod bar;
+mod compositor_exec;
 pub mod data;
 mod desktop;
 pub mod display;

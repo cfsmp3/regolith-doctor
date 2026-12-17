@@ -42,6 +42,7 @@ use doctor_core::{CheckError, Context, Evidence, Finding, Session, Severity};
 
 use super::{MissingProvider, at_stanza, of_package, read_status};
 use crate::bar;
+use crate::compositor_exec::{INIT as COMPOSITOR_INIT, exec_programs};
 use crate::data::{self, Feature};
 use crate::wm::{Facts, is_none_key, session_name};
 
@@ -103,9 +104,6 @@ const COMPOSITORS: [&str; 3] = ["picom", "compton", "xcompmgr"];
 
 /// The compositor package that provides by running nothing.
 const NO_COMPOSITOR: &str = "regolith-compositor-none";
-
-/// The start script the shipped compositor partial runs.
-const COMPOSITOR_INIT: &str = "/usr/share/regolith-compositor/init";
 
 /// The resource naming the session's terminal.
 const TERMINAL_RESOURCE: &str = "wm.program.terminal";
@@ -269,14 +267,27 @@ pub(super) fn fixes(cx: &Context) -> Result<Vec<Proposal>, CheckError> {
                         .any(|r| SETTINGS_APPS.contains(&r.program.as_str()))
                 }
                 Role::Compositor => {
-                    let init_word = words.iter().any(|w| is_program(w, COMPOSITOR_INIT));
+                    let programs: Vec<_> = config
+                        .execs
+                        .iter()
+                        .flat_map(|exec| exec_programs(&exec.command))
+                        .map(|(program, _)| program)
+                        .collect();
+                    let init_word = programs.iter().any(|p| is_program(p, COMPOSITOR_INIT));
                     let init_exists = cx.fs.canonical(COMPOSITOR_INIT)?.is_some();
                     if init_word && !init_exists {
                         if let Some(init) = &feature.init {
                             provider = init.clone();
                         }
                     }
-                    installed(NO_COMPOSITOR) || (init_word && init_exists) || starts(&COMPOSITORS)?
+                    installed(NO_COMPOSITOR)
+                        || (init_word && init_exists)
+                        || programs
+                            .iter()
+                            .any(|p| COMPOSITORS.iter().any(|name| is_program(p, name)))
+                        || started_by(session)?
+                            .iter()
+                            .any(|p| COMPOSITORS.iter().any(|name| is_program(p, name)))
                 }
                 Role::Clock => {
                     let resources = Resources::load(&cx.fs, home.as_deref())?;
