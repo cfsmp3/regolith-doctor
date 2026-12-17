@@ -50,10 +50,19 @@ pub struct App {
 
 /// The directories applications come from, in order.
 pub fn dirs(inputs: &Inputs, model: &SessionModel) -> Vec<String> {
+    dirs_for(
+        inputs,
+        &model.session_dirs("XDG_DATA_DIRS", DEFAULT_DATA_DIRS),
+    )
+}
+
+/// The directories applications come from when `XDG_DATA_DIRS` lists
+/// `data_dirs`, in order.
+pub fn dirs_for(inputs: &Inputs, data_dirs: &[String]) -> Vec<String> {
     let mut dirs: Vec<String> = Vec::new();
     dirs.extend(inputs.in_home(".local/share/applications"));
-    for dir in model.session_dirs("XDG_DATA_DIRS", DEFAULT_DATA_DIRS) {
-        dirs.push(super::join(&dir, "applications"));
+    for dir in data_dirs {
+        dirs.push(super::join(dir, "applications"));
     }
     let mut seen = Vec::new();
     dirs.retain(|d| {

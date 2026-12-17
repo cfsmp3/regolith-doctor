@@ -4,7 +4,11 @@
 //! - `NAME=VALUE` or `export NAME=VALUE` at the top level of the file
 //!   (never inside `if`, `case`, a loop, a function or braces), where
 //!   VALUE is one word made of bare, `'…'` and `"…"` parts holding
-//!   literal text, `$NAME` and `${NAME}` references and a leading `~/`;
+//!   literal text, `$NAME` and `${NAME}` references, `${NAME:-WORD}`
+//!   (WORD when NAME is unset or empty) and `${NAME-WORD}` (WORD when
+//!   NAME is unset), and a leading `~/`. WORD holds literal text and
+//!   `$NAME` references only: quotes, escapes or another `${` in it make
+//!   the value one the doctor cannot follow;
 //! - Ubuntu's stock `~/.profile` block that puts `$HOME/bin` or
 //!   `$HOME/.local/bin` first in `PATH` when the directory exists;
 //! - the two blocks of snapd's stock `/etc/profile.d/apps-bin-path.sh`:
@@ -17,8 +21,8 @@
 //!   reaches `XDG_DATA_DIRS` in every session that reads the profiles.
 //!
 //! Every other line is ignored. A VALUE with anything else in it (command
-//! substitution, `${NAME:-…}`, positional parameters…) is kept as an
-//! assignment whose value is not known.
+//! substitution, `${NAME:+…}`, `${NAME:=…}`, `${NAME?…}`, positional
+//! parameters…) is kept as an assignment whose value is not known.
 
 /// One part of a value.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -27,6 +31,16 @@ pub enum Part {
     Text(String),
     /// A variable reference.
     Var(String),
+    /// `${NAME:-WORD}` (`empty`: an empty value takes WORD too) or
+    /// `${NAME-WORD}`; WORD's parts are texts and references only.
+    Default {
+        /// The variable.
+        name: String,
+        /// Whether an empty value takes WORD as an unset one does.
+        empty: bool,
+        /// WORD.
+        word: Vec<Part>,
+    },
 }
 
 /// A value, as parts, or `None` when the doctor cannot follow it.
@@ -390,13 +404,35 @@ fn dollar(
             parts.push(Part::Var(inner[..len].to_owned()));
             return at + 2 + len + 1;
         }
+        // The end of the expansion: the brace that closes this one, so the
+        // word ends where the shell's would.
+        let end = closing(bytes, at + 1, b'{', b'}');
+        if len > 0 {
+            let operator = &inner[len..];
+            let (empty, skip) = if operator.starts_with(":-") {
+                (true, 2)
+            } else if operator.starts_with('-') {
+                (false, 1)
+            } else {
+                (false, 0)
+            };
+            let word_start = at + 2 + len + skip;
+            if skip > 0 && end > word_start && bytes[end - 1] == b'}' {
+                if let Some(word) = default_word(&text[word_start..end - 1]) {
+                    if !literal.is_empty() {
+                        parts.push(Part::Text(std::mem::take(literal)));
+                    }
+                    parts.push(Part::Default {
+                        name: inner[..len].to_owned(),
+                        empty,
+                        word,
+                    });
+                    return end;
+                }
+            }
+        }
         *known = false;
-        // Skip to the closing brace, if any, so the word ends where the
-        // shell's would.
-        return match inner.find('}') {
-            Some(close) => at + 2 + close + 1,
-            None => bytes.len(),
-        };
+        return end;
     }
     let len = name_len(rest);
     if len > 0 {
@@ -421,6 +457,52 @@ fn dollar(
             at + 2
         }
     }
+}
+
+/// The WORD of `${NAME:-WORD}` or `${NAME-WORD}` as parts: literal text
+/// and `$NAME` references. `None` when it holds anything else: another
+/// `${…}` (a plain `${NAME}` included), a quote, an escape, a command
+/// substitution or a special parameter.
+fn default_word(text: &str) -> Option<Vec<Part>> {
+    let mut parts: Vec<Part> = Vec::new();
+    let mut literal = String::new();
+    let mut rest = text;
+    while let Some(c) = rest.chars().next() {
+        match c {
+            '$' => {
+                let after = &rest[1..];
+                let len = after
+                    .bytes()
+                    .take_while(|c| c.is_ascii_alphanumeric() || *c == b'_')
+                    .count();
+                let starts_name = after
+                    .bytes()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_alphabetic() || c == b'_');
+                if starts_name {
+                    if !literal.is_empty() {
+                        parts.push(Part::Text(std::mem::take(&mut literal)));
+                    }
+                    parts.push(Part::Var(after[..len].to_owned()));
+                    rest = &after[len..];
+                } else if after.is_empty() {
+                    literal.push('$');
+                    rest = after;
+                } else {
+                    return None;
+                }
+            }
+            '{' | '}' | '\'' | '"' | '\\' | '`' => return None,
+            _ => {
+                literal.push(c);
+                rest = &rest[c.len_utf8()..];
+            }
+        }
+    }
+    if !literal.is_empty() {
+        parts.push(Part::Text(literal));
+    }
+    Some(parts)
 }
 
 /// The index after the bracket that closes the one at `open`, or the end.
@@ -542,12 +624,22 @@ fn tokens(line: &str) -> Vec<String> {
 /// set, `Some(None)` unset, `None` not known. `None` when the value or a
 /// variable it uses is not known.
 pub fn evaluate(word: &Word, lookup: &dyn Fn(&str) -> Option<Option<String>>) -> Option<String> {
-    let parts = word.as_ref()?;
+    evaluate_parts(word.as_ref()?, lookup)
+}
+
+fn evaluate_parts(
+    parts: &[Part],
+    lookup: &dyn Fn(&str) -> Option<Option<String>>,
+) -> Option<String> {
     let mut out = String::new();
     for part in parts {
         match part {
             Part::Text(text) => out.push_str(text),
             Part::Var(name) => out.push_str(&lookup(name)?.unwrap_or_default()),
+            Part::Default { name, empty, word } => match lookup(name)? {
+                Some(value) if !(*empty && value.is_empty()) => out.push_str(&value),
+                _ => out.push_str(&evaluate_parts(word, lookup)?),
+            },
         }
     }
     Some(out)
@@ -555,8 +647,14 @@ pub fn evaluate(word: &Word, lookup: &dyn Fn(&str) -> Option<Option<String>>) ->
 
 /// Whether a value refers to `name`.
 pub fn refers_to(word: &Word, name: &str) -> bool {
-    word.as_ref()
-        .is_some_and(|parts| parts.iter().any(|p| matches!(p, Part::Var(n) if n == name)))
+    fn any(parts: &[Part], name: &str) -> bool {
+        parts.iter().any(|p| match p {
+            Part::Text(_) => false,
+            Part::Var(n) => n == name,
+            Part::Default { name: n, word, .. } => n == name || any(word, name),
+        })
+    }
+    word.as_ref().is_some_and(|parts| any(parts, name))
 }
 
 #[cfg(test)]
@@ -569,6 +667,152 @@ mod tests {
 
     fn var(s: &str) -> Part {
         Part::Var(s.to_owned())
+    }
+
+    fn default(name: &str, empty: bool, word: Vec<Part>) -> Part {
+        Part::Default {
+            name: name.to_owned(),
+            empty,
+            word,
+        }
+    }
+
+    #[test]
+    fn default_value_expansions() {
+        // The form LNCH-002 and LNCH-004 propose, quoted as a profile
+        // writes it.
+        let line =
+            r#"export XDG_DATA_DIRS="${XDG_DATA_DIRS:-/usr/local/share:/usr/share}:$HOME/x""#;
+        let lines = parse(line);
+        let [Line::Assign { value, .. }] = lines.as_slice() else {
+            panic!("{line}");
+        };
+        let value = value.clone();
+        assert_eq!(
+            value,
+            Some(vec![
+                default(
+                    "XDG_DATA_DIRS",
+                    true,
+                    vec![text("/usr/local/share:/usr/share")]
+                ),
+                text(":"),
+                var("HOME"),
+                text("/x"),
+            ])
+        );
+        assert!(refers_to(&value, "XDG_DATA_DIRS"));
+        let lookup = |set: Option<&'static str>| {
+            move |n: &str| match n {
+                "HOME" => Some(Some("/home/user".to_owned())),
+                "XDG_DATA_DIRS" => Some(set.map(str::to_owned)),
+                _ => None,
+            }
+        };
+        assert_eq!(
+            evaluate(&value, &lookup(None)).as_deref(),
+            Some("/usr/local/share:/usr/share:/home/user/x")
+        );
+        assert_eq!(
+            evaluate(&value, &lookup(Some(""))).as_deref(),
+            Some("/usr/local/share:/usr/share:/home/user/x")
+        );
+        assert_eq!(
+            evaluate(&value, &lookup(Some("/a"))).as_deref(),
+            Some("/a:/home/user/x")
+        );
+        // Without the colon an empty value is kept.
+        let (plain, rest) = read("${X-y$HOME}").unwrap();
+        assert_eq!(rest, "");
+        assert_eq!(
+            plain,
+            Some(vec![default("X", false, vec![text("y"), var("HOME")])])
+        );
+        let x = |set: Option<&'static str>| {
+            move |n: &str| match n {
+                "X" => Some(set.map(str::to_owned)),
+                "HOME" => Some(Some("/h".to_owned())),
+                _ => None,
+            }
+        };
+        assert_eq!(evaluate(&plain, &x(None)).as_deref(), Some("y/h"));
+        assert_eq!(evaluate(&plain, &x(Some(""))).as_deref(), Some(""));
+        assert_eq!(evaluate(&plain, &x(Some("v"))).as_deref(), Some("v"));
+        // A variable whose value is not known gives no value.
+        assert_eq!(evaluate(&plain, &|_| None), None);
+        // An empty WORD.
+        assert_eq!(
+            read("${X:-}"),
+            Some((Some(vec![default("X", true, vec![])]), ""))
+        );
+        // The other operators, and any `${` inside WORD, are not followed;
+        // the word still ends where the shell's would.
+        for unknown in [
+            "${X:+y}",
+            "${X+y}",
+            "${X:=y}",
+            "${X=y}",
+            "${X?y}",
+            "${X:?y}",
+            "${X:-${B}}",
+            "${X-${B:-c}}",
+            "${X:-\"a\"}",
+            "${X:-a\\b}",
+            "${X:-$(id)}",
+            "${X:-`id`}",
+            "${X:-$1}",
+            "${X:-a",
+            "${#X}",
+        ] {
+            assert_eq!(
+                read(&format!("{unknown} z")).map(|(w, _)| w),
+                Some(None),
+                "{unknown}"
+            );
+        }
+        assert_eq!(read("${X:-${B}}/y z"), Some((None, " z")));
+        // Ubuntu's /etc/profile.d/flatpak.sh: its last assignment starts
+        // with `${new_dirs:+…}`, so it stays a value the doctor cannot
+        // follow.
+        let flatpak = r#"if command -v flatpak > /dev/null; then
+    # set XDG_DATA_DIRS to include Flatpak installations
+
+    new_dirs=$(
+        (
+            unset G_MESSAGES_DEBUG
+            echo "${XDG_DATA_HOME:-"$HOME/.local/share"}/flatpak"
+            GIO_USE_VFS=local flatpak --installations
+        ) | (
+            new_dirs=
+            while read -r install_path
+            do
+                share_path=$install_path/exports/share
+                case ":$XDG_DATA_DIRS:" in
+                    (*":$share_path:"*) :;;
+                    (*":$share_path/:"*) :;;
+                    (*) new_dirs=${new_dirs:+${new_dirs}:}$share_path;;
+                esac
+            done
+            echo "$new_dirs"
+        )
+    )
+
+    export XDG_DATA_DIRS
+    XDG_DATA_DIRS="${new_dirs:+${new_dirs}:}${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
+fi
+"#;
+        let assigned: Vec<Line> = parse(flatpak)
+            .into_iter()
+            .filter(|l| matches!(l, Line::Assign { name, .. } if name == "XDG_DATA_DIRS"))
+            .collect();
+        assert_eq!(
+            assigned,
+            [Line::Assign {
+                name: "XDG_DATA_DIRS".into(),
+                value: None,
+                line: 25
+            }]
+        );
     }
 
     #[test]
@@ -605,7 +849,7 @@ mod tests {
                 },
                 Line::Assign {
                     name: "E".into(),
-                    value: None,
+                    value: Some(vec![default("X", true, vec![text("y")])]),
                     line: 17,
                 },
                 Line::Assign {
@@ -759,7 +1003,10 @@ mod tests {
             read("\"x${HOME}\""),
             Some((Some(vec![text("x"), var("HOME")]), ""))
         );
-        assert_eq!(read("${X:-y} z"), Some((None, " z")));
+        assert_eq!(
+            read("${X:-y} z"),
+            Some((Some(vec![default("X", true, vec![text("y")])]), " z"))
+        );
         assert_eq!(read("${X"), Some((None, "")));
         assert_eq!(read("$1"), Some((None, "")));
         // A lone `$` is literal.
