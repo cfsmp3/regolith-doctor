@@ -83,6 +83,8 @@ The **session scope** (the user manager, the session leader, autostart entries, 
 
 The `session` command prints the model; the session checks judge it.
 
+**The compositor's renderer.** COMP-001 reads each i3 compositor start (Regolith's init or a direct picom) with the shell's word rules, works out the picom backend and settings it really gets (the init's configuration choice and software fallback, picom's own search and libconfig's reading of the file with its overrides and includes, `doctor_core::picom`, then the command line), and judges a `glx` start against the renderer of screen 0 that the X server's log, SES-003's driver rule, `/sys/class/drm` and the DMI files tell, with guided fixes that append the init's own settings in the home.
+
 ## The Xresources resolver
 
 `doctor_core::xres` computes the X resources each Regolith session ends up with from the files alone; it starts no program and never asks a running session. Both sessions read the same files through different machinery, so each is modelled on its own:

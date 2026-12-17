@@ -1,6 +1,6 @@
 //! The session checks: how each Regolith session is assembled before the
 //! window manager draws anything (environment, autostart, applications,
-//! portals, notifications, polkit, crash reports, input).
+//! portals, notifications, polkit, crash reports, input, the compositor).
 //!
 //! Every check works from [`doctor_core::session`]'s model of the
 //! sessions that exist: a root with no Regolith session package gives no
@@ -13,6 +13,7 @@ mod dm;
 mod env_vars;
 #[cfg(test)]
 mod fixture;
+mod glx;
 mod input;
 mod launch;
 mod notify;
@@ -132,6 +133,9 @@ session_checks! {
     /// LNCH-004: application folders the session's XDG_DATA_DIRS leaves
     /// out. See `docs/checks/LNCH-004.md`.
     DataDirs = Lnch 4, BOTH, Guided, "Application folders the session's XDG_DATA_DIRS leaves out", launch::data_dirs, fixes: launch::data_dirs_fixes;
+    /// COMP-001: picom's GLX backend where the renderer of screen 0
+    /// cannot carry it. See `docs/checks/COMP-001.md`.
+    GlxCompositor = Comp 1, I3, Guided, "GLX compositor on a machine where it misbehaves", glx::run, fixes: glx::fixes;
     /// COMP-002: a second compositor in autostart. See
     /// `docs/checks/COMP-002.md`.
     SecondCompositor = Comp 2, BOTH, Auto, "A second compositor starts from the distribution's autostart", compositor::second, fixes: compositor::second_fixes;
@@ -293,7 +297,7 @@ mod tests {
     }
 
     #[test]
-    fn twenty_checks() {
+    fn twenty_one_checks() {
         let ids: Vec<String> = checks().iter().map(|c| c.info().id.to_string()).collect();
         assert_eq!(
             ids,
@@ -313,6 +317,7 @@ mod tests {
                 "LNCH-002",
                 "LNCH-003",
                 "LNCH-004",
+                "COMP-001",
                 "COMP-002",
                 "COMP-003",
                 "NOTIF-001",

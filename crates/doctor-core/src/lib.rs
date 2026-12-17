@@ -51,6 +51,8 @@
 //!   without running them: their resource calls and the programs a shell
 //!   script runs unguarded.
 //! - [`kanshi`]: monitor profiles, judged the way kanshi reads them.
+//! - [`picom`]: picom's configuration file, found and read the way picom
+//!   reads it (libconfig's grammar, overrides and includes).
 //! - [`program`]: the program a command line starts, found inside the root.
 //! - [`invocation`]: what the doctor's programs share about their options:
 //!   the home a run inspects and the commands they print.
@@ -116,6 +118,7 @@ pub mod markup;
 pub mod md5;
 pub mod openpgp;
 pub mod os_release;
+pub mod picom;
 pub mod probe;
 pub mod program;
 pub mod redact;

@@ -9,7 +9,7 @@ use doctor_core::session::desktop::{KeyFile, exec_program, unescape};
 use doctor_core::session::programs::{self, Resolution};
 use doctor_core::session::{SessionType, Spec, abrt, apport, coredump, join, pam};
 use doctor_core::utc::Utc;
-use doctor_core::{CheckError, Evidence, FileKind, Finding, FsError, Session, Severity};
+use doctor_core::{CheckError, Evidence, FileKind, Finding, FsError, RootFs, Session, Severity};
 
 use super::{
     AccountsSession, CrashReports, Grouped, LinkedState, NvidiaSway, Oomd, PolkitAgent,
@@ -258,6 +258,21 @@ pub(super) fn files(world: &World) -> Result<Vec<Finding>, CheckError> {
 /// The resource that makes the sway session start with `--unsupported-gpu`.
 const UNSUPPORTED_GPU: &str = "regolith.sway.unsupported_gpu";
 
+/// Whether the proprietary NVIDIA driver is loaded, with the evidence:
+/// `/sys/module/nvidia` when it is a directory, otherwise the first line
+/// of `/proc/modules` that starts with `nvidia `. SES-003's rule; COMP-001
+/// shares it.
+pub(super) fn nvidia_loaded(fs: &RootFs) -> Result<Option<Evidence>, CheckError> {
+    if fs.kind("/sys/module/nvidia")? == FileKind::Dir {
+        return Ok(Some(Evidence::file("/sys/module/nvidia")));
+    }
+    let modules = fs.read_to_string("/proc/modules")?.unwrap_or_default();
+    Ok(modules
+        .lines()
+        .position(|l| l.starts_with("nvidia "))
+        .map(|i| at("/proc/modules", Some(i as u32 + 1))))
+}
+
 /// SES-003.
 pub(super) fn nvidia(world: &World) -> Result<Vec<Finding>, CheckError> {
     let fs = &world.inputs.fs;
@@ -267,16 +282,7 @@ pub(super) fn nvidia(world: &World) -> Result<Vec<Finding>, CheckError> {
     let Some(xresources) = world.inputs.in_home(".config/regolith3/Xresources") else {
         return Ok(Vec::new());
     };
-    let evidence = if fs.kind("/sys/module/nvidia")? == FileKind::Dir {
-        Some(Evidence::file("/sys/module/nvidia"))
-    } else {
-        let modules = fs.read_to_string("/proc/modules")?.unwrap_or_default();
-        modules
-            .lines()
-            .position(|l| l.starts_with("nvidia "))
-            .map(|i| at("/proc/modules", Some(i as u32 + 1)))
-    };
-    let Some(evidence) = evidence else {
+    let Some(evidence) = nvidia_loaded(fs)? else {
         return Ok(Vec::new());
     };
     let text = fs.read_to_string(&xresources)?.unwrap_or_default();
