@@ -377,6 +377,29 @@ pub struct Statement {
     pub in_block: bool,
     /// Whether it opens a block.
     pub opens: bool,
+    /// The variables the window manager replaces in it, as indexes into
+    /// [`Config::variables`] (the definition in force where it is read), in
+    /// the order they first replace. The name a `set` or
+    /// `set_from_resource` line defines is not a use of that line.
+    pub uses: Vec<usize>,
+}
+
+/// A sway startup command: a top-level `exec` or `exec_always` line, which
+/// sway queues while it reads the configuration and runs once the whole
+/// configuration is read, replacing its variables again with the values
+/// they have then.
+#[derive(Debug, Clone)]
+pub struct Startup {
+    /// The file, as an index into [`Config::files`].
+    pub file: usize,
+    /// The line, as an index into the file's lines.
+    pub line: usize,
+    /// The command as it runs: the variables replaced with their final
+    /// values.
+    pub command: String,
+    /// The names (without `$`) replaced in it with their final values, each
+    /// once, in order.
+    pub names: Vec<String>,
 }
 
 /// The configuration of one session.
@@ -413,6 +436,10 @@ pub struct Config {
     /// the shipped partials it turns off.
     #[serde(skip)]
     pub switch_offs: Vec<partials::InForce>,
+    /// sway's startup commands, as they run once the configuration is read
+    /// (empty for i3, which runs an `exec` line as it reads it).
+    #[serde(skip)]
+    pub startup: Vec<Startup>,
 }
 
 impl Config {
@@ -431,6 +458,7 @@ impl Config {
             execs: Vec::new(),
             statements: Vec::new(),
             switch_offs: Vec::new(),
+            startup: Vec::new(),
         }
     }
 
@@ -719,6 +747,7 @@ impl World {
             config,
             read: HashSet::new(),
             table: Table::default(),
+            startup: Vec::new(),
         };
         let real = fs.canonical(root).ok().flatten();
         walker.read.extend(real.clone());
@@ -732,6 +761,7 @@ impl World {
             replaces: Vec::new(),
             bytes,
         }]);
+        walker.run_startup();
         let mut config = walker.config;
         link_same_keys(&mut config, wm);
         config
@@ -785,6 +815,8 @@ struct Walker<'a> {
     config: Config,
     read: HashSet<PathBuf>,
     table: Table,
+    /// sway's startup commands queued so far, as (file, line).
+    startup: Vec<(usize, usize)>,
 }
 
 impl Walker<'_> {
@@ -831,13 +863,21 @@ impl Walker<'_> {
                 // i3 replaces the variables of the whole file before it
                 // reads any statement, so what the file includes later
                 // does not reach its own lines.
-                let expanded: Vec<Vec<String>> = files
+                let expanded: Vec<Vec<(String, Vec<usize>)>> = files
                     .iter()
                     .map(|&file| {
-                        self.config.files[file]
-                            .lines
-                            .iter()
-                            .map(|line| self.table.expand_i3(line.text.trim()))
+                        let lines = &self.config.files[file].lines;
+                        (0..lines.len())
+                            .map(|index| {
+                                let line = &lines[index];
+                                let text = line.text.trim();
+                                let uses = if line.comment || line.is_blank() {
+                                    Vec::new()
+                                } else {
+                                    self.line_uses(file, index, text)
+                                };
+                                (self.table.expand_i3(text), uses)
+                            })
                             .collect()
                     })
                     .collect();
@@ -871,6 +911,61 @@ impl Walker<'_> {
                 }),
             ),
             _ => (default.to_owned(), true, None),
+        }
+    }
+
+    /// The variables a line uses where it is read, as indexes into the
+    /// variables defined so far (the definition in force), in the order they
+    /// first replace: the names the window manager's replacement finds in
+    /// the line as written. A `set` or `set_from_resource` line uses the
+    /// names in what follows the name it defines, never its own definition.
+    fn line_uses(&self, file: usize, index: usize, text: &str) -> Vec<usize> {
+        let (keyword, rest) = first_word(text);
+        let scanned = if keyword.eq_ignore_ascii_case("set")
+            || keyword.eq_ignore_ascii_case("set_from_resource")
+        {
+            match first_word(rest) {
+                (name, value) if name.starts_with('$') => value,
+                _ => text,
+            }
+        } else {
+            text
+        };
+        let names = match self.wm {
+            Wm::I3 => self.table.uses_i3(scanned),
+            Wm::Sway => self.table.uses_sway(scanned),
+        };
+        let first = self.config.files[file].lines[index].first;
+        names
+            .iter()
+            .filter_map(|name| {
+                self.config.variables.iter().rposition(|v| {
+                    name.strip_prefix('$') == Some(v.name.as_str())
+                        && !(v.file == file && v.origin.line == first)
+                })
+            })
+            .collect()
+    }
+
+    /// sway: the queued startup commands, their variables replaced with the
+    /// values the whole configuration leaves.
+    fn run_startup(&mut self) {
+        for (file, line) in std::mem::take(&mut self.startup) {
+            let raw = split_args(self.config.files[file].lines[line].text.trim()).join(" ");
+            let expanded = self.table.expand_sway(&raw);
+            let command = split_args(&expanded).get(1..).unwrap_or_default().join(" ");
+            let names = self
+                .table
+                .uses_sway(&raw)
+                .into_iter()
+                .map(|n| n.trim_start_matches('$').to_owned())
+                .collect();
+            self.config.startup.push(Startup {
+                file,
+                line,
+                command,
+                names,
+            });
         }
     }
 
@@ -972,8 +1067,9 @@ impl Walker<'_> {
     }
 
     /// Reads the statements of a file in order. `expanded` holds i3's
-    /// replaced text of every line; sway replaces line by line.
-    fn statements(&mut self, file: usize, expanded: Option<Vec<String>>) {
+    /// replaced text of every line with the variables it uses; sway
+    /// replaces line by line.
+    fn statements(&mut self, file: usize, expanded: Option<Vec<(String, Vec<usize>)>>) {
         let lines = self.config.files[file].lines.clone();
         let significant: Vec<usize> = (0..lines.len())
             .filter(|&i| !lines[i].comment && !lines[i].is_blank())
@@ -996,12 +1092,22 @@ impl Walker<'_> {
                 .is_some_and(|&next| lines[next].text.trim() == "{");
             let opens = raw.ends_with('{') || brace_next;
             let top = stack.is_empty();
-            let text = match &expanded {
+            let (text, uses) = match &expanded {
                 Some(texts) => texts[index].clone(),
-                None => self.expand_sway(file, index, raw, top && !opens),
+                None => {
+                    let uses = self.line_uses(file, index, raw);
+                    (self.expand_sway(file, index, raw, top && !opens), uses)
+                }
             };
             let (keyword, rest) = first_word(&text);
             let keyword = keyword.to_ascii_lowercase();
+            if self.wm == Wm::Sway
+                && top
+                && !opens
+                && matches!(keyword.as_str(), "exec" | "exec_always")
+            {
+                self.startup.push((file, index));
+            }
             self.config.statements.push(Statement {
                 file,
                 line: index,
@@ -1009,6 +1115,7 @@ impl Walker<'_> {
                 text: text.clone(),
                 in_block: !top,
                 opens,
+                uses,
             });
             if opens {
                 skip_brace = brace_next;

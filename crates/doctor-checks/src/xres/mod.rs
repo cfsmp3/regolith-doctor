@@ -13,7 +13,7 @@ mod look;
 mod mangled;
 mod workspaces;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::ops::Range;
 use std::rc::Rc;
 
@@ -245,6 +245,22 @@ impl Facts {
     ) -> BTreeMap<String, std::collections::BTreeSet<String>> {
         catalogue::directive_variables(&cx.fs, self.home.as_ref(), session)
     }
+}
+
+/// The resource lines XRES-001 reports (keys nothing installed reads), as
+/// (session, path, line): CFG-013 leaves those keys to it.
+pub(crate) fn unread_key_lines(cx: &Context) -> HashSet<(Session, String, u32)> {
+    let mut out = HashSet::new();
+    for proposal in keys::unknown(cx).unwrap_or_default() {
+        for session in &proposal.finding.sessions {
+            for evidence in &proposal.finding.evidence {
+                if let (Some(path), Some(line)) = (&evidence.path, evidence.line) {
+                    out.insert((*session, path.clone(), line));
+                }
+            }
+        }
+    }
+    out
 }
 
 /// A finding with its sessions, one piece of evidence and one fix.
