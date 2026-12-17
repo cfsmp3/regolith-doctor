@@ -77,6 +77,7 @@ docs![
     "LNCH-001",
     "LNCH-002",
     "LNCH-003",
+    "LNCH-004",
     "LOOK-001",
     "LOOK-002",
     "LOOK-003",
@@ -101,6 +102,8 @@ docs![
     "PKG-013",
     "PORT-001",
     "PORT-002",
+    "PORT-003",
+    "PORT-004",
     "PWR-001",
     "PWR-002",
     "PWR-003",
@@ -214,6 +217,6 @@ mod tests {
         sorted.sort_unstable();
         sorted.dedup();
         assert_eq!(ids, sorted);
-        assert_eq!(ids.len(), 112);
+        assert_eq!(ids.len(), 115);
     }
 }

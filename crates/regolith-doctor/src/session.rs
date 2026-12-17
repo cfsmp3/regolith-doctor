@@ -77,6 +77,17 @@ struct PortalsDoc {
     settings: Vec<String>,
     /// Every configuration file consulted, in order.
     configs: Vec<String>,
+    /// The portal frontend.
+    frontend: FrontendDoc,
+    /// The configuration files an xdg-desktop-portal older than 1.17
+    /// ignores, in the order 1.17 would read them; empty otherwise.
+    ignored: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct FrontendDoc {
+    version: Option<String>,
+    reads_configuration: bool,
 }
 
 #[derive(Serialize)]
@@ -179,6 +190,11 @@ fn session_doc(
             interfaces,
             settings: portals.choices["Settings"].backends.clone(),
             configs: portals.configs.iter().map(|c| c.path.clone()).collect(),
+            frontend: FrontendDoc {
+                version: portals.frontend.version.clone(),
+                reads_configuration: portals.frontend.reads_configuration,
+            },
+            ignored: portals.ignored.clone(),
         },
         notifications,
     })
@@ -267,9 +283,19 @@ fn print_text(doc: &Doc) {
                 println!("      shadows {shadowed}");
             }
         }
-        match &s.portals.config {
-            Some(config) => println!("  portals: configuration {config}"),
-            None => println!("  portals: no configuration file, UseIn fallback"),
+        let frontend = &s.portals.frontend;
+        match (&s.portals.config, frontend.reads_configuration) {
+            (_, false) => {
+                println!(
+                    "  portals: xdg-desktop-portal {} reads no configuration file; backends chosen by UseIn",
+                    frontend.version.as_deref().unwrap_or("unknown")
+                );
+                for path in &s.portals.ignored {
+                    println!("    ignored: {path}");
+                }
+            }
+            (Some(config), true) => println!("  portals: configuration {config}"),
+            (None, true) => println!("  portals: no configuration file, UseIn fallback"),
         }
         for (iface, backend) in &s.portals.interfaces {
             println!("    {iface}: {}", backend.as_deref().unwrap_or("none"));

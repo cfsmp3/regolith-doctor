@@ -20,7 +20,7 @@ The doctor works from its model of each Regolith session that is installed (see 
 - a chosen backend whose `.portal` file names a D-Bus service no service file provides (requests time out), at the `.portal` file;
 - an interface for which every backend the configuration names has no `.portal` file, so the choice falls back to `UseIn` or `gtk`, or nothing serves it, at the first configuration line naming them.
 
-A user `portals.conf` (`~/.config/xdg-desktop-portal/portals.conf` or `~/.local/share/xdg-desktop-portal/portals.conf`) consulted before Regolith's `regolith-portals.conf` or `regolith-wayland-portals.conf` is also one warning: its answers replace Regolith's. Findings are merged across sessions.
+A user `portals.conf` (`~/.config/xdg-desktop-portal/portals.conf` or `~/.local/share/xdg-desktop-portal/portals.conf`) consulted before Regolith's `regolith-portals.conf` or `regolith-wayland-portals.conf` is also one warning: its answers replace Regolith's. Findings are merged across sessions. With an xdg-desktop-portal older than 1.17, whose 1.16 rules read no configuration file (see PORT-004), the missing-service rule judges the backends those rules choose, and the rules about configuration files (absent backends named, a user `portals.conf` ahead of Regolith's) report nothing.
 
 ## Fix
 

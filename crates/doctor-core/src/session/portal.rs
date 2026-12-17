@@ -24,12 +24,42 @@
 //!   `UseIn` names a desktop of the list serves, in desktop order then by
 //!   name; failing that, the `gtk` backend as a last resort.
 //! - D-Bus service files play no part in the choice.
+//!
+//! Those are the rules of xdg-desktop-portal 1.17 and later. The frontend
+//! is the installed `xdg-desktop-portal` package; when its version is
+//! older than 1.17 (in the package database's own order) the 1.16 rules
+//! apply instead, which read no configuration file:
+//!
+//! - Backends load from `/usr/share/xdg-desktop-portal/portals` only, and
+//!   only from files with `DBusName`, `Interfaces` (every entry a valid
+//!   interface name under `org.freedesktop.impl.portal.`) and `UseIn`.
+//! - They are ordered by the first desktop of the session's list their
+//!   `UseIn` names (case ignored; none last), then by file name.
+//! - Per interface, the first backend in that order that lists it and
+//!   whose `UseIn` names a desktop of the list, the desktops tried in
+//!   order; failing that, the first backend that lists it at all.
+//!   `Settings` takes every backend that lists it, in that order.
+//!
+//! The configuration files the 1.17 rules would consult are then kept as
+//! ignored.
 
+use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
 use super::desktop::{KeyFile, string_list};
 use super::{DEFAULT_CONFIG_DIRS, DEFAULT_DATA_DIRS, Inputs, SessionModel};
+use crate::installed::PackageSystem;
 use crate::rootfs::{FileKind, FsError};
+use crate::{rpmdb, version::Version};
+
+/// The frontend's package.
+pub const FRONTEND_PACKAGE: &str = "xdg-desktop-portal";
+
+/// The first frontend release that reads configuration files.
+pub const CONFIGURATION_RELEASE: &str = "1.17";
+
+/// The one backend directory the 1.16 rules read.
+pub const LEGACY_PORTAL_DIR: &str = "/usr/share/xdg-desktop-portal/portals";
 
 /// The interfaces the doctor judges, by their short names.
 pub const INTERFACES: [&str; 9] = [
@@ -96,6 +126,8 @@ pub enum Via {
     UseIn,
     /// The last-resort fallback.
     LastResort,
+    /// The 1.16 rules.
+    Legacy,
     /// Nothing serves it.
     Nothing,
 }
@@ -121,15 +153,64 @@ impl Choice {
     }
 }
 
+/// The portal frontend.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Frontend {
+    /// The installed `xdg-desktop-portal` package's version; `None` when it
+    /// is not installed.
+    pub version: Option<String>,
+    /// Whether it reads configuration files: `false` for a release older
+    /// than 1.17, whose 1.16 rules then apply.
+    pub reads_configuration: bool,
+}
+
+impl Frontend {
+    /// The root's frontend.
+    pub fn of(inputs: &Inputs) -> Frontend {
+        let version = inputs
+            .installed
+            .get(FRONTEND_PACKAGE)
+            .filter(|v| !v.is_empty())
+            .cloned();
+        let legacy = version
+            .as_deref()
+            .is_some_and(|v| older_than(inputs.system, v, CONFIGURATION_RELEASE));
+        Frontend {
+            version,
+            reads_configuration: !legacy,
+        }
+    }
+}
+
+/// Whether a package version is older than `bound` in the package
+/// database's order: rpm's on an rpm system, dpkg's otherwise (where a
+/// text dpkg's syntax rejects compares byte by byte).
+pub fn older_than(system: PackageSystem, version: &str, bound: &str) -> bool {
+    let order = match system {
+        PackageSystem::Rpm => rpmdb::evrcmp(version, bound),
+        PackageSystem::Dpkg => match (Version::parse(version), Version::parse(bound)) {
+            (Ok(a), Ok(b)) => a.cmp(&b),
+            _ => version.as_bytes().cmp(bound.as_bytes()),
+        },
+    };
+    order == Ordering::Less
+}
+
 /// What the doctor works out about a session's portals.
 #[derive(Debug, Clone)]
 pub struct Portals {
-    /// The configuration files consulted, in order.
+    /// The configuration files consulted, in order (none under the 1.16
+    /// rules).
     pub configs: Vec<Config>,
     /// The backends, by name.
     pub backends: BTreeMap<String, Backend>,
     /// The choice per judged interface.
     pub choices: BTreeMap<&'static str, Choice>,
+    /// The frontend.
+    pub frontend: Frontend,
+    /// Under the 1.16 rules, the configuration files the 1.17 rules would
+    /// consult, in order; empty otherwise.
+    pub ignored: Vec<String>,
 }
 
 impl Portals {
@@ -222,8 +303,29 @@ pub fn configs(inputs: &Inputs, model: &SessionModel) -> Result<Vec<Config>, FsE
     Ok(out)
 }
 
-/// Works out a session's portals.
+/// Works out a session's portals under the rules its frontend follows.
 pub fn evaluate(inputs: &Inputs, model: &SessionModel) -> Result<Portals, FsError> {
+    let current = evaluate_current(inputs, model)?;
+    if current.frontend.reads_configuration {
+        return Ok(current);
+    }
+    let backends = legacy_backends(inputs)?;
+    let choices = INTERFACES
+        .iter()
+        .map(|&iface| (iface, legacy_choose(iface, &backends, &model.desktops)))
+        .collect();
+    Ok(Portals {
+        configs: Vec::new(),
+        backends,
+        choices,
+        ignored: current.configs.iter().map(|c| c.path.clone()).collect(),
+        frontend: current.frontend,
+    })
+}
+
+/// Works out a session's portals under the 1.17 rules, whatever the
+/// frontend; `ignored` stays empty.
+pub fn evaluate_current(inputs: &Inputs, model: &SessionModel) -> Result<Portals, FsError> {
     let backends = backends(inputs)?;
     let configs = configs(inputs, model)?;
     let choices = INTERFACES
@@ -234,7 +336,122 @@ pub fn evaluate(inputs: &Inputs, model: &SessionModel) -> Result<Portals, FsErro
         configs,
         backends,
         choices,
+        frontend: Frontend::of(inputs),
+        ignored: Vec::new(),
     })
+}
+
+/// Whether a text is a D-Bus interface name: two or more dot-separated
+/// elements of ASCII letters, digits and `_`, none starting with a digit,
+/// 255 bytes at most.
+fn is_interface_name(name: &str) -> bool {
+    name.len() <= 255
+        && name.contains('.')
+        && name.split('.').all(|element| {
+            element.bytes().next().is_some_and(|c| !c.is_ascii_digit())
+                && element
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || c == b'_')
+        })
+}
+
+/// The backends the 1.16 rules load: the `.portal` files of
+/// [`LEGACY_PORTAL_DIR`] with `DBusName`, valid `Interfaces` under
+/// [`PREFIX`] and `UseIn`.
+pub fn legacy_backends(inputs: &Inputs) -> Result<BTreeMap<String, Backend>, FsError> {
+    let mut out = BTreeMap::new();
+    for file in inputs.fs.read_dir(LEGACY_PORTAL_DIR)? {
+        let Some(name) = file.strip_suffix(".portal") else {
+            continue;
+        };
+        let path = super::join(LEGACY_PORTAL_DIR, &file);
+        let Some(bytes) = inputs.fs.read(&path)? else {
+            continue;
+        };
+        let keys = KeyFile::parse_group(&bytes, "portal");
+        if !keys.valid {
+            continue;
+        }
+        let dbus_name = keys
+            .get("DBusName")
+            .map(|e| e.value.trim().to_owned())
+            .filter(|n| !n.is_empty());
+        let (Some(dbus_name), Some(interfaces), Some(use_in)) =
+            (dbus_name, keys.list("Interfaces"), keys.list("UseIn"))
+        else {
+            continue;
+        };
+        if !interfaces
+            .iter()
+            .all(|i| is_interface_name(i) && i.starts_with(PREFIX))
+        {
+            continue;
+        }
+        out.insert(
+            name.to_owned(),
+            Backend {
+                name: name.to_owned(),
+                path,
+                dbus_name: Some(dbus_name),
+                interfaces,
+                use_in,
+            },
+        );
+    }
+    Ok(out)
+}
+
+/// The backends in the 1.16 order: the index of the first desktop of the
+/// list their `UseIn` names (case ignored; none last), then file name,
+/// bytewise.
+fn legacy_ordered<'a>(
+    backends: &'a BTreeMap<String, Backend>,
+    desktops: &[String],
+) -> Vec<&'a Backend> {
+    let rank = |b: &Backend| {
+        desktops
+            .iter()
+            .position(|d| b.use_in.iter().any(|u| u.eq_ignore_ascii_case(d)))
+            .unwrap_or(usize::MAX)
+    };
+    let file = |b: &Backend| b.path.rsplit('/').next().unwrap_or_default().to_owned();
+    let mut all: Vec<&Backend> = backends.values().collect();
+    all.sort_by(|a, b| rank(a).cmp(&rank(b)).then_with(|| file(a).cmp(&file(b))));
+    all
+}
+
+/// The choice for one interface under the 1.16 rules.
+pub fn legacy_choose(
+    iface: &str,
+    backends: &BTreeMap<String, Backend>,
+    desktops: &[String],
+) -> Choice {
+    let ordered: Vec<&Backend> = legacy_ordered(backends, desktops)
+        .into_iter()
+        .filter(|b| b.implements(iface))
+        .collect();
+    let chosen: Vec<String> = if iface == "Settings" {
+        ordered.iter().map(|b| b.name.clone()).collect()
+    } else {
+        let by_desktop = desktops.iter().find_map(|d| {
+            ordered
+                .iter()
+                .find(|b| b.use_in.iter().any(|u| u.eq_ignore_ascii_case(d)))
+        });
+        by_desktop
+            .or_else(|| ordered.first())
+            .map(|b| vec![b.name.clone()])
+            .unwrap_or_default()
+    };
+    Choice {
+        via: if chosen.is_empty() {
+            Via::Nothing
+        } else {
+            Via::Legacy
+        },
+        backends: chosen,
+        named: Vec::new(),
+    }
 }
 
 /// The backends in the order `*` and the `UseIn` fallback try them: the
@@ -515,6 +732,152 @@ mod tests {
             &x11,
         );
         assert_eq!(skipped.backend(), Some("gtk"));
+    }
+
+    #[test]
+    fn versions_compare_in_the_databases_order() {
+        let dpkg = PackageSystem::Dpkg;
+        assert!(older_than(dpkg, "1.16.0-2", CONFIGURATION_RELEASE));
+        assert!(older_than(dpkg, "1.16.99-1", CONFIGURATION_RELEASE));
+        assert!(!older_than(dpkg, "1.17.0-1", CONFIGURATION_RELEASE));
+        assert!(!older_than(dpkg, "1:1.16.0-1", CONFIGURATION_RELEASE));
+        // Not a string comparison: 1.9 is older, 1.100 is not.
+        assert!(older_than(dpkg, "1.9.0-1", CONFIGURATION_RELEASE));
+        assert!(!older_than(dpkg, "1.100.0-1", CONFIGURATION_RELEASE));
+        let rpm = PackageSystem::Rpm;
+        assert!(older_than(rpm, "1.16.0-3.fc38", CONFIGURATION_RELEASE));
+        assert!(!older_than(rpm, "1.20.3-1.fc44", CONFIGURATION_RELEASE));
+        assert!(!older_than(rpm, "1:1.16.0-1.fc38", CONFIGURATION_RELEASE));
+    }
+
+    #[test]
+    fn interface_names() {
+        assert!(is_interface_name("org.freedesktop.impl.portal.FileChooser"));
+        for bad in ["org", "org..x", "org.1x", "org.x-y", ".org.x", "org.x."] {
+            assert!(!is_interface_name(bad), "{bad}");
+        }
+        assert!(!is_interface_name(&format!("a.{}", "b".repeat(254))));
+    }
+
+    #[test]
+    fn the_1_16_rules() {
+        let b = |name: &str, ifaces: &[&str], use_in: &[&str]| backend(name, ifaces, use_in);
+        let backends: BTreeMap<String, Backend> = [
+            b("gtk", &["FileChooser", "Settings", "Print"], &["gnome"]),
+            b("gnome-keyring", &["Secret", "Settings"], &["GNOME"]),
+            b("gnome", &["Settings", "Screenshot"], &["gnome"]),
+            b("zzz", &["Print", "Inhibit"], &["elsewhere"]),
+            b("aaa", &["Inhibit"], &["nowhere"]),
+            b("wlr", &["ScreenCast"], &["wlroots", "sway"]),
+        ]
+        .into_iter()
+        .collect();
+        let x11 = desktops("Regolith:GNOME-Flashback:GNOME");
+        let pick = |iface| legacy_choose(iface, &backends, &x11);
+        assert_eq!(pick("FileChooser").backends, ["gtk"]);
+        assert_eq!(pick("FileChooser").via, Via::Legacy);
+        // UseIn ignores case; ties go by file name, so gnome-keyring.portal
+        // comes before gnome.portal.
+        assert_eq!(pick("Settings").backends, ["gnome-keyring", "gnome", "gtk"]);
+        // A desktop match first, then any backend (not gtk) by file name.
+        assert_eq!(pick("Print").backend(), Some("gtk"));
+        assert_eq!(pick("Inhibit").backend(), Some("aaa"));
+        assert_eq!(pick("ScreenCast").backend(), Some("wlr"));
+        assert_eq!(pick("Notification").via, Via::Nothing);
+        assert_eq!(pick("Notification").backends, Vec::<String>::new());
+        // An earlier desktop wins over a later one.
+        let wl = desktops("Regolith-Wayland:sway:GNOME");
+        let mut both = backends.clone();
+        both.extend([b("wlr2", &["Screenshot"], &["sway"])]);
+        assert_eq!(
+            legacy_choose("Screenshot", &both, &wl).backend(),
+            Some("wlr2")
+        );
+    }
+
+    #[test]
+    fn an_old_frontend_reads_one_directory_and_no_configuration() {
+        use super::super::tests::{read_inputs, sway_tree};
+        let tree = sway_tree();
+        let dir = "/usr/share/xdg-desktop-portal/portals";
+        tree.file(
+            "/var/lib/dpkg/status",
+            "Package: regolith-session-sway\nStatus: install ok installed\nArchitecture: all\nVersion: 1.0\n\nPackage: xdg-desktop-portal\nStatus: install ok installed\nArchitecture: amd64\nVersion: 1.16.0-2\n\n",
+        )
+        .file(
+            &format!("{dir}/gtk.portal"),
+            "[portal]\nDBusName=org.freedesktop.impl.portal.desktop.gtk\nInterfaces=org.freedesktop.impl.portal.FileChooser;org.freedesktop.impl.portal.Settings;\nUseIn=gnome\n",
+        )
+        .file(
+            &format!("{dir}/nouse.portal"),
+            "[portal]\nDBusName=org.example.nouse\nInterfaces=org.freedesktop.impl.portal.FileChooser;\n",
+        )
+        .file(
+            &format!("{dir}/nobus.portal"),
+            "[portal]\nInterfaces=org.freedesktop.impl.portal.FileChooser;\nUseIn=sway\n",
+        )
+        .file(
+            &format!("{dir}/foreign.portal"),
+            "[portal]\nDBusName=org.example.foreign\nInterfaces=org.freedesktop.impl.portal.FileChooser;org.example.Other;\nUseIn=sway\n",
+        )
+        .file(
+            &format!("{dir}/bad.portal"),
+            "[portal]\nDBusName=org.example.bad\nInterfaces=org.freedesktop.impl.portal.File-Chooser;\nUseIn=sway\n",
+        )
+        .file(
+            "/usr/local/share/xdg-desktop-portal/portals/local.portal",
+            "[portal]\nDBusName=org.example.local\nInterfaces=org.freedesktop.impl.portal.FileChooser;\nUseIn=sway\n",
+        )
+        .file(
+            "/home/user/.local/share/xdg-desktop-portal/portals/user.portal",
+            "[portal]\nDBusName=org.example.user\nInterfaces=org.freedesktop.impl.portal.FileChooser;\nUseIn=sway\n",
+        )
+        .file(
+            "/usr/share/xdg-desktop-portal/regolith-wayland-portals.conf",
+            "[preferred]\ndefault=user\n",
+        )
+        .file(
+            "/home/user/.config/xdg-desktop-portal/portals.conf",
+            "[preferred]\ndefault=local\n",
+        );
+        let inputs = read_inputs(&tree, Some("/home/user"), None);
+        let model = super::super::SessionModel::build(&inputs, &super::super::SPECS[1]).unwrap();
+        let portals = evaluate(&inputs, &model).unwrap();
+        assert_eq!(
+            portals.frontend,
+            Frontend {
+                version: Some("1.16.0-2".to_owned()),
+                reads_configuration: false
+            }
+        );
+        assert_eq!(portals.backends.keys().collect::<Vec<_>>(), ["gtk"]);
+        assert!(portals.configs.is_empty() && portals.fallback());
+        assert_eq!(
+            portals.ignored,
+            [
+                "/home/user/.config/xdg-desktop-portal/portals.conf",
+                "/usr/share/xdg-desktop-portal/regolith-wayland-portals.conf"
+            ]
+        );
+        assert_eq!(portals.choices["FileChooser"].backend(), Some("gtk"));
+        assert_eq!(portals.choices["Settings"].backends, ["gtk"]);
+        // The 1.17 rules on the same tree.
+        let current = evaluate_current(&inputs, &model).unwrap();
+        assert!(!current.frontend.reads_configuration && current.ignored.is_empty());
+        assert_eq!(current.choices["FileChooser"].backend(), Some("local"));
+        // 1.17 reads the configuration; without the package the 1.17
+        // rules stay too.
+        for status in [
+            "Package: regolith-session-sway\nStatus: install ok installed\nArchitecture: all\nVersion: 1.0\n\nPackage: xdg-desktop-portal\nStatus: install ok installed\nArchitecture: amd64\nVersion: 1.17.0-1\n\n",
+            "Package: regolith-session-sway\nStatus: install ok installed\nArchitecture: all\nVersion: 1.0\n\n",
+        ] {
+            tree.file("/var/lib/dpkg/status", status);
+            let inputs = read_inputs(&tree, Some("/home/user"), None);
+            let portals = evaluate(&inputs, &model).unwrap();
+            assert!(portals.frontend.reads_configuration);
+            assert!(portals.ignored.is_empty());
+            assert_eq!(portals.choices["FileChooser"].backend(), Some("local"));
+        }
     }
 
     #[test]

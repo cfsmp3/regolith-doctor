@@ -11,6 +11,8 @@ mod compositor;
 mod cotenants;
 mod dm;
 mod env_vars;
+#[cfg(test)]
+mod fixture;
 mod input;
 mod launch;
 mod notify;
@@ -127,6 +129,9 @@ session_checks! {
     /// LNCH-003: ilia schema missing or not compiled. See
     /// `docs/checks/LNCH-003.md`.
     IliaSchema = Lnch 3, BOTH, Guided, "ilia GSettings schema missing or not compiled", launch::schema;
+    /// LNCH-004: application folders the session's XDG_DATA_DIRS leaves
+    /// out. See `docs/checks/LNCH-004.md`.
+    DataDirs = Lnch 4, BOTH, Guided, "Application folders the session's XDG_DATA_DIRS leaves out", launch::data_dirs, fixes: launch::data_dirs_fixes;
     /// COMP-002: a second compositor in autostart. See
     /// `docs/checks/COMP-002.md`.
     SecondCompositor = Comp 2, BOTH, Auto, "A second compositor starts from the distribution's autostart", compositor::second, fixes: compositor::second_fixes;
@@ -139,6 +144,12 @@ session_checks! {
     /// PORT-001: portal configuration picks an absent backend. See
     /// `docs/checks/PORT-001.md`.
     PortalBackend = Port 1, BOTH, Guided, "Portal configuration picks a backend that is not installed", portals::backends;
+    /// PORT-003: the backend chosen for an interface cannot serve it in
+    /// the session. See `docs/checks/PORT-003.md`.
+    UnfitBackend = Port 3, BOTH, Guided, "The portal backend chosen for an interface cannot serve it", portals::unfit;
+    /// PORT-004: xdg-desktop-portal older than 1.17 ignores the portal
+    /// configuration. See `docs/checks/PORT-004.md`.
+    LegacyFrontend = Port 4, BOTH, Guided, "xdg-desktop-portal older than 1.17 ignores the portal configuration", portals::legacy;
     /// KBD-005: input method forced for every session. See
     /// `docs/checks/KBD-005.md`.
     InputMethod = Kbd 5, BOTH, ReportOnly, "Input method forced in a way that breaks typing", env_vars::input_method;
@@ -301,10 +312,13 @@ mod tests {
                 "LNCH-001",
                 "LNCH-002",
                 "LNCH-003",
+                "LNCH-004",
                 "COMP-002",
                 "COMP-003",
                 "NOTIF-001",
                 "PORT-001",
+                "PORT-003",
+                "PORT-004",
                 "KBD-005",
                 "INPUT-001"
             ]
