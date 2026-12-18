@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 
 use doctor_core::fix::{Command, Repair};
+use doctor_core::testutil::{Rpm, rpm_database};
 use doctor_core::{Check, Context, Severity};
 
 use super::super::testing::{dpkg, installed};
@@ -620,4 +621,295 @@ fn the_last_page_option_decides() {
     assert!(wofi("-S run"));
     assert!(wofi("--show=drun"));
     assert!(!wofi("--show dmenu"));
+}
+
+// rpm systems (Fedora): packages and recommenders from rpm's database.
+
+const DB: &str = "/usr/lib/sysimage/rpm/rpmdb.sqlite";
+
+/// A package of the Regolith COPR that recommends `recommends`.
+fn copr(name: &str, recommends: &[&str]) -> Rpm {
+    Rpm {
+        recommends: recommends.iter().map(|r| (*r).to_owned()).collect(),
+        ..Rpm::regolith(name)
+    }
+}
+
+/// The rpm packages of [`tree`] as Fedora ships them (only the first
+/// alternative of a weak dependency is kept), without the packages named
+/// in `without`, then `extra`.
+fn rpms(without: &[&str], extra: Vec<Rpm>) -> Vec<Rpm> {
+    let provides = |name: &str, provided: &str| Rpm {
+        provides: vec![provided.to_owned()],
+        ..Rpm::regolith(name)
+    };
+    let mut all = vec![
+        copr(
+            "regolith-session-flashback",
+            &[
+                "regolith-i3-i3xrocks",
+                "i3xrocks-time",
+                "regolith-compositor-picom-glx",
+                "regolith-i3-control-center-regolith",
+            ],
+        ),
+        copr("regolith-session-sway", &[]),
+        copr(
+            "regolith-i3-root-config",
+            &[
+                "regolith-i3-i3xrocks",
+                "regolith-i3-ilia",
+                "regolith-i3-compositor",
+                "regolith-i3-control-center-default",
+            ],
+        ),
+        copr(
+            "regolith-sway-root-config",
+            &[
+                "regolith-sway-i3status-rs",
+                "regolith-sway-ilia",
+                "regolith-sway-control-center-default",
+            ],
+        ),
+        copr("regolith-wm-config", &["regolith-wm-base-launchers"]),
+        copr("regolith-wm-base-launchers", &[]),
+        copr("regolith-i3-i3xrocks", &[]),
+        copr("regolith-sway-i3status-rs", &[]),
+        copr("regolith-i3-ilia", &[]),
+        copr("regolith-sway-ilia", &[]),
+        copr("regolith-i3-compositor", &[]),
+        provides("regolith-compositor-picom-glx", "regolith-compositor"),
+        provides(
+            "regolith-i3-control-center-regolith",
+            "regolith-i3-control-center-default",
+        ),
+        provides(
+            "regolith-sway-control-center-regolith",
+            "regolith-sway-control-center-default",
+        ),
+        copr("regolith-control-center", &[]),
+        copr("i3xrocks-time", &[]),
+    ];
+    all.retain(|p| !without.contains(&p.name.as_str()));
+    all.extend(extra);
+    all
+}
+
+/// [`tree`] as a Fedora root: rpm's database at `database` instead of
+/// dpkg's status file.
+fn rpm_tree_at(database: &str, without: &[&str], extra: Vec<Rpm>) -> Tree {
+    let tree = tree();
+    std::fs::remove_file(tree.host("/var/lib/dpkg/status")).unwrap();
+    tree.file("/etc/os-release", "ID=fedora\nVERSION_ID=44\n")
+        .file(database, rpm_database(&rpms(without, extra)));
+    tree
+}
+
+fn rpm_tree(without: &[&str], extra: Vec<Rpm>) -> Tree {
+    rpm_tree_at(DB, without, extra)
+}
+
+#[test]
+fn every_feature_provided_is_quiet_on_rpm() {
+    assert_eq!(MissingProvider.package_system(), None);
+    assert_eq!(rows(&rpm_tree(&[], Vec::new())), []);
+}
+
+#[test]
+fn an_rpm_bar_provider_with_its_recommenders_and_dnf() {
+    let tree = rpm_tree(&["regolith-i3-i3xrocks"], Vec::new());
+    std::fs::remove_file(tree.host("/usr/share/regolith/i3/config.d/70_bar")).unwrap();
+    assert_eq!(
+        rows(&tree),
+        [(
+            "i3".to_owned(),
+            Severity::Warning,
+            vec![s("bar"), s("recommends"), s("recommends")],
+            vec![
+                s("regolith-i3-i3xrocks"),
+                s("regolith-i3-root-config"),
+                s("regolith-session-flashback")
+            ],
+        )]
+    );
+    let found = MissingProvider.fixes(&context(&tree)).unwrap();
+    assert_eq!(
+        found[0].repair,
+        Repair::Command(Command {
+            command: "sudo dnf install regolith-i3-i3xrocks".into(),
+            undo: Some("sudo dnf remove regolith-i3-i3xrocks".into()),
+        })
+    );
+    let evidence = &found[0].finding.evidence;
+    assert_eq!(
+        (evidence[0].path.as_deref(), evidence[0].line),
+        (None, None)
+    );
+    for recommender in &evidence[1..] {
+        assert_eq!(
+            (recommender.path.as_deref(), recommender.line),
+            (Some(DB), None)
+        );
+    }
+    assert!(
+        found[0]
+            .finding
+            .message
+            .contains("regolith-i3-i3xrocks, which usually provides it, is not installed"),
+        "{found:?}"
+    );
+    assert!(
+        found[0].finding.fixes[0]
+            .summary
+            .contains("sudo dnf install")
+    );
+}
+
+#[test]
+fn an_installed_rpm_provider_gets_a_plain_manual_item() {
+    let tree = rpm_tree(
+        &["regolith-i3-i3xrocks"],
+        vec![Rpm::new("regolith-i3-i3xrocks")],
+    );
+    std::fs::remove_file(tree.host("/usr/share/regolith/i3/config.d/70_bar")).unwrap();
+    let found = MissingProvider.fixes(&context(&tree)).unwrap();
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].repair, Repair::None);
+    assert!(
+        found[0]
+            .finding
+            .message
+            .contains("is installed but provides nothing here"),
+        "{found:?}"
+    );
+}
+
+#[test]
+fn rpm_settings_follow_the_installed_application_whatever_its_vendor() {
+    let without_keys = |tree: &Tree| {
+        for wm in ["i3", "sway"] {
+            std::fs::remove_file(tree.host(&format!(
+                "/usr/share/regolith/{wm}/config.d/60_config_keybindings"
+            )))
+            .unwrap();
+        }
+    };
+    let tree = rpm_tree(
+        &["regolith-control-center"],
+        vec![Rpm::new("gnome-control-center")],
+    );
+    without_keys(&tree);
+    let packages: Vec<Vec<Option<String>>> = rows(&tree).into_iter().map(|r| r.3).collect();
+    assert_eq!(
+        packages,
+        [
+            vec![s("regolith-i3-control-center-gnome")],
+            vec![s("regolith-sway-control-center-gnome")],
+        ]
+    );
+    // The sway provider is only recommended through a name it provides.
+    let tree = rpm_tree(
+        &["regolith-control-center"],
+        vec![Rpm::new("regolith-control-center")],
+    );
+    without_keys(&tree);
+    let packages: Vec<Vec<Option<String>>> = rows(&tree).into_iter().map(|r| r.3).collect();
+    assert_eq!(
+        packages,
+        [
+            vec![
+                s("regolith-i3-control-center-regolith"),
+                s("regolith-session-flashback")
+            ],
+            vec![s("regolith-sway-control-center-regolith")],
+        ]
+    );
+    let tree = rpm_tree(&["regolith-control-center"], Vec::new());
+    without_keys(&tree);
+    assert_eq!(rows(&tree), []);
+}
+
+#[test]
+fn rich_and_odd_rpm_recommends() {
+    let tree = rpm_tree(
+        &[
+            "regolith-i3-i3xrocks",
+            "regolith-i3-root-config",
+            "regolith-session-flashback",
+        ],
+        vec![
+            copr("regolith-i3-root-config", &[]),
+            copr("regolith-session-flashback", &[]),
+            copr("a-choice", &["(foo or (bar or regolith-i3-i3xrocks))"]),
+            copr("a-condition", &["(foo if regolith-i3-i3xrocks)"]),
+            copr("a-path", &["/usr/share/regolith-i3-i3xrocks"]),
+            copr(
+                "a-result",
+                &["(regolith-i3-i3xrocks if regolith-session-flashback)"],
+            ),
+            copr("a-result", &["regolith-i3-i3xrocks"]),
+            copr("broken", &["(regolith-i3-i3xrocks or"]),
+        ],
+    );
+    std::fs::remove_file(tree.host("/usr/share/regolith/i3/config.d/70_bar")).unwrap();
+    let packages: Vec<Vec<Option<String>>> = rows(&tree).into_iter().map(|r| r.3).collect();
+    assert_eq!(
+        packages,
+        [vec![
+            s("regolith-i3-i3xrocks"),
+            s("a-choice"),
+            s("a-result")
+        ]]
+    );
+}
+
+#[test]
+fn what_an_rpm_recommends_entry_names() {
+    let p = "regolith-x";
+    for (entry, named) in [
+        ("regolith-x", true),
+        ("regolith-x-extra", false),
+        ("/usr/bin/regolith-x", false),
+        ("(a or (b or regolith-x >= 2))", true),
+        ("(regolith-x if c)", true),
+        ("(a if regolith-x)", false),
+        ("(a if c else regolith-x)", true),
+        ("(regolith-x unless c)", true),
+        ("(a unless regolith-x else b)", false),
+        ("(a unless c else regolith-x)", true),
+        ("(regolith-x and b)", true),
+        ("(b with regolith-x)", true),
+        ("(regolith-x without b)", true),
+        ("(b without regolith-x)", false),
+        ("(regolith-x or", false),
+    ] {
+        assert_eq!(recommends_package(entry, p), named, "{entry}");
+    }
+}
+
+#[test]
+fn the_fallback_database_is_cited_where_it_is() {
+    let legacy = "/var/lib/rpm/rpmdb.sqlite";
+    let tree = rpm_tree_at(legacy, &["regolith-wm-base-launchers"], Vec::new());
+    std::fs::remove_file(tree.host("/usr/share/regolith/common/config.d/15_base_launchers"))
+        .unwrap();
+    let found = MissingProvider.run(&context(&tree)).unwrap();
+    assert_eq!(found.len(), 2, "{found:?}");
+    for finding in &found {
+        assert_eq!(finding.evidence[1].path.as_deref(), Some(legacy));
+        assert_eq!(
+            finding.evidence[1].package.as_deref(),
+            Some("regolith-wm-config")
+        );
+    }
+}
+
+#[test]
+fn an_rpm_root_without_its_database_is_quiet() {
+    let tree = rpm_tree(&[], Vec::new());
+    std::fs::remove_file(tree.host(DB)).unwrap();
+    std::fs::remove_file(tree.host("/usr/share/regolith/i3/config.d/70_bar")).unwrap();
+    assert_eq!(rows(&tree), []);
+    std::fs::create_dir_all(tree.host(DB)).unwrap();
+    assert_eq!(rows(&tree), []);
 }
