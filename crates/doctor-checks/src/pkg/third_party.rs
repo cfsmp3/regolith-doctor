@@ -14,20 +14,51 @@
 //!   to a file that netcat-traditional's file list names: the block runs
 //!   `nc -U`, and traditional netcat has no `-U`.
 //!
+//! On an rpm system (Fedora) the check reads rpm's database and runs while
+//! a package of the Regolith COPR is installed:
+//!
+//! - **Mesa** is every installed package built from the source rpm `mesa`
+//!   (its `SourceRPM` without the version and release; its own name when
+//!   the header has none), so `mesa-compat`, `mesa-demos` and RPM Fusion's
+//!   `mesa-freeworld` builds stay out. `noarch` packages count with the
+//!   architecture of the installed `rpm` package; versions compare as rpm
+//!   compares `[epoch:]version-release`. Two copies of one name and
+//!   architecture at different versions are a split too (PKG-013 reports
+//!   the copies themselves). The evidence is rpm's database file.
+//! - **Netcat** is not judged: every `nc` Fedora ships (nmap-ncat's and
+//!   OpenBSD netcat's) speaks UNIX sockets.
+//!
 //! Another notification daemon is NOTIF-001's, the synaptics driver
 //! INPUT-001's, and two packages owning one file PKG-005's.
 
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
-use doctor_core::installed::{Installed, InstalledSet};
+use doctor_core::installed::{self, Installed, InstalledSet};
+use doctor_core::rpmdb::{self, RpmPackage};
 use doctor_core::wm::{I3_SESSION_PACKAGE, SWAY_SESSION_PACKAGE};
 use doctor_core::{CheckError, Context, Evidence, Finding, Session, Severity, dpkg};
 
-use super::{ThirdParty, at_stanza, is_regolith, of_package, read_status};
+use super::{ThirdParty, at_stanza, is_regolith, is_regolith_rpm, is_rpm, of_package, read_status};
 use crate::data;
 
+/// What the finding advises on a dpkg system.
+const DPKG_ADVICE: &str = "Bring every Mesa package to one version: install the missing ones from the same source as the others (a PPA's Mesa needs all of its packages), or go back to the distribution's Mesa for all of them (`apt policy libgl1-mesa-dri` shows where each version comes from).";
+
+/// What the finding advises on an rpm system.
+const RPM_ADVICE: &str = "Bring every Mesa package to one version: update or reinstall the ones that lag behind from the repository the others come from, or go back to Fedora's Mesa for all of them (`sudo dnf distro-sync 'mesa*'`; `dnf list --installed 'mesa*'` shows each version and its repository).";
+
+/// The name rpm's database gives the package system's own package, whose
+/// architecture `noarch` packages count with.
+const RPM_PACKAGE: &str = "rpm";
+
+/// The architecture rpm writes for packages that suit every machine.
+const NOARCH: &str = "noarch";
+
 pub(super) fn run(cx: &Context) -> Result<Vec<Finding>, CheckError> {
+    if is_rpm(cx)? {
+        return run_rpm(cx);
+    }
     let packages = read_status(cx)?;
     if !packages.iter().any(|p| p.is_present() && is_regolith(p)) {
         return Ok(Vec::new());
@@ -120,11 +151,7 @@ fn mesa_split(
             continue;
         }
         let listed: Vec<&str> = versions.iter().map(|v| written(v)).collect();
-        let message = format!(
-            "Mesa ({arch}) is installed at {} versions, {}: its loader refuses a driver from another build (\"DRI driver not from this Mesa build\"), so the Wayland session may not start and OpenGL programs fail",
-            listed.len(),
-            listed.join(", ")
-        );
+        let message = mesa_message(&arch, &listed);
         let finding = members
             .iter()
             .map(|m| of_package(at_stanza(m.stanza), m.name()).with_note(written(m)))
@@ -133,10 +160,94 @@ fn mesa_split(
                 Finding::with_evidence,
             )
             .with_sessions(sessions)
-            .with_fix(
-                ThirdParty::FIX_CLASS,
-                "Bring every Mesa package to one version: install the missing ones from the same source as the others (a PPA's Mesa needs all of its packages), or go back to the distribution's Mesa for all of them (`apt policy libgl1-mesa-dri` shows where each version comes from).",
-            );
+            .with_fix(ThirdParty::FIX_CLASS, DPKG_ADVICE);
+        findings.push(finding);
+    }
+    findings
+}
+
+/// The message of a Mesa split: the architecture and every version.
+fn mesa_message(arch: &str, versions: &[&str]) -> String {
+    format!(
+        "Mesa ({arch}) is installed at {} versions, {}: its loader refuses a driver from another build (\"DRI driver not from this Mesa build\"), so the Wayland session may not start and OpenGL programs fail",
+        versions.len(),
+        versions.join(", ")
+    )
+}
+
+/// PKG-009 on an rpm system: the Mesa split, from rpm's database, while a
+/// package of the Regolith COPR is installed. Without the database there
+/// is nothing to report.
+fn run_rpm(cx: &Context) -> Result<Vec<Finding>, CheckError> {
+    let Some(database) = rpmdb::locate(&cx.fs)? else {
+        return Ok(Vec::new());
+    };
+    let Some(packages) = installed::rpm_packages(&cx.fs)? else {
+        return Ok(Vec::new());
+    };
+    if !packages.iter().any(is_regolith_rpm) {
+        return Ok(Vec::new());
+    }
+    let installed = |name: &str| packages.iter().any(|p| p.name == name);
+    let mut sessions = Vec::new();
+    if installed(I3_SESSION_PACKAGE) {
+        sessions.push(Session::I3);
+    }
+    if installed(SWAY_SESSION_PACKAGE) {
+        sessions.push(Session::Sway);
+    }
+    Ok(rpm_mesa_split(database, &packages, &sessions))
+}
+
+/// One finding per architecture whose Mesa packages, by source rpm, are at
+/// more than one `[epoch:]version-release`.
+fn rpm_mesa_split(database: &str, packages: &[RpmPackage], sessions: &[Session]) -> Vec<Finding> {
+    let wanted = data::packages().third_party.mesa.source.as_str();
+    let native = packages
+        .iter()
+        .find(|p| p.name == RPM_PACKAGE)
+        .and_then(|p| p.arch.as_deref());
+    let mut by_arch: BTreeMap<&str, Vec<&RpmPackage>> = BTreeMap::new();
+    for package in packages {
+        if package.source_name().unwrap_or(&package.name) != wanted {
+            continue;
+        }
+        let arch = match package.arch.as_deref().filter(|a| !a.is_empty()) {
+            None | Some(NOARCH) => native.unwrap_or(NOARCH),
+            Some(arch) => arch,
+        };
+        by_arch.entry(arch).or_default().push(package);
+    }
+    let mut findings = Vec::new();
+    for (arch, mut members) in by_arch {
+        members.sort_by(|a, b| {
+            rpmdb::evrcmp(&b.evr(), &a.evr())
+                .then_with(|| a.name.cmp(&b.name))
+                .then_with(|| a.evr().cmp(&b.evr()))
+        });
+        let mut versions: Vec<String> = Vec::new();
+        for member in &members {
+            let evr = member.evr();
+            if !versions
+                .iter()
+                .any(|v| rpmdb::evrcmp(v, &evr) == Ordering::Equal)
+            {
+                versions.push(evr);
+            }
+        }
+        if versions.len() < 2 {
+            continue;
+        }
+        let listed: Vec<&str> = versions.iter().map(String::as_str).collect();
+        let finding = members
+            .iter()
+            .map(|m| of_package(Evidence::file(database), &m.name).with_note(m.evr()))
+            .fold(
+                Finding::new(ThirdParty::ID, Severity::Error, mesa_message(arch, &listed)),
+                Finding::with_evidence,
+            )
+            .with_sessions(sessions)
+            .with_fix(ThirdParty::FIX_CLASS, RPM_ADVICE);
         findings.push(finding);
     }
     findings

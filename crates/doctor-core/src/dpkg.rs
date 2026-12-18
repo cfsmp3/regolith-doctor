@@ -789,6 +789,7 @@ Version: 1..2-
             release: "64d2612c".into(),
             arch: None,
             vendor: None,
+            source_rpm: None,
             install_time: None,
             provides: vec![
                 (

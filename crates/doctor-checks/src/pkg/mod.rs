@@ -136,7 +136,7 @@ pkg_checks! {
     KeptBack = 3, Guided, Both, "Regolith upgrades kept back or held", upgrade::run;
     /// PKG-004: a feature nothing in a session's configuration provides
     /// any more. See `docs/checks/PKG-004.md`.
-    MissingProvider = 4, Guided, Dpkg, "A feature has no provider: its package was removed and nothing replaces it", features::run, commands: features::fixes;
+    MissingProvider = 4, Guided, Both, "A feature has no provider: its package was removed and nothing replaces it", features::run, commands: features::fixes;
     /// PKG-005: declared conflicts and files claimed twice. See
     /// `docs/checks/PKG-005.md`.
     Conflicting = 5, Guided, Both, "Two packages installed that should not be installed together", conflicts::run;
@@ -151,7 +151,7 @@ pkg_checks! {
     KnownBug = 8, ReportOnly, Both, "Installed version has a known, fixed bug", tables::run_known_bugs;
     /// PKG-009: packages from outside Regolith known to break it. See
     /// `docs/checks/PKG-009.md`.
-    ThirdParty = 9, ReportOnly, Dpkg, "Third-party package known to break Regolith", third_party::run;
+    ThirdParty = 9, ReportOnly, Both, "Third-party package known to break Regolith", third_party::run;
     /// PKG-010: obsolete packages of old Regolith releases. See
     /// `docs/checks/PKG-010.md`.
     Obsolete = 10, Guided, Dpkg, "Obsolete packages from Regolith 1.x/2.x still installed", tables::run_obsolete;

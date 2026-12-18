@@ -23,6 +23,9 @@
 //! in that, as the version suffix alone tells a Regolith package on dpkg
 //! systems.
 //!
+//! PKG-004 and PKG-009 read rpm's database in their own modules (`features`
+//! and `third_party`), next to their dpkg rules.
+//!
 //! The other PKG checks have no honest rpm counterpart, and are skipped on
 //! rpm systems: their pages in `docs/checks/` say why.
 

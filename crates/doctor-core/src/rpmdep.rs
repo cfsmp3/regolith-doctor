@@ -791,6 +791,7 @@ mod tests {
             release: parsed.release.unwrap_or_default().into(),
             arch: Some("noarch".into()),
             vendor: None,
+            source_rpm: None,
             install_time: None,
             provides: Vec::new(),
             requires: Vec::new(),

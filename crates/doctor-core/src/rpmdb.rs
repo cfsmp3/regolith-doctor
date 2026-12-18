@@ -4,11 +4,12 @@
 //! Each row of the database's `Packages` table holds one installed
 //! package's header: an index of tagged entries followed by their data,
 //! as `headerExport` writes it (no lead, no magic). The doctor reads the
-//! name, epoch, version, release, architecture, vendor, install time, what
-//! the package provides, requires, recommends and supplements, and the
-//! files it installed; [`read_files`] adds, for the packages a caller
-//! picks, what rpm recorded of each file (flags, mode, owner, group,
-//! digest, link target), which `rpm -V` compares with the disk. Each
+//! name, epoch, version, release, architecture, vendor, the source rpm it
+//! was built from, install time, what the package provides, requires,
+//! recommends and supplements, and the files it installed; [`read_files`]
+//! adds, for the packages a caller picks, what rpm recorded of each file
+//! (flags, mode, owner, group, digest, link target), which `rpm -V`
+//! compares with the disk. Each
 //! package also carries its requires, provides, conflicts and obsoletes
 //! with their flags and versions ([`Dependencies`]), which
 //! [`rpmdep`](crate::rpmdep) matches the way dnf does.
@@ -40,6 +41,7 @@ const TAG_FILEFLAGS: u32 = 1037;
 const TAG_FILEUSERNAME: u32 = 1039;
 const TAG_FILEGROUPNAME: u32 = 1040;
 const TAG_ARCH: u32 = 1022;
+const TAG_SOURCERPM: u32 = 1044;
 const TAG_PROVIDENAME: u32 = 1047;
 const TAG_REQUIREFLAGS: u32 = 1048;
 const TAG_REQUIRENAME: u32 = 1049;
@@ -221,6 +223,10 @@ pub struct RpmPackage {
     /// `Vendor`, when the header has one: COPR writes `Fedora Copr -
     /// group @<group>` (or `- user <user>`) there.
     pub vendor: Option<String>,
+    /// `SourceRPM`, the file name of the source package it was built from
+    /// (`mesa-26.3.2-3.fc44.src.rpm`), when the header has one: imported
+    /// signing keys and packages put together by hand have none.
+    pub source_rpm: Option<String>,
     /// When rpm installed it, in seconds since the Unix epoch.
     pub install_time: Option<i64>,
     /// What it provides: names, with the version of an `=` provide.
@@ -247,6 +253,26 @@ impl RpmPackage {
             Some(epoch) => format!("{epoch}:{}-{}", self.version, self.release),
             None => format!("{}-{}", self.version, self.release),
         }
+    }
+
+    /// The name of the source package it was built from: [`Self::source_rpm`]
+    /// without its `-<version>-<release>.src.rpm` (or `.nosrc.rpm`) tail.
+    /// `None` without a source rpm; a file name that does not end that way
+    /// is its own source name.
+    pub fn source_name(&self) -> Option<&str> {
+        let file = self.source_rpm.as_deref()?;
+        let Some(stem) = file
+            .strip_suffix(".src.rpm")
+            .or_else(|| file.strip_suffix(".nosrc.rpm"))
+        else {
+            return Some(file);
+        };
+        let name = stem
+            .rsplit_once('-')
+            .and_then(|(rest, _release)| rest.rsplit_once('-'))
+            .map(|(name, _version)| name)
+            .filter(|name| !name.is_empty());
+        Some(name.unwrap_or(stem))
     }
 
     /// `name.arch`, as dnf names an installed package in its state files;
@@ -610,6 +636,9 @@ pub fn parse_header(blob: &[u8]) -> Option<RpmPackage> {
         release: header.string(TAG_RELEASE).unwrap_or_default(),
         arch: header.string(TAG_ARCH),
         vendor: header.string(TAG_VENDOR).filter(|v| !v.is_empty()),
+        source_rpm: header
+            .string(TAG_SOURCERPM)
+            .filter(|s| !s.is_empty() && s != "(none)"),
         install_time: header.integers(TAG_INSTALLTIME).first().copied(),
         provides,
         requires: header
@@ -927,6 +956,44 @@ pub(crate) mod tests {
         );
         assert_eq!(parse_header(&blob[..20]), None);
         assert_eq!(parse_header(b""), None);
+    }
+
+    #[test]
+    fn source_rpm_and_its_name() {
+        let mut entries = vec![
+            tagged(TAG_NAME, string("mesa-dri-drivers")),
+            tagged(TAG_VERSION, string("26.3.2")),
+            tagged(TAG_RELEASE, string("3.fc44")),
+            tagged(TAG_SOURCERPM, string("mesa-26.3.2-3.fc44.src.rpm")),
+        ];
+        let p = parse_header(&header(&entries)).unwrap();
+        assert_eq!(p.source_rpm.as_deref(), Some("mesa-26.3.2-3.fc44.src.rpm"));
+        assert_eq!(p.source_name(), Some("mesa"));
+        entries[3] = tagged(TAG_SOURCERPM, string("(none)"));
+        let p = parse_header(&header(&entries)).unwrap();
+        assert_eq!(p.source_name(), None);
+        assert_eq!(p.source_rpm, None);
+        entries.truncate(3);
+        assert_eq!(parse_header(&header(&entries)).unwrap().source_rpm, None);
+
+        let named = |file: &str| {
+            let package = RpmPackage {
+                source_rpm: Some(file.to_owned()),
+                ..parse_header(&header(&entries)).unwrap()
+            };
+            package.source_name().map(str::to_owned)
+        };
+        assert_eq!(
+            named("mesa-freeworld-26.3.2-1.fc44.src.rpm").as_deref(),
+            Some("mesa-freeworld")
+        );
+        assert_eq!(
+            named("mesa-compat-25.0.7-7.fc44.nosrc.rpm").as_deref(),
+            Some("mesa-compat")
+        );
+        assert_eq!(named("mesa").as_deref(), Some("mesa"));
+        assert_eq!(named("1.0-1.src.rpm").as_deref(), Some("1.0-1"));
+        assert_eq!(named("-1.0-1.src.rpm").as_deref(), Some("-1.0-1"));
     }
 
     #[test]

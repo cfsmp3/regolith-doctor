@@ -27,23 +27,37 @@
 //! The provider names come from `data/packages.toml`. The check reads files
 //! only; notifications, the polkit agent, lid handling, the session's
 //! window manager and the touchpad driver belong to other checks.
+//!
+//! - **Package systems.** On a dpkg system the installed packages and
+//!   their `Recommends` come from dpkg's status file, and the fix installs
+//!   with apt. On an rpm system they come from rpm's database, a
+//!   recommender is cited at the database file, and the fix installs with
+//!   dnf; a root without the database has nothing to report. A rich
+//!   `Recommends` names the provider where it is one choice of an `or`, an
+//!   operand of `and` or `with`, the left side of `without`, or the result
+//!   or `else` result of `if`/`unless`, never in a condition
+//!   ([`names_package`]).
 
 use std::cell::OnceCell;
 use std::path::Path;
+use std::sync::Arc;
 
 use doctor_core::fix::{Command, Proposal, Repair};
-use doctor_core::installed::InstalledSet;
+use doctor_core::installed::{self, InstalledSet, PackageSystem};
 use doctor_core::resources::Resources;
+use doctor_core::rpmdb::{self, RpmPackage};
+use doctor_core::rpmdep::{self, Expr};
 use doctor_core::session::{Inputs, SessionModel, autostart};
 use doctor_core::wm::lines::first_word;
 use doctor_core::wm::{self, Binding, Config, Role as FileRole, SkipReason, Wm};
 use doctor_core::xres::session as xsession;
 use doctor_core::{CheckError, Context, Evidence, Finding, Session, Severity};
 
-use super::{MissingProvider, at_stanza, of_package, read_status};
+use super::{MissingProvider, at_stanza, is_rpm, of_package, read_status};
 use crate::bar;
 use crate::compositor_exec::{INIT as COMPOSITOR_INIT, exec_programs};
 use crate::data::{self, Feature};
+use crate::packager::Packager;
 use crate::wm::{Facts, is_none_key, session_name};
 
 /// Bars an exec line or an autostart entry may start instead of a
@@ -190,13 +204,31 @@ pub(super) fn run(cx: &Context) -> Result<Vec<Finding>, CheckError> {
 /// Every finding with its manual item: the install command and its undo
 /// when the provider is not installed, nothing otherwise.
 pub(super) fn fixes(cx: &Context) -> Result<Vec<Proposal>, CheckError> {
+    let rpm = if is_rpm(cx)? {
+        match rpm_database(cx)? {
+            Some(database) => Some(database),
+            None => return Ok(Vec::new()),
+        }
+    } else {
+        None
+    };
     let facts = Facts::gather(cx);
     if facts.configs.is_empty() {
         return Ok(Vec::new());
     }
-    let packages = read_status(cx)?;
+    let packages = match rpm {
+        Some(_) => Vec::new(),
+        None => read_status(cx)?,
+    };
     let set = InstalledSet::new(&packages);
-    let installed = |name: &str| set.packages().iter().any(|p| p.name() == name);
+    let installed = |name: &str| match &rpm {
+        Some((_, rpms)) => rpms.iter().any(|p| p.name == name),
+        None => set.packages().iter().any(|p| p.name() == name),
+    };
+    let packager = Packager(match rpm {
+        Some(_) => PackageSystem::Rpm,
+        None => PackageSystem::Dpkg,
+    });
     let home = cx
         .home
         .as_deref()
@@ -313,17 +345,34 @@ pub(super) fn fixes(cx: &Context) -> Result<Vec<Proposal>, CheckError> {
             if provider_installed {
                 evidence.extend(held_back(config, feature));
             }
-            evidence.extend(recommenders(&set, &provider));
+            match &rpm {
+                Some((database, rpms)) => {
+                    evidence.extend(rpm_recommenders(database, rpms, &provider));
+                }
+                None => evidence.extend(recommenders(&set, &provider)),
+            }
             proposals.push(proposal(
                 role,
                 session,
                 &provider,
                 provider_installed,
+                packager,
                 evidence,
             ));
         }
     }
     Ok(proposals)
+}
+
+type RpmDatabase = (&'static str, Arc<Vec<RpmPackage>>);
+
+/// rpm's database: the path it was found at and its packages; `None` when
+/// the root has none.
+fn rpm_database(cx: &Context) -> Result<Option<RpmDatabase>, CheckError> {
+    let Some(path) = rpmdb::locate(&cx.fs)? else {
+        return Ok(None);
+    };
+    Ok(installed::rpm_packages(&cx.fs)?.map(|packages| (path, packages)))
 }
 
 /// Whether a session builds on Regolith's configuration: its configuration
@@ -340,6 +389,7 @@ fn proposal(
     session: Session,
     provider: &str,
     provider_installed: bool,
+    packager: Packager,
     evidence: Vec<Evidence>,
 ) -> Proposal {
     let name = session_name(session);
@@ -355,8 +405,8 @@ fn proposal(
             Repair::None,
         )
     } else {
-        let command = format!("sudo apt install {provider}");
-        let undo = format!("sudo apt remove {provider}");
+        let command = packager.install(&[provider]);
+        let undo = packager.remove(provider);
         (
             format!("{provider}, which usually provides it, is not installed"),
             format!(
@@ -445,6 +495,53 @@ fn recommenders(set: &InstalledSet<'_>, provider: &str) -> Vec<Evidence> {
         .into_iter()
         .map(|stanza| of_package(at_stanza(stanza), &stanza.name).with_note("recommends"))
         .collect()
+}
+
+/// Each installed package whose `Recommends` names the provider itself
+/// ([`recommends_package`]), by name: rpm's database file, without a
+/// line, once per name, in name order.
+fn rpm_recommenders(database: &str, packages: &[RpmPackage], provider: &str) -> Vec<Evidence> {
+    let mut names: Vec<&str> = packages
+        .iter()
+        .filter(|p| p.recommends.iter().any(|r| recommends_package(r, provider)))
+        .map(|p| p.name.as_str())
+        .collect();
+    names.sort_unstable();
+    names.dedup();
+    names
+        .into_iter()
+        .map(|name| of_package(Evidence::file(database), name).with_note("recommends"))
+        .collect()
+}
+
+/// Whether one `Recommends` entry, as rpm records it (a name, a path or a
+/// rich expression; versions are kept apart), names the package `name`.
+/// A path never does, nor does a name the package only provides.
+fn recommends_package(entry: &str, name: &str) -> bool {
+    if entry.starts_with('(') {
+        return rpmdep::parse_rich(entry).is_some_and(|expr| names_package(&expr, name));
+    }
+    entry == name
+}
+
+/// Whether a rich expression names the package `name` as something to
+/// install: a choice of `or`, either side of `and` or `with`, the left
+/// side of `without`, the result or the `else` result of `if` and
+/// `unless`. The condition of `if`/`unless` and the right side of
+/// `without` name what decides or what must be absent, not what is
+/// recommended.
+fn names_package(expr: &Expr, name: &str) -> bool {
+    match expr {
+        Expr::Atom(atom) => atom.name == name,
+        Expr::Or(a, b) | Expr::And(a, b) | Expr::With(a, b) => {
+            names_package(a, name) || names_package(b, name)
+        }
+        Expr::Without(a, _) => names_package(a, name),
+        Expr::If(result, _, otherwise) | Expr::Unless(result, _, otherwise) => {
+            names_package(result, name)
+                || otherwise.as_deref().is_some_and(|e| names_package(e, name))
+        }
+    }
 }
 
 /// The bindings of the `default` mode that keep their key and are not

@@ -388,6 +388,8 @@ pub struct Rpm {
     pub arch: Option<String>,
     /// `Vendor`.
     pub vendor: Option<String>,
+    /// `SourceRPM`; absent when `None`.
+    pub source_rpm: Option<String>,
     /// `InstallTime`.
     pub install_time: Option<i32>,
     /// What it provides besides itself.
@@ -478,6 +480,9 @@ impl Rpm {
         }
         if let Some(vendor) = &self.vendor {
             entries.push((1011, string(vendor)));
+        }
+        if let Some(source) = &self.source_rpm {
+            entries.push((1044, string(source)));
         }
         if let Some(time) = self.install_time {
             entries.push((1008, int32(&[time])));
