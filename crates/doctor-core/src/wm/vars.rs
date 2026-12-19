@@ -8,47 +8,136 @@
 //! - sway replaces line by line, names compared with their case, longest
 //!   first. `$$` stands for a literal `$` and `\$` keeps a `$` unreplaced.
 
+use std::ops::Range;
+
+/// The bytes supplied by one definition in an expanded line or value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Substitution {
+    /// Index in the configuration's variable definitions.
+    pub definition: usize,
+    /// Byte range in the expanded text.
+    pub span: Range<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Expansion {
+    pub text: String,
+    pub substitutions: Vec<Substitution>,
+}
+
+impl Expansion {
+    pub fn literal(text: String) -> Self {
+        Self {
+            text,
+            substitutions: Vec::new(),
+        }
+    }
+
+    /// Join selected arguments with single blanks, preserving their sources.
+    pub fn join_args(&self, skip: usize) -> Self {
+        let mut out = Self::literal(String::new());
+        let mut cursor = 0;
+        for (index, word) in super::lines::split_args(&self.text).iter().enumerate() {
+            let start = cursor + self.text[cursor..].find(word).unwrap();
+            cursor = start + word.len();
+            if index < skip {
+                continue;
+            }
+            if !out.text.is_empty() {
+                out.text.push(' ');
+            }
+            let offset = out.text.len();
+            out.text.push_str(word);
+            for sub in &self.substitutions {
+                let lo = sub.span.start.max(start);
+                let hi = sub.span.end.min(cursor);
+                if lo < hi {
+                    out.substitutions.push(Substitution {
+                        definition: sub.definition,
+                        span: offset + (lo - start)..offset + (hi - start),
+                    });
+                }
+            }
+        }
+        out
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Entry {
+    name: String,
+    value: Expansion,
+    definition: Option<usize>,
+}
+
+impl Entry {
+    fn sources(&self, at: usize) -> impl Iterator<Item = Substitution> + '_ {
+        self.definition
+            .filter(|_| !self.value.text.is_empty())
+            .map(|definition| Substitution {
+                definition,
+                span: at..at + self.value.text.len(),
+            })
+            .into_iter()
+            .chain(
+                self.value
+                    .substitutions
+                    .iter()
+                    .map(move |sub| Substitution {
+                        definition: sub.definition,
+                        span: at + sub.span.start..at + sub.span.end,
+                    }),
+            )
+    }
+}
+
 /// The variables a window manager knows at one point.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Table {
     /// Names with their leading `$`, and values, in lookup order.
-    vars: Vec<(String, String)>,
+    vars: Vec<Entry>,
 }
 
 impl Table {
     /// Defines or redefines a variable the way i3 stores it: a new name goes
     /// after every longer one and ahead of the names of its own length.
     pub fn define_i3(&mut self, name: &str, value: &str) {
-        if let Some(var) = self.vars.iter_mut().find(|(n, _)| n == name) {
-            var.1 = value.to_owned();
-            return;
-        }
-        let at = self
-            .vars
-            .iter()
-            .position(|(n, _)| name.len() >= n.len())
-            .unwrap_or(self.vars.len());
-        self.vars.insert(at, (name.to_owned(), value.to_owned()));
+        self.define(name, Expansion::literal(value.to_owned()), None, true);
     }
 
     /// Defines or redefines a variable the way sway stores it: longest
     /// names first.
     pub fn define_sway(&mut self, name: &str, value: &str) {
-        if let Some(var) = self.vars.iter_mut().find(|(n, _)| n == name) {
-            var.1 = value.to_owned();
+        self.define(name, Expansion::literal(value.to_owned()), None, false);
+    }
+
+    pub(super) fn define(
+        &mut self,
+        name: &str,
+        value: Expansion,
+        definition: Option<usize>,
+        i3: bool,
+    ) {
+        let entry = Entry {
+            name: name.to_owned(),
+            value,
+            definition,
+        };
+        if let Some(previous) = self.vars.iter_mut().find(|var| var.name == name) {
+            *previous = entry;
             return;
         }
         let at = self
             .vars
             .iter()
-            .position(|(n, _)| name.len() > n.len())
+            .position(|var| name.len() > var.name.len() || (i3 && name.len() == var.name.len()))
             .unwrap_or(self.vars.len());
-        self.vars.insert(at, (name.to_owned(), value.to_owned()));
+        self.vars.insert(at, entry);
     }
 
     /// Replaces the variables in `text` as i3 does.
     pub fn expand_i3(&self, text: &str) -> String {
-        self.replace_i3(text).0
+        self.replace_i3(text).0.text
     }
 
     /// The names (with their `$`, as defined) whose values replace text in
@@ -57,15 +146,21 @@ impl Table {
         self.names(self.replace_i3(text).1)
     }
 
+    /// i3's replacement, with the definitions that supplied each part of
+    /// the expanded text.
+    pub(super) fn trace_i3(&self, text: &str) -> Expansion {
+        self.replace_i3(text).0
+    }
+
     /// i3's replacement, with the index of every variable that replaced.
-    fn replace_i3(&self, text: &str) -> (String, Vec<usize>) {
+    fn replace_i3(&self, text: &str) -> (Expansion, Vec<usize>) {
         let lower = text.to_ascii_lowercase();
         let names: Vec<String> = self
             .vars
             .iter()
-            .map(|(n, _)| n.to_ascii_lowercase())
+            .map(|var| var.name.to_ascii_lowercase())
             .collect();
-        let mut out = String::with_capacity(text.len());
+        let mut out = Expansion::literal(String::with_capacity(text.len()));
         let mut used = Vec::new();
         let mut at = 0;
         while at < text.len() {
@@ -81,20 +176,22 @@ impl Table {
                 }
             }
             let Some((found, index)) = nearest else {
-                out.push_str(&text[at..]);
+                out.text.push_str(&text[at..]);
                 break;
             };
-            out.push_str(&text[at..at + found]);
-            out.push_str(&self.vars[index].1);
+            let var = &self.vars[index];
+            out.text.push_str(&text[at..at + found]);
+            out.substitutions.extend(var.sources(out.text.len()));
+            out.text.push_str(&var.value.text);
             used.push(index);
-            at += found + self.vars[index].0.len();
+            at += found + var.name.len();
         }
         (out, used)
     }
 
     /// Replaces the variables in `text` as sway does.
     pub fn expand_sway(&self, text: &str) -> String {
-        self.replace_sway(text).0
+        self.replace_sway(text).0.text
     }
 
     /// The names (with their `$`) whose values replace text in `text` under
@@ -103,9 +200,16 @@ impl Table {
         self.names(self.replace_sway(text).1)
     }
 
+    /// sway's replacement, with the definitions that supplied each part of
+    /// the expanded text.
+    pub(super) fn trace_sway(&self, text: &str) -> Expansion {
+        self.replace_sway(text).0
+    }
+
     /// sway's replacement, with the index of every variable that replaced.
-    fn replace_sway(&self, text: &str) -> (String, Vec<usize>) {
+    fn replace_sway(&self, text: &str) -> (Expansion, Vec<usize>) {
         let mut s = text.to_owned();
+        let mut substitutions = Vec::new();
         let mut used = Vec::new();
         let mut find = 0;
         while let Some(off) = s[find..].find('$') {
@@ -124,25 +228,32 @@ impl Table {
             match self
                 .vars
                 .iter()
-                .position(|(n, _)| s[at..].starts_with(n.as_str()))
+                .position(|var| s[at..].starts_with(var.name.as_str()))
             {
                 Some(index) => {
-                    let (name, value) = &self.vars[index];
-                    s.replace_range(at..at + name.len(), value);
+                    let var = &self.vars[index];
+                    substitutions.extend(var.sources(at));
+                    s.replace_range(at..at + var.name.len(), &var.value.text);
                     used.push(index);
-                    find = at + value.len();
+                    find = at + var.value.text.len();
                 }
                 None => find = at + 1,
             }
         }
-        (s, used)
+        (
+            Expansion {
+                text: s,
+                substitutions,
+            },
+            used,
+        )
     }
 
     /// The names of the variables at `indexes`, each once, in order.
     fn names(&self, indexes: Vec<usize>) -> Vec<String> {
         let mut names: Vec<String> = Vec::new();
         for index in indexes {
-            let name = &self.vars[index].0;
+            let name = &self.vars[index].name;
             if !names.contains(name) {
                 names.push(name.clone());
             }

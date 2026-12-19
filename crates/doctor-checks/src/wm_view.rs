@@ -22,13 +22,19 @@
 //! - **Bar settings.** The top-level setting lines of each `bar { … }`
 //!   block (nested blocks such as `colors` left out).
 //! - **Exec lines** with `--no-startup-id` dropped.
+//! - **Who made a binding** ([`WmConfig::provenance`]): the binding's file
+//!   lies in the home, or a variable its combo names (directly or through
+//!   the value of a `set` line) is defined in the home, or is a
+//!   `set_from_resource` variable whose value the user's own resource
+//!   files supply in the session.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use doctor_core::Session;
 use doctor_core::wm::bind::BindKind;
 use doctor_core::wm::{Config, Role, Statement};
 use doctor_core::xkb::keysym;
+use doctor_core::xres::session::{HomeFiles, Resolved as Resources};
 
 pub(crate) use doctor_core::program::split_words;
 
@@ -92,8 +98,73 @@ pub struct Binding {
     pub locked: bool,
     /// `--to-code`.
     pub to_code: bool,
+    /// Every flag, as written, in order.
+    pub flags: Vec<String>,
+    /// Definition indices supplying the combo, with whether they supply its key.
+    pub(crate) definitions: Vec<(usize, bool)>,
     /// The command, variables replaced.
     pub command: String,
+}
+
+/// The flags sway compares when it decides that two bindings are the same
+/// one (besides the device, the kind, the modifiers and the keys).
+pub const SWAY_CONFLICT_FLAGS: [&str; 6] = [
+    "--release",
+    "--locked",
+    "--border",
+    "--whole-window",
+    "--exclude-titlebar",
+    "--inhibited",
+];
+
+impl Binding {
+    /// The binding's flags among [`SWAY_CONFLICT_FLAGS`], sorted.
+    pub fn conflict_flags(&self) -> BTreeSet<&str> {
+        self.flags
+            .iter()
+            .map(String::as_str)
+            .filter(|f| SWAY_CONFLICT_FLAGS.contains(f))
+            .collect()
+    }
+}
+
+/// One variable definition as the view keeps it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Definition {
+    /// The name without `$`.
+    name: String,
+    /// The value the window manager stores.
+    value: String,
+    /// Where it is defined.
+    place: Place,
+    /// The resource key of a `set_from_resource` line, and whether the
+    /// session falls back to the line's default.
+    resource: Option<(String, bool)>,
+}
+
+/// A resource of the user's own files that a binding's key comes from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UserResource {
+    /// The resource key.
+    pub key: String,
+    /// Its value, as the window manager reads it.
+    pub value: String,
+    /// The line in effect: file and line inside the root.
+    pub path: String,
+    /// The line.
+    pub line: u32,
+}
+
+/// Who made a binding.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Provenance {
+    /// Whether the user did: the binding's file lies in the home, or one of
+    /// its keys or modifiers comes from a user `set` line or a user
+    /// resource.
+    pub user: bool,
+    /// The user resources the binding's key (the last part of the combo)
+    /// comes from, in the order the combo names them.
+    pub key_resources: Vec<UserResource>,
 }
 
 /// An `input IDENTIFIER xkb_*` setting (sway).
@@ -165,8 +236,8 @@ pub struct WmConfig {
     /// Whether the root configuration was read: without it the session
     /// has no configuration to tell what runs.
     pub read: bool,
-    /// The variables as defined: names without `$`, values, and where.
-    variables: Vec<(String, String, Place)>,
+    /// The variables as defined, in reading order.
+    variables: Vec<Definition>,
 }
 
 impl WmConfig {
@@ -204,13 +275,7 @@ impl WmConfig {
         for (b, statement) in keys {
             let mode = (b.mode != "default").then(|| b.mode.clone());
             let written = written_combo(config.raw(b.file, b.line));
-            let found = binding(
-                session,
-                &statement.text,
-                written,
-                place(b.file, b.line),
-                mode,
-            );
+            let found = binding(session, statement, written, place(b.file, b.line), mode);
             match b.kind {
                 BindKind::Bindsym => view.bindings.extend(found),
                 BindKind::Bindcode => view.codes.extend(found.and_then(|f| code(session, f))),
@@ -302,7 +367,12 @@ impl WmConfig {
                     line: v.origin.line,
                     user: user[v.file],
                 };
-                (v.name.clone(), v.value.clone(), place)
+                Definition {
+                    name: v.name.clone(),
+                    value: v.value.clone(),
+                    place,
+                    resource: v.resource.as_ref().map(|r| (r.key.clone(), r.uses_default)),
+                }
             })
             .collect();
         view
@@ -314,8 +384,8 @@ impl WmConfig {
         self.variables
             .iter()
             .rev()
-            .find(|(n, _, _)| n.eq_ignore_ascii_case(name))
-            .map(|(_, v, _)| v.as_str())
+            .find(|d| d.name.eq_ignore_ascii_case(name))
+            .map(|d| d.value.as_str())
     }
 
     /// Where the definition [`WmConfig::variable`] reads is.
@@ -323,8 +393,58 @@ impl WmConfig {
         self.variables
             .iter()
             .rev()
-            .find(|(n, _, _)| n.eq_ignore_ascii_case(name))
-            .map(|(_, _, place)| place)
+            .find(|d| d.name.eq_ignore_ascii_case(name))
+            .map(|d| &d.place)
+    }
+
+    /// Who made a binding: see [`Provenance`]. `resources` is the session's
+    /// resolved resources and `home` the home's resource files.
+    pub fn provenance(
+        &self,
+        binding: &Binding,
+        resources: &Resources,
+        home: Option<&HomeFiles>,
+    ) -> Provenance {
+        let mut out = Provenance {
+            user: binding.place.user,
+            ..Provenance::default()
+        };
+        for &(index, in_key) in &binding.definitions {
+            let d = &self.variables[index];
+            if d.place.user {
+                out.user = true;
+            }
+            if let Some(resource) = self.user_resource(d, resources, home) {
+                out.user = true;
+                if in_key && !out.key_resources.contains(&resource) {
+                    out.key_resources.push(resource);
+                }
+            }
+        }
+        out
+    }
+
+    /// The user resource a `set_from_resource` definition takes its value
+    /// from: the session reads the key, does not fall back to the line's
+    /// default, and the line in effect lies in the home.
+    fn user_resource(
+        &self,
+        definition: &Definition,
+        resources: &Resources,
+        home: Option<&HomeFiles>,
+    ) -> Option<UserResource> {
+        let (key, uses_default) = definition.resource.as_ref()?;
+        if *uses_default {
+            return None;
+        }
+        let entry = resources.lookup(key.as_bytes())?;
+        let home = home?;
+        home.contains(&entry.definition.path).then(|| UserResource {
+            key: key.clone(),
+            value: definition.value.clone(),
+            path: entry.definition.path.clone(),
+            line: entry.definition.line,
+        })
     }
 }
 
@@ -366,28 +486,39 @@ fn written_combo(raw: &str) -> String {
 /// A binding from its line with variables replaced.
 fn binding(
     session: Session,
-    text: &str,
+    statement: &Statement,
     written: String,
     place: Place,
     mode: Option<String>,
 ) -> Option<Binding> {
-    let (flags, combo, command) = split_binding(text.trim())?;
-    let combo = combo.trim_matches('"').to_owned();
-    let (keysym, mods) = match parse_combo(session, &combo) {
+    let (flags, combo, command) = split_binding(statement.text.trim())?;
+    let combo = combo.trim_matches('"');
+    let (keysym, mods) = match parse_combo(session, combo) {
         Combo::Key { keysym, mods } => (keysym, mods),
         Combo::Mouse => return None,
     };
+    let start = combo.as_ptr() as usize - statement.text.as_ptr() as usize;
+    let end = start + combo.len();
+    let key = combo.rfind('+').map_or(start, |at| start + at + 1);
+    let definitions = statement
+        .substitutions
+        .iter()
+        .filter(|sub| sub.span.start < end && start < sub.span.end)
+        .map(|sub| (sub.definition, sub.span.end > key))
+        .collect();
     Some(Binding {
         place,
         mode,
         written,
-        combo,
+        combo: combo.to_owned(),
         keysym,
         keycode: None,
         mods,
         release: flags.contains(&"--release"),
         locked: flags.contains(&"--locked"),
         to_code: flags.contains(&"--to-code"),
+        flags: flags.iter().map(|f| (*f).to_owned()).collect(),
+        definitions,
         command: command.to_owned(),
     })
 }

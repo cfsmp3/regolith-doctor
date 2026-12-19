@@ -1,4 +1,5 @@
-//! KBD-001: a GNOME or XKB shortcut on one of Regolith's keys.
+//! KBD-001: a GNOME or XKB shortcut on one of Regolith's keys, or on the
+//! combination of a window manager binding ([`super::grabs`]).
 //!
 //! Regolith's keys are the accelerators Regolith-owned override files take
 //! away from GNOME: for each shortcut key and each session, those of the
@@ -81,20 +82,39 @@ struct Collision<'w> {
 }
 
 pub(super) fn evaluate(world: &mut World<'_>) -> Result<Vec<Proposal>, CheckError> {
-    if shortcut_keys(world).is_empty() || world.installed().next().is_none() {
+    if world.installed().next().is_none() {
         return Ok(Vec::new());
     }
     let packages = world.packages()?.clone();
     let world = &*world;
+    let mut proposals = regolith_collisions(world, &packages);
+    // The second half: collisions with the bindings, each session, setting
+    // and accelerator once, none the first half already reports.
+    let known: Vec<super::grabs::Known> =
+        proposals.iter().map(|(known, _)| known.clone()).collect();
+    let mut out: Vec<Proposal> = proposals.drain(..).map(|(_, p)| p).collect();
+    out.extend(super::grabs::evaluate(world, &packages, &known)?);
+    Ok(out)
+}
+
+/// The first half: GNOME and XKB shortcuts on Regolith's keys, each with
+/// what it is about.
+fn regolith_collisions(
+    world: &World<'_>,
+    packages: &Packages,
+) -> Vec<(super::grabs::Known, Proposal)> {
     let keys = shortcut_keys(world);
-    let regolith = regolith_keys(world, &keys, &packages);
+    if keys.is_empty() {
+        return Vec::new();
+    }
+    let regolith = regolith_keys(world, &keys, packages);
     if regolith.is_empty() {
-        return Ok(Vec::new());
+        return Vec::new();
     }
     let mut collisions = Vec::new();
     for session in world.installed() {
         for &(schema, key, xkb) in &keys {
-            if !Setting::of(&schema.id, &key.name).consumed(session, &packages) {
+            if !Setting::of(&schema.id, &key.name).consumed(session, packages) {
                 continue;
             }
             let resolved = world.resolve(schema, key, session);
@@ -112,7 +132,7 @@ pub(super) fn evaluate(world: &mut World<'_>) -> Result<Vec<Proposal>, CheckErro
                 &regolith,
             );
         }
-        if Setting::MediaKeys.consumed(session, &packages) {
+        if Setting::MediaKeys.consumed(session, packages) {
             custom_collisions(world, session, &regolith, &mut collisions);
         }
     }
@@ -157,20 +177,30 @@ pub(super) fn evaluate(world: &mut World<'_>) -> Result<Vec<Proposal>, CheckErro
             format!("{} = {}", c.label, c.resolved.value.print()),
         )];
         let fix = fix_summary(&repair, "Remove the accelerator from the GNOME setting.");
-        proposals.push(Proposal {
-            finding: finding(
-                Shortcuts::ID,
-                Severity::Warning,
-                FixClass::Guided,
-                &[c.session],
-                message,
-                evidence,
-                fix,
-            ),
-            repair,
-        });
+        let known = (
+            c.session,
+            c.schema.id.clone(),
+            c.path.clone(),
+            c.key.name.clone(),
+            c.accel,
+        );
+        proposals.push((
+            known,
+            Proposal {
+                finding: finding(
+                    Shortcuts::ID,
+                    Severity::Warning,
+                    FixClass::Guided,
+                    &[c.session],
+                    message,
+                    evidence,
+                    fix,
+                ),
+                repair,
+            },
+        ));
     }
-    Ok(proposals)
+    proposals
 }
 
 #[allow(clippy::too_many_arguments)]

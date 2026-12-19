@@ -202,6 +202,8 @@ mod tests {
             release: false,
             locked: false,
             to_code,
+            flags: Vec::new(),
+            definitions: Vec::new(),
             command: String::new(),
         }
     }

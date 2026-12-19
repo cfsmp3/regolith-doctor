@@ -55,7 +55,7 @@ use crate::xres::session::{self as xsession, HomeFiles, Resolved};
 use bind::{BindKind, Identity, i3_string};
 use lines::{Line, first_word, split_args, strip_quotes};
 use partials::{Folder, Passed};
-use vars::Table;
+use vars::{Expansion, Substitution, Table};
 
 /// The partial helper the newer root configurations include.
 pub const HELPER: &str = "/usr/bin/regolith-wm-partials";
@@ -373,6 +373,8 @@ pub struct Statement {
     pub keyword: String,
     /// The text after variable replacement.
     pub text: String,
+    /// Which variable definitions supplied bytes of the expanded text.
+    pub substitutions: Vec<Substitution>,
     /// Whether it sits inside a block.
     pub in_block: bool,
     /// Whether it opens a block.
@@ -863,7 +865,7 @@ impl Walker<'_> {
                 // i3 replaces the variables of the whole file before it
                 // reads any statement, so what the file includes later
                 // does not reach its own lines.
-                let expanded: Vec<Vec<(String, Vec<usize>)>> = files
+                let expanded: Vec<Vec<(Expansion, Vec<usize>)>> = files
                     .iter()
                     .map(|&file| {
                         let lines = &self.config.files[file].lines;
@@ -876,7 +878,7 @@ impl Walker<'_> {
                                 } else {
                                     self.line_uses(file, index, text)
                                 };
-                                (self.table.expand_i3(text), uses)
+                                (self.table.trace_i3(text), uses)
                             })
                             .collect()
                     })
@@ -974,13 +976,15 @@ impl Walker<'_> {
         file: usize,
         line: usize,
         name: &str,
-        value: String,
+        value: Expansion,
         sfr: Option<(String, String, bool, Option<Origin>)>,
     ) {
-        match self.wm {
-            Wm::I3 => self.table.define_i3(name, &value),
-            Wm::Sway => self.table.define_sway(name, &value),
-        }
+        self.table.define(
+            name,
+            value.clone(),
+            Some(self.config.variables.len()),
+            self.wm == Wm::I3,
+        );
         let (kind, resource, default) = match sfr {
             Some((key, default, uses_default, source)) => (
                 VarKind::SetFromResource,
@@ -996,7 +1000,7 @@ impl Walker<'_> {
         let origin = self.config.origin(file, line);
         self.config.variables.push(Variable {
             name: name.trim_start_matches('$').to_owned(),
-            value,
+            value: value.text,
             origin,
             kind,
             resource,
@@ -1018,7 +1022,13 @@ impl Walker<'_> {
             if keyword.eq_ignore_ascii_case("set") && !rest.is_empty() {
                 let (name, value) = first_word(rest);
                 if name.starts_with('$') {
-                    self.define(file, index, name, value.to_owned(), None);
+                    self.define(
+                        file,
+                        index,
+                        name,
+                        Expansion::literal(value.to_owned()),
+                        None,
+                    );
                 }
             } else if keyword.eq_ignore_ascii_case("set_from_resource") {
                 let (name, rest) = first_word(rest);
@@ -1026,7 +1036,7 @@ impl Walker<'_> {
                 if name.starts_with('$') {
                     let (value, uses_default, source) = self.resource(key, default);
                     let sfr = Some((key.to_owned(), default.to_owned(), uses_default, source));
-                    self.define(file, index, name, value, sfr);
+                    self.define(file, index, name, Expansion::literal(value), sfr);
                 }
             }
         }
@@ -1034,42 +1044,47 @@ impl Walker<'_> {
 
     /// sway: replaces the variables of a line, defining the ones a `set`
     /// or `set_from_resource` line sets.
-    fn expand_sway(&mut self, file: usize, index: usize, text: &str, top: bool) -> String {
+    fn expand_sway(&mut self, file: usize, index: usize, text: &str, top: bool) -> Expansion {
         let args = split_args(text);
         let keyword = args
             .first()
             .map(|a| a.to_ascii_lowercase())
             .unwrap_or_default();
         if top && keyword == "set" && args.len() >= 3 && args[1].starts_with('$') {
-            let value = self.table.expand_sway(&args[2..].join(" "));
-            let value = split_args(&value).join(" ");
+            let value = self.table.trace_sway(&args[2..].join(" ")).join_args(0);
             let name = args[1].clone();
-            self.define(file, index, &name, value.clone(), None);
-            return format!("{} {name} {value}", args[0]);
+            let text = format!("{} {name} {}", args[0], value.text);
+            self.define(file, index, &name, value, None);
+            return Expansion::literal(text);
         }
         if top && keyword == "set_from_resource" && args.len() >= 3 && args[1].starts_with('$') {
-            let rest = self.table.expand_sway(&args[2..].join(" "));
-            let rest = split_args(&rest);
+            let expanded = self.table.trace_sway(&args[2..].join(" "));
+            let rest = split_args(&expanded.text);
             let key = rest.first().cloned().unwrap_or_default();
-            let default = rest.get(1..).unwrap_or_default().join(" ");
-            let (value, uses_default, source) = self.resource(&key, &default);
+            let default = expanded.join_args(1);
+            let (value, uses_default, source) = self.resource(&key, &default.text);
             let name = args[1].clone();
+            let fallback = default.text.clone();
             self.define(
                 file,
                 index,
                 &name,
-                value,
-                Some((key, default, uses_default, source)),
+                if uses_default {
+                    default
+                } else {
+                    Expansion::literal(value)
+                },
+                Some((key, fallback, uses_default, source)),
             );
-            return format!("{} {name} {}", args[0], rest.join(" "));
+            return Expansion::literal(format!("{} {name} {}", args[0], rest.join(" ")));
         }
-        self.table.expand_sway(&args.join(" "))
+        self.table.trace_sway(&args.join(" "))
     }
 
     /// Reads the statements of a file in order. `expanded` holds i3's
     /// replaced text of every line with the variables it uses; sway
     /// replaces line by line.
-    fn statements(&mut self, file: usize, expanded: Option<Vec<(String, Vec<usize>)>>) {
+    fn statements(&mut self, file: usize, expanded: Option<Vec<(Expansion, Vec<usize>)>>) {
         let lines = self.config.files[file].lines.clone();
         let significant: Vec<usize> = (0..lines.len())
             .filter(|&i| !lines[i].comment && !lines[i].is_blank())
@@ -1092,7 +1107,13 @@ impl Walker<'_> {
                 .is_some_and(|&next| lines[next].text.trim() == "{");
             let opens = raw.ends_with('{') || brace_next;
             let top = stack.is_empty();
-            let (text, uses) = match &expanded {
+            let (
+                Expansion {
+                    text,
+                    substitutions,
+                },
+                uses,
+            ) = match &expanded {
                 Some(texts) => texts[index].clone(),
                 None => {
                     let uses = self.line_uses(file, index, raw);
@@ -1113,6 +1134,7 @@ impl Walker<'_> {
                 line: index,
                 keyword: keyword.clone(),
                 text: text.clone(),
+                substitutions,
                 in_block: !top,
                 opens,
                 uses,

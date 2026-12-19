@@ -10,6 +10,10 @@
 //!   by an earlier kind of match;
 //! - info (sway): a binding pressed in the first layout but not in a later
 //!   one;
+//! - info (i3): a binding pressed in the first layout whose keys, in a
+//!   later layout, no longer match its keysym while another key carries it:
+//!   i3 resolves the keysym in the first layout and keeps the binding on
+//!   those keys in every layout;
 //! - error (i3): a `bindcode` binding whose keycode and modifiers are a
 //!   press of a `bindsym` binding of its mode, with equal `--release`, in
 //!   the first layout: i3 reports the duplicate binding when it turns the
@@ -154,6 +158,14 @@ pub(super) fn evaluate(desktop: &mut Desktop<'_>) -> Result<Vec<Proposal>, Check
                 out.push(report.taken(binding, taken.len(), &bindings[winner], *press));
             }
         }
+        if session == Session::I3 {
+            for (binding, set) in bindings.iter().zip(&sets) {
+                let moved = moved_later(binding, set, first, &keymap.layouts[1..]);
+                if !moved.is_empty() {
+                    out.push(report.moved_later(binding, &moved));
+                }
+            }
+        }
         if session == Session::Sway {
             for (binding, set) in bindings.iter().zip(&sets) {
                 if set.is_empty() || code_key(session, binding, first).is_some() {
@@ -186,6 +198,43 @@ fn off_codes(session: Session, rebuilt: &Config, place: &Place, first: &Layout) 
             && c.release == moved.release
             && set.contains_key(&(c.keycode.unwrap_or_default(), c.mods))
     })
+}
+
+/// The later layouts in which an i3 binding stays on keys that no longer
+/// match it. On those original keys, a keypad keysym is matched only on the
+/// level the binding selects. A different key must carry the keysym on either
+/// level. The reported replacement is the level-1 keysym on the lowest of
+/// the binding's original keys.
+fn moved_later<'l>(
+    binding: &Binding,
+    first_presses: &BTreeMap<Press, Match>,
+    first: &Layout,
+    later: &'l [Layout],
+) -> Vec<(&'l Layout, u32)> {
+    let Some(sym) = binding.keysym else {
+        return Vec::new();
+    };
+    let codes: BTreeSet<u32> = first_presses.keys().map(|(code, _)| *code).collect();
+    let Some(&lowest) = codes.iter().next() else {
+        return Vec::new();
+    };
+    let carries = |layout: &Layout, code: u32| layout.levels(code).contains(&sym);
+    later
+        .iter()
+        .filter(|layout| {
+            let Ok(keys) = &layout.keys else {
+                return false;
+            };
+            let elsewhere = keys
+                .keys()
+                .any(|&code| code <= 255 && !codes.contains(&code) && carries(layout, code));
+            elsewhere
+                && !presses(Session::I3, binding, first, layout)
+                    .iter()
+                    .any(|(code, _)| codes.contains(code))
+        })
+        .map(|layout| (layout, layout.levels(lowest)[0]))
+        .collect()
 }
 
 /// Whether a keysym is in the XFree86 vendor range (`XF86keysym.h`,
@@ -262,7 +311,7 @@ fn workspace_hint(binding: &Binding) -> Option<String> {
 
 /// A binding as evidence: its place and its `bindsym` or `bindcode` line,
 /// variables replaced.
-pub(super) fn evidence(binding: &Binding) -> doctor_core::Evidence {
+pub(crate) fn evidence(binding: &Binding) -> doctor_core::Evidence {
     at(
         &binding.place.path,
         Some(binding.place.line),
@@ -512,6 +561,44 @@ impl Report<'_> {
             message,
             vec![evidence(binding), evidence(winner)],
             fix,
+        ))
+    }
+
+    /// An i3 binding that stays on the keys of the first layout, with the
+    /// later layouts in which those keys type something else.
+    fn moved_later(&self, binding: &Binding, moved: &[(&Layout, u32)]) -> Proposal {
+        let sym = binding.keysym.map(keysym::name).unwrap_or_default();
+        let types = |code: u32| {
+            if code == 0 {
+                "nothing".to_owned()
+            } else {
+                keysym::name(code)
+            }
+        };
+        let places: Vec<String> = moved
+            .iter()
+            .map(|(layout, one)| {
+                format!("in {} its key types {}", layout_name(layout), types(*one))
+            })
+            .collect();
+        let message = format!(
+            "The binding {}{} stays on the keys that type {sym} in the first layout {} of the i3 session: i3 runs it from those keys in every layout, so {}, while another key types {sym} there",
+            binding.combo,
+            in_mode(binding),
+            layout_name(self.first),
+            places.join(", ")
+        );
+        Proposal::manual(finding(
+            UnreachableBindings::ID,
+            Severity::Info,
+            FixClass::ReportOnly,
+            &[self.session],
+            message,
+            vec![evidence(binding)],
+            format!(
+                "Press the key that types {sym} in {}, or put the layout the shortcuts should follow first in the input sources.",
+                layout_name(self.first)
+            ),
         ))
     }
 
