@@ -34,6 +34,8 @@ mod lock;
 mod press;
 mod sources;
 
+pub(crate) use bindings::evidence as binding_evidence;
+
 use std::collections::BTreeMap;
 
 use doctor_core::gsettings::Resolved;

@@ -12,6 +12,7 @@
 //! with the command that undoes each one.
 
 mod disp;
+mod grabs;
 mod kbd;
 pub(crate) mod look;
 mod pwr;
@@ -105,6 +106,8 @@ impl Setting {
 pub(crate) struct Packages {
     /// Whether `regolith-inputd` is installed.
     pub inputd: bool,
+    /// The installed `regolith-inputd`'s version, when it is valid.
+    pub inputd_version: Option<doctor_core::version::Version>,
     /// Whether `regolith-powerd` is installed.
     pub powerd: bool,
     /// Files of installed packages whose name begins with `regolith-`.
@@ -132,8 +135,14 @@ impl Packages {
                 regolith_files.insert(files.diversions().locate(path, package.name()).to_owned());
             }
         }
+        let inputd_version = set
+            .packages()
+            .iter()
+            .find(|p| !p.foreign && p.name() == "regolith-inputd")
+            .and_then(|p| p.version.clone());
         Ok(Packages {
             inputd: has("regolith-inputd"),
+            inputd_version,
             powerd: has("regolith-powerd"),
             regolith_files,
         })
@@ -425,9 +434,9 @@ settings_checks! {
     /// DISP-002: DPI and scaling settings that disagree. See
     /// `docs/checks/DISP-002.md`.
     Scaling = Disp 2, ReportOnly, false, "DPI and scaling settings disagree", disp::evaluate;
-    /// KBD-001: a GNOME or XKB shortcut on one of Regolith's keys. See
-    /// `docs/checks/KBD-001.md`.
-    Shortcuts = Kbd 1, Guided, true, "A GNOME or XKB shortcut grabs a Regolith key", kbd::evaluate;
+    /// KBD-001: a GNOME or XKB shortcut on one of Regolith's keys or on the
+    /// combination of a binding. See `docs/checks/KBD-001.md`.
+    Shortcuts = Kbd 1, Guided, true, "A GNOME or XKB shortcut takes a key a binding uses", kbd::evaluate;
     /// LOOK-001: theme names that are not installed. See
     /// `docs/checks/LOOK-001.md`.
     MissingTheme = Look 1, Guided, true, "Theme, icon theme or cursor theme that is not installed", look::evaluate_missing;

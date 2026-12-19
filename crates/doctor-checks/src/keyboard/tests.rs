@@ -559,11 +559,22 @@ fn a_later_layout_is_an_info_on_sway() {
         .iter()
         .filter(|f| f.severity == Severity::Info)
         .collect();
-    assert!(infos.iter().all(|f| f.sessions == [Session::Sway]));
+    let sway: Vec<&&Finding> = infos
+        .iter()
+        .filter(|f| f.sessions == [Session::Sway])
+        .collect();
     assert!(
-        infos
-            .iter()
+        sway.iter()
             .any(|f| f.message.contains("Mod4+q") && f.message.ends_with("fr")),
+        "{:#?}",
+        messages(&found)
+    );
+    // i3 keeps Mod4+q on the key that types q in us, which types a in this
+    // tree's fr; but no key of that fr types q, so i3 has no info for it.
+    // Mod4+minus keeps its key: fr leaves <AE11> empty, so the key falls
+    // back to the first layout's minus.
+    assert!(
+        infos.iter().all(|f| f.sessions == [Session::Sway]),
         "{:#?}",
         messages(&found)
     );
@@ -572,6 +583,64 @@ fn a_later_layout_is_an_info_on_sway() {
         "{:#?}",
         messages(&found)
     );
+}
+
+#[test]
+fn an_i3_binding_stays_on_the_keys_of_the_first_layout() {
+    // An AZERTY-like fr whose q sits on <AC10>, and a ru-like layout with
+    // no Latin letter at all.
+    let tree = system(&[(
+        SOURCES,
+        sources(&[("xkb", "us"), ("xkb", "fr"), ("xkb", "ru")]),
+    )]);
+    tree.file(
+        "/usr/share/X11/xkb/symbols/fr",
+        "default xkb_symbols \"basic\" { key <AE01> {[ ampersand, 1 ]}; key <AE06> {[ minus, 6 ]}; \
+         key <AD01> {[ a, A ]}; key <AC10> {[ q, Q ]}; key <AB10> {[ exclam, section ]}; };",
+    )
+    .file(
+        "/usr/share/X11/xkb/symbols/ru",
+        "default xkb_symbols \"basic\" { key <AE01> {[ 1, exclam ]}; key <AD01> {[ Cyrillic_shorti, Cyrillic_SHORTI ]}; \
+         key <AC10> {[ Cyrillic_zhe, Cyrillic_ZHE ]}; };",
+    );
+    let three_layout_rules =
+        format!("{RULES}! model layout[3] = symbols\n * * = +%l[3]%(v[3]):3\n");
+    tree.file("/usr/share/X11/xkb/rules/evdev", three_layout_rules);
+    let found = run(&tree, &UnreachableBindings);
+    let i3: Vec<&Finding> = found
+        .iter()
+        .filter(|f| f.severity == Severity::Info && f.sessions == [Session::I3])
+        .collect();
+    // Mod4+q: fr moves q to another key; ru has no q, so it is not named.
+    let q: Vec<&&Finding> = i3
+        .iter()
+        .filter(|f| f.message.contains("Mod4+q "))
+        .collect();
+    assert_eq!(q.len(), 1, "{:#?}", messages(&found));
+    assert_eq!(
+        q[0].message,
+        "The binding Mod4+q stays on the keys that type q in the first layout us of the i3 session: i3 runs it from those keys in every layout, so in fr its key types a, while another key types q there"
+    );
+    assert_eq!(q[0].fixes[0].class, FixClass::ReportOnly);
+    assert_eq!(q[0].evidence.len(), 1);
+    assert_eq!(
+        q[0].evidence[0].path.as_deref(),
+        Some("/etc/regolith/i3/config")
+    );
+    assert_eq!(q[0].evidence[0].line, Some(6));
+    // Neither fr nor ru defines <AE11>, which falls back to the first
+    // layout's minus there: Mod4+minus keeps its key, so no info.
+    assert!(
+        !i3.iter().any(|f| f.message.contains("Mod4+minus")),
+        "{:#?}",
+        messages(&found)
+    );
+    // The workspace keys keep 1 on level 2 in fr and level 1 in ru.
+    assert!(!i3.iter().any(|f| f.message.contains("Mod4+1")));
+    // sway keeps its own later-layout infos.
+    assert!(found.iter().any(|f| f.severity == Severity::Info
+        && f.sessions == [Session::Sway]
+        && f.message.contains("Mod4+q works in the first layout us")));
 }
 
 #[test]

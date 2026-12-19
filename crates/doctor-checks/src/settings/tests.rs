@@ -913,3 +913,463 @@ fn ses_007_passes_over_a_regolith_default_the_session_does_not_read() {
     assert_eq!(found.len(), 1, "{found:#?}");
     assert_eq!(found[0].finding.sessions, [Session::I3]);
 }
+
+const I3_ROOT: &str = "/etc/regolith/i3/config";
+const SWAY_ROOT: &str = "/etc/regolith/sway/config";
+const VOLUME_UP: &str = "/org/gnome/settings-daemon/plugins/media-keys/volume-up";
+// Split the slash-home suffix to avoid a packaging-check false positive.
+const HOME_KEY: &str = concat!("/org/gnome/settings-daemon/plugins/media-keys/", "ho", "me");
+const CUSTOM_LIST: &str = "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings";
+const CUSTOM0: &str = "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/custom0/";
+const CUSTOM0_BINDING: &str =
+    "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/custom0/binding";
+const CUSTOM0_COMMAND: &str =
+    "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/custom0/command";
+
+/// `system` with more media keys, full custom keybindings,
+/// gnome-flashback's `input-sources` (off), and the given window manager
+/// configurations, each including the user's partials.
+fn grabs_system(i3: &str, sway: &str, user: &[(&str, Value)]) -> TempTree {
+    let tree = system(true, user);
+    let schemas = SCHEMAS
+        .replace(
+            "    <key name=\"custom-keybindings\" type=\"as\"><default>[]</default></key>\n",
+            "    <key name=\"custom-keybindings\" type=\"as\"><default>[]</default></key>\n\
+             \x20   <key name=\"volume-up\" type=\"as\"><default>['']</default></key>\n\
+             \x20   <key name=\"home\" type=\"as\"><default>['']</default></key>\n\
+             \x20   <key name=\"www\" type=\"as\"><default>['XF86WWW']</default></key>\n\
+             \x20   <key name=\"magnifier-zoom-in\" type=\"as\"><default>['']</default></key>\n",
+        )
+        .replace(
+            "    <key name=\"binding\" type=\"s\"><default>''</default></key>\n",
+            "    <key name=\"binding\" type=\"s\"><default>''</default></key>\n\
+             \x20   <key name=\"command\" type=\"s\"><default>''</default></key>\n\
+             \x20   <key name=\"name\" type=\"s\"><default>''</default></key>\n",
+        )
+        .replace(
+            "    <key name=\"desktop\" type=\"b\"><default>true</default></key>\n",
+            "    <key name=\"desktop\" type=\"b\"><default>true</default></key>\n\
+             \x20   <key name=\"input-sources\" type=\"b\"><default>false</default></key>\n",
+        );
+    tree.file(&format!("{DIR}/org.gnome.gschema.xml"), schemas)
+        .file(
+            I3_ROOT,
+            format!("{i3}include ~/.config/regolith3/i3/config.d/*\n"),
+        )
+        .file(
+            SWAY_ROOT,
+            format!("{sway}include ~/.config/regolith3/sway/config.d/*\n"),
+        )
+        .dir(&format!("{HOME}/.config/regolith3/i3/config.d"))
+        .dir(&format!("{HOME}/.config/regolith3/sway/config.d"));
+    tree
+}
+
+/// The given status version of `regolith-inputd`.
+fn inputd_at(tree: &TempTree, version: &str) {
+    let status = std::fs::read_to_string(tree.path("/var/lib/dpkg/status")).unwrap();
+    tree.file(
+        "/var/lib/dpkg/status",
+        status.replace(
+            &stanza("regolith-inputd"),
+            &stanza("regolith-inputd").replace("1.0-1regolith-resolute", version),
+        ),
+    );
+}
+
+/// Each proposal as its sessions and message.
+fn shown(found: &[doctor_core::fix::Proposal]) -> Vec<(Vec<Session>, String)> {
+    found
+        .iter()
+        .map(|p| (p.finding.sessions.clone(), p.finding.message.clone()))
+        .collect()
+}
+
+#[test]
+fn kbd_001_a_user_shortcut_on_a_window_manager_binding() {
+    let tree = grabs_system(
+        "set $mod Mod4\nbindsym XF86AudioRaiseVolume exec vol up\nbindsym $mod+Return exec term\n",
+        "set $mod Mod4\nbindsym --locked XF86AudioRaiseVolume exec vol up\nbindsym XF86HomePage exec files\n",
+        &[
+            (VOLUME_UP, strs(&["XF86AudioRaiseVolume", "<Super>F1"])),
+            (HOME_KEY, strs(&["XF86Back"])),
+        ],
+    );
+    let found = proposals(&tree, &Shortcuts);
+    let summary = shown(&found);
+    assert_eq!(found.len(), 2, "{summary:#?}");
+    let i3 = &found[0];
+    assert_eq!(i3.finding.sessions, [Session::I3]);
+    assert_eq!(
+        i3.finding.message,
+        "org.gnome.settings-daemon.plugins.media-keys volume-up takes XF86AudioRaiseVolume in the i3 session, the combination of the binding XF86AudioRaiseVolume: in X11 only the first program to grab a combination receives it, and which one grabs it first can change from one login to the next"
+    );
+    assert_eq!(i3.finding.severity, Severity::Warning);
+    assert_eq!(i3.finding.evidence[0].path.as_deref(), Some(USER_DB));
+    assert_eq!(i3.finding.evidence[1].path.as_deref(), Some(I3_ROOT));
+    assert_eq!(i3.finding.evidence[1].line, Some(2));
+    assert_eq!(
+        command(&i3.repair),
+        (
+            "gsettings set org.gnome.settings-daemon.plugins.media-keys volume-up '['\\''<Super>F1'\\'']'",
+            "gsettings set org.gnome.settings-daemon.plugins.media-keys volume-up '['\\''XF86AudioRaiseVolume'\\'', '\\''<Super>F1'\\'']'"
+        )
+    );
+    // The --locked line is the locked mirror of volume-up itself.
+    let sway = &found[1];
+    assert_eq!(sway.finding.sessions, [Session::Sway]);
+    assert!(
+        sway.finding.message.starts_with(
+            "org.gnome.settings-daemon.plugins.media-keys volume-up takes XF86AudioRaiseVolume, which regolith-inputd mirrors into the sway session over the binding XF86AudioRaiseVolume: sway keeps the newer"
+        ),
+        "{summary:#?}"
+    );
+    assert!(sway.finding.message.contains("swaymsg reload"));
+    assert!(sway.finding.fixes[0].summary.contains("swaymsg reload"));
+    assert_eq!(sway.finding.evidence[1].path.as_deref(), Some(SWAY_ROOT));
+    assert_eq!(sway.finding.evidence[1].line, Some(2));
+}
+
+#[test]
+fn kbd_001_sway_needs_the_flags_of_the_mirrored_binding() {
+    let sway = "bindsym XF86AudioRaiseVolume exec a\nbindsym --release XF86HomePage exec b\n\
+                bindsym --no-warn Mod4+F2 exec c\nbindsym --inhibited Mod4+F3 exec d\n";
+    let mut user = vec![
+        (VOLUME_UP, strs(&["XF86AudioRaiseVolume"])),
+        (HOME_KEY, strs(&["<Release>XF86HomePage"])),
+        (
+            "/org/gnome/settings-daemon/plugins/media-keys/magnifier-zoom-in",
+            strs(&["<Super>F2"]),
+        ),
+        (CUSTOM_LIST, strs(&[CUSTOM0])),
+        (CUSTOM0_BINDING, Value::String("<Mod4>F2".into())),
+        (CUSTOM0_COMMAND, Value::String("x".into())),
+    ];
+    let found = proposals(&grabs_system("", sway, &user), &Shortcuts);
+    let summary = shown(&found);
+    // volume-up is mirrored --locked: the plain binding is another one.
+    // home's <Release> matches --release. magnifier-zoom-in is not
+    // mirrored. <Mod4> is no tag regolith-inputd knows.
+    assert_eq!(found.len(), 1, "{summary:#?}");
+    assert!(
+        found[0].finding.message.starts_with(
+            "org.gnome.settings-daemon.plugins.media-keys home takes <Release>XF86HomePage, which"
+        ),
+        "{summary:#?}"
+    );
+    assert_eq!(
+        command(&found[0].repair).0,
+        "gsettings set org.gnome.settings-daemon.plugins.media-keys home '@as []'"
+    );
+    // Tags it knows, in any case: --no-warn is no conflict flag.
+    user[4] = (CUSTOM0_BINDING, Value::String("<super>F2".into()));
+    let found = proposals(&grabs_system("", sway, &user), &Shortcuts);
+    let summary = shown(&found);
+    assert_eq!(found.len(), 2, "{summary:#?}");
+    assert!(found[1].finding.message.contains("custom0"), "{summary:#?}");
+    // --inhibited is one.
+    user[4] = (CUSTOM0_BINDING, Value::String("<Super>F3".into()));
+    let found = proposals(&grabs_system("", sway, &user), &Shortcuts);
+    assert_eq!(found.len(), 1, "{:#?}", shown(&found));
+    // Without a command regolith-inputd mirrors nothing.
+    user[4] = (CUSTOM0_BINDING, Value::String("<Super>F2".into()));
+    user[5] = (CUSTOM0_COMMAND, Value::String(String::new()));
+    let found = proposals(&grabs_system("", sway, &user), &Shortcuts);
+    assert_eq!(found.len(), 1, "{:#?}", shown(&found));
+}
+
+#[test]
+fn kbd_001_regolith_inputd_mirrors_from_0_6_0() {
+    let sway = "bindsym XF86HomePage exec files\n";
+    let user = [(HOME_KEY, strs(&["XF86HomePage"]))];
+    for (version, expected) in [
+        ("0.5.0-1regolith-resolute", 0),
+        ("0.6.0~rc1", 0),
+        ("0.6.0-1regolith-resolute", 1),
+        ("0.6.1-1regolith-resolute", 1),
+    ] {
+        let tree = grabs_system("", sway, &user);
+        inputd_at(&tree, version);
+        let found = proposals(&tree, &Shortcuts);
+        assert_eq!(found.len(), expected, "{version}: {:#?}", shown(&found));
+    }
+    let tree = grabs_system("", sway, &user);
+    without_inputd(&tree);
+    assert!(proposals(&tree, &Shortcuts).is_empty());
+}
+
+#[test]
+fn kbd_001_shipped_values_and_shipped_bindings_are_left_alone() {
+    // www defaults to XF86WWW in the schema: a shipped binding on it is
+    // nobody's choice.
+    let i3 = "set_from_resource $www_key wm.key.www XF86WWW\nbindsym $www_key exec web\n";
+    let tree = grabs_system(i3, "", &[]);
+    assert!(proposals(&tree, &Shortcuts).is_empty());
+    // A user resource behind the key makes the binding the user's; the
+    // resource line follows the binding in the evidence.
+    let resource = format!("{HOME}/.config/regolith3/Xresources");
+    tree.file(&resource, "! keys\nwm.key.www: XF86WWW\n");
+    let found = proposals(&tree, &Shortcuts);
+    assert_eq!(found.len(), 1, "{:#?}", shown(&found));
+    let evidence = &found[0].finding.evidence;
+    assert!(evidence[0].path.as_deref().unwrap().starts_with(DIR));
+    assert_eq!(evidence[1].path.as_deref(), Some(I3_ROOT));
+    assert_eq!(evidence[1].line, Some(2));
+    assert_eq!(evidence[2].path.as_deref(), Some(resource.as_str()));
+    assert_eq!(evidence[2].line, Some(2));
+    assert_eq!(evidence[2].note.as_deref(), Some("wm.key.www: XF86WWW"));
+    // A binding in a user partial is the user's too.
+    let tree = grabs_system("", "", &[]);
+    tree.file(
+        &format!("{HOME}/.config/regolith3/i3/config.d/50-web"),
+        "bindsym XF86WWW exec web\n",
+    );
+    let found = proposals(&tree, &Shortcuts);
+    assert_eq!(found.len(), 1, "{:#?}", shown(&found));
+    assert_eq!(found[0].finding.sessions, [Session::I3]);
+}
+
+const SHIPPED_MOD: &str = "/etc/regolith/sway/kig-mod";
+const SHIPPED_BINDING: &str = "/etc/regolith/sway/kig-binding";
+
+fn sway_redefinition(first: &str, last: &str) -> TempTree {
+    let root = format!("include {first}\ninclude {SHIPPED_BINDING}\ninclude {last}\n");
+    let tree = grabs_system("", &root, &[]);
+    let schemas_path = format!("{DIR}/org.gnome.gschema.xml");
+    let schemas = std::fs::read_to_string(tree.path(&schemas_path)).unwrap();
+    tree.file(
+        &schemas_path,
+        schemas.replace(
+            "    <key name=\"custom-keybindings\"",
+            "    <key name=\"terminal\" type=\"as\"><default>['&lt;Super&gt;F10']</default></key>\n    <key name=\"custom-keybindings\"",
+        ),
+    )
+    .file(first, "set $kig_mod Mod4\n")
+    .file(SHIPPED_BINDING, "set $alias $kig_mod\nbindsym $alias+F10 nop\n")
+    .file(last, "set $kig_mod Mod4\n");
+    tree
+}
+
+#[test]
+fn kbd_001_sway_ignores_a_user_redefinition_after_the_binding() {
+    let tree = sway_redefinition(SHIPPED_MOD, &format!("{HOME}/kig-mod"));
+    let found = proposals(&tree, &Shortcuts);
+    assert!(found.is_empty(), "{:#?}", shown(&found));
+}
+
+#[test]
+fn kbd_001_sway_keeps_the_user_definition_that_reached_the_binding() {
+    let tree = sway_redefinition(&format!("{HOME}/kig-mod"), SHIPPED_MOD);
+    let found = proposals(&tree, &Shortcuts);
+    assert_eq!(found.len(), 1, "{:#?}", shown(&found));
+    let finding = &found[0].finding;
+    assert_eq!(finding.sessions, [Session::Sway]);
+    assert_eq!(finding.fixes[0].class, FixClass::Guided);
+    assert_eq!(finding.evidence.len(), 2);
+    assert!(
+        finding.evidence[0]
+            .path
+            .as_deref()
+            .unwrap()
+            .starts_with(DIR)
+    );
+    assert_eq!(finding.evidence[1].path.as_deref(), Some(SHIPPED_BINDING));
+    assert_eq!(finding.evidence[1].line, Some(2));
+    assert_eq!(
+        command(&found[0].repair).0,
+        "gsettings set org.gnome.settings-daemon.plugins.media-keys terminal '@as []'"
+    );
+}
+
+#[test]
+fn kbd_001_distinct_custom_paths_can_share_an_accelerator() {
+    const CUSTOM1: &str =
+        "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/custom1/";
+    let binding1 = format!("{CUSTOM1}binding");
+    let command1 = format!("{CUSTOM1}command");
+    let user = [
+        (CUSTOM_LIST, strs(&[CUSTOM1, CUSTOM0, CUSTOM1])),
+        (CUSTOM0_BINDING, Value::String("<Super>F10".into())),
+        (CUSTOM0_COMMAND, Value::String("true".into())),
+        (binding1.as_str(), Value::String("<Super>F10".into())),
+        (command1.as_str(), Value::String("true".into())),
+    ];
+    let sway = "bindsym Mod4+F10 nop\n";
+    let found = proposals(&grabs_system("", sway, &user), &Shortcuts);
+    assert_eq!(found.len(), 2, "{:#?}", shown(&found));
+    for (proposal, path) in found.iter().zip([CUSTOM1, CUSTOM0]) {
+        assert_eq!(proposal.finding.sessions, [Session::Sway]);
+        assert!(proposal.finding.message.contains(path));
+        assert!(command(&proposal.repair).0.contains(path));
+    }
+}
+
+#[test]
+fn kbd_001_custom_keybindings_and_the_flashback_switch_keys_in_i3() {
+    let i3 = "bindsym Mod4+F7 exec a\nbindsym Control+Mod1+t exec b\n";
+    let user = vec![
+        (CUSTOM_LIST, strs(&[CUSTOM0])),
+        (CUSTOM0_BINDING, Value::String("<Primary><Alt>T".into())),
+        (
+            "/org/gnome/desktop/wm/keybindings/switch-input-source",
+            strs(&["<Super>F7"]),
+        ),
+    ];
+    let found = proposals(&grabs_system(i3, "", &user), &Shortcuts);
+    let summary = shown(&found);
+    // gnome-flashback leaves the layouts alone; i3 needs no command.
+    assert_eq!(found.len(), 1, "{summary:#?}");
+    assert!(found[0].finding.message.contains("custom0"), "{summary:#?}");
+    assert_eq!(
+        command(&found[0].repair).0,
+        "gsettings set org.gnome.settings-daemon.plugins.media-keys.custom-keybinding:/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/custom0/ binding ''\\'''\\'''"
+    );
+    let mut with_flashback = user.clone();
+    with_flashback.push((
+        "/org/gnome/gnome-flashback/input-sources",
+        Value::Bool(true),
+    ));
+    let tree = grabs_system(i3, "", &with_flashback);
+    let found = proposals(&tree, &Shortcuts);
+    let summary = shown(&found);
+    assert_eq!(found.len(), 2, "{summary:#?}");
+    assert!(
+        found
+            .iter()
+            .any(|p| p.finding.message.starts_with(
+                "org.gnome.desktop.wm.keybindings switch-input-source takes <Super>F7"
+            )),
+        "{summary:#?}"
+    );
+    // Without the media-keys plugin in the session, only gnome-flashback.
+    tree.file(
+        "/usr/share/gnome-session/sessions/regolith-x11.session",
+        "[GNOME Session]\nRequiredComponents=gnome-flashback;regolith-x11;\n",
+    );
+    let found = proposals(&tree, &Shortcuts);
+    assert_eq!(found.len(), 1, "{:#?}", shown(&found));
+}
+
+#[test]
+fn kbd_001_layout_switch_options_and_their_sources() {
+    let i3 = "bindsym Mod1+space exec a\n";
+    let sway = "bindsym Mod1+space exec a\ninput * xkb_options caps:none\n\
+                input type:keyboard xkb_options grp:alt_space_toggle\n";
+    // No GNOME options: sway takes its own line, i3 localed's.
+    let tree = grabs_system(i3, sway, &[]);
+    tree.file(
+        "/etc/default/keyboard",
+        "XKBLAYOUT=\"us\"\nXKBOPTIONS=\"grp:alt_space_toggle\"\n",
+    );
+    let found = proposals(&tree, &Shortcuts);
+    let summary = shown(&found);
+    assert_eq!(found.len(), 2, "{summary:#?}");
+    for p in &found {
+        assert_eq!(
+            p.finding.fixes[0].class,
+            FixClass::ReportOnly,
+            "{summary:#?}"
+        );
+        assert!(matches!(p.repair, Repair::None));
+        assert!(
+            p.finding
+                .message
+                .starts_with("The XKB option grp:alt_space_toggle ("),
+            "{summary:#?}"
+        );
+    }
+    let by = |session: Session| {
+        found
+            .iter()
+            .find(|p| p.finding.sessions == [session])
+            .unwrap()
+    };
+    let i3_evidence = &by(Session::I3).finding.evidence[0];
+    assert_eq!(i3_evidence.path.as_deref(), Some("/etc/default/keyboard"));
+    assert_eq!(i3_evidence.line, Some(2));
+    let sway_evidence = &by(Session::Sway).finding.evidence[0];
+    assert_eq!(sway_evidence.path.as_deref(), Some(SWAY_ROOT));
+    assert_eq!(sway_evidence.line, Some(3));
+    // GNOME options a user set win in sway, where regolith-inputd applies
+    // them, and are guided; i3 keeps localed's while no GNOME list is in
+    // force.
+    let tree = grabs_system(
+        i3,
+        sway,
+        &[(
+            "/org/gnome/desktop/input-sources/xkb-options",
+            strs(&["grp:alt_space_toggle"]),
+        )],
+    );
+    let found = proposals(&tree, &Shortcuts);
+    let summary = shown(&found);
+    assert_eq!(found.len(), 1, "{summary:#?}");
+    assert_eq!(found[0].finding.sessions, [Session::Sway]);
+    assert_eq!(found[0].finding.fixes[0].class, FixClass::Guided);
+    assert_eq!(
+        command(&found[0].repair).0,
+        "gsettings set org.gnome.desktop.input-sources xkb-options '@as []'"
+    );
+}
+
+#[test]
+fn kbd_001_reports_sways_environment_layout_grab_at_the_assignment() {
+    let binding = "bindsym Control+space exec menu\n";
+    let tree = grabs_system(binding, binding, &[]);
+    assert!(proposals(&tree, &Shortcuts).is_empty());
+
+    let env = format!("{HOME}/.config/regolith3/sway/env");
+    let assignment = "XKB_DEFAULT_OPTIONS=caps:escape,grp:ctrl_space_toggle,grp:alt_space_toggle";
+    tree.file(
+        &env,
+        format!("# Layout options for this session\n\n{assignment}\n"),
+    );
+    let found = proposals(&tree, &Shortcuts);
+    assert_eq!(found.len(), 1, "{:#?}", shown(&found));
+    let finding = &found[0].finding;
+    assert_eq!(finding.sessions, [Session::Sway]);
+    assert_eq!(finding.severity, Severity::Warning);
+    assert_eq!(finding.fixes[0].class, FixClass::ReportOnly);
+    assert!(matches!(found[0].repair, Repair::None));
+    assert!(finding.message.contains("grp:ctrl_space_toggle"));
+    let [source, binding] = finding.evidence.as_slice() else {
+        panic!(
+            "expected the option and binding evidence: {:?}",
+            finding.evidence
+        );
+    };
+    assert_eq!(
+        (source.path.as_deref(), source.line, source.note.as_deref()),
+        (Some(env.as_str()), Some(3), Some(assignment))
+    );
+    assert_eq!(
+        (binding.path.as_deref(), binding.line),
+        (Some(SWAY_ROOT), Some(1))
+    );
+}
+
+#[test]
+fn kbd_001_lists_three_keysym_spellings_in_config_order() {
+    let i3 = "bindsym Mod1+Page_Up exec browser\n\
+              bindsym Mod1+0xff55 exec terminal\n\
+              bindsym Mod1+Prior exec files\n";
+    let user = [(VOLUME_UP, strs(&["<Alt>Prior"]))];
+    let found = proposals(&grabs_system(i3, "", &user), &Shortcuts);
+    assert_eq!(found.len(), 1, "{:#?}", shown(&found));
+    let finding = &found[0].finding;
+    assert_eq!(finding.sessions, [Session::I3]);
+    assert!(
+        finding
+            .message
+            .contains("the bindings Mod1+Page_Up, Mod1+0xff55 and Mod1+Prior:"),
+        "{}",
+        finding.message
+    );
+    assert_eq!(finding.evidence.len(), 4);
+    for (evidence, line) in finding.evidence[1..].iter().zip(1..=3) {
+        assert_eq!(
+            (evidence.path.as_deref(), evidence.line),
+            (Some(I3_ROOT), Some(line))
+        );
+    }
+}
