@@ -525,8 +525,12 @@ mod tests {
             "{}",
             shown[2]
         );
-        assert!(shown[5].contains("│-deb [trusted=yes] "), "{}", shown[5]);
-        assert!(shown[6].contains("│+deb https://"), "{}", shown[6]);
+        assert!(
+            shown[5].contains("│-deb [trusted=yes signed-by="),
+            "{}",
+            shown[5]
+        );
+        assert!(shown[6].contains("│+deb [signed-by="), "{}", shown[6]);
         assert_eq!(
             shown[29],
             "q quit  ? keys  1 2 3 screens  j/k move  Space choose  a apply  s session  r rescan  PgUp/PgDn patch"

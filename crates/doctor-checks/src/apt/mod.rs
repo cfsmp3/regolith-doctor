@@ -8,6 +8,7 @@
 
 mod chain;
 mod insecure;
+mod keyring;
 mod keys;
 mod origin;
 mod repair;
@@ -101,7 +102,7 @@ apt_checks! {
     RetiredEndpoint = 2, Guided, "Regolith source points at a retired host or the old Launchpad PPA", chain::run_apt002, fixes: chain::fixes_apt002;
     /// APT-003: the archive key is missing, expired, wrong or trusted the
     /// deprecated way. See `docs/checks/APT-003.md`.
-    SigningKey = 3, Guided, "Signing key missing, expired or configured the deprecated way", keys::run;
+    SigningKey = 3, Guided, "Signing key missing, expired or configured the deprecated way", keys::run, fixes: keys::fixes;
     /// APT-004: channel or series differs from the installed one, or
     /// several combinations are configured. See `docs/checks/APT-004.md`.
     SeriesDrift = 4, ReportOnly, "Release channel or series does not match what is installed", series::run;
@@ -119,7 +120,7 @@ apt_checks! {
     UnsupportedRelease = 8, ReportOnly, "Base release not supported by the installed or configured Regolith series", chain::run_apt008;
     /// APT-009: Regolith packages installed without any Regolith source.
     /// See `docs/checks/APT-009.md`.
-    NoSource = 9, Guided, "Regolith packages installed but no Regolith source configured", upgrade::run_apt009;
+    NoSource = 9, Guided, "Regolith packages installed but no Regolith source configured", upgrade::run_apt009, fixes: upgrade::fixes_apt009;
     /// APT-010: insecure source options or apt settings. See
     /// `docs/checks/APT-010.md`.
     InsecureOverride = 10, Guided, "Leftover insecure apt overrides for the Regolith host", insecure::run, fixes: insecure::fixes;

@@ -7,6 +7,7 @@ use std::process::{Command, Output, Stdio};
 
 const HOME: &str = "/home/user";
 const USER_FILE: &str = "/home/user/.config/regolith3/Xresources";
+const KEYRING: &str = "/usr/share/keyrings/regolith-archive-keyring.gpg";
 
 /// A system tree with a Regolith session and one look, removed on drop.
 struct Tree(PathBuf);
@@ -47,6 +48,14 @@ impl Tree {
 
     fn read(&self, path: &str) -> Vec<u8> {
         std::fs::read(self.host(path)).unwrap()
+    }
+
+    fn with_archive(&self) -> &Self {
+        self.file(
+            "/etc/apt/sources.list.d/regolith.list",
+            format!("deb [signed-by={KEYRING}] https://archive.regolith-desktop.com/ubuntu/stable resolute main\n"),
+        )
+        .file(KEYRING, doctor_checks::data::ARCHIVE_KEYRING)
     }
 
     fn doctor(&self, args: &[&str], answers: &str) -> Output {
@@ -105,6 +114,7 @@ impl Drop for Tree {
 #[test]
 fn a_healthy_home_has_no_resource_findings() {
     let tree = Tree::new("healthy");
+    tree.with_archive();
     assert!(tree.findings().is_empty(), "{:?}", tree.findings());
     let out = tree.doctor(&["fix", "--dry-run"], "");
     assert_eq!(out.status.code(), Some(0));
@@ -236,6 +246,7 @@ wm.nothing
 #[test]
 fn fixes_repair_home_files_with_a_home_transaction() {
     let tree = Tree::new("fix");
+    tree.with_archive();
     let before = b"# my settings\ni3-wm.gaps.inner.size: 8\nwm.workspace.01.name: web\nwm.bar.font: a \\\n  b\n";
     tree.file(USER_FILE, before);
     let found = tree.findings();
@@ -1074,6 +1085,7 @@ fn regolith_keys_in_xresources_are_reported_overridden_or_in_effect() {
 #[test]
 fn a_workspace_name_without_its_number_gets_it_after_asking() {
     let tree = Tree::new("workspaces");
+    tree.with_archive();
     tree.file(USER_FILE, "wm.workspace.01.name: web\n");
     assert_eq!(
         of_check(&tree, "XRES-007"),

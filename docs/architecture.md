@@ -11,7 +11,7 @@ regolith-doctor looks at a Regolith system, reports what is wrong and, where it 
 | `crates/regolith-doctor` | The command-line program **(now)**, and with it the console front end, `regolith-doctor tui` **(now)**: full-screen and keyboard-only, for a text console or an ssh login when the graphical session does not start. The console front end lives in the CLI crate and holds no check logic: it shows the registry's report and the plan of the fix engine, and it shares the fix orchestration with `fix` (the order of asking, the writing of the accepted fixes, the result text) and the undo with `undo`, so an apply or an undo from the console has exactly the effect of the command. It draws with ratatui over crossterm and handles the terminal itself (line settings, input, signals, the window size) on the standard input and output it was given. |
 | `crates/regolith-doctor-gtk` | The window, `regolith-doctor-gtk`: a GTK 4 program over the same core **(now)**. It contains no check logic. |
 
-`data/` holds tables the checks need (for example `data/platforms.toml`). They are compiled into the binary, so the doctor works offline. `docs/checks/<ID>.md` documents every check, implemented or not.
+`data/` holds tables the checks need (for example `data/platforms.toml`). They are compiled into the binary, so the doctor works offline. The archive signing key is bundled the same way: `data/regolith-archive-keyring.gpg` is the binary keyring of the `regolith-archive-keyring` package, byte for byte, which the key repairs of APT-002, APT-003 and APT-009 install without downloading anything. `docs/checks/<ID>.md` documents every check, implemented or not.
 
 ## Reading the system
 

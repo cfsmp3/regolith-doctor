@@ -12,6 +12,7 @@ use doctor_core::edit::sources::{Field, SourceOp};
 use doctor_core::fix::{Proposal, Repair};
 use doctor_core::{CheckError, Context, Evidence, Finding, Severity};
 
+use super::keyring::{self, Keyring};
 use super::repair::{self, Facts};
 use super::system::System;
 use super::{
@@ -191,7 +192,11 @@ pub(super) fn run_apt002(cx: &Context) -> Result<Vec<Finding>, CheckError> {
 }
 
 /// APT-002's fix: the entry moves to the current archive's stable channel
-/// for this system's family, the expected codename and one component.
+/// for this system's family, the expected codename and one component, and
+/// takes the archive keyring as its `Signed-By`, which is installed with
+/// it. The other entries of the source it moves to that name other keys
+/// are pointed at the keyring too, so apt reads the source with one
+/// `Signed-By` value.
 pub(super) fn fixes_apt002(cx: &Context) -> Result<Vec<Proposal>, CheckError> {
     apt002(cx, Some(&Facts::read(cx)?))
 }
@@ -199,13 +204,17 @@ pub(super) fn fixes_apt002(cx: &Context) -> Result<Vec<Proposal>, CheckError> {
 fn apt002(cx: &Context, facts: Option<&Facts>) -> Result<Vec<Proposal>, CheckError> {
     let mut proposals = Vec::new();
     let target_system = facts.and_then(Facts::target);
-    with_verdicts(cx, None, |target, verdict| {
-        if *verdict != Verdict::Retired {
-            return;
+    let entries = live_sources(cx)?;
+    let all = targets(&entries);
+    let mut step: Option<Keyring> = None;
+    for target in &all {
+        if verdict(target, None) != Verdict::Retired {
+            continue;
         }
         let repair = match (target_system, facts) {
             (Some((family, codename)), Some(facts)) => {
                 let uri = format!("https://{}/{family}/stable", data::archive().current_host);
+                let joined = keyring::source(&uri, codename);
                 let ops = vec![
                     SourceOp::Replace {
                         field: Field::Uris,
@@ -222,7 +231,17 @@ fn apt002(cx: &Context, facts: Option<&Facts>) -> Result<Vec<Proposal>, CheckErr
                         value: repair::retired_component(family, codename, facts.installed),
                     },
                 ];
-                repair::entry_repair(target.entry(), ops)
+                let moved = target.entry();
+                let aligned = keyring::aligned(&all, &[moved], vec![joined.clone()], Some(&joined));
+                let keyring_step = match step.clone() {
+                    Some(known) => known,
+                    None => {
+                        let found = keyring::keyring(cx)?;
+                        step = Some(found.clone());
+                        found
+                    }
+                };
+                keyring::repair(&aligned, Some((moved, ops)), keyring_step)
             }
             _ => Repair::None,
         };
@@ -238,11 +257,11 @@ fn apt002(cx: &Context, facts: Option<&Facts>) -> Result<Vec<Proposal>, CheckErr
                 target
                     .at(target.entry().uris.line)
                     .with_note(target.combo.uri.to_owned()),
-                "Replace this entry with https://archive.regolith-desktop.com/<family>/<channel> <codename> <component> for this system.",
+                "Replace this entry with https://archive.regolith-desktop.com/<family>/<channel> <codename> <component> for this system, signed by the Regolith archive key in /usr/share/keyrings/regolith-archive-keyring.gpg.",
             ),
             repair,
         });
-    })?;
+    }
     Ok(proposals)
 }
 
@@ -789,5 +808,90 @@ mod tests {
             proposals[0].repair,
             Repair::Refused(doctor_core::fix::Reason::SharedStanza)
         );
+    }
+
+    #[test]
+    fn a_retired_entry_moves_with_the_keyring_and_the_target_source_agrees() {
+        use doctor_core::fix::{FileEdit, Reason};
+        use doctor_core::sources::Format;
+
+        const KEY: &str = "/usr/share/keyrings/regolith-archive-keyring.gpg";
+        let tree = Tree::new();
+        tree.ubuntu("resolute")
+            .file("/etc/regolith/version", "REGOLITH_VERSION=3.5\n")
+            .file(
+                LIST,
+                format!(
+                    "deb [signed-by=/old.gpg] https://regolith-desktop.org/ubuntu noble main\n\
+                     deb [signed-by=/k.gpg] {ARCHIVE}/ubuntu/stable/ resolute v3.5\n\
+                     deb {ARCHIVE}/ubuntu/stable resolute main\n"
+                ),
+            );
+        let signed = || SourceOp::SetSignedBy(KEY.to_owned());
+        let source = |line: u32, ops: Vec<SourceOp>| FileEdit {
+            path: LIST.to_owned(),
+            edit: Edit::Source {
+                format: Format::OneLine,
+                line,
+                ops,
+            },
+        };
+        let moved = vec![
+            SourceOp::Replace {
+                field: Field::Uris,
+                from: "https://regolith-desktop.org/ubuntu".to_owned(),
+                to: format!("{ARCHIVE}/ubuntu/stable"),
+            },
+            SourceOp::Replace {
+                field: Field::Suites,
+                from: "noble".to_owned(),
+                to: "resolute".to_owned(),
+            },
+            SourceOp::SetOnly {
+                field: Field::Components,
+                value: "v3.5".to_owned(),
+            },
+            signed(),
+        ];
+        // The moved entry, and the entries of the source it joins, signed
+        // or not, all name the keyring, which is created once.
+        let proposals = RetiredEndpoint.fixes(&tree.context()).unwrap();
+        assert_eq!(
+            proposals[0].repair,
+            Repair::Edits(vec![
+                source(1, moved.clone()),
+                source(2, vec![signed()]),
+                source(3, vec![signed()]),
+                FileEdit {
+                    path: KEY.to_owned(),
+                    edit: Edit::Create {
+                        bytes: crate::data::ARCHIVE_KEYRING.to_vec(),
+                    },
+                },
+            ])
+        );
+        // An entry that already names the keyring, which is in place,
+        // stays as it is: the move alone is made.
+        tree.file(KEY, crate::data::ARCHIVE_KEYRING).file(
+            LIST,
+            format!(
+                "deb [signed-by=/old.gpg] https://regolith-desktop.org/ubuntu noble main\n\
+                 deb [signed-by={KEY}] {ARCHIVE}/ubuntu/stable resolute v3.5\n"
+            ),
+        );
+        let proposals = RetiredEndpoint.fixes(&tree.context()).unwrap();
+        assert_eq!(proposals[0].repair, Repair::Edits(vec![source(1, moved)]));
+        // A stanza shared with another archive is left alone.
+        tree.file(
+            SOURCES,
+            "Types: deb\nURIs: https://regolith-desktop.io/ubuntu http://archive.ubuntu.com/ubuntu\nSuites: noble\nComponents: main\n",
+        );
+        let proposals = RetiredEndpoint.fixes(&tree.context()).unwrap();
+        assert_eq!(
+            proposals.last().unwrap().repair,
+            Repair::Refused(Reason::SharedStanza)
+        );
+        // `check` reads no keyring: findings only.
+        assert_eq!(tree.run(RetiredEndpoint).len(), 2);
     }
 }

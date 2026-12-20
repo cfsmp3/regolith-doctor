@@ -9,6 +9,7 @@ use std::process::{Command, Output};
 struct Tree(PathBuf);
 
 const HOME: &str = "/home/user";
+const KEYRING: &str = "/usr/share/keyrings/regolith-archive-keyring.gpg";
 
 impl Tree {
     fn new(name: &str) -> Self {
@@ -136,6 +137,14 @@ impl Tree {
         self
     }
 
+    fn with_archive(&self) -> &Self {
+        self.file(
+            "/etc/apt/sources.list.d/regolith.list",
+            &format!("deb [signed-by={KEYRING}] https://archive.regolith-desktop.com/ubuntu/stable resolute main\n"),
+        )
+        .bytes(KEYRING, doctor_checks::data::ARCHIVE_KEYRING)
+    }
+
     fn dir(&self, path: &str) -> &Self {
         std::fs::create_dir_all(self.host(path)).unwrap();
         self
@@ -241,6 +250,7 @@ impl Drop for Tree {
 #[test]
 fn a_healthy_tree_reports_nothing_and_needs_no_fix() {
     let tree = Tree::new("healthy");
+    tree.with_archive();
     assert_eq!(tree.findings(), []);
     let out = tree.doctor(&["fix", "--dry-run"]);
     assert_eq!(out.status.code(), Some(0));
@@ -612,6 +622,7 @@ fn no_regolith_session_means_no_model_and_no_finding() {
 #[test]
 fn a_wayland_value_in_environment_d_moves_to_the_sway_file() {
     let tree = Tree::new("move");
+    tree.with_archive();
     let conf = "/home/user/.config/environment.d/50-mess.conf";
     tree.file(conf, "# mine\nQT_QPA_PLATFORM=wayland\nOTHER=1");
     assert_eq!(
@@ -1023,6 +1034,7 @@ fn a_path_entry_the_doctor_may_not_look_into_fails_no_check() {
 #[test]
 fn a_compositor_from_autostart_is_hidden_for_the_user() {
     let tree = Tree::new("compositor");
+    tree.with_archive();
     tree.remove("/etc/xdg/xdg-regolith-x11/autostart/picom.desktop");
     assert_eq!(
         tree.findings(),
@@ -1073,6 +1085,7 @@ fn a_compositor_from_autostart_is_hidden_for_the_user() {
 #[test]
 fn a_file_over_a_dangling_link_or_through_a_link_is_skipped_and_the_rest_applies() {
     let tree = Tree::new("dangling");
+    tree.with_archive();
     let picom = "/home/user/.config/autostart/picom.desktop";
     tree.remove("/etc/xdg/xdg-regolith-x11/autostart/picom.desktop")
         .link(picom, "/nowhere");
@@ -1191,6 +1204,7 @@ fn state_linked_into_a_dotfiles_checkout_is_reported_once() {
 #[test]
 fn a_linked_regolith3_folder_without_the_sway_file_skips_only_the_move() {
     let tree = Tree::new("stow-move");
+    tree.with_archive();
     let conf = "/home/user/.config/environment.d/50-desk.conf";
     let checkout = "/home/user/dotfiles/config/.config/regolith3";
     tree.dir("/home/user/dotfiles/.git")
@@ -1381,6 +1395,7 @@ fn a_hidden_toolkit_line_moves_with_the_one_that_hides_it() {
 #[test]
 fn a_linked_environment_d_is_named_as_the_user_knows_it() {
     let tree = Tree::new("linked-envd");
+    tree.with_archive();
     let target = "/home/user/dotfiles/envd/sway_env.conf";
     tree.file(target, "XDG_CURRENT_DESKTOP=sway\n")
         .link("/home/user/.config/environment.d", "../dotfiles/envd");

@@ -7,6 +7,12 @@
 #
 # Used by APT-003. Whether a key has expired is read from the key itself;
 # `expires` here is documentation only.
+#
+# The current key itself is bundled as data/regolith-archive-keyring.gpg:
+# the binary keyring of the regolith-archive-keyring 0.1.0 package
+# (usr/share/keyrings/regolith-archive-keyring.gpg, md5
+# a62d48633f6bd0df63df703819ae18e2 as the package's md5sums record it).
+# APT-002, APT-003 and APT-009 install it when they repair an entry.
 
 [[keys]]
 fingerprint = "C91ECAB862037F9474087DBC7107DED133505B88"

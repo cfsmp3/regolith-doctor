@@ -652,7 +652,10 @@ impl State {
 
     /// Whether the doctor can create files where `path` would be made: an
     /// empty file is created in the deepest directory above it that
-    /// exists, and removed straight away.
+    /// exists, and removed straight away. That directory may be the root
+    /// itself when the transaction makes every directory above the file
+    /// (`/usr/share/keyrings/…` in a tree without `/usr`); nothing is
+    /// created right in the root.
     pub(crate) fn probe_create(&self, path: &str, txid: &str) -> Result<(), Reason> {
         let mut dir = Path::new(path).parent();
         while let Some(candidate) = dir {
@@ -671,8 +674,16 @@ impl State {
             if resolved != candidate {
                 return Ok(());
             }
-            let Ok(host) = self.host(&name) else {
-                return Err(Reason::NotPermitted);
+            let host = if candidate == Path::new("/") {
+                if Path::new(path).parent() == Some(candidate) {
+                    return Err(Reason::NotPermitted);
+                }
+                self.fs.root().to_path_buf()
+            } else {
+                let Ok(host) = self.host(&name) else {
+                    return Err(Reason::NotPermitted);
+                };
+                host
             };
             if let Ok(meta) = fs::metadata(&host) {
                 if !meta.is_dir() {
@@ -907,11 +918,55 @@ impl State {
         Ok((transactions, damaged))
     }
 
+    /// Whether `path`, a file the transaction `record` created, is still
+    /// relied on by another fix: an enabled apt source entry names it in
+    /// its `Signed-By`, in a live source file that another `applied`
+    /// transaction of this store changed and `record` did not (a keyring
+    /// a later fix pointed an entry at, without creating it again).
+    fn still_named(&self, record: &Record, dirs: &[(String, PathBuf)], path: &str) -> bool {
+        let own: Vec<&str> = record.steps.iter().map(|s| s.path.as_str()).collect();
+        let others: Vec<String> = dirs
+            .iter()
+            .filter(|(name, _)| *name != record.txid)
+            .filter_map(|(name, tx_dir)| {
+                read_record(tx_dir)
+                    .ok()
+                    .filter(|r| r.txid == *name && r.state == TxState::Applied)
+            })
+            .flat_map(|r| r.steps.into_iter().map(|s| s.destination.unwrap_or(s.path)))
+            .filter(|p| !own.contains(&p.as_str()))
+            .collect();
+        if others.is_empty() {
+            return false;
+        }
+        let Ok(files) = crate::sources::live_files(&self.fs) else {
+            return false;
+        };
+        files.iter().any(|(file, format)| {
+            let canonical = self.fs.canonical(file).ok().flatten();
+            let changed = others.iter().any(|p| {
+                p == file || canonical.as_deref().is_some_and(|c| c == Path::new(p))
+            });
+            let Some(text) = changed
+                .then(|| self.fs.read_to_string(file).ok().flatten())
+                .flatten()
+            else {
+                return false;
+            };
+            crate::sources::parse(file, *format, &text)
+                .iter()
+                .filter(|e| e.is_enabled())
+                .filter_map(|e| e.options.signed_by.as_ref())
+                .any(|s| matches!(&s.value.keys, crate::sources::SignedBy::List(values) if values.iter().any(|v| v == path)))
+        })
+    }
+
     /// Undoes transaction `txid`, or the newest `applied` one: restores
     /// every file it changed, in reverse order, with its bytes, owner,
     /// group and mode. Refuses, writing nothing, unless the transaction is
     /// `applied`, its journal and backups verify and every file is as it
-    /// left it.
+    /// left it. A file it created that another applied transaction still
+    /// relies on stays (see [`State::still_named`]).
     pub fn undo(&self, txid: Option<&str>) -> Result<Transaction, FixError> {
         let refuse = |message: String, paths: Vec<String>| FixError::Changed { message, paths };
         let dir = self.existing_dir()?;
@@ -1002,6 +1057,13 @@ impl State {
                 moved,
             ));
         }
+        let kept: Vec<bool> = record
+            .steps
+            .iter()
+            .map(|step| {
+                step.action == Action::Create && self.still_named(&record, &dirs, &step.path)
+            })
+            .collect();
         let mut denied = Vec::new();
         let mut reason = Reason::NotPermitted;
         for step in &record.steps {
@@ -1044,8 +1106,12 @@ impl State {
             .steps
             .iter()
             .zip(&backups)
+            .zip(&kept)
             .rev()
-            .try_for_each(|(step, backup)| {
+            .try_for_each(|((step, backup), &kept)| {
+                if kept {
+                    return Ok(());
+                }
                 if let Some(to) = &step.destination {
                     move_file(&self.host(to)?, &self.host(&step.path)?)
                         .map_err(|e| io::Error::new(e.kind(), format!("{to}: {e}")))?;
@@ -1409,6 +1475,7 @@ mod tests {
             after: after.map(Into::into),
             dirs: Vec::new(),
             destination: None,
+            kind: None,
             owner: Owner {
                 mode: meta.mode() & 0o7777,
                 uid: meta.uid(),
@@ -1488,12 +1555,56 @@ mod tests {
             after: Some(after.into()),
             dirs: Vec::new(),
             destination: None,
+            kind: None,
             owner: Owner {
                 mode: CREATED_MODE,
                 uid: 0,
                 gid: 0,
             },
         }
+    }
+
+    #[test]
+    fn a_created_keyring_a_later_transaction_relies_on_stays() {
+        const KEY: &str = "/usr/share/keyrings/k.gpg";
+        let signed = |host: &str| format!("deb [signed-by={KEY}] http://{host}/ s c\n");
+        let run = |undo_later_first: bool| {
+            let tree = TempTree::new();
+            tree.dir("/usr/share/keyrings");
+            let state = state_of(&tree);
+            let first = change(
+                &tree,
+                "/etc/apt/sources.list.d/a.list",
+                "deb http://x/ s c\n",
+                Some(signed("x").as_str()),
+            );
+            state
+                .commit("T1", &[], &[first, creation(KEY, "key")])
+                .unwrap();
+            // A file no transaction changed names the keyring too.
+            tree.file("/etc/apt/sources.list.d/c.list", signed("z"));
+            let later = change(
+                &tree,
+                "/etc/apt/sources.list.d/b.list",
+                "deb http://y/ s c\n",
+                Some(signed("y").as_str()),
+            );
+            state.commit("T2", &[], &[later]).unwrap();
+            if undo_later_first {
+                state.undo(Some("T2")).unwrap();
+            }
+            state.undo(Some("T1")).unwrap();
+            let read = |path: &str| fs::read_to_string(tree.path(path)).ok();
+            assert_eq!(
+                read("/etc/apt/sources.list.d/a.list").as_deref(),
+                Some("deb http://x/ s c\n")
+            );
+            read(KEY)
+        };
+        // T2 still points b.list at the keyring T1 created: it stays.
+        assert_eq!(run(false).as_deref(), Some("key"));
+        // With T2 undone first nothing relies on it any more.
+        assert_eq!(run(true), None);
     }
 
     #[test]
@@ -2086,6 +2197,17 @@ mod tests {
             state.probe_create("/etc/file/x", "T1"),
             Err(Reason::NotPermitted)
         );
+        // Every directory above the file still to make: the root's rights
+        // decide, and the probe leaves nothing there.
+        assert_eq!(
+            state.probe_create("/usr/share/keyrings/k.gpg", "T1"),
+            Ok(())
+        );
+        let names: Vec<_> = fs::read_dir(tree.root())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert!(!names.iter().any(|n| n.to_string_lossy().contains(".probe")));
         // Nothing is created right in the root, nor at a relative path.
         assert_eq!(state.probe_create("/x", "T1"), Err(Reason::NotPermitted));
         assert_eq!(state.probe_create("x", "T1"), Err(Reason::NotPermitted));

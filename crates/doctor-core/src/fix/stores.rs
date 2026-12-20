@@ -128,6 +128,7 @@ mod tests {
             after: Some(after.into()),
             dirs: Vec::new(),
             destination: None,
+            kind: None,
             owner: Owner {
                 mode: meta.mode() & 0o7777,
                 uid: meta.uid(),
