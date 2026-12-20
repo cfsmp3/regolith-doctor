@@ -109,6 +109,9 @@ docs![
     "PWR-001",
     "PWR-002",
     "PWR-003",
+    "PWR-004",
+    "PWR-005",
+    "PWR-006",
     "SES-001",
     "SES-002",
     "SES-003",
@@ -219,6 +222,6 @@ mod tests {
         sorted.sort_unstable();
         sorted.dedup();
         assert_eq!(ids, sorted);
-        assert_eq!(ids.len(), 117);
+        assert_eq!(ids.len(), 120);
     }
 }

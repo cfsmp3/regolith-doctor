@@ -1,0 +1,475 @@
+//! The power checks: who handles idle, sleep and the lid in each Regolith
+//! session (PWR-004, PWR-005, PWR-006).
+//!
+//! In the i3 session GNOME Settings Daemon's power plugin suspends on idle
+//! (with gnome-flashback's idle monitor), gnome-flashback's screensaver
+//! locks before sleep, and logind handles the lid. In the sway session
+//! regolith-powerd runs swayidle, which does both, and holds logind's lid
+//! inhibitor; without it logind handles the lid there too.
+//!
+//! Every check reads files only: unit files, the swayidle configuration
+//! file, the settings model, the session model and the window manager
+//! configuration model. Nothing is started, queried or written. A session
+//! is judged when its session file exists; every finding names one
+//! session, and its first evidence item's note is the finding's kind.
+
+mod idle;
+mod lid;
+mod logind;
+mod swayidle;
+mod units;
+
+use doctor_core::fix::Proposal;
+use doctor_core::gsettings::{Resolved, SessionInfo, Settings, sessions};
+use doctor_core::gvariant::Value;
+use doctor_core::session::{Inputs, SessionModel, Spec, join};
+use doctor_core::version::Version;
+use doctor_core::{
+    Area, Check, CheckError, CheckId, CheckInfo, Context, Evidence, FileKind, Finding, FixClass,
+    FsError, RootFs, Session, Severity,
+};
+
+use swayidle::Account;
+use units::{Unit, Unusable};
+
+/// Sessions every check of this module concerns.
+const SESSIONS: &[Session] = &[Session::I3, Session::Sway];
+
+const POWER: &str = "org.gnome.settings-daemon.plugins.power";
+const SCREENSAVER: &str = "org.gnome.desktop.screensaver";
+const LOCKDOWN: &str = "org.gnome.desktop.lockdown";
+const FLASHBACK: &str = "org.gnome.gnome-flashback";
+
+/// Regolith's power daemon.
+const POWERD: &str = "regolith-powerd";
+/// Its user unit.
+const POWERD_UNIT: &str = "regolith-init-powerd.service";
+/// The unit a newer powerd build runs swayidle in.
+const SWAYIDLE_UNIT: &str = "regolith-swayidle.service";
+/// The target that starts the sway session's user units.
+const WAYLAND_TARGET: &str = "regolith-wayland.target";
+/// The power plugin's component name and unit.
+const GSD_POWER: &str = "org.gnome.SettingsDaemon.Power";
+const GSD_POWER_UNIT: &str = "org.gnome.SettingsDaemon.Power.service";
+/// gnome-flashback's component name and units.
+const FLASHBACK_COMPONENT: &str = "gnome-flashback";
+const FLASHBACK_UNIT: &str = "gnome-flashback.service";
+const IDLE_MONITOR_UNIT: &str = "gnome-flashback-idle-monitor.service";
+/// The drop-in folder of the X11 session's gnome-session target.
+const X11_DROPINS: &str = "gnome-session@regolith-x11.target.d";
+/// gnome-flashback's PAM file, which its screensaver needs to lock.
+const FLASHBACK_PAM: &str = "/etc/pam.d/gnome-flashback";
+/// The package database.
+const DPKG_STATUS: &str = "/var/lib/dpkg/status";
+
+/// The first powerd release whose lock before sleep follows the setting.
+const LOCK_SETTING_VERSION: &str = "0.8.0";
+
+macro_rules! power_checks {
+    ($($(#[$doc:meta])* $name:ident = $number:literal, $class:ident, $files:literal, $title:literal, $eval:path;)*) => {
+        $(
+            $(#[$doc])*
+            #[derive(Debug, Clone, Copy, Default)]
+            pub struct $name;
+
+            impl $name {
+                /// The check's id.
+                pub const ID: CheckId = CheckId::new(Area::Pwr, $number);
+                /// The fix class of the check.
+                pub const FIX_CLASS: FixClass = FixClass::$class;
+            }
+
+            impl Check for $name {
+                fn info(&self) -> CheckInfo {
+                    CheckInfo {
+                        id: Self::ID,
+                        title: $title,
+                        sessions: SESSIONS,
+                        fix_class: Self::FIX_CLASS,
+                    }
+                }
+
+                fn run(&self, cx: &Context) -> Result<Vec<Finding>, CheckError> {
+                    Ok(self.fixes(cx)?.into_iter().map(|p| p.finding).collect())
+                }
+
+                fn has_file_fixes(&self) -> bool {
+                    $files
+                }
+
+                fn fixes(&self, cx: &Context) -> Result<Vec<Proposal>, CheckError> {
+                    match Facts::gather(cx)? {
+                        Some(facts) => $eval(&facts),
+                        None => Ok(Vec::new()),
+                    }
+                }
+            }
+        )*
+
+        /// Every power check of this module, boxed for the registry.
+        pub fn checks() -> Vec<Box<dyn Check>> {
+            vec![$(Box::new($name)),*]
+        }
+    };
+}
+
+power_checks! {
+    /// PWR-004: idle or sleep handled twice. See `docs/checks/PWR-004.md`.
+    IdleTwice = 4, Guided, true, "Idle or sleep handled twice, or by a swayidle file that stops or changes Regolith's", idle::pwr004;
+    /// PWR-005: idle suspend and the lock before sleep the settings ask
+    /// for but nothing does. See `docs/checks/PWR-005.md`.
+    SleepNotDone = 5, ReportOnly, false, "Idle suspend or the lock before sleep asked for but not done", idle::pwr005;
+    /// PWR-006: the lid where logind decides. See `docs/checks/PWR-006.md`.
+    LogindLid = 6, ReportOnly, false, "The lid where logind decides does not sleep, or sleeps while docked", lid::pwr006;
+}
+
+/// One judged session.
+struct Judged {
+    /// The settings model's view: desktops and required components.
+    pub info: SessionInfo,
+    /// The session model.
+    pub model: SessionModel,
+}
+
+/// Everything one run of a check reads.
+struct Facts {
+    pub fs: RootFs,
+    /// The home directory inside the root, if there is one.
+    pub home: Option<String>,
+    pub inputs: Inputs,
+    pub settings: Settings,
+    /// The judged sessions, i3 first.
+    pub judged: Vec<Judged>,
+    /// The session user, when the passwd database names it.
+    pub account: Option<Account>,
+}
+
+impl Facts {
+    /// Reads what the checks judge; `None` when no Regolith session is
+    /// installed, before anything else is read.
+    fn gather(cx: &Context) -> Result<Option<Facts>, CheckError> {
+        let installed: Vec<SessionInfo> = sessions(&cx.fs)?
+            .into_iter()
+            .filter(|info| info.installed)
+            .collect();
+        if installed.is_empty() {
+            return Ok(None);
+        }
+        let inputs = Inputs::read(cx)?;
+        let home = inputs.home.clone();
+        let settings = Settings::load(&cx.fs, home.as_deref())?;
+        let mut judged = Vec::new();
+        for info in installed {
+            let Some(spec) = Spec::of(info.session) else {
+                continue;
+            };
+            let model = SessionModel::build(&inputs, spec)?;
+            judged.push(Judged { info, model });
+        }
+        let account = match &inputs.user {
+            Some(user) => swayidle::account(&cx.fs, &user.name)?,
+            None => None,
+        };
+        Ok(Some(Facts {
+            fs: cx.fs.clone(),
+            home,
+            inputs,
+            settings,
+            judged,
+            account,
+        }))
+    }
+
+    /// A judged session.
+    pub fn session(&self, session: Session) -> Option<&Judged> {
+        self.judged.iter().find(|j| j.info.session == session)
+    }
+
+    /// The effective value of a non-relocatable key in a session.
+    pub fn setting(&self, info: &SessionInfo, schema: &str, key: &str) -> Option<Resolved> {
+        let (schema, key) = self
+            .settings
+            .key(schema, key)
+            .filter(|(schema, _)| schema.path.is_some())?;
+        let path = schema.path.as_deref().unwrap_or("/");
+        Some(self.settings.resolve(schema, path, key, &info.desktops))
+    }
+
+    /// Whether a boolean key is true in a session; `None` when the
+    /// installed schemas lack the key.
+    pub fn flag(&self, info: &SessionInfo, schema: &str, key: &str) -> Option<(bool, Resolved)> {
+        let resolved = self.setting(info, schema, key)?;
+        Some((resolved.value == Value::Bool(true), resolved))
+    }
+
+    /// A unit's state.
+    pub fn usable(&self, name: &str) -> Result<Result<units::Usable, Unusable>, FsError> {
+        units::usable(&self.fs, self.home.as_deref(), name)
+    }
+
+    /// The version of an installed package.
+    pub fn version(&self, package: &str) -> Option<&str> {
+        self.inputs.installed.get(package).map(String::as_str)
+    }
+}
+
+/// How Regolith's swayidle is run, from the unit files of the newer powerd
+/// build.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Regime {
+    /// No real `regolith-swayidle.service`: powerd starts swayidle itself,
+    /// without `-C`.
+    Direct,
+    /// The first `regolith-swayidle.service` masks the unit: Regolith's
+    /// swayidle does not run.
+    Masked(String),
+    /// The first one passes `-C`: swayidle reads only its own file.
+    OwnFile(String),
+    /// The first one passes no `-C`: swayidle reads the default file.
+    DefaultFile(String),
+}
+
+/// Regolith's sway daemon and its swayidle.
+#[derive(Debug, Clone)]
+struct Sway {
+    /// Why the daemon does not run by configuration; `None` when it runs.
+    pub broken: Option<Evidence>,
+    pub regime: Regime,
+}
+
+impl Sway {
+    /// Works out whether regolith-powerd runs by configuration, and how it
+    /// runs swayidle.
+    pub fn read(facts: &Facts) -> Result<Sway, FsError> {
+        let fs = &facts.fs;
+        let home = facts.home.as_deref();
+        // The chain, in order: the package, the unit, the link that makes
+        // the session target want it, the unit's program.
+        let broken = if !facts.inputs.is_installed(POWERD) {
+            Some(Evidence::file(DPKG_STATUS).with_note(format!("{POWERD} is not installed")))
+        } else {
+            match units::find(fs, home, POWERD_UNIT)? {
+                Unit::Absent => Some(
+                    Unusable::Absent(join(units::PACKAGE_DIR, POWERD_UNIT)).evidence(POWERD_UNIT),
+                ),
+                Unit::Masked(path) => Some(Unusable::Masked(path).evidence(POWERD_UNIT)),
+                Unit::Real { path, text } => {
+                    match units::wanted(fs, home, WAYLAND_TARGET, POWERD_UNIT)? {
+                        Err(evidence) => Some(evidence),
+                        Ok(_) => match units::exec_start(&text) {
+                            None => Some(Unusable::NoCommand(path).evidence(POWERD_UNIT)),
+                            Some(exec) if !units::program_present(fs, exec.program())? => Some(
+                                Unusable::NoProgram {
+                                    unit: path,
+                                    line: exec.line,
+                                    program: exec.program().to_owned(),
+                                }
+                                .evidence(POWERD_UNIT),
+                            ),
+                            Some(_) => None,
+                        },
+                    }
+                }
+            }
+        };
+        // With no real entry anywhere (none, or masks only) powerd starts
+        // swayidle itself; otherwise the first entry decides.
+        let regime = match units::find_with_real(fs, home, SWAYIDLE_UNIT)? {
+            (Unit::Absent, _) | (_, false) => Regime::Direct,
+            (Unit::Masked(path), true) => Regime::Masked(path),
+            (Unit::Real { path, text }, true) => {
+                let words = units::exec_start(&text)
+                    .map(|e| e.words)
+                    .unwrap_or_default();
+                if units::passes_config(&words) {
+                    Regime::OwnFile(path)
+                } else {
+                    Regime::DefaultFile(path)
+                }
+            }
+        };
+        Ok(Sway { broken, regime })
+    }
+
+    /// Whether the daemon runs by configuration.
+    pub fn daemon(&self) -> bool {
+        self.broken.is_none()
+    }
+
+    /// Whether Regolith's swayidle runs.
+    pub fn swayidle(&self) -> bool {
+        self.daemon() && !matches!(self.regime, Regime::Masked(_))
+    }
+
+    /// Whether Regolith's swayidle reads the default configuration file.
+    pub fn reads_default_file(&self) -> bool {
+        self.swayidle() && !matches!(self.regime, Regime::OwnFile(_))
+    }
+
+    /// Why Regolith's swayidle does not run, as evidence.
+    pub fn why_not(&self) -> Option<Evidence> {
+        if let Some(broken) = &self.broken {
+            return Some(broken.clone());
+        }
+        match &self.regime {
+            Regime::Masked(path) => {
+                Some(Evidence::file(path).with_note(format!("{SWAYIDLE_UNIT} is masked")))
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Whether the X11 session's power plugin runs: required by the session,
+/// and its unit usable with its program present.
+fn gsd_power(facts: &Facts, info: &SessionInfo) -> Result<Result<(), Evidence>, FsError> {
+    if !info.requires(GSD_POWER) {
+        return Ok(Err(Evidence::file(info.session_file).with_note(format!(
+            "{GSD_POWER} is not in the session's RequiredComponents"
+        ))));
+    }
+    Ok(facts
+        .usable(GSD_POWER_UNIT)?
+        .map(|_| ())
+        .map_err(|u| u.evidence(GSD_POWER_UNIT)))
+}
+
+/// The drop-ins of a unit-name folder (`<name>.d`) in the user-unit order:
+/// per file name the first, a link to `/dev/null` masking it, applied in
+/// file name order.
+fn dropins(facts: &Facts, folder: &str) -> Result<Vec<String>, FsError> {
+    let mut by_name: std::collections::BTreeMap<String, Option<String>> =
+        std::collections::BTreeMap::new();
+    for dir in units::dirs(facts.home.as_deref()) {
+        let folder = join(&dir, folder);
+        for name in facts.fs.read_dir(&folder)? {
+            if !name.ends_with(".conf") || by_name.contains_key(&name) {
+                continue;
+            }
+            let path = join(&folder, &name);
+            if units::links_to_null(&facts.fs, &path)? {
+                by_name.insert(name, None);
+            } else if facts.fs.kind(&path)? == FileKind::File {
+                by_name.insert(name, Some(path));
+            }
+        }
+    }
+    Ok(by_name.into_values().flatten().collect())
+}
+
+/// Whether the X11 session starts gnome-flashback's idle monitor: a
+/// `Wants=` line of the gnome-session target's drop-ins names it, and its
+/// unit is usable.
+fn idle_monitor(facts: &Facts) -> Result<Result<(), Evidence>, FsError> {
+    let mut wants: Option<(String, u32)> = None;
+    for path in dropins(facts, X11_DROPINS)? {
+        let text = facts.fs.read_to_string(&path)?.unwrap_or_default();
+        let mut section = String::new();
+        for (index, line) in text.lines().enumerate() {
+            let line = line.trim();
+            if line.starts_with('[') && line.ends_with(']') {
+                section = line[1..line.len() - 1].to_owned();
+                continue;
+            }
+            if section != "Unit" {
+                continue;
+            }
+            let Some(value) = line.strip_prefix("Wants=") else {
+                continue;
+            };
+            if value.trim().is_empty() {
+                wants = None;
+            } else if value.split_whitespace().any(|u| u == IDLE_MONITOR_UNIT) {
+                wants = Some((path.clone(), index as u32 + 1));
+            }
+        }
+    }
+    let Some((dropin, line)) = wants else {
+        return Ok(Err(Evidence::file(join(
+            units::PACKAGE_DIR,
+            &format!("{X11_DROPINS}/session.conf"),
+        ))
+        .with_note(format!(
+            "no Wants={IDLE_MONITOR_UNIT} in the session target's drop-ins"
+        ))));
+    };
+    Ok(match facts.usable(IDLE_MONITOR_UNIT)? {
+        Ok(_) => Ok(()),
+        Err(Unusable::Absent(_)) => Err(Evidence::file(dropin).at_line(line).with_note(format!(
+            "{IDLE_MONITOR_UNIT}, which this line wants, is not installed"
+        ))),
+        Err(unusable) => Err(unusable.evidence(IDLE_MONITOR_UNIT)),
+    })
+}
+
+/// Whether gnome-flashback's screensaver runs in the X11 session: the
+/// session requires gnome-flashback, its unit is usable, and its
+/// `screensaver` setting is true. `Err` holds the first thing missing.
+fn screensaver(facts: &Facts, info: &SessionInfo) -> Result<Result<(), Evidence>, FsError> {
+    if !info.requires(FLASHBACK_COMPONENT) {
+        return Ok(Err(Evidence::file(info.session_file).with_note(format!(
+            "{FLASHBACK_COMPONENT} is not in the session's RequiredComponents"
+        ))));
+    }
+    if let Err(unusable) = facts.usable(FLASHBACK_UNIT)? {
+        return Ok(Err(unusable.evidence(FLASHBACK_UNIT)));
+    }
+    Ok(match facts.flag(info, FLASHBACK, "screensaver") {
+        Some((true, _)) => Ok(()),
+        Some((false, resolved)) => Err(setting_evidence(&resolved, FLASHBACK, "screensaver")),
+        None => Err(Evidence::file(
+            "/usr/share/glib-2.0/schemas/org.gnome.gnome-flashback.gschema.xml",
+        )
+        .with_note(format!("{FLASHBACK} screensaver is not an installed key"))),
+    })
+}
+
+/// Evidence for where an effective value comes from: a database path
+/// alone, or an override or schema file with its line.
+fn setting_evidence(resolved: &Resolved, schema: &str, key: &str) -> Evidence {
+    let evidence = Evidence::file(resolved.origin.path())
+        .with_note(format!("{schema} {key} = {}", resolved.value.print()));
+    match resolved.origin.line() {
+        Some(line) => evidence.at_line(line),
+        None => evidence,
+    }
+}
+
+/// Whether an installed powerd predates the lock-before-sleep setting.
+fn powerd_before_lock_setting(facts: &Facts) -> bool {
+    let Some(installed) = facts.version(POWERD) else {
+        return false;
+    };
+    match (
+        Version::parse(installed),
+        Version::parse(LOCK_SETTING_VERSION),
+    ) {
+        (Ok(installed), Ok(boundary)) => installed < boundary,
+        _ => false,
+    }
+}
+
+/// A finding of one session, its first evidence item noted with the kind.
+#[allow(clippy::too_many_arguments)]
+fn finding(
+    id: CheckId,
+    severity: Severity,
+    session: Session,
+    kind: &str,
+    message: String,
+    mut evidence: Vec<Evidence>,
+    class: FixClass,
+    fix: impl Into<String>,
+) -> Finding {
+    if let Some(first) = evidence.first_mut() {
+        first.note = Some(kind.to_owned());
+    }
+    evidence
+        .into_iter()
+        .fold(Finding::new(id, severity, message), Finding::with_evidence)
+        .with_sessions(&[session])
+        .with_fix(class, fix)
+}
+
+#[cfg(test)]
+mod tests;

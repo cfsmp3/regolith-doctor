@@ -25,6 +25,7 @@ pub mod look;
 mod offer;
 mod packager;
 pub mod pkg;
+pub mod power;
 pub mod programs;
 pub mod session;
 pub mod settings;
@@ -46,6 +47,7 @@ pub fn registry() -> Registry {
         .chain(dnf::checks())
         .chain(pkg::checks())
         .chain(settings::checks())
+        .chain(power::checks())
         .chain(look::checks())
         .chain(session::checks())
         .chain(live::checks())
