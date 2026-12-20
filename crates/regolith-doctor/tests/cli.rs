@@ -77,6 +77,7 @@ fn clean_system_exits_zero_with_an_empty_report() {
             "DISP-004",
             "DISP-005",
             "DISP-006",
+            "DISP-007",
             "DNF-001",
             "DNF-002",
             "DNF-003",
@@ -218,7 +219,7 @@ fn text_output_names_the_check_and_the_file() {
     assert!(text.contains("ENV-001 error [i3, sway]:"), "{text}");
     assert!(text.contains("at /proc/sys/kernel/arch"), "{text}");
     assert!(
-        text.contains("114 checks run: 1 error, 0 warnings, 0 info"),
+        text.contains("115 checks run: 1 error, 0 warnings, 0 info"),
         "{text}"
     );
 }
@@ -256,10 +257,11 @@ fn apt_checks_can_be_selected_by_id_and_session() {
     assert_eq!(out.status.code(), Some(0));
     let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(json["checks"], serde_json::json!(["APT-001", "APT-010"]));
-    // Eleven checks concern one session only: SES-003, PWR-001, DISP-001,
-    // BAR-006 and BAR-007 sway, COMP-001, COMP-003, COMP-004, INPUT-001,
-    // BAR-001 and DISP-005 i3; LOOK-006 concerns GNOME. CFG-003 is also i3-only.
-    for (session, count) in [("i3", 108), ("sway", 106)] {
+    // Twelve checks concern one session only: SES-003, PWR-001, DISP-001,
+    // DISP-007, BAR-006 and BAR-007 sway, COMP-001, COMP-003, COMP-004,
+    // INPUT-001, BAR-001 and DISP-005 i3; LOOK-006 concerns GNOME. CFG-003 is
+    // also i3-only.
+    for (session, count) in [("i3", 108), ("sway", 107)] {
         let out = doctor(&["--json", "check", "--root", root, "--session", session]);
         let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
         assert_eq!(json["checks"].as_array().unwrap().len(), count, "{session}");
@@ -514,7 +516,7 @@ fn link_loops_fail_only_the_checks_that_need_the_file() {
             "SES-015"
         ]
     );
-    assert_eq!(json["checks"].as_array().unwrap().len(), 114);
+    assert_eq!(json["checks"].as_array().unwrap().len(), 115);
     assert_eq!(json["findings"][0]["id"], "APT-002");
 }
 
@@ -715,6 +717,70 @@ fn upgrade_check_statuses_and_document() {
         ]);
         assert_eq!(out.status.code(), Some(3), "{other}");
     }
+}
+
+#[test]
+fn upgrade_check_reads_the_kanshi_configuration_of_the_home() {
+    // noble's kanshi 1.5.1 accepts a profile naming an output twice;
+    // resolute's 1.9.0 refuses it.
+    let tree = doctor_core::testutil::TempTree::new();
+    let kanshi = "/srv/user/.config/regolith3/kanshi";
+    let package = |name: &str, version: &str| {
+        format!(
+            "Package: {name}\nStatus: install ok installed\nArchitecture: amd64\nVersion: {version}\n\n"
+        )
+    };
+    tree.file(
+        "/etc/os-release",
+        "ID=ubuntu\nVERSION_ID=\"24.04\"\nVERSION_CODENAME=noble\n",
+    )
+    .file(
+        "/var/lib/dpkg/status",
+        [package("dpkg", "1.23.7"), package("kanshi", "1.5.1-1")].concat(),
+    )
+    .file(
+        "/usr/share/wayland-sessions/regolith-wayland.desktop",
+        "[Desktop Entry]\nName=Regolith on Wayland\n",
+    )
+    .file(
+        &format!("{kanshi}/config"),
+        "profile p {\n output eDP-1 enable\n output eDP-1 disable\n}\n",
+    );
+    let lists = doctor_core::testutil::TempTree::new();
+    lists.file(
+        "/resolute_universe_Packages",
+        "Package: kanshi\nVersion: 1.9.0-1\nArchitecture: amd64\n\n",
+    );
+    let root = tree.root().to_str().unwrap();
+    let pool = lists.root().to_str().unwrap();
+    let forecast = |home: &[&str]| {
+        let mut args = vec!["--root", root];
+        args.extend(home);
+        args.extend([
+            "--json",
+            "upgrade-check",
+            "--to",
+            "resolute",
+            "--lists",
+            pool,
+        ]);
+        let out = doctor(&args);
+        let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        (out.status.code(), json)
+    };
+    let (code, json) = forecast(&["--home", "/srv/user"]);
+    assert_eq!(code, Some(2), "{json}");
+    assert_eq!(json["findings"][0]["kind"], "kanshi-refuses");
+    assert_eq!(json["findings"][0]["installed"], "1.5.1-1");
+    assert_eq!(json["findings"][0]["candidate"], "1.9.0-1");
+    assert_eq!(
+        json["findings"][0]["message"],
+        format!("kanshi 1.9.0 refuses {kanshi}/config: profile 'p' names the output 'eDP-1' twice")
+    );
+    // Another root without --home has no home: nothing about kanshi.
+    let (code, json) = forecast(&[]);
+    assert_eq!(code, Some(0), "{json}");
+    assert_eq!(json["findings"], serde_json::json!([]));
 }
 
 #[test]

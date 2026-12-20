@@ -1,32 +1,46 @@
-//! kanshi's monitor profiles, judged the way kanshi 1.9 reads its
-//! configuration.
+//! kanshi's monitor profiles, judged the way a given kanshi release reads
+//! its configuration ([`Kanshi::load_as`]); [`Kanshi::load`] reads it as
+//! kanshi 1.9 does.
 //!
 //! kanshi refuses its whole configuration on the first problem, and then
 //! arranges no monitor. To name every file at fault in one pass, each file
 //! here is judged on its own: a file stops at its first problem and adds
 //! nothing, and the files after it are still read. Undefined aliases are
-//! looked for once every file has been read, as kanshi does.
+//! looked for once every file has been read, as kanshi does (from 1.7).
 //!
-//! - **Syntax**: [`scfg`], ported from libscfg.
-//! - **Top level**: `profile [name] { … }`, `output CRITERION …` (a global
-//!   output, which may carry `alias $name`) and `include PATH`; anything
-//!   else is refused.
-//! - **Profiles**: `output` and `...output` (not twice with one criterion,
-//!   never with `alias`) and `exec`; anything else is refused.
+//! - **Syntax**: from 1.6, [`scfg`], ported from libscfg; before 1.6,
+//!   kanshi's own tokenizer ([`legacy`]): no escapes, double quotes (single
+//!   quotes too from 1.3), `#` comments wherever a token starts, and
+//!   `include` and `exec` reading the rest of their line.
+//! - **Top level**: `profile [name] { … }`, `output CRITERION …` (from 1.7:
+//!   a global output, which may carry `alias $name`) and `include PATH`;
+//!   anything else is refused. Before 1.6 a bare `{` opens a nameless
+//!   profile.
+//! - **Profiles**: `output` and `...output` (from 1.9; from 1.7 not twice
+//!   with one criterion, never with `alias`) and `exec`; anything else is
+//!   refused.
 //! - **Output parameters** follow kanshi's reading: `enable` and `disable`
 //!   take no value, `mode`, `position`, `scale`, `transform`,
-//!   `adaptive_sync` and `alias` take one (`mode --custom` two). A word
+//!   `adaptive_sync` (from 1.4) and `alias` (from 1.7) take one (`mode
+//!   --custom`, from 1.5, two; `mode preferred` from 1.9). From 1.6 a word
 //!   kanshi does not know takes no value when another word follows it, and
 //!   is refused otherwise; inside an output's own block every line holds
-//!   one known parameter.
+//!   one known parameter. Before 1.6 an unknown word is refused, a word
+//!   left without its value at the end of the line is dropped, and an
+//!   output has no block.
+//! - **Version gates**: a directive or parameter the release does not know
+//!   yet is refused with a message naming the first release that accepts
+//!   it.
 //! - **Includes** expand through [`expand`]; each resulting path must be
 //!   absolute and name an existing file, not a directory.
 
 mod expand;
+mod legacy;
 mod number;
 mod scfg;
 
 use crate::rootfs::{FileKind, FsError, RootFs};
+use crate::version::Version;
 use number::{Tokens, is_float, is_int, strtof};
 use scfg::{Directive, c_str};
 
@@ -44,6 +58,244 @@ const TRANSFORMS: [&str; 8] = [
     "flipped-180",
     "flipped-270",
 ];
+
+/// The kanshi release line whose reading is modelled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum KanshiVersion {
+    /// kanshi 1.2: `include`, the legacy tokenizer with double quotes.
+    V1_2,
+    /// kanshi 1.3: single quotes.
+    V1_3,
+    /// kanshi 1.4: `adaptive_sync`.
+    V1_4,
+    /// kanshi 1.5: `mode --custom`.
+    V1_5,
+    /// kanshi 1.6: the scfg syntax.
+    V1_6,
+    /// kanshi 1.7: global outputs, aliases, duplicate outputs refused.
+    V1_7,
+    /// kanshi 1.8: criteria matched with fnmatch(3).
+    V1_8,
+    /// kanshi 1.9: `mode preferred` and `...output`.
+    V1_9,
+}
+
+impl KanshiVersion {
+    /// Every release line, oldest first.
+    pub const ALL: [KanshiVersion; 8] = [
+        KanshiVersion::V1_2,
+        KanshiVersion::V1_3,
+        KanshiVersion::V1_4,
+        KanshiVersion::V1_5,
+        KanshiVersion::V1_6,
+        KanshiVersion::V1_7,
+        KanshiVersion::V1_8,
+        KanshiVersion::V1_9,
+    ];
+
+    /// The release line, such as `1.5`.
+    pub fn name(self) -> &'static str {
+        match self {
+            KanshiVersion::V1_2 => "1.2",
+            KanshiVersion::V1_3 => "1.3",
+            KanshiVersion::V1_4 => "1.4",
+            KanshiVersion::V1_5 => "1.5",
+            KanshiVersion::V1_6 => "1.6",
+            KanshiVersion::V1_7 => "1.7",
+            KanshiVersion::V1_8 => "1.8",
+            KanshiVersion::V1_9 => "1.9",
+        }
+    }
+
+    /// The line's first upstream version, such as `1.5.0`.
+    pub fn first(self) -> &'static str {
+        match self {
+            KanshiVersion::V1_2 => "1.2.0",
+            KanshiVersion::V1_3 => "1.3.0",
+            KanshiVersion::V1_4 => "1.4.0",
+            KanshiVersion::V1_5 => "1.5.0",
+            KanshiVersion::V1_6 => "1.6.0",
+            KanshiVersion::V1_7 => "1.7.0",
+            KanshiVersion::V1_8 => "1.8.0",
+            KanshiVersion::V1_9 => "1.9.0",
+        }
+    }
+
+    /// The upstream part of a recorded package version: the epoch (up to
+    /// the first `:`) and the Debian revision or rpm release (from the
+    /// last `-` after that) dropped.
+    pub fn upstream(recorded: &str) -> &str {
+        let rest = recorded.split_once(':').map_or(recorded, |(_, rest)| rest);
+        rest.rsplit_once('-').map_or(rest, |(upstream, _)| upstream)
+    }
+
+    /// The release line of a version recorded by dpkg, by Debian order;
+    /// `None` when it is unknown (invalid, or older than 1.2.0).
+    pub fn from_debian(recorded: &str) -> Option<KanshiVersion> {
+        Version::parse(recorded).ok()?;
+        let upstream = Version::parse(KanshiVersion::upstream(recorded)).ok()?;
+        KanshiVersion::highest(|gate| Version::parse(gate).is_ok_and(|gate| upstream >= gate))
+    }
+
+    /// The release line of a version recorded by rpm
+    /// (`[epoch:]version-release`), by rpm's order; `None` when it is
+    /// unknown (empty, or older than 1.2.0).
+    pub fn from_rpm(recorded: &str) -> Option<KanshiVersion> {
+        let upstream = KanshiVersion::upstream(recorded);
+        if upstream.is_empty() {
+            return None;
+        }
+        KanshiVersion::highest(|gate| {
+            crate::rpmdb::vercmp(upstream, gate) != std::cmp::Ordering::Less
+        })
+    }
+
+    /// The highest line whose first version `reached` accepts.
+    fn highest(reached: impl Fn(&str) -> bool) -> Option<KanshiVersion> {
+        KanshiVersion::ALL
+            .iter()
+            .rev()
+            .find(|v| reached(v.first()))
+            .copied()
+    }
+
+    /// Whether this line reads the legacy (pre-scfg) syntax.
+    fn legacy(self) -> bool {
+        self < KanshiVersion::V1_6
+    }
+}
+
+/// The grammar a file is read with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Grammar {
+    /// kanshi's own tokenizer, before 1.6.
+    Legacy,
+    /// scfg, from 1.6.
+    Scfg,
+}
+
+/// The forms of the `include` line regolith-displayd's init script writes
+/// as the whole configuration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Form {
+    /// The unquoted line, read alike by every kanshi.
+    Plain,
+    /// The backslash-escaped line written for kanshi before 1.6.
+    Legacy,
+    /// The quoted line written for kanshi 1.6 and later.
+    Scfg,
+}
+
+impl Form {
+    /// The grammar the line was written for; `None` for either.
+    pub fn grammar(self) -> Option<Grammar> {
+        match self {
+            Form::Plain => None,
+            Form::Legacy => Some(Grammar::Legacy),
+            Form::Scfg => Some(Grammar::Scfg),
+        }
+    }
+}
+
+/// The lines regolith-displayd's init script writes as the whole kanshi
+/// configuration for the profile directory `dir`, each with its form: the
+/// plain line when every byte of `dir` is safe, else the legacy and the
+/// scfg lines. None for a directory holding a newline, which the script
+/// refuses.
+pub fn displayd_lines(dir: &[u8]) -> Vec<(Form, Vec<u8>)> {
+    let safe = |b: u8| b.is_ascii_alphanumeric() || b"_./+,:@%=-".contains(&b);
+    let line = |middle: &[u8], tail: &[u8]| [b"include ".as_slice(), middle, tail].concat();
+    if dir.contains(&b'\n') {
+        return Vec::new();
+    }
+    if dir.iter().all(|&b| safe(b)) {
+        return vec![(Form::Plain, line(dir, b"/*"))];
+    }
+    let mut legacy = Vec::new();
+    for &b in dir {
+        if b"\\*?[".contains(&b) {
+            legacy.extend_from_slice(b"\\\\\\");
+        } else if !safe(b) {
+            legacy.push(b'\\');
+        }
+        legacy.push(b);
+    }
+    let mut pattern = Vec::new();
+    for &b in dir {
+        match b {
+            b'\\' => pattern.extend_from_slice(b"\\\\"),
+            b'*' | b'?' | b'[' => pattern.extend_from_slice(&[b'\\', b]),
+            b => pattern.push(b),
+        }
+    }
+    let scfg = if !dir.contains(&b'\'') {
+        let mut quoted = Vec::new();
+        for &b in &pattern {
+            match b {
+                b'\\' => quoted.extend_from_slice(b"\\\\"),
+                b'"' | b'$' | b'`' => quoted.extend_from_slice(&[b'\\', b]),
+                b => quoted.push(b),
+            }
+        }
+        line(&[b"'\"".as_slice(), &quoted, b"\"/*'"].concat(), b"")
+    } else {
+        let mut shell = vec![b'\''];
+        for &b in &pattern {
+            if b == b'\'' {
+                shell.extend_from_slice(b"'\\''");
+            } else {
+                shell.push(b);
+            }
+        }
+        shell.extend_from_slice(b"'/*");
+        let mut quoted = vec![b'"'];
+        for b in shell {
+            match b {
+                b'\\' => quoted.extend_from_slice(b"\\\\"),
+                b'"' => quoted.extend_from_slice(b"\\\""),
+                b => quoted.push(b),
+            }
+        }
+        quoted.push(b'"');
+        line(&quoted, b"")
+    };
+    vec![(Form::Legacy, line(&legacy, b"/*")), (Form::Scfg, scfg)]
+}
+
+/// The form of the line `content` holds when it is exactly (one trailing
+/// newline aside) a line regolith-displayd writes for `dir`.
+pub fn displayd_form(content: &[u8], dir: &[u8]) -> Option<Form> {
+    let line = content.strip_suffix(b"\n").unwrap_or(content);
+    displayd_lines(dir)
+        .into_iter()
+        .find(|(_, generated)| generated == line)
+        .map(|(form, _)| form)
+}
+
+/// How a configuration is read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Reading {
+    /// The release line.
+    pub version: KanshiVersion,
+    /// The version messages name as installed, such as `1.5.1`.
+    pub shown: String,
+    /// The form of the regolith-displayd line the configuration file is,
+    /// when it is one: the file is then read with the grammar the line was
+    /// written for, and nothing is reported against it (the files it
+    /// includes are judged as usual).
+    pub generated: Option<Form>,
+}
+
+impl Reading {
+    /// A plain reading of `version`, named by its line.
+    pub fn new(version: KanshiVersion) -> Reading {
+        Reading {
+            version,
+            shown: version.name().to_owned(),
+            generated: None,
+        }
+    }
+}
 
 /// A problem that makes kanshi refuse the configuration.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -67,6 +319,22 @@ pub struct Criterion {
     pub name: String,
     /// The profile it belongs to; `None` for a global output.
     pub profile: Option<String>,
+}
+
+/// A profile output criterion that kanshi before 1.6 reads otherwise than
+/// kanshi 1.6 and later, in a file that was accepted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Differing {
+    /// The file.
+    pub path: String,
+    /// The line of its `output` directive.
+    pub line: u32,
+    /// The profile it belongs to.
+    pub profile: String,
+    /// The criterion as the legacy tokenizer reads it.
+    pub legacy: String,
+    /// The criterion as scfg reads it.
+    pub scfg: String,
 }
 
 /// An `include` directive and what it expanded to.
@@ -95,6 +363,9 @@ pub struct Kanshi {
     pub criteria: Vec<Criterion>,
     /// The include directives met.
     pub includes: Vec<Include>,
+    /// The criteria, of files read without problem, whose two readings
+    /// differ (before 1.6 only).
+    pub differing: Vec<Differing>,
 }
 
 /// A global output: its criterion and alias.
@@ -117,11 +388,40 @@ struct Additions {
     defaults: Vec<Default>,
     criteria: Vec<Criterion>,
     aliases: Vec<AliasUse>,
+    differing: Vec<Differing>,
+}
+
+/// The release a file is judged by, and the version messages name.
+#[derive(Clone, Copy)]
+struct Gate<'s> {
+    level: KanshiVersion,
+    shown: &'s str,
+}
+
+impl Gate<'_> {
+    /// The refusal of a directive that needs `first`.
+    fn directive(&self, name: &str, first: KanshiVersion) -> String {
+        format!(
+            "the directive '{name}' needs kanshi {} or newer; the installed kanshi is {}",
+            first.first(),
+            self.shown
+        )
+    }
+
+    /// The refusal of an output parameter that needs `first`.
+    fn parameter(&self, name: &str, first: KanshiVersion) -> String {
+        format!(
+            "the output parameter '{name}' needs kanshi {} or newer; the installed kanshi is {}",
+            first.first(),
+            self.shown
+        )
+    }
 }
 
 struct Reader<'a> {
     fs: &'a RootFs,
     home: Option<&'a str>,
+    reading: &'a Reading,
     out: Kanshi,
     defaults: Vec<Default>,
     aliases: Vec<AliasUse>,
@@ -129,15 +429,38 @@ struct Reader<'a> {
 }
 
 impl Kanshi {
-    /// Judges the configuration at `config`; `None` when there is nothing
-    /// there.
+    /// Judges the configuration at `config` the way kanshi 1.9 reads it;
+    /// `None` when there is nothing there.
     pub fn load(fs: &RootFs, config: &str, home: Option<&str>) -> Result<Option<Kanshi>, FsError> {
+        Kanshi::load_as(fs, config, home, KanshiVersion::V1_9)
+    }
+
+    /// Judges the configuration at `config` the way kanshi of the given
+    /// release line reads it; `None` when there is nothing there.
+    pub fn load_as(
+        fs: &RootFs,
+        config: &str,
+        home: Option<&str>,
+        version: KanshiVersion,
+    ) -> Result<Option<Kanshi>, FsError> {
+        Kanshi::read(fs, config, home, &Reading::new(version))
+    }
+
+    /// Judges the configuration at `config` as `reading` says; `None` when
+    /// there is nothing there.
+    pub fn read(
+        fs: &RootFs,
+        config: &str,
+        home: Option<&str>,
+        reading: &Reading,
+    ) -> Result<Option<Kanshi>, FsError> {
         if fs.kind(config)? == FileKind::Missing {
             return Ok(None);
         }
         let mut reader = Reader {
             fs,
             home,
+            reading,
             out: Kanshi {
                 config: config.to_owned(),
                 ..Kanshi::default()
@@ -177,13 +500,52 @@ fn lossy(bytes: &[u8]) -> String {
     String::from_utf8_lossy(c_str(bytes)).into_owned()
 }
 
+/// A reading as findings write it: each word in double quotes, `\` and `"`
+/// escaped, joined by spaces.
+pub fn quote_words<W: AsRef<[u8]>>(words: &[W]) -> String {
+    words
+        .iter()
+        .map(|word| {
+            let text = String::from_utf8_lossy(word.as_ref());
+            format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""))
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 impl Reader<'_> {
+    /// Whether `path` is the configuration file regolith-displayd wrote.
+    fn generated(&self, path: &str, depth: usize) -> bool {
+        depth == 0 && self.reading.generated.is_some() && path == self.out.config
+    }
+
     fn refuse(&mut self, path: &str, line: Option<u32>, message: impl Into<String>) {
+        if self.reading.generated.is_some() && path == self.out.config {
+            return;
+        }
         self.out.refusals.push(Refusal {
             path: path.to_owned(),
             line,
             message: message.into(),
         });
+    }
+
+    /// The grammar and the release line `path` is read with.
+    fn grammar(&self, path: &str, depth: usize) -> (Grammar, KanshiVersion) {
+        let level = self.reading.version;
+        let installed = if level.legacy() {
+            Grammar::Legacy
+        } else {
+            Grammar::Scfg
+        };
+        if !self.generated(path, depth) {
+            return (installed, level);
+        }
+        match self.reading.generated.and_then(Form::grammar) {
+            Some(Grammar::Legacy) => (Grammar::Legacy, level.min(KanshiVersion::V1_5)),
+            Some(Grammar::Scfg) => (Grammar::Scfg, level.max(KanshiVersion::V1_6)),
+            None => (installed, level),
+        }
     }
 
     /// Reads one file; whether it could be read at all.
@@ -207,49 +569,100 @@ impl Reader<'_> {
                 Err(e) => return Err(e),
             },
         };
-        let directives = match scfg::parse(&bytes) {
-            Ok(directives) => directives,
-            Err(e) => {
-                self.refuse(path, Some(e.line), e.message);
-                return Ok(());
-            }
+        let (grammar, level) = self.grammar(path, depth);
+        let shown = self.reading.shown.clone();
+        let gate = Gate {
+            level,
+            shown: &shown,
         };
         let mut additions = Additions::default();
-        for directive in &directives {
-            let result = match c_str(&directive.name) {
-                b"profile" => self.profile(path, directive, &mut additions),
-                b"output" => self.global_output(path, directive, &mut additions),
-                b"include" => self.include(path, directive, depth)?,
-                name => Err(format!("unknown directive '{}'", lossy(name)).into()),
-            };
-            if let Err(problem) = result {
-                let line = problem.line.unwrap_or(directive.line);
-                self.refuse(path, Some(line), problem.message);
-                return Ok(());
-            }
+        let result = match grammar {
+            Grammar::Legacy => self.legacy(path, &bytes, depth, gate, &mut additions)?,
+            Grammar::Scfg => self.scfg_file(path, &bytes, depth, gate, &mut additions)?,
+        };
+        if let Err(problem) = result {
+            self.refuse(path, problem.line, problem.message);
+            return Ok(());
+        }
+        if self.generated(path, depth) {
+            additions.differing.clear();
         }
         self.defaults.extend(additions.defaults);
         self.out.criteria.extend(additions.criteria);
+        self.out.differing.extend(additions.differing);
         self.aliases.extend(additions.aliases);
         Ok(())
     }
 
-    fn profile(&mut self, path: &str, dir: &Directive, add: &mut Additions) -> Result<(), Problem> {
-        if dir.params.len() > 1 {
-            return Err("a profile takes one name at most".into());
+    /// Reads a file in the scfg syntax.
+    fn scfg_file(
+        &mut self,
+        path: &str,
+        bytes: &[u8],
+        depth: usize,
+        gate: Gate<'_>,
+        add: &mut Additions,
+    ) -> Result<Result<(), Problem>, FsError> {
+        let directives = match scfg::parse(bytes) {
+            Ok(directives) => directives,
+            Err(e) => {
+                return Ok(Err(Problem {
+                    line: Some(e.line),
+                    message: e.message,
+                }));
+            }
+        };
+        for directive in &directives {
+            let result = match c_str(&directive.name) {
+                b"profile" => self.profile(path, directive, gate, add),
+                b"output" if gate.level < KanshiVersion::V1_7 => {
+                    Err(Problem::from(gate.directive("output", KanshiVersion::V1_7)))
+                }
+                b"output" => self.global_output(path, directive, gate, add),
+                b"include" => self.include(path, directive, depth)?,
+                name => Err(format!("unknown directive '{}'", lossy(name)).into()),
+            };
+            if let Err(problem) = result {
+                return Ok(Err(problem.within(directive)));
+            }
         }
-        let name = match dir.params.first() {
+        Ok(Ok(()))
+    }
+
+    /// The name of a profile, numbering nameless ones in reading order.
+    fn profile_name(&mut self, name: Option<&[u8]>) -> String {
+        match name {
             Some(name) => lossy(name),
             None => {
                 self.anonymous += 1;
                 format!("<anonymous profile {}>", self.anonymous)
             }
-        };
+        }
+    }
+
+    fn profile(
+        &mut self,
+        path: &str,
+        dir: &Directive,
+        gate: Gate<'_>,
+        add: &mut Additions,
+    ) -> Result<(), Problem> {
+        if dir.params.len() > 1 {
+            return Err("a profile takes one name at most".into());
+        }
+        let name = self.profile_name(dir.params.first().map(Vec::as_slice));
+        let aliases = gate.level >= KanshiVersion::V1_7;
         let mut seen: Vec<&[u8]> = Vec::new();
         for child in &dir.children {
             match c_str(&child.name) {
+                b"...output" if gate.level < KanshiVersion::V1_9 => {
+                    return Err(Problem::at(
+                        child,
+                        gate.directive("...output", KanshiVersion::V1_9),
+                    ));
+                }
                 b"output" | b"...output" => {
-                    let output = output(child).map_err(|p| p.within(child))?;
+                    let output = output(child, gate).map_err(|p| p.within(child))?;
                     if output.alias.is_some() {
                         return Err(Problem::at(
                             child,
@@ -257,7 +670,7 @@ impl Reader<'_> {
                         ));
                     }
                     let criterion = c_str(&child.params[0]);
-                    if seen.contains(&criterion) {
+                    if gate.level >= KanshiVersion::V1_7 && seen.contains(&criterion) {
                         return Err(Problem::at(
                             child,
                             format!(
@@ -267,7 +680,7 @@ impl Reader<'_> {
                         ));
                     }
                     seen.push(criterion);
-                    if criterion.first() == Some(&b'$') {
+                    if aliases && criterion.first() == Some(&b'$') {
                         add.aliases.push(AliasUse {
                             alias: criterion.to_vec(),
                             path: path.to_owned(),
@@ -302,9 +715,10 @@ impl Reader<'_> {
         &mut self,
         path: &str,
         dir: &Directive,
+        gate: Gate<'_>,
         add: &mut Additions,
     ) -> Result<(), Problem> {
-        let output = output(dir)?;
+        let output = output(dir, gate)?;
         let name = c_str(&dir.params[0]);
         if name == b"*" {
             return Err("the wildcard output can only be used in a profile".into());
@@ -338,14 +752,25 @@ impl Reader<'_> {
         let [word] = dir.params.as_slice() else {
             return Ok(Err("include takes exactly one path".into()));
         };
+        self.include_word(path, dir.line, c_str(word), depth)
+    }
+
+    /// Expands an include path and reads what it names.
+    fn include_word(
+        &mut self,
+        path: &str,
+        line: u32,
+        word: &[u8],
+        depth: usize,
+    ) -> Result<Result<(), Problem>, FsError> {
         let written = lossy(word);
-        let paths = match expand::expand(self.fs, c_str(word), self.home)? {
+        let paths = match expand::expand(self.fs, word, self.home)? {
             Ok(paths) => paths,
             Err(message) => return Ok(Err(format!("cannot expand '{written}': {message}").into())),
         };
         self.out.includes.push(Include {
             path: path.to_owned(),
-            line: dir.line,
+            line,
             written: written.clone(),
             targets: paths.iter().map(|p| p.path.clone()).collect(),
         });
@@ -389,6 +814,14 @@ impl Problem {
         }
     }
 
+    /// A problem on `line`.
+    fn on(line: u32, message: impl Into<String>) -> Problem {
+        Problem {
+            line: Some(line),
+            message: message.into(),
+        }
+    }
+
     /// The problem, placed on the line of `child` unless it has a line.
     fn within(self, child: &Directive) -> Problem {
         Problem {
@@ -419,19 +852,19 @@ struct Output {
 }
 
 /// Reads an output directive's parameters, inline and in its block.
-fn output(dir: &Directive) -> Result<Output, Problem> {
+fn output(dir: &Directive, gate: Gate<'_>) -> Result<Output, Problem> {
     if dir.params.is_empty() {
         return Err("output needs a criterion".into());
     }
     let mut out = Output { alias: None };
     let mut i = 1;
     while i < dir.params.len() {
-        let taken = parameter(&mut out, &dir.params[i], &dir.params[i + 1..])?;
+        let taken = parameter(&mut out, &dir.params[i], &dir.params[i + 1..], gate)?;
         i += 1 + taken;
     }
     for child in &dir.children {
-        let taken =
-            parameter(&mut out, &child.name, &child.params).map_err(|m| Problem::at(child, m))?;
+        let taken = parameter(&mut out, &child.name, &child.params, gate)
+            .map_err(|m| Problem::at(child, m))?;
         if taken != child.params.len() {
             return Err(Problem::at(
                 child,
@@ -443,10 +876,18 @@ fn output(dir: &Directive) -> Result<Output, Problem> {
 }
 
 /// One output parameter: how many of the following words it takes.
-fn parameter(out: &mut Output, name: &[u8], rest: &[Vec<u8>]) -> Result<usize, String> {
+fn parameter(
+    out: &mut Output,
+    name: &[u8],
+    rest: &[Vec<u8>],
+    gate: Gate<'_>,
+) -> Result<usize, String> {
     let name = c_str(name);
     if matches!(name, b"enable" | b"disable") {
         return Ok(0);
+    }
+    if name == b"alias" && gate.level < KanshiVersion::V1_7 {
+        return Err(gate.parameter("alias", KanshiVersion::V1_7));
     }
     let shown = lossy(name);
     let Some(value) = rest.first().map(|v| c_str(v)) else {
@@ -455,6 +896,9 @@ fn parameter(out: &mut Output, name: &[u8], rest: &[Vec<u8>]) -> Result<usize, S
     let valid = match name {
         b"mode" => {
             if value == b"preferred" {
+                if gate.level < KanshiVersion::V1_9 {
+                    return Err(gate.parameter("mode preferred", KanshiVersion::V1_9));
+                }
                 return Ok(1);
             }
             if value == b"--custom" {
@@ -471,8 +915,8 @@ fn parameter(out: &mut Output, name: &[u8], rest: &[Vec<u8>]) -> Result<usize, S
         }
         b"position" => is_position(value),
         b"scale" => is_float(value),
-        b"transform" => TRANSFORMS.iter().any(|t| t.as_bytes() == value),
-        b"adaptive_sync" => matches!(value, b"on" | b"off"),
+        b"transform" => is_transform(value),
+        b"adaptive_sync" => is_switch(value),
         b"alias" => {
             if value.first() != Some(&b'$') {
                 return Err(format!(
@@ -491,6 +935,16 @@ fn parameter(out: &mut Output, name: &[u8], rest: &[Vec<u8>]) -> Result<usize, S
     } else {
         Err(format!("invalid {shown} '{}'", lossy(value)))
     }
+}
+
+/// One of the eight transforms.
+fn is_transform(value: &[u8]) -> bool {
+    TRANSFORMS.iter().any(|t| t.as_bytes() == value)
+}
+
+/// `on` or `off`.
+fn is_switch(value: &[u8]) -> bool {
+    matches!(value, b"on" | b"off")
 }
 
 /// `WxH[@R[Hz]]`, split the way kanshi splits it.

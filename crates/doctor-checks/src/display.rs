@@ -1,23 +1,41 @@
-//! DISP-001: kanshi's monitor profiles, judged by
-//! [`doctor_core::kanshi`] (sway, when kanshi or regolith-displayd is
-//! installed).
+//! DISP-001 and DISP-007: kanshi's monitor profiles, judged by
+//! [`doctor_core::kanshi`] the way the installed kanshi reads them (sway,
+//! when kanshi or regolith-displayd is installed).
 //!
+//! The installed kanshi is the `kanshi` package of the package database
+//! (dpkg's status, or rpm's database): the upstream part of its version
+//! (epoch, Debian revision or rpm release dropped), compared with each
+//! release line's first version by the platform's order. A kanshi that is
+//! not installed, a version that does not parse and one older than 1.2.0
+//! are unknown, read as kanshi 1.9.
+//!
+//! DISP-001:
 //! - error: the configuration, or a file it includes, is refused; a
 //!   profile file directly under the profile folder's `profiles/` moves to
 //!   `invalid-profiles/` there, where regolith-displayd keeps the profiles
 //!   kanshi refuses;
 //! - warning: an output criterion holding `<Unknown>`;
+//! - warning (kanshi before 1.6): a criterion that kanshi 1.6 and later
+//!   read otherwise;
 //! - warning: an include reaching outside the home, or into another home
 //!   below `/home`;
 //! - warning: `kanshi.path` names another folder while the configuration
 //!   includes nothing from it.
 //!
+//! DISP-007 (kanshi 1.8 and later, or unknown, on a configuration kanshi
+//! accepts): warning, an output criterion that `fnmatch(3)` reads as a
+//! pattern.
+//!
 //! A missing configuration is not reported: regolith-displayd writes it at
-//! login.
+//! login. A configuration that is exactly the line regolith-displayd's
+//! init script writes for the home is read the way it was written for, and
+//! nothing is reported against it: the script rewrites it at login.
 
+use doctor_core::dpkg::filter::has_wildcard;
 use doctor_core::fix::{Edit, FileEdit, Proposal, Repair};
-use doctor_core::kanshi::Kanshi;
-use doctor_core::{CheckError, FileKind, FixClass, Session, Severity};
+use doctor_core::installed::PackageSystem;
+use doctor_core::kanshi::{Form, Kanshi, KanshiVersion, Reading, displayd_form, quote_words};
+use doctor_core::{CheckError, FileKind, FixClass, FsError, RootFs, Session, Severity};
 
 use crate::desktop::{Desktop, at, desktop_checks, finding};
 
@@ -33,6 +51,117 @@ desktop_checks! {
     /// DISP-001: kanshi profiles kanshi refuses or cannot match. See
     /// `docs/checks/DISP-001.md`.
     KanshiProfiles = Disp 1, Guided, SWAY, files: true, commands: false, "Stale or broken kanshi profiles", evaluate;
+    /// DISP-007: kanshi output criteria that are wildcard patterns. See
+    /// `docs/checks/DISP-007.md`.
+    KanshiWildcards = Disp 7, ReportOnly, SWAY, files: false, commands: false, "kanshi output criteria that are wildcard patterns", wildcards;
+}
+
+/// The installed kanshi, as the package database records it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct InstalledKanshi {
+    /// The version as recorded; `None` when kanshi is not installed.
+    pub recorded: Option<String>,
+    /// Its release line; `None` when it is unknown.
+    pub level: Option<KanshiVersion>,
+}
+
+impl InstalledKanshi {
+    /// The installed `kanshi` package of `desktop`'s package database.
+    pub(crate) fn of(desktop: &Desktop<'_>) -> Result<InstalledKanshi, CheckError> {
+        let system = PackageSystem::of(&desktop.cx.fs)?;
+        let set = desktop.set()?;
+        let recorded = set
+            .packages()
+            .iter()
+            .find(|p| !p.foreign && p.name() == "kanshi" && p.stanza.is_installed())
+            .and_then(|p| p.stanza.version.clone());
+        let level = recorded.as_deref().and_then(|version| match system {
+            PackageSystem::Dpkg => KanshiVersion::from_debian(version),
+            PackageSystem::Rpm => KanshiVersion::from_rpm(version),
+        });
+        Ok(InstalledKanshi { recorded, level })
+    }
+
+    /// How the installed kanshi reads: its line (1.9 when unknown) and the
+    /// upstream version messages name.
+    pub(crate) fn reading(&self) -> (KanshiVersion, String) {
+        match (self.level, self.recorded.as_deref()) {
+            (Some(level), Some(recorded)) => (level, KanshiVersion::upstream(recorded).to_owned()),
+            _ => (KanshiVersion::V1_9, "unknown".to_owned()),
+        }
+    }
+}
+
+/// What judging the session's kanshi configuration needs, once DISP-001's
+/// run gate is met: a sway session, kanshi or regolith-displayd, a home.
+pub(crate) struct Setup {
+    /// The home.
+    pub home: String,
+    /// The configuration file.
+    pub config: String,
+    /// The profile folder (`kanshi.path`, normalized).
+    pub folder: String,
+    /// The default profile folder.
+    pub default_folder: String,
+    /// The installed kanshi.
+    pub installed: InstalledKanshi,
+    /// The form of the regolith-displayd line the configuration is, when
+    /// regolith-displayd is installed and it is exactly one.
+    pub generated: Option<Form>,
+}
+
+impl Setup {
+    /// The setup of `desktop`; `None` when the run gate is not met.
+    pub(crate) fn of(desktop: &Desktop<'_>) -> Result<Option<Setup>, CheckError> {
+        let Some(home) = desktop.home().map(str::to_owned) else {
+            return Ok(None);
+        };
+        let displayd = desktop.has_package("regolith-displayd")?;
+        if !desktop.installed(Session::Sway) || !(desktop.has_package("kanshi")? || displayd) {
+            return Ok(None);
+        }
+        let config = format!("{home}/{CONFIG}");
+        let default_folder = format!("{home}/{PROFILE_FOLDER}");
+        let folder = normalize(
+            &desktop.expand_home(desktop.resources.value_or("kanshi.path", &default_folder)),
+        );
+        let generated = match desktop.cx.fs.read(&config) {
+            Ok(Some(bytes)) if displayd => {
+                displayd_form(&bytes, format!("{folder}/profiles").as_bytes())
+            }
+            _ => None,
+        };
+        Ok(Some(Setup {
+            installed: InstalledKanshi::of(desktop)?,
+            home,
+            config,
+            folder,
+            default_folder,
+            generated,
+        }))
+    }
+
+    /// The configuration read by kanshi of `version`, named `shown`;
+    /// `None` when there is none.
+    pub(crate) fn read(
+        &self,
+        fs: &RootFs,
+        version: KanshiVersion,
+        shown: &str,
+    ) -> Result<Option<Kanshi>, FsError> {
+        let reading = Reading {
+            version,
+            shown: shown.to_owned(),
+            generated: self.generated,
+        };
+        Kanshi::read(fs, &self.config, Some(&self.home), &reading)
+    }
+
+    /// The configuration read by the installed kanshi.
+    pub(crate) fn read_installed(&self, fs: &RootFs) -> Result<Option<Kanshi>, FsError> {
+        let (version, shown) = self.installed.reading();
+        self.read(fs, version, &shown)
+    }
 }
 
 /// A path with `.` and `..` components and repeated slashes removed.
@@ -57,22 +186,20 @@ fn within(path: &str, folder: &str) -> bool {
 }
 
 fn evaluate(desktop: &mut Desktop<'_>) -> Result<Vec<Proposal>, CheckError> {
-    let Some(home) = desktop.home().map(str::to_owned) else {
+    let Some(setup) = Setup::of(desktop)? else {
         return Ok(Vec::new());
     };
-    if !desktop.installed(Session::Sway)
-        || !(desktop.has_package("kanshi")? || desktop.has_package("regolith-displayd")?)
-    {
-        return Ok(Vec::new());
-    }
-    let config = format!("{home}/{CONFIG}");
     let fs = &desktop.cx.fs;
-    let Some(kanshi) = Kanshi::load(fs, &config, Some(&home))? else {
+    let Some(kanshi) = setup.read_installed(fs)? else {
         return Ok(Vec::new());
     };
-    let default_folder = format!("{home}/{PROFILE_FOLDER}");
-    let folder =
-        normalize(&desktop.expand_home(desktop.resources.value_or("kanshi.path", &default_folder)));
+    let Setup {
+        home,
+        folder,
+        default_folder,
+        ..
+    } = &setup;
+    let (home, folder, default_folder) = (home.as_str(), folder.as_str(), default_folder.as_str());
     let profiles = format!("{folder}/profiles");
     let mut out = Vec::new();
 
@@ -84,7 +211,7 @@ fn evaluate(desktop: &mut Desktop<'_>) -> Result<Vec<Proposal>, CheckError> {
         let movable = name.is_some()
             && fs.kind(&refusal.path)? == FileKind::File
             && desktop.in_home(&refusal.path)
-            && desktop.in_home(&folder);
+            && desktop.in_home(folder);
         let (repair, fix) = match name.filter(|_| movable) {
             Some(name) => {
                 let to = format!("{folder}/invalid-profiles/{name}");
@@ -147,11 +274,30 @@ fn evaluate(desktop: &mut Desktop<'_>) -> Result<Vec<Proposal>, CheckError> {
         )));
     }
 
+    let (_, shown) = setup.installed.reading();
+    for differing in &kanshi.differing {
+        let message = format!(
+            "The output {} of profile '{}' is what the installed kanshi {shown} looks for; kanshi 1.6 and later read the criterion as {}",
+            quote_words(&[&differing.legacy]),
+            differing.profile,
+            quote_words(&[&differing.scfg])
+        );
+        out.push(Proposal::manual(finding(
+            KanshiProfiles::ID,
+            Severity::Warning,
+            FixClass::Guided,
+            SWAY,
+            message.clone(),
+            vec![at(&differing.path, Some(differing.line), message)],
+            "Write the criterion without backslashes and quote marks inside it, in double quotes when it holds a blank, so that every kanshi reads the same monitor.",
+        )));
+    }
+
     for include in &kanshi.includes {
         let outside: Vec<&String> = include
             .targets
             .iter()
-            .filter(|t| t.starts_with('/') && !within(&normalize(t), &home))
+            .filter(|t| t.starts_with('/') && !within(&normalize(t), home))
             .collect();
         if outside.is_empty() {
             continue;
@@ -179,8 +325,8 @@ fn evaluate(desktop: &mut Desktop<'_>) -> Result<Vec<Proposal>, CheckError> {
         )));
     }
 
-    if normalize(&folder) != normalize(&default_folder)
-        && !kanshi.files.iter().any(|f| within(&normalize(f), &folder))
+    if normalize(folder) != normalize(default_folder)
+        && !kanshi.files.iter().any(|f| within(&normalize(f), folder))
     {
         // The folder differs from the default only when kanshi.path is set.
         let mut evidence: Vec<_> = desktop
@@ -210,6 +356,52 @@ fn evaluate(desktop: &mut Desktop<'_>) -> Result<Vec<Proposal>, CheckError> {
         )));
     }
     Ok(out)
+}
+
+/// DISP-007: the criteria kanshi 1.8 and later match as `fnmatch(3)`
+/// patterns, on a configuration kanshi accepts.
+fn wildcards(desktop: &mut Desktop<'_>) -> Result<Vec<Proposal>, CheckError> {
+    let Some(setup) = Setup::of(desktop)? else {
+        return Ok(Vec::new());
+    };
+    if setup
+        .installed
+        .level
+        .is_some_and(|level| level < KanshiVersion::V1_8)
+    {
+        return Ok(Vec::new());
+    }
+    let Some(kanshi) = setup.read_installed(&desktop.cx.fs)? else {
+        return Ok(Vec::new());
+    };
+    if kanshi.refused() {
+        return Ok(Vec::new());
+    }
+    Ok(kanshi
+        .criteria
+        .iter()
+        // A lone `*` matches any output on purpose; `$name` is an alias,
+        // judged where it is defined.
+        .filter(|c| c.name != "*" && !c.name.starts_with('$') && has_wildcard(&c.name))
+        .map(|criterion| {
+            let scope = match &criterion.profile {
+                Some(profile) => format!("profile '{profile}'"),
+                None => "a global output".to_owned(),
+            };
+            let note = format!("output \"{}\"", criterion.name);
+            Proposal::manual(finding(
+                KanshiWildcards::ID,
+                Severity::Warning,
+                FixClass::ReportOnly,
+                SWAY,
+                format!(
+                    "The {note} of {scope} is a wildcard pattern: kanshi 1.8 and later match criteria with fnmatch(3), so it may match no monitor or more than one"
+                ),
+                vec![at(&criterion.path, Some(criterion.line), note)],
+                "Name one monitor exactly — its connector name or its make, model and serial — or escape the pattern bytes with a backslash.",
+            ))
+        })
+        .collect())
 }
 
 #[cfg(test)]
@@ -369,5 +561,199 @@ mod tests {
         assert_eq!(normalize("/home/u/./a//b/../c"), "/home/u/a/c");
         assert!(within("/home/u/a", "/home/u"));
         assert!(!within("/home/user2/a", "/home/u"));
+    }
+
+    /// A sway system with kanshi at `version` (no stanza when `None`) and,
+    /// when asked, regolith-displayd, for the home `home`.
+    fn versioned(version: Option<&str>, displayd: bool, home: &str) -> TempTree {
+        let t = TempTree::new();
+        let mut status = String::from(
+            "Package: dpkg\nStatus: install ok installed\nArchitecture: amd64\nVersion: 1.22\n\n",
+        );
+        if let Some(version) = version {
+            status += &format!(
+                "Package: kanshi\nStatus: install ok installed\nArchitecture: amd64\nVersion: {version}\n\n"
+            );
+        }
+        if displayd {
+            status += "Package: regolith-displayd\nStatus: install ok installed\nArchitecture: amd64\nVersion: 0.6.0-1\n\n";
+        }
+        t.file("/var/lib/dpkg/status", status)
+            .file(
+                "/usr/share/wayland-sessions/regolith-wayland.desktop",
+                "[Desktop Entry]\nName=Regolith on Wayland\n",
+            )
+            .dir(home);
+        t
+    }
+
+    fn run(check: &dyn Check, t: &TempTree, home: &str) -> Vec<String> {
+        let mut cx = Context::new(RootFs::new(t.root()).unwrap());
+        cx.home = Some(home.into());
+        crate::shown::proposals(&check.fixes(&cx).unwrap())
+    }
+
+    const DUP: &str = "profile p {\n output eDP-1 enable\n output eDP-1 disable\n}\n";
+
+    #[test]
+    fn the_installed_kanshi_decides_the_reading() {
+        for (version, refused) in [
+            (Some("1.5.1-1"), false),
+            (Some("1:1.5.1-2+b1"), false),
+            (Some("1.7.0-1"), true),
+            (Some("1.9.0-1"), true),
+            (Some("1.1.0-1"), true),
+            (Some("1"), true),
+            (Some("abc"), true),
+            (None, true),
+        ] {
+            let t = versioned(version, true, HOME);
+            t.file(&format!("{KANSHI}/config"), DUP);
+            let shown = run(&KanshiProfiles, &t, HOME);
+            assert_eq!(shown.len(), usize::from(refused), "{version:?}: {shown:?}");
+        }
+        // A kanshi stanza that is not installed is unknown, read as 1.9.
+        let t = versioned(None, true, HOME);
+        t.file(
+            "/var/lib/dpkg/status",
+            "Package: kanshi\nStatus: deinstall ok config-files\nArchitecture: amd64\nVersion: 1.5.1-1\n\nPackage: regolith-displayd\nStatus: install ok installed\nArchitecture: amd64\nVersion: 0.6.0-1\n\n",
+        )
+        .file(&format!("{KANSHI}/config"), DUP);
+        assert_eq!(run(&KanshiProfiles, &t, HOME).len(), 1);
+    }
+
+    #[test]
+    fn an_rpm_system_reads_the_version_from_rpms_database() {
+        use doctor_core::testutil::{Rpm, rpm_database};
+        let t = TempTree::new();
+        let rpm = |name: &str, version: &str, release: &str| Rpm {
+            version: version.into(),
+            release: release.into(),
+            ..Rpm::new(name)
+        };
+        t.file("/etc/os-release", "ID=fedora\nVERSION_ID=44\n")
+            .file(
+                doctor_core::rpmdb::PATHS[0],
+                rpm_database(&[rpm("kanshi", "1.9.0~rc1", "1.fc44")]),
+            )
+            .file(
+                "/usr/share/wayland-sessions/regolith-wayland.desktop",
+                "[Desktop Entry]\nName=Regolith on Wayland\n",
+            )
+            .file(
+                &format!("{KANSHI}/config"),
+                "profile p {\n output eDP-1 mode preferred\n}\n",
+            );
+        let shown = run(&KanshiProfiles, &t, HOME);
+        assert_eq!(shown.len(), 1);
+        assert!(
+            shown[0].contains(
+                "the output parameter 'mode preferred' needs kanshi 1.9.0 or newer; the installed kanshi is 1.9.0~rc1"
+            ),
+            "{shown:?}"
+        );
+        let fs = RootFs::new(t.root()).unwrap();
+        let mut cx = Context::new(fs);
+        cx.home = Some(HOME.into());
+        let desktop = Desktop::load(&cx).unwrap();
+        let installed = InstalledKanshi::of(&desktop).unwrap();
+        assert_eq!(installed.level, Some(KanshiVersion::V1_8));
+        assert_eq!(installed.recorded.as_deref(), Some("1.9.0~rc1-1.fc44"));
+        assert_eq!(installed.reading().1, "1.9.0~rc1");
+    }
+
+    #[test]
+    fn criteria_older_kanshi_reads_otherwise_are_named() {
+        let t = versioned(Some("1.2.0-1"), false, HOME);
+        t.file(
+            &format!("{KANSHI}/config"),
+            "profile p {\n output A\\*B enable\n}\n",
+        );
+        let message = r#"The output "A\\*B" of profile 'p' is what the installed kanshi 1.2.0 looks for; kanshi 1.6 and later read the criterion as "A*B""#;
+        assert_eq!(
+            run(&KanshiProfiles, &t, HOME),
+            [format!(
+                "Warning {message}\n  at {KANSHI}/config:2 {message}\n  fix Guided: Write the criterion without backslashes and quote marks inside it, in double quotes when it holds a blank, so that every kanshi reads the same monitor.\n  repair None"
+            )]
+        );
+    }
+
+    #[test]
+    fn the_line_regolith_displayd_writes_is_left_to_it() {
+        let home = "/srv/a b";
+        let kanshi = format!("{home}/.config/regolith3/kanshi");
+        let legacy = "include /srv/a\\ b/.config/regolith3/kanshi/profiles/*\n";
+        let t = versioned(Some("1.9.0-1"), true, home);
+        t.file(&format!("{kanshi}/config"), legacy)
+            .file(&format!("{kanshi}/profiles/dummy"), "profile {}\n");
+        assert!(run(&KanshiProfiles, &t, home).is_empty());
+        // Without regolith-displayd, or with another line beside it, kanshi
+        // 1.9 reads it as it is and refuses it.
+        let t = versioned(Some("1.9.0-1"), false, home);
+        t.file(&format!("{kanshi}/config"), legacy)
+            .file(&format!("{kanshi}/profiles/dummy"), "profile {}\n");
+        assert!(
+            run(&KanshiProfiles, &t, home)[0]
+                .contains("kanshi refuses /srv/a b/.config/regolith3/kanshi/config")
+        );
+        let t = versioned(Some("1.9.0-1"), true, home);
+        t.file(
+            &format!("{kanshi}/config"),
+            format!("{legacy}profile {{}}\n"),
+        )
+        .file(&format!("{kanshi}/profiles/dummy"), "profile {}\n");
+        assert!(!run(&KanshiProfiles, &t, home).is_empty());
+    }
+
+    #[test]
+    fn wildcard_criteria_are_reported_from_18() {
+        let config = "output \"Foo*\" alias $f\nprofile p {\n output $f enable\n output \"Dell U272?Q\" enable\n output \"Dell [\" enable\n output \"Dell\\\\*\" enable\n ...output * disable\n}\n";
+        let t = versioned(Some("1.9.0-1"), false, HOME);
+        t.file(&format!("{KANSHI}/config"), config);
+        let advice = "fix ReportOnly: Name one monitor exactly — its connector name or its make, model and serial — or escape the pattern bytes with a backslash.\n  repair None";
+        assert_eq!(
+            run(&KanshiWildcards, &t, HOME),
+            [
+                format!(
+                    "Warning The output \"Foo*\" of a global output is a wildcard pattern: kanshi 1.8 and later match criteria with fnmatch(3), so it may match no monitor or more than one\n  at {KANSHI}/config:1 output \"Foo*\"\n  {advice}"
+                ),
+                format!(
+                    "Warning The output \"Dell U272?Q\" of profile 'p' is a wildcard pattern: kanshi 1.8 and later match criteria with fnmatch(3), so it may match no monitor or more than one\n  at {KANSHI}/config:4 output \"Dell U272?Q\"\n  {advice}"
+                ),
+            ]
+        );
+        let profile = "profile p {\n output \"Dell*\" enable\n}\n";
+        for (version, count) in [
+            (Some("1.5.1-1"), 0),
+            (Some("1.7.0-1"), 0),
+            (Some("1.8.0-1"), 1),
+            (Some("1"), 1),
+            (None, 1),
+        ] {
+            let t = versioned(version, true, HOME);
+            t.file(&format!("{KANSHI}/config"), profile);
+            assert_eq!(run(&KanshiWildcards, &t, HOME).len(), count, "{version:?}");
+        }
+        // Nothing while kanshi refuses the configuration, without a
+        // configuration, a home or the packages.
+        let t = versioned(Some("1.9.0-1"), false, HOME);
+        t.file(
+            &format!("{KANSHI}/config"),
+            "profile p {\n output \"Dell*\" enable\n bogus\n}\n",
+        );
+        assert!(run(&KanshiWildcards, &t, HOME).is_empty());
+        assert!(
+            run(
+                &KanshiWildcards,
+                &versioned(Some("1.9.0-1"), false, HOME),
+                HOME
+            )
+            .is_empty()
+        );
+        let t = tree(&["sway"]);
+        t.file(&format!("{KANSHI}/config"), profile);
+        assert!(run(&KanshiWildcards, &t, HOME).is_empty());
+        let cx = Context::new(RootFs::new(t.root()).unwrap());
+        assert!(KanshiWildcards.fixes(&cx).unwrap().is_empty());
     }
 }
