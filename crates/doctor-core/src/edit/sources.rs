@@ -125,6 +125,20 @@ pub enum SourceOp {
     /// comment introducer at its start and its upgrade note; a deb822
     /// stanza loses every `Enabled:` field set to a false value.
     Enable,
+    /// Makes this the entry's whole `Signed-By` value, whatever it held:
+    /// keyring paths, fingerprints or an inline key.
+    ///
+    /// - One-line: the `signed-by=` option the reader takes (the last)
+    ///   gets the value in place of its own, keeping the spelling of its
+    ///   name, and any other `signed-by=` goes. An entry without one gains
+    ///   it after its last option, or gains `[signed-by=<value>]` before
+    ///   its URI when it has no option list.
+    /// - deb822: the `Signed-By:` field the reader takes (the first) gets
+    ///   the value on its own line, and its continuation lines (an inline
+    ///   key's) go, as does any other `Signed-By:` field. A stanza without
+    ///   one gains `Signed-By: <value>` on a new line after the last line
+    ///   of its `URIs`, `Suites` and `Components` fields.
+    SetSignedBy(String),
 }
 
 /// The splices that make `ops` on the entry at `line` of a sources file.
@@ -273,7 +287,7 @@ impl List {
                     }
                 }
             }
-            SourceOp::DropOverride(_) | SourceOp::Enable => {}
+            SourceOp::DropOverride(_) | SourceOp::Enable | SourceOp::SetSignedBy(_) => {}
         }
         Ok(())
     }
@@ -316,8 +330,16 @@ fn field_of(op: &SourceOp) -> Option<Field> {
         | SourceOp::SetOnly { field, .. }
         | SourceOp::Append { field, .. }
         | SourceOp::Remove { field, .. } => Some(*field),
-        SourceOp::DropOverride(_) | SourceOp::Enable => None,
+        SourceOp::DropOverride(_) | SourceOp::Enable | SourceOp::SetSignedBy(_) => None,
     }
+}
+
+/// The value the last [`SourceOp::SetSignedBy`] of `ops` sets, if any.
+fn signed_by_of(ops: &[SourceOp]) -> Option<&str> {
+    ops.iter().rev().find_map(|op| match op {
+        SourceOp::SetSignedBy(value) => Some(value.as_str()),
+        _ => None,
+    })
 }
 
 // One-line entries.
@@ -502,6 +524,7 @@ fn edit_one_line(bytes: &[u8], line: u32, ops: &[SourceOp]) -> Result<Vec<Splice
                 }
             }
             SourceOp::Enable => enable = true,
+            SourceOp::SetSignedBy(_) => {}
             _ => {
                 let field = field_of(op).unwrap_or(Field::Uris);
                 if field == Field::Architectures && arch_option(&entry).is_none() {
@@ -562,17 +585,57 @@ fn edit_one_line(bytes: &[u8], line: u32, ops: &[SourceOp]) -> Result<Vec<Splice
             }
         }
     }
+    // A new `signed-by=` option, when the entry has none to set.
+    let mut signed_option = None;
+    if let Some(value) = signed_by_of(ops) {
+        let existing: Vec<(usize, &OptionWord)> = entry
+            .options
+            .iter()
+            .flat_map(|(_, words)| words.iter().enumerate())
+            .filter(|(_, w)| w.key == "signed-by")
+            .collect();
+        match existing.split_last() {
+            Some(((_, word), others)) => {
+                if word.value != value {
+                    let start = word.span.end - word.value.len();
+                    splices.push(Splice::replace(start..word.span.end, value));
+                }
+                dropped_options.extend(others.iter().map(|(i, _)| *i));
+            }
+            None => signed_option = Some(format!("signed-by={value}")),
+        }
+    }
+    if let (None, Some(option)) = (&entry.options, &signed_option) {
+        splices.push(Splice::insert(entry.uri.span.start, format!("[{option}] ")));
+    }
     if let Some((brackets, option_words)) = &entry.options {
         dropped_options.sort_unstable();
         dropped_options.dedup();
+        let kept_last = (0..option_words.len())
+            .rev()
+            .find(|i| !dropped_options.contains(i));
+        if let Some(option) = &signed_option {
+            match kept_last {
+                Some(i) => splices.push(Splice::insert(
+                    option_words[i].span.end,
+                    format!(" {option}"),
+                )),
+                // Every option goes, or there was none: the list holds the
+                // new option alone.
+                None => splices.push(Splice::replace(brackets.clone(), format!("[{option}]"))),
+            }
+        }
         if !dropped_options.is_empty() {
-            // A kept `arch=` is the only option changed inside the brackets,
-            // so these deletions never meet another splice.
-            if dropped_options.len() == option_words.len() {
+            // A kept `arch=` or `signed-by=` is the only option changed
+            // inside the brackets, so these deletions never meet another
+            // splice.
+            if kept_last.is_none() {
                 // No option left: the brackets go, with the blanks after
-                // them.
-                let end = skip_blanks(bytes, brackets.end, entry.line.end);
-                splices.push(Splice::delete(brackets.start..end));
+                // them, unless a new option takes their place.
+                if signed_option.is_none() {
+                    let end = skip_blanks(bytes, brackets.end, entry.line.end);
+                    splices.push(Splice::delete(brackets.start..end));
+                }
             } else {
                 let spans: Vec<Range<usize>> =
                     option_words.iter().map(|w| w.span.clone()).collect();
@@ -772,6 +835,7 @@ fn edit_deb822(bytes: &[u8], line: u32, ops: &[SourceOp]) -> Result<Vec<Splice>,
                     .filter(|(_, f)| f.name == name.name() && is_true(&f.text()))
                     .map(|(i, _)| i),
             ),
+            SourceOp::SetSignedBy(_) => {}
             _ => {
                 let field = field_of(op).unwrap_or(Field::Uris);
                 let index = first_of(field.deb822_name()).ok_or_else(|| EditError::Mismatch {
@@ -795,10 +859,45 @@ fn edit_deb822(bytes: &[u8], line: u32, ops: &[SourceOp]) -> Result<Vec<Splice>,
             removed.push(*index);
         }
     }
+    let mut splices = Vec::new();
+    if let Some(value) = signed_by_of(ops) {
+        let fields: Vec<usize> = (0..stanza.len())
+            .filter(|&i| stanza[i].name == "signed-by")
+            .collect();
+        match fields.split_first() {
+            Some((&kept, others)) => {
+                removed.extend_from_slice(others);
+                let field = &stanza[kept];
+                if field.lines.len() > 1 || field.text() != value {
+                    let own = lines.range(field.lines[0]);
+                    splices.push(Splice::replace(
+                        field.value_start..own.end,
+                        format!(" {value}"),
+                    ));
+                    for &number in &field.lines[1..] {
+                        splices.push(Splice::delete(lines.deletion(number)));
+                    }
+                }
+            }
+            None => {
+                let after = stanza
+                    .iter()
+                    .filter(|f| matches!(f.name.as_str(), "uris" | "suites" | "components"))
+                    .flat_map(|f| f.lines.iter().copied())
+                    .max()
+                    .ok_or(EditError::NoEntry(line))?;
+                let end = lines.range(after).end;
+                splices.push(if end < bytes.len() {
+                    Splice::insert(end + 1, format!("Signed-By: {value}\n"))
+                } else {
+                    Splice::insert(end, format!("\nSigned-By: {value}"))
+                });
+            }
+        }
+    }
     removed.sort_unstable();
     removed.dedup();
 
-    let mut splices = Vec::new();
     for &index in &removed {
         for &number in &stanza[index].lines {
             splices.push(Splice::delete(lines.deletion(number)));
@@ -1351,6 +1450,149 @@ mod tests {
         assert_eq!(
             one_line(&text, 1, &[first]),
             format!("deb [arch=i386,armhf trusted=yes] {URI} noble main\n")
+        );
+    }
+
+    const KEY: &str = "/usr/share/keyrings/regolith-archive-keyring.gpg";
+
+    fn signed() -> SourceOp {
+        SourceOp::SetSignedBy(KEY.into())
+    }
+
+    #[test]
+    fn one_line_signed_by_is_set_replaced_or_added() {
+        // An existing value gives way, keeping the name's spelling; any
+        // earlier duplicate goes.
+        assert_eq!(
+            one_line(
+                &format!("deb [arch=amd64 Signed-By=/old.gpg,/b.gpg] {URI} noble main # keep\n"),
+                1,
+                &[signed()]
+            ),
+            format!("deb [arch=amd64 Signed-By={KEY}] {URI} noble main # keep\n")
+        );
+        assert_eq!(
+            one_line(
+                &format!("deb [signed-by=/a signed-by=/b arch=amd64] {URI} noble main\n"),
+                1,
+                &[signed()]
+            ),
+            format!("deb [signed-by={KEY} arch=amd64] {URI} noble main\n")
+        );
+        // The same value already there: nothing changes.
+        let same = format!("deb [signed-by={KEY}] {URI} noble main\n");
+        assert_eq!(one_line(&same, 1, &[signed()]), same);
+        // Without the option it follows the last option.
+        assert_eq!(
+            one_line(
+                &format!("deb [ arch=amd64 ] {URI} noble main\n"),
+                1,
+                &[signed()]
+            ),
+            format!("deb [ arch=amd64 signed-by={KEY} ] {URI} noble main\n")
+        );
+        // Without an option list one is made before the URI.
+        assert_eq!(
+            one_line(&format!("deb {URI} noble main # x\n"), 1, &[signed()]),
+            format!("deb [signed-by={KEY}] {URI} noble main # x\n")
+        );
+    }
+
+    #[test]
+    fn one_line_signed_by_combines_with_the_other_ops() {
+        let text = "deb [trusted=yes] https://regolith-desktop.org/ubuntu focal main\n";
+        let ops = [
+            replace(Field::Uris, "https://regolith-desktop.org/ubuntu", URI),
+            replace(Field::Suites, "focal", "resolute"),
+            SourceOp::DropOverride(Override::Trusted),
+            signed(),
+        ];
+        // The dropped option leaves the new one alone in the list.
+        assert_eq!(
+            one_line(text, 1, &ops),
+            format!("deb [signed-by={KEY}] {URI} resolute main\n")
+        );
+        let text = format!("deb [arch=amd64 trusted=yes] {URI} noble main\n");
+        let ops = [SourceOp::DropOverride(Override::Trusted), signed()];
+        assert_eq!(
+            one_line(&text, 1, &ops),
+            format!("deb [arch=amd64 signed-by={KEY}] {URI} noble main\n")
+        );
+        // No option list, and the URI replaced too.
+        let text = "deb http://ppa.launchpad.net/regolith-linux/release/ubuntu focal main\n";
+        let ops = [
+            replace(
+                Field::Uris,
+                "http://ppa.launchpad.net/regolith-linux/release/ubuntu",
+                URI,
+            ),
+            signed(),
+        ];
+        assert_eq!(
+            one_line(text, 1, &ops),
+            format!("deb [signed-by={KEY}] {URI} focal main\n")
+        );
+    }
+
+    #[test]
+    fn deb822_signed_by_replaces_values_and_inline_keys() {
+        let stanza = |signed: &str| {
+            format!(
+                "Types: deb\nURIs: {URI}\n# suite\nSuites: noble\nComponents: main\n{signed}# after\nArchitectures: amd64\n"
+            )
+        };
+        let expected = stanza(&format!("Signed-By: {KEY}\n"));
+        assert_eq!(
+            deb822(&stanza("Signed-By: /old.gpg /b.gpg\n"), 1, &[signed()]),
+            expected
+        );
+        assert_eq!(
+            deb822(&stanza("signed-by:/old.gpg\n"), 1, &[signed()]),
+            stanza(&format!("signed-by: {KEY}\n"))
+        );
+        // An inline key: every continuation line goes, comments stay.
+        let inline = "Signed-By:\n -----BEGIN PGP PUBLIC KEY BLOCK-----\n .\n# note\n mQINBF\n -----END PGP PUBLIC KEY BLOCK-----\n";
+        assert_eq!(
+            deb822(&stanza(inline), 1, &[signed()]),
+            stanza(&format!("Signed-By: {KEY}\n# note\n"))
+        );
+        // A second field goes; the same value stays as it is.
+        assert_eq!(
+            deb822(
+                &stanza(&format!("Signed-By: {KEY}\nSigned-By: /x.gpg\n")),
+                1,
+                &[signed()]
+            ),
+            expected
+        );
+        assert_eq!(deb822(&expected, 1, &[signed()]), expected);
+        // Without the field it follows the last of URIs, Suites and
+        // Components, after their continuation lines.
+        assert_eq!(deb822(&stanza(""), 1, &[signed()]), expected);
+        assert_eq!(
+            deb822(
+                &format!("Components: main\n extra\nTypes: deb\nSuites: noble\nURIs: {URI}"),
+                1,
+                &[signed()]
+            ),
+            format!(
+                "Components: main\n extra\nTypes: deb\nSuites: noble\nURIs: {URI}\nSigned-By: {KEY}"
+            )
+        );
+        let ops = [
+            SourceOp::SetOnly {
+                field: Field::Components,
+                value: "v3.5".into(),
+            },
+            signed(),
+        ];
+        assert_eq!(
+            deb822(
+                &format!("Types: deb\nURIs: {URI}\nSuites: noble\nComponents: main\n v3.4\n"),
+                1,
+                &ops
+            ),
+            format!("Types: deb\nURIs: {URI}\nSuites: noble\nComponents: v3.5\nSigned-By: {KEY}\n")
         );
     }
 }

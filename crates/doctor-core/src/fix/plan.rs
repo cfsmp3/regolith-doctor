@@ -40,6 +40,33 @@ pub enum Action {
     Move,
 }
 
+/// The word a plan document gives a change besides its action: `kind`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ChangeKind {
+    /// The file is moved (the action again).
+    Move,
+    /// The archive keyring's bytes are replaced by the keyring the doctor
+    /// carries ([`Edit::Replace`]).
+    KeyringReplaced,
+}
+
+impl ChangeKind {
+    /// The kind's word.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ChangeKind::Move => "move",
+            ChangeKind::KeyringReplaced => "keyring-replaced",
+        }
+    }
+}
+
+impl std::fmt::Display for ChangeKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// The mode of a file a fix creates.
 pub const CREATED_MODE: u32 = 0o644;
 
@@ -150,6 +177,8 @@ pub struct Change {
     /// For a moved file, where it goes, as a path inside the root with
     /// every link resolved.
     pub destination: Option<String>,
+    /// For a file replaced whole, the word of its replacement.
+    pub kind: Option<ChangeKind>,
     pub(crate) owner: Owner,
 }
 
@@ -187,7 +216,11 @@ impl Change {
             before_sha256: self.before_sha256(),
             after_sha256: self.after_sha256(),
             dirs: if moved { Vec::new() } else { self.dirs.clone() },
-            kind: moved.then_some(Action::Move),
+            kind: if moved {
+                Some(ChangeKind::Move)
+            } else {
+                self.kind
+            },
             source: moved.then(|| self.path.clone()),
             destination: self.destination.clone().filter(|_| moved),
             directories: moved.then(|| self.dirs.clone()),
@@ -262,9 +295,10 @@ pub struct ChangeDoc {
     /// For `create`: the directories it makes, outermost first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dirs: Vec<String>,
-    /// For `move`: the action again.
+    /// For `move`: the action again; for a keyring replaced whole,
+    /// `keyring-replaced`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub kind: Option<Action>,
+    pub kind: Option<ChangeKind>,
     /// For `move`: the file moved, as `path`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
@@ -802,6 +836,7 @@ impl Plan {
                 after,
                 ids,
                 destination,
+                kind,
             }) = self.render_file(path, accepted)?
             else {
                 continue;
@@ -820,6 +855,7 @@ impl Plan {
                     after,
                     dirs,
                     destination: Some(destination),
+                    kind: None,
                     owner: original.owner,
                 });
                 continue;
@@ -839,6 +875,7 @@ impl Plan {
                 after,
                 dirs: original.dirs.clone(),
                 destination: None,
+                kind,
                 owner: original.owner,
             });
         }
@@ -881,13 +918,19 @@ impl Plan {
                 after: Some(original.bytes.clone()),
                 ids,
                 destination: Some((*first).clone()),
+                kind: None,
             }));
         }
         let after = render(&original.bytes, original.absent, &edits)?;
+        let kind = edits.iter().find_map(|edit| match edit {
+            Edit::Replace { kind, .. } => Some(*kind),
+            _ => None,
+        });
         Ok(Some(Rendered {
             after,
             ids,
             destination: None,
+            kind,
         }))
     }
 
@@ -1267,6 +1310,8 @@ struct Rendered {
     ids: Vec<CheckId>,
     /// Where it is moved, when it is.
     destination: Option<String>,
+    /// The word of its replacement, when it is replaced whole.
+    kind: Option<ChangeKind>,
 }
 
 /// A path given by a check, with repeated and trailing `/` removed.
@@ -1302,6 +1347,7 @@ fn missing_dirs(cx: &Context, path: &str) -> Result<Vec<String>, crate::FsError>
 fn render(bytes: &[u8], absent: bool, edits: &[&Edit]) -> Result<Option<Vec<u8>>, EditError> {
     let mut splices = Vec::new();
     let mut created: Option<&[u8]> = None;
+    let mut replaced: Option<&[u8]> = None;
     let mut appended: Vec<&[u8]> = Vec::new();
     // The ops of every fix that touches one source entry, together.
     let mut entries: Vec<(Format, u32, Vec<source_edit::SourceOp>)> = Vec::new();
@@ -1340,6 +1386,12 @@ fn render(bytes: &[u8], absent: bool, edits: &[&Edit]) -> Result<Option<Vec<u8>>
                     return Err(EditError::Overlap);
                 }
                 created = Some(new);
+            }
+            Edit::Replace { bytes: new, .. } => {
+                if absent || replaced.is_some_and(|r| r != new.as_slice()) {
+                    return Err(EditError::Overlap);
+                }
+                replaced = Some(new);
             }
             Edit::Append { line } => {
                 if !appended.contains(&line.as_slice()) {
@@ -1387,6 +1439,13 @@ fn render(bytes: &[u8], absent: bool, edits: &[&Edit]) -> Result<Option<Vec<u8>>
             return Err(EditError::Overlap);
         }
         after = created.to_vec();
+    }
+    // A file replaced whole takes no other edit.
+    if let Some(replaced) = replaced {
+        if edits.iter().any(|e| !matches!(e, Edit::Replace { .. })) {
+            return Err(EditError::Overlap);
+        }
+        return Ok(Some(replaced.to_vec()));
     }
     for line in appended {
         if !after.is_empty() && !after.ends_with(b"\n") {
@@ -1901,7 +1960,7 @@ mod tests {
         assert_eq!(changes[0].destination.as_deref(), Some("/data/new/a"));
         assert_eq!(changes[0].dirs, ["/data/new"]);
         let doc = changes[0].doc();
-        assert_eq!(doc.kind, Some(Action::Move));
+        assert_eq!(doc.kind, Some(ChangeKind::Move));
         assert_eq!(doc.source.as_deref(), Some("/home/u/a"));
         assert_eq!(doc.directories, Some(vec!["/data/new".to_owned()]));
         assert!(doc.dirs.is_empty());
@@ -2349,6 +2408,56 @@ mod tests {
             Some(b"APT::Z \"1\";\n".to_vec())
         );
         assert_eq!(render(b"APT::X \"yes\";\n", false, &[&on]).unwrap(), None);
+    }
+
+    #[test]
+    fn a_file_replaced_whole_is_one_change_with_its_kind() {
+        let replace = |bytes: &str| Edit::Replace {
+            bytes: bytes.into(),
+            kind: ChangeKind::KeyringReplaced,
+        };
+        // The same replacement asked for by two fixes is made once.
+        let plan = handmade(
+            &[("/k", "old"), ("/s", "s\n")],
+            vec![
+                vec![("/k", replace("new")), ("/s", Edit::EndWithNewline)],
+                vec![("/k", replace("new"))],
+            ],
+        );
+        let changes = plan.changes(&plan.all()).unwrap();
+        assert_eq!(changes.len(), 1, "{changes:?}");
+        let doc = changes[0].doc();
+        assert_eq!(
+            (doc.action, doc.kind, changes[0].after.as_deref()),
+            (
+                Action::Edit,
+                Some(ChangeKind::KeyringReplaced),
+                Some(&b"new"[..])
+            )
+        );
+        assert_eq!(
+            serde_json::to_value(&doc).unwrap()["kind"],
+            serde_json::json!("keyring-replaced")
+        );
+        assert_eq!(ChangeKind::Move.to_string(), "move");
+        // A file replaced whole takes no other edit, nor another
+        // replacement, and an absent file cannot be replaced.
+        assert!(matches!(
+            render(b"old", false, &[&replace("a"), &replace("b")]),
+            Err(EditError::Overlap)
+        ));
+        assert!(matches!(
+            render(b"old", false, &[&replace("a"), &splice(0..1, "o", "x")]),
+            Err(EditError::Overlap)
+        ));
+        assert!(matches!(
+            render(b"", true, &[&replace("a")]),
+            Err(EditError::Overlap)
+        ));
+        assert_eq!(
+            render(b"old", false, &[&replace("same")]).unwrap(),
+            Some(b"same".to_vec())
+        );
     }
 
     #[test]

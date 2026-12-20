@@ -14,15 +14,24 @@
 //! What apt can use depends on the apt version installed in the tree (the
 //! `Version:` of the installed `apt` package in the dpkg status); see
 //! [`AptKeyrings::for_version`].
+//!
+//! Every finding has the same guided repair, whatever its reason: the
+//! archive keyring the doctor carries goes to its place, and the entry apt
+//! judges (the signed entry a merged one is judged by) gets it as its whole
+//! `Signed-By`, together with every other signed entry of its sources (see
+//! [`keyring`](super::keyring)).
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use doctor_core::fix::{Proposal, Repair};
 use doctor_core::openpgp::{self, Encoding, PublicKey};
 use doctor_core::sources::{Entry, SignedBy, is_true, is_valid_file_name};
 use doctor_core::{CheckError, Context, Evidence, Finding, Severity, dpkg};
 
+use super::keyring::{self, Keyring};
 use super::{
-    Origin, SigningKey, apt_version, finding, live_sources, merged_signer, signed_by, targets,
+    Origin, SigningKey, apt_version, finding, findings, live_sources, merged_signer, signed_by,
+    targets,
 };
 use crate::data;
 
@@ -329,7 +338,8 @@ fn fingerprint(value: &str) -> Option<String> {
         .then(|| hex.to_ascii_uppercase())
 }
 
-pub(super) fn run(cx: &Context) -> Result<Vec<Finding>, CheckError> {
+/// The Regolith fingerprints and the time now.
+fn known_and_now() -> (Vec<String>, u64) {
     let known: Vec<String> = data::keys()
         .keys
         .iter()
@@ -338,7 +348,19 @@ pub(super) fn run(cx: &Context) -> Result<Vec<Finding>, CheckError> {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
+    (known, now)
+}
+
+pub(super) fn run(cx: &Context) -> Result<Vec<Finding>, CheckError> {
+    let (known, now) = known_and_now();
     run_with(cx, &known, now)
+}
+
+/// APT-003's repairs: the findings of `check`, each with the keyring and
+/// `Signed-By` repair.
+pub(super) fn fixes(cx: &Context) -> Result<Vec<Proposal>, CheckError> {
+    let (known, now) = known_and_now();
+    proposals(cx, &known, now, true)
 }
 
 /// Whether an entry carries `trusted=yes` (deb822 `Trusted: yes`).
@@ -351,6 +373,17 @@ fn is_trusted(entry: &Entry) -> bool {
 }
 
 fn run_with(cx: &Context, known: &[String], now: u64) -> Result<Vec<Finding>, CheckError> {
+    proposals(cx, known, now, false).map(findings)
+}
+
+/// The findings, each with its repair when `repairs` is set (the keyring
+/// is then looked at once, for the first finding), else left to the user.
+fn proposals(
+    cx: &Context,
+    known: &[String],
+    now: u64,
+    repairs: bool,
+) -> Result<Vec<Proposal>, CheckError> {
     // The dpkg status is needed whatever the sources say.
     let packages = dpkg::read_status(&cx.fs)?.unwrap_or_default();
     let version = apt_version(&packages);
@@ -367,7 +400,8 @@ fn run_with(cx: &Context, known: &[String], now: u64) -> Result<Vec<Finding>, Ch
     };
     // Each entry is judged once: (entry, verdict).
     let mut verdicts: Vec<(&Entry, Option<Problem>)> = Vec::new();
-    let mut findings = Vec::new();
+    let mut proposals = Vec::new();
+    let mut step: Option<Keyring> = None;
     for (index, target) in targets.iter().enumerate() {
         let entry = target.entry();
         if !matches!(target.origin, Origin::Current(_)) || is_trusted(entry) {
@@ -409,9 +443,26 @@ fn run_with(cx: &Context, known: &[String], now: u64) -> Result<Vec<Finding>, Ch
         if let Some(keyring) = &problem.keyring {
             f = f.with_evidence(Evidence::file(keyring.clone()));
         }
-        findings.push(f);
+        let repair = if repairs {
+            // The entry apt verifies the source with, and every other
+            // signed entry of its sources, so that the source keeps one
+            // Signed-By value.
+            let entries = keyring::aligned(&targets, &[judged], keyring::sources_of(judged), None);
+            let keyring_step = match step.clone() {
+                Some(known) => known,
+                None => {
+                    let found = keyring::keyring(cx)?;
+                    step = Some(found.clone());
+                    found
+                }
+            };
+            keyring::repair(&entries, None, keyring_step)
+        } else {
+            Repair::None
+        };
+        proposals.push(Proposal { finding: f, repair });
     }
-    Ok(findings)
+    Ok(proposals)
 }
 
 #[cfg(test)]
@@ -483,6 +534,73 @@ mod tests {
     /// without `Signed-By` is judged on its own.
     fn entry_in(suite: &str, options: &str) -> String {
         format!("deb {options} {ARCHIVE}/ubuntu/stable {suite} v3.5\n")
+    }
+
+    #[test]
+    fn the_repair_keys_the_entry_apt_judges_and_every_signed_entry_of_its_source() {
+        use doctor_core::edit::sources::SourceOp;
+        use doctor_core::fix::{Edit, FileEdit};
+        use doctor_core::sources::Format;
+
+        let tree = Tree::new();
+        apt_version(&tree, "3.2.2");
+        let unsigned = "/etc/apt/sources.list.d/00-unsigned.list";
+        tree.file("/k/x.gpg", valid().packets())
+            .file(
+                LIST,
+                format!(
+                    "{}{}",
+                    entry("[signed-by=/old.gpg]"),
+                    entry("[signed-by=/k/x.gpg]")
+                ),
+            )
+            .file(unsigned, entry("[arch=amd64]"));
+        let known = [fpr(&valid()), fpr(&expired())];
+        let found = proposals(&tree.context(), &known, NOW, true).unwrap();
+        // The unsigned entry, merged with the first signed one, and that
+        // one: both missing-keyring, both fixed on the signed entries.
+        let notes: Vec<_> = found
+            .iter()
+            .map(|p| {
+                (
+                    p.finding.evidence[0].path.clone().unwrap(),
+                    p.finding.evidence[0].note.clone(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            notes,
+            [
+                (unsigned.to_owned(), Some("missing-keyring".to_owned())),
+                (LIST.to_owned(), Some("missing-keyring".to_owned())),
+            ]
+        );
+        let keyed = |line: u32| FileEdit {
+            path: LIST.to_owned(),
+            edit: Edit::Source {
+                format: Format::OneLine,
+                line,
+                ops: vec![SourceOp::SetSignedBy(keyring::KEYRING.to_owned())],
+            },
+        };
+        let expected = Repair::Edits(vec![
+            keyed(1),
+            keyed(2),
+            FileEdit {
+                path: keyring::KEYRING.to_owned(),
+                edit: Edit::Create {
+                    bytes: data::ARCHIVE_KEYRING.to_vec(),
+                },
+            },
+        ]);
+        assert!(found.iter().all(|p| p.repair == expected), "{found:#?}");
+        // `check` leaves every finding as it is.
+        assert!(
+            proposals(&tree.context(), &known, NOW, false)
+                .unwrap()
+                .iter()
+                .all(|p| p.repair == Repair::None)
+        );
     }
 
     #[test]

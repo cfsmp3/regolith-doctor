@@ -9,6 +9,7 @@ use std::process::{Command, Output, Stdio};
 
 const ARCHIVE: &str = "https://archive.regolith-desktop.com";
 const LIST: &str = "/etc/apt/sources.list.d/regolith.list";
+const KEYRING: &str = "/usr/share/keyrings/regolith-archive-keyring.gpg";
 const STATE: &str = "var/lib/regolith-doctor";
 
 /// A system tree, removed on drop.
@@ -47,6 +48,10 @@ impl Tree {
 
     fn read(&self, path: &str) -> String {
         String::from_utf8(std::fs::read(self.host(path)).unwrap()).unwrap()
+    }
+
+    fn with_keyring(&self) -> &Self {
+        self.file(KEYRING, doctor_checks::data::ARCHIVE_KEYRING)
     }
 
     fn mode(&self, path: &str) -> u32 {
@@ -125,10 +130,14 @@ fn entry(suite: &str) -> String {
     format!("# Regolith\ndeb [arch=amd64] {ARCHIVE}/ubuntu/stable {suite} v3.4 # mine\n")
 }
 
+fn signed_entry(suite: &str) -> String {
+    entry(suite).replace("[arch=amd64]", &format!("[arch=amd64 signed-by={KEYRING}]"))
+}
+
 #[test]
 fn a_dry_run_prints_a_patch_and_writes_nothing() {
     let tree = Tree::ubuntu("dry-run");
-    tree.file(LIST, entry("plucky"));
+    tree.with_keyring().file(LIST, signed_entry("plucky"));
     let before = tree.snapshot();
     let out = tree.doctor(&["fix", "--dry-run"], "");
     assert_eq!(out.status.code(), Some(1));
@@ -136,7 +145,7 @@ fn a_dry_run_prints_a_patch_and_writes_nothing() {
     assert_eq!(
         patch,
         format!(
-            "--- a/etc/apt/sources.list.d/regolith.list\n+++ b/etc/apt/sources.list.d/regolith.list\n@@ -1,2 +1,2 @@\n # Regolith\n-deb [arch=amd64] {ARCHIVE}/ubuntu/stable plucky v3.4 # mine\n+deb [arch=amd64] {ARCHIVE}/ubuntu/stable resolute v3.5 # mine\n"
+            "--- a/etc/apt/sources.list.d/regolith.list\n+++ b/etc/apt/sources.list.d/regolith.list\n@@ -1,2 +1,2 @@\n # Regolith\n-deb [arch=amd64 signed-by={KEYRING}] {ARCHIVE}/ubuntu/stable plucky v3.4 # mine\n+deb [arch=amd64 signed-by={KEYRING}] {ARCHIVE}/ubuntu/stable resolute v3.5 # mine\n"
         )
     );
     let (code, plan) = tree.json(&["fix", "--dry-run"]);
@@ -157,7 +166,7 @@ fn a_dry_run_prints_a_patch_and_writes_nothing() {
 #[test]
 fn fix_undo_and_history() {
     let tree = Tree::ubuntu("cycle");
-    tree.file(LIST, entry("plucky"));
+    tree.with_keyring().file(LIST, signed_entry("plucky"));
     std::fs::set_permissions(tree.host(LIST), std::fs::Permissions::from_mode(0o640)).unwrap();
     let before = tree.snapshot();
     let (code, applied) = tree.json(&["fix", "--yes"]);
@@ -167,7 +176,10 @@ fn fix_undo_and_history() {
         txid.bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
     );
-    assert_eq!(tree.read(LIST), entry("resolute").replace("v3.4", "v3.5"));
+    assert_eq!(
+        tree.read(LIST),
+        signed_entry("resolute").replace("v3.4", "v3.5")
+    );
     assert_eq!(tree.mode(LIST), 0o640);
     assert_eq!(tree.mode(&format!("/{STATE}")), 0o700);
     // Nothing is left to do the second time.
@@ -260,9 +272,9 @@ fn an_apt_conf_file_left_empty_is_removed_and_undo_brings_it_back() {
 #[test]
 fn a_healthy_tree_needs_nothing() {
     let tree = Tree::ubuntu("healthy");
-    tree.file(
+    tree.with_keyring().file(
         LIST,
-        format!("deb [arch=amd64] {ARCHIVE}/ubuntu/stable resolute v3.5\n"),
+        format!("deb [arch=amd64 signed-by={KEYRING}] {ARCHIVE}/ubuntu/stable resolute v3.5\n"),
     );
     let out = tree.doctor(&["fix", "--dry-run"], "");
     assert_eq!((out.status.code(), out.stdout.len()), (Some(0), 0));
@@ -294,54 +306,147 @@ fn fix_ids_exit_like_check_ids() {
         Some(3)
     );
     tree.file(LIST, entry("resolute"));
-    // A check without file fixes lists its findings as manual items.
     let (code, plan) = tree.json(&["fix", "--dry-run", "--id", "APT-003"]);
     assert_eq!(code, 1);
-    assert_eq!(plan["manual"][0]["id"], "APT-003");
-    assert_eq!(plan["manual"][0]["reason"], "manual");
+    assert_eq!(plan["manual"], serde_json::json!([]));
+    assert_eq!(plan["changes"][0]["path"], LIST);
+    assert_eq!(plan["changes"][0]["action"], "edit");
+    assert_eq!(plan["changes"][0]["ids"], serde_json::json!(["APT-003"]));
+    assert_eq!(plan["changes"][1]["path"], KEYRING);
+    assert_eq!(plan["changes"][1]["action"], "create");
+    assert_eq!(plan["changes"][1]["ids"], serde_json::json!(["APT-003"]));
+    assert!(!tree.has_state());
+}
+
+#[test]
+fn a_missing_archive_gets_a_signed_source_and_the_keyring() {
+    let tree = Tree::ubuntu("missing-archive");
+    let status = "/var/lib/dpkg/status";
+    tree.file(
+        status,
+        format!(
+            "{}\nPackage: regolith-desktop\nStatus: install ok installed\nArchitecture: amd64\nVersion: 3.5\n",
+            tree.read(status)
+        ),
+    );
+    let before = tree.snapshot();
+    let (code, plan) = tree.json(&["fix", "--dry-run", "--id", "APT-009"]);
+    assert_eq!(code, 1);
+    assert_eq!(plan["manual"], serde_json::json!([]));
+    let changes = plan["changes"].as_array().unwrap();
+    assert_eq!(changes.len(), 2);
+    for (change, path) in changes.iter().zip([LIST, KEYRING]) {
+        assert_eq!(change["path"], path);
+        assert_eq!(change["action"], "create");
+        assert_eq!(change["ids"], serde_json::json!(["APT-009"]));
+    }
+    assert_eq!(tree.snapshot(), before);
+    assert!(!tree.has_state());
+
+    assert_eq!(tree.json(&["fix", "--yes", "--id", "APT-009"]).0, 0);
+    assert_eq!(
+        tree.read(LIST),
+        format!("deb [signed-by={KEYRING}] {ARCHIVE}/ubuntu/stable resolute v3.5\n")
+    );
+    assert_eq!(
+        std::fs::read(tree.host(KEYRING)).unwrap(),
+        doctor_checks::data::ARCHIVE_KEYRING
+    );
+    assert_eq!(tree.json(&["fix", "--dry-run", "--id", "APT-009"]).0, 0);
+    assert_eq!(tree.json(&["undo"]).0, 0);
+    assert_eq!(tree.snapshot(), before);
+}
+
+#[test]
+fn a_replaced_keyring_is_reported_and_undo_restores_its_bytes() {
+    let tree = Tree::ubuntu("keyring-replaced");
+    tree.file(LIST, signed_entry("resolute"))
+        .file(KEYRING, b"\0old keyring\xff");
+    let before = tree.snapshot();
+    let args = ["fix", "--dry-run", "--id", "APT-003"];
+    let out = tree.doctor(&args, "");
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    assert!(stderr(&out).starts_with(&format!("keyring-replaced {KEYRING} (APT-003): ")));
+    let (code, plan) = tree.json(&args);
+    assert_eq!(code, 1);
+    let changes = plan["changes"].as_array().unwrap();
+    assert_eq!(changes.len(), 1);
+    assert_eq!(changes[0]["path"], KEYRING);
+    assert_eq!(changes[0]["action"], "edit");
+    assert_eq!(changes[0]["kind"], "keyring-replaced");
+    assert_eq!(tree.snapshot(), before);
+    assert!(!tree.has_state());
+
+    let out = tree.doctor(&["fix", "--yes", "--id", "APT-003"], "");
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(stdout(&out).contains(&format!(
+        "replaced {KEYRING} with the Regolith archive keyring (APT-003; keyring-replaced)"
+    )));
+    assert_eq!(
+        std::fs::read(tree.host(KEYRING)).unwrap(),
+        doctor_checks::data::ARCHIVE_KEYRING
+    );
+    assert_eq!(tree.json(&["undo"]).0, 0);
+    assert_eq!(tree.snapshot(), before);
 }
 
 #[test]
 fn one_run_fixes_an_architecture_list_whole() {
     let tree = Tree::ubuntu("arch");
-    tree.file(
+    tree.with_keyring().file(
         LIST,
-        format!("deb [arch=i386,armhf signed-by=/k.gpg] {ARCHIVE}/ubuntu/stable resolute v3.5\n"),
+        format!(
+            "deb [arch=i386,armhf signed-by={KEYRING}] {ARCHIVE}/ubuntu/stable resolute v3.5\n"
+        ),
     );
     let (code, _) = tree.json(&["fix", "--yes"]);
     assert_eq!(code, 0);
     assert_eq!(
         tree.read(LIST),
-        format!("deb [arch=amd64 signed-by=/k.gpg] {ARCHIVE}/ubuntu/stable resolute v3.5\n")
+        format!("deb [arch=amd64 signed-by={KEYRING}] {ARCHIVE}/ubuntu/stable resolute v3.5\n")
     );
     let out = tree.doctor(&["fix", "--dry-run"], "");
     assert_eq!((out.status.code(), out.stdout.len()), (Some(0), 0));
 }
 
 #[test]
-fn a_fix_that_would_make_apt_refuse_every_source_is_left_to_the_user() {
+fn moving_a_retired_archive_aligns_both_entries_with_the_keyring() {
     let tree = Tree::ubuntu("conflict");
     let old = "/etc/apt/sources.list.d/regolith-ppa.list";
-    let current = format!(
-        "deb [signed-by=/usr/share/keyrings/regolith-archive-keyring.gpg] {ARCHIVE}/ubuntu/stable resolute v3.5\n"
-    );
-    tree.file(LIST, &current).file(
-        old,
-        "deb [signed-by=/usr/share/keyrings/regolith-ppa.gpg] https://regolith-desktop.org/ubuntu/stable resolute v3.5\n",
-    );
-    // Moved to the archive, the old entry would configure the source a
-    // second time with another key: apt would read no source at all.
+    let alternate = "/usr/share/keyrings/other.gpg";
+    let current = format!("deb [signed-by={KEYRING}] {ARCHIVE}/ubuntu/stable resolute v3.5\n");
+    tree.file(LIST, current.replace(KEYRING, alternate))
+        .file(alternate, doctor_checks::data::ARCHIVE_KEYRING)
+        .file(
+            old,
+            "deb [signed-by=/usr/share/keyrings/regolith-ppa.gpg] https://regolith-desktop.org/ubuntu/stable resolute v3.5\n",
+        );
+    // The move aligns both entries so apt can read the resulting source.
     let before = tree.snapshot();
     let (code, plan) = tree.json(&["fix", "--dry-run"]);
     assert_eq!(code, 1);
-    assert_eq!(plan["changes"], serde_json::json!([]));
-    assert_eq!(plan["manual"][0]["id"], "APT-002");
-    assert_eq!(plan["manual"][0]["reason"], "conflicting-signed-by");
-    let out = tree.doctor(&["fix", "--yes"], "");
-    assert_eq!(out.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&out.stderr).contains("different Signed-By values"));
+    assert_eq!(plan["manual"], serde_json::json!([]));
+    let changes = plan["changes"].as_array().unwrap();
+    assert_eq!(changes.len(), 3);
+    for path in [old, LIST, KEYRING] {
+        let change = changes
+            .iter()
+            .find(|change| change["path"] == path)
+            .unwrap();
+        assert_eq!(change["ids"], serde_json::json!(["APT-002"]));
+    }
     assert_eq!(tree.snapshot(), before);
     assert!(!tree.has_state());
+    let out = tree.doctor(&["fix", "--yes"], "");
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(tree.read(old), current);
+    assert_eq!(tree.read(LIST), current);
+    assert_eq!(
+        std::fs::read(tree.host(KEYRING)).unwrap(),
+        doctor_checks::data::ARCHIVE_KEYRING
+    );
+    assert_eq!(tree.json(&["undo"]).0, 0);
+    assert_eq!(tree.snapshot(), before);
 }
 
 #[test]
@@ -349,13 +454,13 @@ fn a_fix_that_duplicates_a_source_is_made_and_says_so() {
     // Two disabled copies of one entry: both come back, and the doctor
     // says which entries now configure the same source.
     let tree = Tree::ubuntu("duplicate");
-    tree.file(
+    tree.with_keyring().file(
         LIST,
-        format!("# deb {ARCHIVE}/ubuntu/stable noble v3.5 # disabled on upgrade to resolute\n"),
+        format!("# deb [signed-by={KEYRING}] {ARCHIVE}/ubuntu/stable noble v3.5 # disabled on upgrade to resolute\n"),
     )
     .file(
         "/etc/apt/sources.list.d/regolith.sources",
-        format!("Types: deb\nURIs: {ARCHIVE}/ubuntu/stable\nSuites: noble\nComponents: v3.5\nEnabled: no\n"),
+        format!("Types: deb\nURIs: {ARCHIVE}/ubuntu/stable\nSuites: noble\nComponents: v3.5\nSigned-By: {KEYRING}\nEnabled: no\n"),
     );
     let out = tree.doctor(&["fix", "--dry-run"], "");
     assert_eq!(out.status.code(), Some(1));
@@ -504,7 +609,10 @@ fn output_that_cannot_be_written_and_a_check_that_cannot_run_are_errors() {
 #[test]
 fn a_dry_run_lists_what_is_left_to_the_user() {
     let tree = Tree::ubuntu("dry-manual");
-    tree.file(LIST, entry("resolute"));
+    tree.file(
+        "/etc/apt/sources.list.d/shared.sources",
+        format!("Types: deb\nURIs: {ARCHIVE}/ubuntu/stable https://example.org/ubuntu\nSuites: resolute\nComponents: v3.5\n"),
+    );
     let out = tree.doctor(&["fix", "--dry-run", "--id", "APT-003"], "");
     assert_eq!((out.status.code(), stdout(&out).as_str()), (Some(1), ""));
     let (_, plan) = tree.json(&["fix", "--dry-run", "--id", "APT-003"]);
@@ -516,7 +624,7 @@ fn a_dry_run_lists_what_is_left_to_the_user() {
     assert_eq!(
         stderr(&out),
         format!(
-            "manual APT-003{place} (manual): {}\n",
+            "manual APT-003{place} (shared-stanza): {}\n",
             item["message"].as_str().unwrap()
         )
     );
@@ -525,7 +633,7 @@ fn a_dry_run_lists_what_is_left_to_the_user() {
 #[test]
 fn files_the_user_may_not_write_and_removed_files_are_reported() {
     let tree = Tree::ubuntu("rights");
-    tree.file(LIST, entry("plucky"));
+    tree.with_keyring().file(LIST, signed_entry("plucky"));
     let dir = tree.host("/etc/apt/sources.list.d");
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
     let out = tree.doctor(&["fix", "--yes"], "");
@@ -561,7 +669,7 @@ fn files_the_user_may_not_write_and_removed_files_are_reported() {
 #[test]
 fn history_lists_transactions_and_the_journals_that_do_not_verify() {
     let tree = Tree::ubuntu("history");
-    tree.file(LIST, entry("plucky"));
+    tree.with_keyring().file(LIST, signed_entry("plucky"));
     let (_, applied) = tree.json(&["fix", "--yes"]);
     let txid = applied["transaction"].as_str().unwrap().to_owned();
     let out = tree.doctor(&["history"], "");
@@ -607,7 +715,7 @@ fn interrupt(tree: &Tree, txid: &str) {
 #[test]
 fn an_interrupted_transaction_is_rolled_back_first_or_stops_the_command() {
     let tree = Tree::ubuntu("interrupted");
-    tree.file(LIST, entry("plucky"));
+    tree.with_keyring().file(LIST, signed_entry("plucky"));
     let (_, applied) = tree.json(&["fix", "--yes"]);
     let txid = applied["transaction"].as_str().unwrap().to_owned();
     interrupt(&tree, &txid);

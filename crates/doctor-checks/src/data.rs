@@ -174,6 +174,14 @@ impl Copr {
 
 const ARCHIVE_TOML: &str = include_str!("../../../data/archive.toml");
 const KEYS_TOML: &str = include_str!("../../../data/keys.toml");
+
+/// The Regolith archive keyring the APT repairs install: the current
+/// archive key as binary OpenPGP packets, byte for byte the
+/// `/usr/share/keyrings/regolith-archive-keyring.gpg` of the
+/// `regolith-archive-keyring` package. Binary, since every apt version
+/// reads binary packets under a `.gpg` name, while several do not read
+/// armour there.
+pub const ARCHIVE_KEYRING: &[u8] = include_bytes!("../../../data/regolith-archive-keyring.gpg");
 const COPR_TOML: &str = include_str!("../../../data/copr.toml");
 
 /// The parsed archive table.
@@ -1429,5 +1437,19 @@ mod tests {
                 "FB9CEE656F304FFCC7A719F9BFE717649A5C3D08"
             ]
         );
+    }
+
+    #[test]
+    fn the_bundled_keyring_holds_the_current_key_in_binary() {
+        // Binary packets, not armour.
+        assert!(!ARCHIVE_KEYRING.starts_with(b"-----BEGIN"));
+        let found = doctor_core::openpgp::read_keyring(ARCHIVE_KEYRING);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].fingerprint, keys().keys[0].fingerprint);
+        assert_eq!(found[0].expires, None);
+        // The checksum the package's md5sums record for the file.
+        let mut md5 = doctor_core::md5::Md5::new();
+        md5.update(ARCHIVE_KEYRING);
+        assert_eq!(md5.finish_hex(), "a62d48633f6bd0df63df703819ae18e2");
     }
 }

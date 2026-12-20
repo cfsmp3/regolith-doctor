@@ -3,10 +3,11 @@
 
 use doctor_core::dpkg;
 use doctor_core::edit::sources::SourceOp;
-use doctor_core::fix::{Proposal, Repair};
+use doctor_core::fix::{Edit, FileEdit, Proposal, Reason, Repair};
 use doctor_core::sources::{self, Entry, State};
 use doctor_core::{CheckError, Context, Evidence, Finding, Severity};
 
+use super::keyring::{self, Keyring};
 use super::repair::{self, Facts};
 use super::series::installed_series;
 use super::system::System;
@@ -146,6 +147,21 @@ fn suggested_entry(cx: &Context) -> Result<Option<String>, CheckError> {
 }
 
 pub(super) fn run_apt009(cx: &Context) -> Result<Vec<Finding>, CheckError> {
+    apt009(cx, false).map(findings)
+}
+
+/// Where APT-009's repair writes the entry.
+const NEW_LIST: &str = "/etc/apt/sources.list.d/regolith.list";
+
+/// APT-009's repair: `/etc/apt/sources.list.d/regolith.list` is created
+/// holding the entry the finding spells out, with the archive keyring it
+/// names. A file already there is left alone (`file-exists`); without the
+/// system's family and codename there is no entry to write.
+pub(super) fn fixes_apt009(cx: &Context) -> Result<Vec<Proposal>, CheckError> {
+    apt009(cx, true)
+}
+
+fn apt009(cx: &Context, repairs: bool) -> Result<Vec<Proposal>, CheckError> {
     let packages = dpkg::read_status(&cx.fs)?.unwrap_or_default();
     let live = live_sources(cx)?;
     if !targets(&live).is_empty() {
@@ -157,7 +173,8 @@ pub(super) fn run_apt009(cx: &Context) -> Result<Vec<Finding>, CheckError> {
     else {
         return Ok(Vec::new());
     };
-    Ok(vec![finding(
+    let suggested = suggested_entry(cx)?;
+    let finding = finding(
         NoSource::ID,
         NoSource::FIX_CLASS,
         Severity::Warning,
@@ -168,18 +185,40 @@ pub(super) fn run_apt009(cx: &Context) -> Result<Vec<Finding>, CheckError> {
         Evidence::file(dpkg::STATUS)
             .at_line(package.line)
             .with_note(package.name.clone()),
-        match suggested_entry(cx)? {
+        match &suggested {
             Some(entry) => format!(
-                "Add the Regolith archive entry for this system to /etc/apt/sources.list.d/regolith.list, `{entry}`, with the Regolith archive key in that keyring, then run `apt update`."
+                "Add the Regolith archive entry for this system to {NEW_LIST}, `{entry}`, with the Regolith archive key in that keyring, then run `apt update`."
             ),
             None => "Add the Regolith archive entry for this system's family and codename from https://archive.regolith-desktop.com, with the Regolith archive key, then run `apt update`.".to_owned(),
         },
-    )])
+    );
+    let repair = match suggested {
+        Some(entry) if repairs => {
+            if cx.fs.entry_exists(NEW_LIST)? {
+                Repair::Refused(Reason::FileExists)
+            } else {
+                let list = FileEdit {
+                    path: NEW_LIST.to_owned(),
+                    edit: Edit::Create {
+                        bytes: format!("{entry}\n").into_bytes(),
+                    },
+                };
+                match keyring::keyring(cx)? {
+                    Keyring::Refused(reason) => Repair::Refused(reason),
+                    Keyring::Ready => Repair::Edits(vec![list]),
+                    Keyring::Write(key) => Repair::Edits(vec![list, key]),
+                }
+            }
+        }
+        _ => Repair::None,
+    };
+    Ok(vec![Proposal { finding, repair }])
 }
 
 #[cfg(test)]
 mod tests {
     use doctor_core::Severity::{Info, Warning};
+    use doctor_core::fix::Repair;
 
     use super::super::testing::{ARCHIVE, Tree, summary};
     use super::super::*;
@@ -290,6 +329,34 @@ mod tests {
         assert!(fix(&tree).contains(&format!("{ARCHIVE}/ubuntu/stable resolute main")));
         tree.file("/etc/regolith/version", "REGOLITH_VERSION=3.5\n");
         assert!(fix(&tree).contains(&format!("{ARCHIVE}/ubuntu/stable resolute v3.5")));
+        // The repair writes exactly that entry, and the keyring it names.
+        let repair = |tree: &Tree| NoSource.fixes(&tree.context()).unwrap()[0].repair.clone();
+        let created = |path: &str, bytes: Vec<u8>| doctor_core::fix::FileEdit {
+            path: path.to_owned(),
+            edit: doctor_core::fix::Edit::Create { bytes },
+        };
+        let key = "/usr/share/keyrings/regolith-archive-keyring.gpg";
+        let line = format!("deb [signed-by={key}] {ARCHIVE}/ubuntu/stable resolute v3.5\n");
+        assert_eq!(
+            repair(&tree),
+            Repair::Edits(vec![
+                created(LIST, line.clone().into_bytes()),
+                created(key, crate::data::ARCHIVE_KEYRING.to_vec()),
+            ])
+        );
+        // The keyring already in place is not written again.
+        tree.file(key, crate::data::ARCHIVE_KEYRING);
+        assert_eq!(
+            repair(&tree),
+            Repair::Edits(vec![created(LIST, line.into_bytes())])
+        );
+        // A regolith.list already there, even without an entry, stays.
+        tree.file(LIST, "# switched off\n");
+        assert_eq!(
+            repair(&tree),
+            Repair::Refused(doctor_core::fix::Reason::FileExists)
+        );
+        std::fs::remove_file(tree.host(LIST)).unwrap();
         tree.file("/etc/os-release", "ID=debian\nVERSION_CODENAME=forky\n");
         assert!(fix(&tree).contains(&format!("{ARCHIVE}/debian/testing testing main")));
         // Unknown system: a generic proposal without placeholders.
@@ -405,9 +472,13 @@ mod tests {
             "{:?}",
             findings[0].fixes
         );
+        // With no entry to write, the finding is left to the user.
+        let repair = |tree: &Tree| NoSource.fixes(&tree.context()).unwrap()[0].repair.clone();
+        assert_eq!(repair(&tree), Repair::None);
         // Nor on an Ubuntu without a codename.
         tree.file("/etc/os-release", "ID=ubuntu\n");
         let findings = tree.run(NoSource);
         assert!(!findings[0].fixes[0].summary.contains("deb "));
+        assert_eq!(repair(&tree), Repair::None);
     }
 }

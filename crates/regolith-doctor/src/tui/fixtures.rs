@@ -15,6 +15,8 @@ pub const ARCHIVE: &str = "https://archive.regolith-desktop.com";
 pub const LIST: &str = "/etc/apt/sources.list.d/regolith.list";
 pub const TRUSTED: &str = "/etc/apt/sources.list.d/extra.list";
 pub const USER_FILE: &str = "/home/user/.config/regolith3/Xresources";
+/// The archive keyring both Regolith lines name, as the doctor carries it.
+pub const KEYRING: &str = "/usr/share/keyrings/regolith-archive-keyring.gpg";
 
 /// The system the tests scan.
 pub fn tree() -> TempTree {
@@ -30,11 +32,11 @@ pub fn tree() -> TempTree {
     )
     .file(
         LIST,
-        format!("deb [arch=amd64] {ARCHIVE}/ubuntu/stable plucky v3.5\n"),
+        format!("deb [arch=amd64 signed-by={KEYRING}] {ARCHIVE}/ubuntu/stable plucky v3.5\n"),
     )
     .file(
         TRUSTED,
-        format!("deb [trusted=yes] {ARCHIVE}/ubuntu/stable resolute v3.5\n"),
+        format!("deb [trusted=yes signed-by={KEYRING}] {ARCHIVE}/ubuntu/stable resolute v3.5\n"),
     )
     .file(
         "/etc/regolith/i3/config",
@@ -44,7 +46,8 @@ pub fn tree() -> TempTree {
         "/usr/share/regolith-look/default/root",
         "regolith.look: default\n",
     )
-    .file(USER_FILE, "i3-wm.gaps.inner.size: 8\n");
+    .file(USER_FILE, "i3-wm.gaps.inner.size: 8\n")
+    .file(KEYRING, doctor_checks::data::ARCHIVE_KEYRING);
     tree
 }
 

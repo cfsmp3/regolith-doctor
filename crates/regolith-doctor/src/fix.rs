@@ -7,8 +7,8 @@ use std::path::Path;
 use std::sync::Arc;
 
 use doctor_core::fix::{
-    ActionDoc, Applied, ChangeDoc, FixError, Item, ManualDoc, PLAN_SCHEMA_VERSION, Plan, PlanDoc,
-    Reason, SessionAction, Stores, Transaction,
+    ActionDoc, Applied, ChangeDoc, ChangeKind, FixError, Item, ManualDoc, PLAN_SCHEMA_VERSION,
+    Plan, PlanDoc, Reason, SessionAction, Stores, Transaction,
 };
 use doctor_core::invocation::{root_option, sudo_fix_command};
 use doctor_core::probe::action::{self, Kind};
@@ -138,9 +138,14 @@ fn dry_run(plan: &Plan, json: bool) -> Result<ExitStatus, Failure> {
         out.write_all(&Plan::diff(&changes))
             .and_then(|()| out.flush())
             .map_err(|e| Failure::Error(format!("cannot write output: {e}")))?;
-        let notes = manual
+        let notes = changes
             .iter()
-            .flat_map(|item| manual_lines(item, plan.root()))
+            .filter_map(|change| kind_note(&change.doc()))
+            .chain(
+                manual
+                    .iter()
+                    .flat_map(|item| manual_lines(item, plan.root())),
+            )
             .chain(actions.iter().map(action_note));
         for line in notes {
             eprintln!("{line}");
@@ -153,6 +158,28 @@ fn dry_run(plan: &Plan, json: bool) -> Result<ExitStatus, Failure> {
             ExitStatus::Warnings
         },
     )
+}
+
+/// The checks of a change, as `fix` lists them.
+fn id_list(ids: &[CheckId]) -> String {
+    ids.iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// What a dry run says about a change whose kind its patch does not show:
+/// a keyring replaced whole.
+fn kind_note(change: &ChangeDoc) -> Option<String> {
+    match change.kind {
+        Some(ChangeKind::KeyringReplaced) => Some(format!(
+            "{} {} ({}): its bytes are replaced with the Regolith archive keyring the doctor carries; undo restores them",
+            ChangeKind::KeyringReplaced,
+            change.path,
+            id_list(&change.ids)
+        )),
+        Some(ChangeKind::Move) | None => None,
+    }
 }
 
 /// A planned action, as a dry run lists it.
@@ -492,12 +519,6 @@ impl ApplyReport {
 
     /// One line per change written: what happened to which file.
     pub(crate) fn applied_lines(&self) -> Vec<String> {
-        let ids = |ids: &[CheckId]| {
-            ids.iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join(", ")
-        };
         self.applied
             .iter()
             .map(|change| {
@@ -507,9 +528,15 @@ impl ApplyReport {
                     doctor_core::fix::Action::Create => "created",
                     doctor_core::fix::Action::Move => "moved",
                 };
-                match &change.destination {
-                    Some(to) => format!("{verb} {} to {to} ({})", change.path, ids(&change.ids)),
-                    None => format!("{verb} {} ({})", change.path, ids(&change.ids)),
+                let ids = id_list(&change.ids);
+                match (&change.destination, change.kind) {
+                    (Some(to), _) => format!("{verb} {} to {to} ({ids})", change.path),
+                    (None, Some(ChangeKind::KeyringReplaced)) => format!(
+                        "replaced {} with the Regolith archive keyring ({ids}; {})",
+                        change.path,
+                        ChangeKind::KeyringReplaced
+                    ),
+                    (None, _) => format!("{verb} {} ({ids})", change.path),
                 }
             })
             .collect()

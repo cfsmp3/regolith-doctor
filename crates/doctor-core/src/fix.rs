@@ -47,6 +47,18 @@
 //! are empty. A file whose path goes through a link, or where something
 //! sits already, is not created: its fixes are skipped
 //! ([`Reason::ThroughLink`], [`Reason::Occupied`]) and the others apply.
+//! A created file that an enabled apt source entry still names in its
+//! `Signed-By` once the transaction is undone, in a source file another
+//! applied transaction changed, stays: that later fix relies on it (see
+//! [`State::undo`]).
+//!
+//! A change may also give an existing file new bytes whole
+//! ([`Edit::Replace`]), such as a keyring replaced by the doctor's own:
+//! the plan reports it with the kind word of the edit
+//! ([`ChangeKind`]), and `undo` puts the old bytes back.
+//!
+//! Fixes of one run that create, or replace, one file with the same bytes
+//! make one change of it, written once and listed once.
 
 mod plan;
 mod state;
@@ -60,8 +72,8 @@ use crate::sources::Format;
 
 pub use crate::probe::action::SessionAction;
 pub use plan::{
-    Action, ActionDoc, Applied, CREATED_DIR_MODE, CREATED_MODE, Change, ChangeDoc, Item, ManualDoc,
-    Outcome, Plan, PlanDoc, Skip,
+    Action, ActionDoc, Applied, CREATED_DIR_MODE, CREATED_MODE, Change, ChangeDoc, ChangeKind,
+    Item, ManualDoc, Outcome, Plan, PlanDoc, Skip,
 };
 pub use state::{State, Transaction, TxState};
 pub use stores::Stores;
@@ -135,6 +147,15 @@ pub enum Edit {
     Create {
         /// The new file's bytes.
         bytes: Vec<u8>,
+    },
+    /// Gives the file, which must exist, these bytes whole. Replacing one
+    /// file twice with the same bytes is one replacement; it combines with
+    /// no other edit of the file.
+    Replace {
+        /// The file's new bytes.
+        bytes: Vec<u8>,
+        /// The word the plan reports the change with.
+        kind: ChangeKind,
     },
     /// Moves the file, unchanged, to `to`, a path inside the root, making
     /// the directories missing above it (see [`Action::Move`]). A move
@@ -256,6 +277,12 @@ pub enum Reason {
     /// Another fix moves the file away, leaving nothing for this fix to
     /// edit.
     FileMoved,
+    /// The installed `regolith-archive-keyring` package records another
+    /// checksum for the archive keyring than the bytes the doctor would
+    /// write, so the package manager would flag the file afterwards.
+    PackageKeyringDiffers,
+    /// The file the fix would create is there already.
+    FileExists,
 }
 
 impl Reason {
@@ -279,6 +306,8 @@ impl Reason {
             Reason::NeedsSession => "needs-session",
             Reason::DestinationExists => "destination-exists",
             Reason::FileMoved => "file-moved",
+            Reason::PackageKeyringDiffers => "package-keyring-differs",
+            Reason::FileExists => "file-exists",
         }
     }
 }
@@ -397,6 +426,8 @@ mod tests {
             Reason::NeedsSession,
             Reason::DestinationExists,
             Reason::FileMoved,
+            Reason::PackageKeyringDiffers,
+            Reason::FileExists,
         ];
         for reason in all {
             assert_eq!(
