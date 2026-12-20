@@ -161,6 +161,12 @@ impl Lists {
         Ok(lists)
     }
 
+    /// The newest counted version the lists offer of the package `name`,
+    /// as written; `None` when no counted stanza has the name.
+    pub fn offered_version(&self, name: &str) -> Option<String> {
+        self.offered.get(name).map(Listed::written_version)
+    }
+
     /// Evidence at a listed stanza's `Package:` line.
     fn at(&self, listed: &Listed) -> Evidence {
         Evidence::at(

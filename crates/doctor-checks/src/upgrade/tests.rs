@@ -694,3 +694,198 @@ fn a_dependency_the_lists_offer_only_too_old() {
         [found(Kind::KeptBack, "regolith-a", Some("regolith-dep"))]
     );
 }
+
+const HOME: &str = "/srv/user";
+const KANSHI_DIR: &str = "srv/user/.config/regolith3/kanshi";
+const SESSION: &str = "usr/share/wayland-sessions/regolith-wayland.desktop";
+const DUP: &str = "profile p {\n output eDP-1 enable\n output eDP-1 disable\n}\n";
+
+impl Setup {
+    /// The forecast with the home given.
+    fn run_home(&self, to: &str) -> Forecast {
+        let mut cx = Context::new(RootFs::new(self.root.root()).unwrap());
+        cx.home = Some(HOME.into());
+        forecast(
+            &cx,
+            &Request {
+                to,
+                lists: Some(self.lists.root()),
+            },
+        )
+        .unwrap()
+    }
+
+    /// The `kanshi-refuses` verdicts with the home given.
+    fn kanshi(&self) -> Vec<Verdict> {
+        self.run_home("stonking")
+            .findings
+            .into_iter()
+            .filter(|v| v.kind == Kind::KanshiRefuses)
+            .collect()
+    }
+}
+
+/// A sway system with kanshi at `kanshi` (none when `None`) and
+/// regolith-displayd, the lists offering kanshi `offered`.
+fn kanshi_setup(kanshi: Option<&str>, offered: Option<&str>) -> Setup {
+    let mut status = vec![installed("regolith-displayd", "0.6.0-1", &[])];
+    status.extend(kanshi.map(|v| installed("kanshi", v, &[])));
+    let setup = Setup::new(&status);
+    setup
+        .root
+        .file(SESSION, "[Desktop Entry]\nName=Regolith on Wayland\n")
+        .file(
+            &format!("{KANSHI_DIR}/config"),
+            "include ~/.config/regolith3/kanshi/profiles/*\n",
+        )
+        .file(&format!("{KANSHI_DIR}/profiles/dummy"), "profile {}\n");
+    let mut stanzas = vec![listed("regolith-displayd", "0.6.0-1", "amd64", &[])];
+    stanzas.extend(offered.map(|v| listed("kanshi", v, "amd64", &[])));
+    stanzas.push(listed("kanshi", "9.0-1", "arm64", &[]));
+    setup.list(LIST, &stanzas);
+    setup
+}
+
+#[test]
+fn the_target_kanshi_refusing_a_profile_is_foretold() {
+    let setup = kanshi_setup(Some("1.5.1-1"), Some("1.9.0-1"));
+    setup.root.file(&format!("{KANSHI_DIR}/profiles/two"), DUP);
+    let verdicts = setup.kanshi();
+    assert_eq!(verdicts.len(), 1);
+    let verdict = &verdicts[0];
+    let path = format!("/{KANSHI_DIR}/profiles/two");
+    assert_eq!(verdict.severity, Severity::Error);
+    assert_eq!(verdict.package.as_deref(), Some("kanshi"));
+    assert_eq!(verdict.installed.as_deref(), Some("1.5.1-1"));
+    assert_eq!(verdict.candidate.as_deref(), Some("1.9.0-1"));
+    assert_eq!(
+        verdict.evidence,
+        [Evidence::at(
+            &path,
+            3,
+            "profile 'p' names the output 'eDP-1' twice"
+        )]
+    );
+    assert_eq!(
+        verdict.message,
+        format!("kanshi 1.9.0 refuses {path}: profile 'p' names the output 'eDP-1' twice")
+    );
+    assert_eq!(Kind::KanshiRefuses.to_string(), "kanshi-refuses");
+    assert!(Kind::Breaks < Kind::KanshiRefuses && Kind::KanshiRefuses < Kind::ObsoleteDependency);
+    // Without a home, or without lists, nothing is foretold.
+    let forecast = setup.run("stonking", true).unwrap();
+    assert!(
+        forecast
+            .findings
+            .iter()
+            .all(|v| v.kind != Kind::KanshiRefuses)
+    );
+}
+
+#[test]
+fn every_file_the_target_refuses_gets_one_verdict() {
+    let setup = kanshi_setup(None, Some("1:1.8.1-2+b1"));
+    // `a` defines the alias; refused by kanshi 1.8, it leaves both uses in
+    // `z` undefined: two refusals of one file, one verdict.
+    setup
+        .root
+        .file(
+            &format!("{KANSHI_DIR}/profiles/a"),
+            "output X alias $x\nprofile p {\n output eDP-1 mode preferred\n}\n",
+        )
+        .file(
+            &format!("{KANSHI_DIR}/profiles/z"),
+            "profile q {\n output $x enable\n}\nprofile r {\n output $x disable\n}\n",
+        );
+    let verdicts = setup.kanshi();
+    let paths: Vec<&str> = verdicts
+        .iter()
+        .map(|v| v.evidence[0].path.as_str())
+        .collect();
+    assert_eq!(
+        paths,
+        [
+            format!("/{KANSHI_DIR}/profiles/a"),
+            format!("/{KANSHI_DIR}/profiles/z")
+        ]
+    );
+    assert_eq!(verdicts[0].installed, None);
+    assert_eq!(verdicts[0].candidate.as_deref(), Some("1:1.8.1-2+b1"));
+    assert!(verdicts[0].message.starts_with("kanshi 1.8.1 refuses "));
+    assert!(verdicts[0].message.ends_with(
+        "the output parameter 'mode preferred' needs kanshi 1.9.0 or newer; the installed kanshi is 1.8.1"
+    ));
+    assert_eq!(verdicts[1].evidence[0].line, Some(2));
+    assert!(
+        verdicts[1]
+            .message
+            .ends_with("profile 'q' uses the alias '$x', which is never defined")
+    );
+}
+
+#[test]
+fn nothing_is_foretold_without_what_the_verdict_needs() {
+    // The lists offer no kanshi.
+    let setup = kanshi_setup(Some("1.5.1-1"), None);
+    setup.root.file(&format!("{KANSHI_DIR}/profiles/two"), DUP);
+    assert!(setup.kanshi().is_empty());
+    // The installed kanshi already refuses a file.
+    let setup = kanshi_setup(Some("1.5.1-1"), Some("1.9.0-1"));
+    setup
+        .root
+        .file(&format!("{KANSHI_DIR}/profiles/two"), DUP)
+        .file(
+            &format!("{KANSHI_DIR}/profiles/bad"),
+            "profile b {\n output a frobnicate 1\n}\n",
+        );
+    assert!(setup.kanshi().is_empty());
+    // The target accepts everything; an unknown target reads as 1.9.
+    let setup = kanshi_setup(Some("1.5.1-1"), Some("1.1-1"));
+    assert!(setup.kanshi().is_empty());
+    setup.root.file(&format!("{KANSHI_DIR}/profiles/two"), DUP);
+    assert_eq!(setup.kanshi().len(), 1);
+    // No configuration, no sway session.
+    let setup = kanshi_setup(Some("1.5.1-1"), Some("1.9.0-1"));
+    std::fs::remove_file(setup.root.path(&format!("{KANSHI_DIR}/config"))).unwrap();
+    assert!(setup.kanshi().is_empty());
+    let setup = kanshi_setup(Some("1.5.1-1"), Some("1.9.0-1"));
+    setup.root.file(&format!("{KANSHI_DIR}/profiles/two"), DUP);
+    std::fs::remove_file(setup.root.path(SESSION)).unwrap();
+    assert!(setup.kanshi().is_empty());
+}
+
+#[test]
+fn the_line_regolith_displayd_writes_is_not_foretold() {
+    let setup = kanshi_setup(Some("1.5.1-1"), Some("1.9.0-1"));
+    let home = "/srv/a b";
+    setup
+        .root
+        .file(
+            "srv/a b/.config/regolith3/kanshi/config",
+            "include /srv/a\\ b/.config/regolith3/kanshi/profiles/*\n",
+        )
+        .file(
+            "srv/a b/.config/regolith3/kanshi/profiles/dummy",
+            "profile {}\n",
+        );
+    let mut cx = Context::new(RootFs::new(setup.root.root()).unwrap());
+    cx.home = Some(home.into());
+    let request = Request {
+        to: "stonking",
+        lists: Some(setup.lists.root()),
+    };
+    let kinds = |cx: &Context| -> Vec<Kind> {
+        forecast(cx, &request)
+            .unwrap()
+            .findings
+            .iter()
+            .map(|v| v.kind)
+            .collect()
+    };
+    assert!(!kinds(&cx).contains(&Kind::KanshiRefuses));
+    setup.root.file(
+        "srv/a b/.config/regolith3/kanshi/config",
+        "include /srv/a\\ b/.config/regolith3/kanshi/profiles/*\nprofile {}\n",
+    );
+    assert!(kinds(&cx).contains(&Kind::KanshiRefuses));
+}

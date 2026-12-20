@@ -10,9 +10,12 @@
 //! - [`packages`]: given the target's `Packages` lists, what becomes of
 //!   each installed Regolith package, judged once against one fixed view
 //!   of the upgraded system.
+//! - [`kanshi`]: given the lists and a home, which files of the kanshi
+//!   configuration the target's kanshi refuses.
 //!
 //! Nothing is written and no program is started.
 
+mod kanshi;
 mod packages;
 mod route;
 mod source;
@@ -161,6 +164,9 @@ pub enum Kind {
     KeptBack,
     /// A dependency of the installed version stops being satisfiable.
     Breaks,
+    /// The target's kanshi refuses a file of the kanshi configuration that
+    /// the installed kanshi accepts.
+    KanshiRefuses,
     /// A dependency only an installed package no list offers satisfies.
     ObsoleteDependency,
     /// Nothing newer is offered; the old build stays.
@@ -171,7 +177,9 @@ impl Kind {
     /// The severity of every verdict of the kind.
     pub fn severity(self) -> Severity {
         match self {
-            Kind::ReleasePath | Kind::NoSuite | Kind::Breaks => Severity::Error,
+            Kind::ReleasePath | Kind::NoSuite | Kind::Breaks | Kind::KanshiRefuses => {
+                Severity::Error
+            }
             Kind::Stays => Severity::Info,
             _ => Severity::Warning,
         }
@@ -189,6 +197,7 @@ impl Kind {
             Kind::NoCandidate => "no-candidate",
             Kind::KeptBack => "kept-back",
             Kind::Breaks => "breaks",
+            Kind::KanshiRefuses => "kanshi-refuses",
             Kind::ObsoleteDependency => "obsolete-dependency",
             Kind::Stays => "stays",
         }
@@ -398,6 +407,7 @@ pub fn forecast(cx: &Context, request: &Request<'_>) -> Result<Forecast, Upgrade
     findings.extend(source::verdicts(fs, request.to)?);
     if let Some(lists) = &lists {
         findings.extend(packages::verdicts(&status, lists));
+        findings.extend(kanshi::verdicts(cx, lists)?);
     }
     findings.sort_by(Verdict::order);
     let mut summary = Summary::default();

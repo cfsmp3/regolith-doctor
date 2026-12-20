@@ -205,6 +205,24 @@ pub fn fnmatch(pattern: &str, name: &str) -> bool {
     p[pi..].iter().all(|&c| c == '*')
 }
 
+/// Whether [`fnmatch`] reads `pattern` as more than its literal text: it
+/// holds a `*` or `?` that no backslash quotes, or a `[` that no backslash
+/// quotes and that a `]` closes (an unclosed `[` is an ordinary
+/// character).
+pub fn has_wildcard(pattern: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let mut i = 0;
+    while i < p.len() {
+        match p[i] {
+            '\\' => i += 2,
+            '*' | '?' => return true,
+            '[' if bracket(&p, i, '\0').is_some() => return true,
+            _ => i += 1,
+        }
+    }
+    false
+}
+
 /// Matches `c` against the bracket expression that starts at `p[start]`
 /// (a `[`): `Some((matched, index after the closing ]))`, or `None` when
 /// the expression is not closed.
@@ -304,6 +322,26 @@ mod tests {
         assert!(fnmatch("*", ""));
         assert!(!fnmatch("?", ""));
         assert!(fnmatch("/x/**/y*z", "/x/a/b/yyzz"));
+    }
+
+    #[test]
+    fn wildcards_are_told_from_literal_text() {
+        for pattern in [
+            "Dell*",
+            "a?b",
+            "x [AB]",
+            "[]]",
+            "[!a]",
+            "[[:alpha:]]",
+            "[[:nope:]]",
+        ] {
+            assert!(has_wildcard(pattern), "{pattern}");
+        }
+        for pattern in [
+            "Dell", "Dell [", "a\\*b", "a\\?", "\\[AB]", "[", "a]", "x\\", "[\\",
+        ] {
+            assert!(!has_wildcard(pattern), "{pattern}");
+        }
     }
 
     #[test]

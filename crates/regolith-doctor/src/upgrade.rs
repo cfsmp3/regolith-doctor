@@ -27,7 +27,9 @@ pub(crate) fn upgrade_check(
     }
     let fs = RootFs::new(&global.root).map_err(|e| Failure::Error(e.to_string()))?;
     let to = to.ok_or_else(|| Failure::Error("upgrade-check requires --to CODENAME".into()))?;
-    let forecast = upgrade::forecast(&Context::new(fs), &Request { to, lists })
+    let mut cx = Context::new(fs);
+    cx.home = crate::home(global);
+    let forecast = upgrade::forecast(&cx, &Request { to, lists })
         .map_err(|e| Failure::Error(e.to_string()))?;
     if global.json {
         print_json(&forecast)?;

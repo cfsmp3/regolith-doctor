@@ -236,3 +236,583 @@ fn includes_that_loop_and_files_that_cannot_be_read() {
         Err(FsError::TooLarge(_))
     ));
 }
+
+use KanshiVersion::{V1_2, V1_3, V1_4, V1_5, V1_6, V1_7, V1_8, V1_9};
+
+/// The configuration `text` read as kanshi `version`, named `1.x.y`.
+fn judge_as(tree: &TempTree, text: &[u8], version: KanshiVersion) -> Kanshi {
+    tree.file(CONFIG, text);
+    let fs = RootFs::new(tree.root()).unwrap();
+    let reading = Reading {
+        version,
+        shown: format!("{}.y", version.name()),
+        generated: None,
+    };
+    Kanshi::read(&fs, CONFIG, Some("/srv/u"), &reading)
+        .unwrap()
+        .unwrap()
+}
+
+/// The first refusal's line and message, or `None`.
+fn first(tree: &TempTree, text: &str, version: KanshiVersion) -> Option<(Option<u32>, String)> {
+    judge_as(tree, text.as_bytes(), version)
+        .refusals
+        .first()
+        .map(|r| (r.line, r.message.clone()))
+}
+
+#[test]
+fn versions_name_their_lines_and_read_package_versions() {
+    assert_eq!(KanshiVersion::ALL.len(), 8);
+    let names: Vec<&str> = KanshiVersion::ALL.iter().map(|v| v.name()).collect();
+    assert_eq!(
+        names,
+        ["1.2", "1.3", "1.4", "1.5", "1.6", "1.7", "1.8", "1.9"]
+    );
+    assert_eq!(V1_4.first(), "1.4.0");
+    assert_eq!(Reading::new(V1_6).shown, "1.6");
+    for (recorded, upstream) in [
+        ("1.5.1-2+b1", "1.5.1"),
+        ("1:1.5.1-1", "1.5.1"),
+        ("1.9.0-1.fc44", "1.9.0"),
+        ("0:1.9.0-1.fc44", "1.9.0"),
+        ("1.9.0", "1.9.0"),
+        ("1.9.0~rc1-1", "1.9.0~rc1"),
+        ("1:2-3-4", "2-3"),
+    ] {
+        assert_eq!(KanshiVersion::upstream(recorded), upstream, "{recorded}");
+    }
+    for (recorded, level) in [
+        ("1.2.0-1", Some(V1_2)),
+        ("1.3.1-1", Some(V1_3)),
+        ("1.4.0-1", Some(V1_4)),
+        ("1:1.5.1-1", Some(V1_5)),
+        ("1.5.1-2+b1", Some(V1_5)),
+        ("1.6.0-1", Some(V1_6)),
+        ("1.7.0", Some(V1_7)),
+        ("1.9.0~rc1-1", Some(V1_8)),
+        ("1:1.8.1-2+b1", Some(V1_8)),
+        ("1.9.0-1", Some(V1_9)),
+        ("1.10.0-1", Some(V1_9)),
+        ("2.0-1", Some(V1_9)),
+        ("1.1.0-1", None),
+        ("1", None),
+        ("1.2.0~rc1-1", None),
+        ("abc", None),
+        ("", None),
+        ("1.9.0-", None),
+    ] {
+        assert_eq!(KanshiVersion::from_debian(recorded), level, "{recorded}");
+    }
+    for (recorded, level) in [
+        ("1.9.0-1.fc44", Some(V1_9)),
+        ("1.9.0~rc1-1.fc44", Some(V1_8)),
+        ("0:1.5.1-1.fc40", Some(V1_5)),
+        ("1.0-1.fc44", None),
+        ("-1.fc44", None),
+    ] {
+        assert_eq!(KanshiVersion::from_rpm(recorded), level, "{recorded}");
+    }
+}
+
+#[test]
+fn gated_directives_are_refused_with_the_first_accepting_release() {
+    let tree = TempTree::new();
+    let needs = |kind: &str, name: &str, first: &str, version: KanshiVersion| {
+        format!(
+            "the {kind} '{name}' needs kanshi {first} or newer; the installed kanshi is {}.y",
+            version.name()
+        )
+    };
+    for (text, line, kind, name, gate) in [
+        ("output a scale 2\n", 1, "directive", "output", V1_7),
+        (
+            "profile {\n output a\n ...output * disable\n}\n",
+            3,
+            "directive",
+            "...output",
+            V1_9,
+        ),
+        (
+            "profile {\n output a mode preferred\n}\n",
+            2,
+            "output parameter",
+            "mode preferred",
+            V1_9,
+        ),
+        (
+            "profile {\n output a alias $x\n}\n",
+            2,
+            "output parameter",
+            "alias",
+            V1_7,
+        ),
+        (
+            "profile {\n output a adaptive_sync on\n}\n",
+            2,
+            "output parameter",
+            "adaptive_sync",
+            V1_4,
+        ),
+        (
+            "profile {\n output a mode --custom 800x600\n}\n",
+            2,
+            "output parameter",
+            "mode --custom",
+            V1_5,
+        ),
+    ] {
+        for version in KanshiVersion::ALL {
+            let got = first(&tree, text, version);
+            if version < gate {
+                let expected = needs(kind, name, gate.first(), version);
+                assert_eq!(got, Some((Some(line), expected)), "{text} {version:?}");
+            } else if name != "alias" && name != "output" {
+                assert_eq!(got, None, "{text} {version:?}");
+            }
+        }
+    }
+    // An alias needs no value to be refused before 1.7, and inside an
+    // output block too.
+    assert_eq!(
+        first(&tree, "profile {\n output a {\n  alias\n }\n}\n", V1_6),
+        Some((Some(3), needs("output parameter", "alias", "1.7.0", V1_6)))
+    );
+    assert_eq!(
+        first(&tree, "profile {\n output a enable alias\n}\n", V1_2),
+        Some((Some(2), needs("output parameter", "alias", "1.7.0", V1_2)))
+    );
+    // The global wildcard and aliases are judged from 1.7 on.
+    for version in [V1_7, V1_8, V1_9] {
+        assert_eq!(
+            first(&tree, "output * enable\n", version).map(|r| r.1),
+            Some("the wildcard output can only be used in a profile".to_owned())
+        );
+        assert!(
+            first(
+                &tree,
+                "output a alias $x\nprofile {\n output $x\n}\n",
+                version
+            )
+            .is_none()
+        );
+    }
+}
+
+#[test]
+fn duplicate_outputs_and_aliases_belong_to_17() {
+    let tree = TempTree::new();
+    let duplicate = "profile p {\n output a enable\n output a disable\n}\n";
+    let undefined = "profile p {\n output $nobody enable\n}\n";
+    for version in KanshiVersion::ALL {
+        let accepted = version < V1_7;
+        assert_eq!(
+            first(&tree, duplicate, version).is_none(),
+            accepted,
+            "{version:?}"
+        );
+        assert_eq!(
+            first(&tree, undefined, version).is_none(),
+            accepted,
+            "{version:?}"
+        );
+    }
+    let kanshi = judge_as(&tree, undefined.as_bytes(), V1_5);
+    assert_eq!(kanshi.criteria[0].name, "$nobody");
+}
+
+#[test]
+fn the_legacy_grammar_accepts_what_scfg_refuses() {
+    let tree = TempTree::new();
+    tree.file("/srv/u/screens", "profile {}\n");
+    for text in [
+        "profile p {\r\n output eDP-1 enable\r\n}\r\n",
+        "profile p {\n output eDP-1 enable # docked\n}\n",
+        "{\n output eDP-1 enable\n}\n",
+        "profile p {\n output eDP-1 scale\n}\n",
+        "profile p {\n output \"a\nb\" enable\n}\n",
+        "profile p {\n output a enable\n exec notify-send 'dock \"ed\"\n}\n",
+        "profile p{\n\t\x0b\x0c output a mode 1920x1080 position 0,0 scale 2 transform 90\n}",
+        "\"profile\" p {\n\n output a disable\n}\n",
+        "profile p {\n output \"ab\"enable\n output A#B enable\n output A\"b'C\\D enable\n}\n",
+        "\n\t# comment\nprofile {}\n#\n",
+        "profile {}\n\0unsupported\n",
+        "profile {}\n# a comment that ends the file",
+        "include \"\"\n",
+        "profile p {\n output a mode 800x600 mode --custom 800x600@60Hz\n}\n",
+    ] {
+        assert_eq!(first(&tree, text, V1_5), None, "{text:?}");
+    }
+    let kanshi = judge_as(&tree, b"{}\nprofile {\n output \"a\nb\" enable\n}\n", V1_2);
+    assert_eq!(kanshi.criteria[0].name, "a\nb");
+    assert_eq!(
+        kanshi.criteria[0].profile.as_deref(),
+        Some("<anonymous profile 2>")
+    );
+}
+
+#[test]
+fn the_legacy_grammar_refuses_at_the_line_it_stops() {
+    let tree = TempTree::new();
+    tree.file("/srv/u/.config/regolith3/kanshi/config", "");
+    let long = "x".repeat(1100);
+    for (text, line, message) in [
+        (
+            "profile p {\n output a frobnicate 1\n}\n",
+            2,
+            "unknown directive 'frobnicate' in profile output 'a'",
+        ),
+        (
+            "profile p {\n output a {\n  mode 800x600\n }\n}\n",
+            2,
+            "unexpected brace in profile output 'a'",
+        ),
+        (
+            "profile p {\n output a enable }\n",
+            2,
+            "unexpected brace in profile output 'a'",
+        ),
+        ("profile p {\n output\n}\n", 2, "output needs a criterion"),
+        (
+            "profile p {\n output a",
+            2,
+            "the file ends in profile output 'a'",
+        ),
+        ("profile p {\n output \"a", 2, "unterminated quoted string"),
+        (
+            "profile p {\n output \"a\0\" b\n}\n",
+            2,
+            "unterminated quoted string",
+        ),
+        (
+            "profile p\n{\n}\n",
+            2,
+            "a profile's '{' must follow its name on the same line",
+        ),
+        (
+            "profile\n{\n}\n",
+            2,
+            "a profile needs '{' or a name on its line",
+        ),
+        (
+            "profile p {\n profile q {\n }\n}\n",
+            2,
+            "unknown directive 'profile' in profile 'p'",
+        ),
+        (
+            "profile p {\n {\n }\n}\n",
+            2,
+            "unexpected '{' in profile 'p'",
+        ),
+        (
+            "profile p {\n include x\n}\n",
+            2,
+            "unknown directive 'include' in profile 'p'",
+        ),
+        (
+            "profile p {\n output a enable\n",
+            3,
+            "profile 'p' is never closed with '}'",
+        ),
+        (
+            "profile p {\n exec echo \\\n scale 2\n}\n",
+            3,
+            "unknown directive 'scale' in profile 'p'",
+        ),
+        ("profile p {\n exec\n}\n", 2, "exec needs a command"),
+        ("profile p {\n exec \"\"\n}\n", 2, "exec needs a command"),
+        (
+            "profile p {\n exec \"a\n}\n",
+            2,
+            "unterminated quoted string",
+        ),
+        ("bogus\n", 1, "unknown directive 'bogus'"),
+        ("}\n", 1, "unexpected '}'"),
+        // The input ends past the line feed.
+        ("\"open\n", 2, "unterminated quoted string"),
+        // The rest of an include line is handed on as it is, `#` included.
+        (
+            "include /srv/u/.config/regolith3/kanshi/config # c\n",
+            1,
+            "'#' is a relative path",
+        ),
+        ("include\n", 1, "include needs a path"),
+        ("include {\n", 1, "include needs a path"),
+        ("include \"a\n", 1, "unterminated quoted string"),
+        ("include /srv/u/none\n", 1, "'/srv/u/none' does not exist"),
+        (
+            "profile p {\n output a mode axb\n}\n",
+            2,
+            "invalid mode 'axb'",
+        ),
+        (
+            "profile p {\n output a position 1\n}\n",
+            2,
+            "invalid position '1'",
+        ),
+        (
+            "profile p {\n output a scale x\n}\n",
+            2,
+            "invalid scale 'x'",
+        ),
+        (
+            "profile p {\n output a transform 45\n}\n",
+            2,
+            "invalid transform '45'",
+        ),
+        (
+            "profile p {\n output a adaptive_sync yes\n}\n",
+            2,
+            "invalid adaptive_sync 'yes'",
+        ),
+    ] {
+        assert_eq!(
+            first(&tree, text, V1_5),
+            Some((Some(line), message.to_owned())),
+            "{text:?}"
+        );
+    }
+    for text in [
+        format!("profile p {{\n output {long} enable\n}}\n"),
+        format!("profile p {{\n exec a{long}\n}}\n"),
+        format!("include /{long}\n"),
+        format!("include /a {long}\n"),
+        format!("{long}\n"),
+    ] {
+        let refusal = first(&tree, &text, V1_2).unwrap();
+        assert_eq!(refusal.1, "string too long", "{text}");
+    }
+    let limit = format!("profile p {{\n output {} enable\n}}\n", "a".repeat(1023));
+    assert_eq!(first(&tree, &limit, V1_2), None);
+}
+
+#[test]
+fn single_quotes_from_13() {
+    let tree = TempTree::new();
+    let text = "profile p {\n output 'a b' enable\n}\n";
+    let refused = first(&tree, text, V1_2).unwrap();
+    assert_eq!(refused.0, Some(2));
+    assert!(
+        refused
+            .1
+            .starts_with("unknown directive 'b'' in profile output ''a'"),
+        "{}",
+        refused.1
+    );
+    assert!(refused.1.ends_with(
+        r#": the installed kanshi 1.2.y reads "output" "'a" "b'" "enable" here, kanshi 1.6 and later read "output" "a b" "enable""#
+    ));
+    for version in [V1_3, V1_4, V1_5] {
+        let kanshi = judge_as(&tree, text.as_bytes(), version);
+        assert_eq!(kanshi.refusals, []);
+        assert_eq!(kanshi.criteria[0].name, "a b");
+        assert_eq!(kanshi.differing, []);
+    }
+}
+
+#[test]
+fn readings_that_differ_are_kept_for_accepted_criteria() {
+    let tree = TempTree::new();
+    let kanshi = judge_as(
+        &tree,
+        b"profile p {\n output A\\*B enable\n output \"C\\D\" enable\n output plain enable\n}\n",
+        V1_2,
+    );
+    assert_eq!(kanshi.refusals, []);
+    assert_eq!(
+        kanshi.differing,
+        [
+            Differing {
+                path: CONFIG.to_owned(),
+                line: 2,
+                profile: "p".to_owned(),
+                legacy: "A\\*B".to_owned(),
+                scfg: "A*B".to_owned(),
+            },
+            Differing {
+                path: CONFIG.to_owned(),
+                line: 3,
+                profile: "p".to_owned(),
+                legacy: "C\\D".to_owned(),
+                scfg: "CD".to_owned(),
+            },
+        ]
+    );
+    // A line scfg cannot read, a refused file and scfg itself keep none.
+    for (text, version) in [
+        ("profile p {\n output \"a\nb\" enable\n}\n", V1_2),
+        ("profile p {\n output A\\*B enable\n bogus\n}\n", V1_2),
+        ("profile p {\n output A\\*B enable\n}\n", V1_6),
+    ] {
+        assert_eq!(
+            judge_as(&tree, text.as_bytes(), version).differing,
+            [],
+            "{text:?}"
+        );
+    }
+}
+
+#[test]
+fn includes_read_the_rest_of_their_line_before_16() {
+    let tree = TempTree::new();
+    let dir = "/srv/a b/p";
+    tree.file(
+        &format!("{dir}/one"),
+        "profile one {\n output A enable\n}\n",
+    );
+    let quoted = format!("include '\"{dir}\"/*'\n");
+    let refusal = first(&tree, &quoted, V1_2).unwrap();
+    assert_eq!(refusal.0, Some(1));
+    assert_eq!(
+        refusal.1,
+        format!(
+            "'\"{dir}\"/*' is a relative path: the installed kanshi 1.2.y reads \"'\\\"{dir}\\\"/*'\" here, kanshi 1.6 and later read \"\\\"{dir}\\\"/*\""
+        )
+    );
+    for version in [V1_3, V1_5, V1_6, V1_9] {
+        let kanshi = judge_as(&tree, quoted.as_bytes(), version);
+        assert_eq!(kanshi.refusals, [], "{version:?}");
+        assert_eq!(kanshi.criteria[0].name, "A");
+    }
+    let escaped = "include /srv/a\\ b/p/*\n";
+    for version in [V1_2, V1_5] {
+        assert_eq!(first(&tree, escaped, version), None, "{version:?}");
+    }
+    assert_eq!(
+        first(&tree, escaped, V1_6),
+        Some((Some(1), "'/srv/a' does not exist".to_owned()))
+    );
+    // The same reading, refused, keeps the plain message.
+    assert_eq!(
+        first(&tree, "include /srv/none\n", V1_2),
+        Some((Some(1), "'/srv/none' does not exist".to_owned()))
+    );
+    let kanshi = judge_as(&tree, b"include \"/srv/a b/p/one\" \n", V1_2);
+    assert_eq!(kanshi.includes[0].written, "/srv/a b/p/one ");
+    assert_eq!(kanshi.includes[0].targets, ["/srv/a", "b/p/one"]);
+}
+
+#[test]
+fn displayd_lines_follow_its_init_script() {
+    let lines = |dir: &str| -> Vec<(Form, String)> {
+        displayd_lines(dir.as_bytes())
+            .into_iter()
+            .map(|(form, line)| (form, String::from_utf8(line).unwrap()))
+            .collect()
+    };
+    assert_eq!(
+        lines("/srv/u/.config/regolith3/kanshi/profiles"),
+        [(
+            Form::Plain,
+            "include /srv/u/.config/regolith3/kanshi/profiles/*".to_owned()
+        )]
+    );
+    // The scfg lines regolith-displayd-init writes, byte for byte.
+    for (dir, scfg) in [
+        ("/srv/a b/p", r#"include '"/srv/a b/p"/*'"#),
+        ("/srv/o'neil/p", r#"include "'/srv/o'\\''neil/p'/*""#),
+        ("/srv/a\"b/p", r#"include '"/srv/a\"b/p"/*'"#),
+        ("/srv/a\\b/p", r#"include '"/srv/a\\\\b/p"/*'"#),
+        ("/srv/a$b/p", r#"include '"/srv/a\$b/p"/*'"#),
+        ("/srv/a`b/p", r#"include '"/srv/a\`b/p"/*'"#),
+        ("/srv/a*b/p", r#"include '"/srv/a\\*b/p"/*'"#),
+        ("/srv/a[b/p", r#"include '"/srv/a\\[b/p"/*'"#),
+        ("/srv/o'n'eil/p", r#"include "'/srv/o'\\''n'\\''eil/p'/*""#),
+        ("/srv/a?b/p", r#"include '"/srv/a\\?b/p"/*'"#),
+        ("/srv/o'n\"x/p", r#"include "'/srv/o'\\''n\"x/p'/*""#),
+    ] {
+        let found = lines(dir);
+        assert_eq!(found[1], (Form::Scfg, scfg.to_owned()), "{dir}");
+    }
+    // The legacy lines.
+    for (dir, legacy) in [
+        ("/srv/a b/p", r"include /srv/a\ b/p/*"),
+        ("/srv/a\"b/p", r#"include /srv/a\"b/p/*"#),
+        ("/srv/a'b/p", r"include /srv/a\'b/p/*"),
+        ("/srv/a\\b/p", r"include /srv/a\\\\b/p/*"),
+        ("/srv/a*b/p", r"include /srv/a\\\*b/p/*"),
+        ("/srv/a?b/p", r"include /srv/a\\\?b/p/*"),
+        ("/srv/a[b/p", r"include /srv/a\\\[b/p/*"),
+        ("/srv/a$b/p", r"include /srv/a\$b/p/*"),
+    ] {
+        assert_eq!(lines(dir)[0], (Form::Legacy, legacy.to_owned()), "{dir}");
+    }
+    assert_eq!(lines("/srv/a\nb"), []);
+    let dir = b"/srv/a b/p";
+    assert_eq!(
+        displayd_form(b"include /srv/a\\ b/p/*\n", dir),
+        Some(Form::Legacy)
+    );
+    assert_eq!(
+        displayd_form(b"include '\"/srv/a b/p\"/*'", dir),
+        Some(Form::Scfg)
+    );
+    assert_eq!(displayd_form(b"include /srv/a\\ b/p/*\n\n", dir), None);
+    assert_eq!(displayd_form(b"include /x/*\n", b"/x"), Some(Form::Plain));
+    assert_eq!(Form::Plain.grammar(), None);
+    assert_eq!(Form::Legacy.grammar(), Some(Grammar::Legacy));
+    assert_eq!(Form::Scfg.grammar(), Some(Grammar::Scfg));
+}
+
+#[test]
+fn a_generated_configuration_is_read_as_written_and_never_reported() {
+    let tree = TempTree::new();
+    let dir = "/srv/a b/p";
+    tree.file(
+        &format!("{dir}/one"),
+        "profile one {\n output A mode preferred\n}\n",
+    );
+    let fs = RootFs::new(tree.root()).unwrap();
+    let read = |text: &str, version: KanshiVersion, generated: Option<Form>| {
+        tree.file(CONFIG, text);
+        let reading = Reading {
+            version,
+            shown: "v".to_owned(),
+            generated,
+        };
+        Kanshi::read(&fs, CONFIG, Some("/srv/a b"), &reading)
+            .unwrap()
+            .unwrap()
+    };
+    // The legacy line on kanshi 1.9: read as legacy, so it reaches the
+    // profile, which 1.9 accepts.
+    let legacy = "include /srv/a\\ b/p/*\n";
+    let kanshi = read(legacy, V1_9, Some(Form::Legacy));
+    assert_eq!(kanshi.refusals, []);
+    assert_eq!(kanshi.includes[0].targets, [format!("{dir}/one")]);
+    // The scfg line on kanshi 1.2: read as scfg; the profile is still read
+    // by 1.2.
+    let scfg = format!("include '\"{dir}\"/*'\n");
+    let kanshi = read(&scfg, V1_2, Some(Form::Scfg));
+    assert_eq!(kanshi.refusals.len(), 1);
+    assert_eq!(kanshi.refusals[0].path, format!("{dir}/one"));
+    // Nothing is reported against the generated file itself, even when it
+    // reaches nothing.
+    let kanshi = read("include /srv/a\\ b/none/*\n", V1_5, Some(Form::Legacy));
+    assert_eq!(kanshi.refusals, []);
+    let kanshi = read("include /x/*\n", V1_5, Some(Form::Plain));
+    assert_eq!(kanshi.refusals, []);
+    let kanshi = read("include /x/*\n", V1_5, None);
+    assert_eq!(kanshi.refusals[0].message, "nothing matches '/x/*'");
+    // A generated configuration keeps no differing reading.
+    let kanshi = read("profile p {\n output A\\*B\n}\n", V1_2, Some(Form::Plain));
+    assert_eq!(kanshi.differing, []);
+}
+
+#[test]
+fn load_as_reads_one_release_line() {
+    let tree = TempTree::new();
+    tree.file(CONFIG, "profile p {\n output a mode preferred\n}\n");
+    let fs = RootFs::new(tree.root()).unwrap();
+    let old = Kanshi::load_as(&fs, CONFIG, None, V1_5).unwrap().unwrap();
+    assert_eq!(
+        old.refusals[0].message,
+        "the output parameter 'mode preferred' needs kanshi 1.9.0 or newer; the installed kanshi is 1.5"
+    );
+    assert_eq!(
+        Kanshi::load_as(&fs, CONFIG, None, V1_9).unwrap(),
+        Kanshi::load(&fs, CONFIG, None).unwrap()
+    );
+    assert!(!Kanshi::load(&fs, CONFIG, None).unwrap().unwrap().refused());
+    assert_eq!(Kanshi::load_as(&fs, "/nothing", None, V1_2).unwrap(), None);
+}
