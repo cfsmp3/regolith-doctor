@@ -536,6 +536,25 @@ impl Alternatives {
             choices,
         })
     }
+
+    /// Whether `target` (where the selecting link resolves) is where one
+    /// of the registered alternatives resolves, or is literally one of
+    /// them.
+    pub fn registers(&self, fs: &RootFs, target: &std::path::Path) -> Result<bool, FsError> {
+        use std::path::{Component, Path};
+        for choice in &self.choices {
+            let path = Path::new(&choice.path);
+            if path == target {
+                return Ok(true);
+            }
+            let checkable =
+                path.is_absolute() && !path.components().any(|c| c == Component::ParentDir);
+            if checkable && fs.canonical(path)?.as_deref() == Some(target) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
 }
 
 /// Reads the administrative file of a link group; `None` when it is

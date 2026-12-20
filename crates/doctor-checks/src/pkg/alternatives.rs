@@ -4,7 +4,7 @@
 //! alternatives. Which terminal or browser is chosen is never a finding.
 //! Runs only when a Regolith package is installed.
 
-use std::path::{Component, Path};
+use std::path::Path;
 
 use doctor_core::dpkg::{self, ALTERNATIVES_LINKS};
 use doctor_core::session::programs;
@@ -91,17 +91,7 @@ pub(super) fn run(cx: &Context) -> Result<Vec<Finding>, CheckError> {
 /// Whether `target` (where the link resolves) is where one of the
 /// registered alternatives resolves, or is literally one of them.
 fn registered(fs: &RootFs, admin: &dpkg::Alternatives, target: &Path) -> Result<bool, CheckError> {
-    for choice in &admin.choices {
-        let path = Path::new(&choice.path);
-        if path == target {
-            return Ok(true);
-        }
-        let checkable = path.is_absolute() && !path.components().any(|c| c == Component::ParentDir);
-        if checkable && fs.canonical(path)?.as_deref() == Some(target) {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+    Ok(admin.registers(fs, target)?)
 }
 
 #[cfg(test)]
