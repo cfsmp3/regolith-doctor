@@ -19,6 +19,9 @@
 //!   [`abrt`]: Fedora's crash reports.
 //! - [`programs`]: finding a program on a `PATH` inside the root, and the
 //!   programs window manager partials start.
+//! - [`terminal`]: which terminal each launch path (Super+Enter, ilia, a
+//!   `Terminal=true` application) ends at, through xdg-terminal-exec's
+//!   lists, the `x-terminal-emulator` alternative and `TERMINAL`.
 //!
 //! Nothing here runs a program or asks a live session anything.
 
@@ -38,6 +41,7 @@ pub mod pam;
 pub mod portal;
 pub mod programs;
 pub mod shell;
+pub mod terminal;
 
 use std::collections::BTreeMap;
 use std::path::Path;

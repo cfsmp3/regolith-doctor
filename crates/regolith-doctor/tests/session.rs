@@ -2939,3 +2939,151 @@ fn applications_missing_from_the_launcher_for_each_reason() {
     );
     assert!(summary(&tree, "LNCH-001").is_empty());
 }
+
+/// Stock Regolith 3.5 on Ubuntu 26.04: Super+Enter runs the
+/// `x-terminal-emulator` alternative, which leads to plain Ptyxis, while
+/// xdg-terminal-exec 0.14.0 opens Ptyxis's new-window action.
+fn stock_terminals(tree: &Tree) {
+    let mut status = tree.read("/var/lib/dpkg/status").unwrap();
+    status.push_str(
+        "Package: xdg-terminal-exec\nStatus: install ok installed\nArchitecture: all\nVersion: 0.14.0-1ubuntu0.1\n\n",
+    );
+    tree.file("/var/lib/dpkg/status", &status)
+        .file(
+            "/usr/share/regolith/common/config.d/15_base_launchers",
+            "set_from_resource $wm.program.terminal wm.program.terminal /usr/bin/x-terminal-emulator\nbindsym Mod4+Return exec $wm.program.terminal\n",
+        )
+        .file(
+            "/etc/regolith/i3/config",
+            "include /usr/share/regolith/common/config.d/*\ninclude /usr/share/regolith/i3/config.d/*\n",
+        )
+        .file(
+            "/etc/regolith/sway/config",
+            "include /usr/share/regolith/common/config.d/*\ninclude /usr/share/regolith/sway/config.d/*\n",
+        )
+        .program("/usr/bin/ptyxis")
+        .program("/usr/bin/xdg-terminal-exec")
+        .link("/etc/alternatives/x-terminal-emulator", "/usr/bin/ptyxis")
+        .link("/usr/bin/x-terminal-emulator", "/etc/alternatives/x-terminal-emulator")
+        .file(
+            "/usr/share/applications/org.gnome.Ptyxis.desktop",
+            "[Desktop Entry]\nType=Application\nName=Ptyxis\nExec=ptyxis\nCategories=System;TerminalEmulator;\nDBusActivatable=true\nActions=new-window;\n\n[Desktop Action new-window]\nExec=ptyxis --new-window\n",
+        )
+        .file(
+            "/usr/share/xdg-terminal-exec/regolith-xdg-terminals.list",
+            "-foot.desktop\n-footclient.desktop\n-foot-server.desktop\n",
+        )
+        .file("/usr/share/xdg-terminal-exec/gnome-xdg-terminals.list", "org.gnome.Ptyxis.desktop:new-window\n")
+        .file("/usr/share/xdg-terminal-exec/sway-xdg-terminals.list", "org.gnome.Ptyxis.desktop:new-window\n");
+}
+
+#[test]
+fn super_enter_on_plain_ptyxis_is_fixed_through_xdg_terminal_exec() {
+    let tree = Tree::new("terminal-single-instance");
+    stock_terminals(&tree);
+    let (code, json) = tree.json(&["check", "--id", "LNCH-005"]);
+    assert_eq!(code, 1);
+    let findings = json["findings"].as_array().unwrap();
+    assert_eq!(findings.len(), 2, "{json:#}");
+    for (finding, session) in findings.iter().zip(["i3", "sway"]) {
+        assert_eq!(finding["severity"], "warning");
+        assert_eq!(finding["sessions"], serde_json::json!([session]));
+        assert!(
+            finding["message"]
+                .as_str()
+                .unwrap()
+                .starts_with("Super+Enter in the")
+        );
+        assert_eq!(
+            finding["evidence"][0]["path"],
+            "/etc/alternatives/x-terminal-emulator"
+        );
+        assert_eq!(finding["evidence"][0]["note"], "/usr/bin/ptyxis");
+        assert_eq!(finding["evidence"][1]["path"], "/usr/bin/ptyxis");
+        assert_eq!(finding["fixes"][0]["class"], "guided");
+    }
+    let text = String::from_utf8(tree.doctor(&["check", "--id", "LNCH-005"]).stdout).unwrap();
+    assert!(
+        text.contains("LNCH-005 warning [i3]: Super+Enter in the i3 session opens `ptyxis`"),
+        "{text}"
+    );
+    assert!(
+        text.contains("  at /etc/alternatives/x-terminal-emulator\n  found: /usr/bin/ptyxis\n"),
+        "{text}"
+    );
+    // One edit for both findings.
+    let (_, plan) = tree.json(&["fix", "--id", "LNCH-005", "--dry-run"]);
+    let paths: Vec<&str> = plan["changes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["path"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        paths,
+        ["/home/user/.config/regolith3/Xresources"],
+        "{plan:#}"
+    );
+    let out = tree.doctor(&["fix", "--id", "LNCH-005", "--yes"]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        tree.read("/home/user/.config/regolith3/Xresources")
+            .as_deref(),
+        Some("wm.program.terminal: /usr/bin/xdg-terminal-exec\n")
+    );
+    // Every path now opens a new Ptyxis window: nothing is left.
+    let (code, json) = tree.json(&["check", "--id", "LNCH-005"]);
+    assert_eq!(code, 0, "{json:#}");
+    assert_eq!(json["findings"], serde_json::json!([]));
+}
+
+#[test]
+fn a_foot_list_breaks_only_the_x11_session_and_the_session_model_is_unchanged() {
+    let tree = Tree::new("terminal-foot");
+    stock_terminals(&tree);
+    // xdg-terminal-exec 0.14.4: an explicit pick of an excluded id works.
+    let status = tree.read("/var/lib/dpkg/status").unwrap();
+    tree.file(
+        "/var/lib/dpkg/status",
+        &status.replace("0.14.0-1ubuntu0.1", "0.14.4-1"),
+    )
+    .file(
+        "/usr/share/regolith/common/config.d/15_base_launchers",
+        "set_from_resource $wm.program.terminal wm.program.terminal /usr/bin/xdg-terminal-exec\n",
+    );
+    let before = tree.doctor(&["--json", "session"]).stdout;
+    tree.program("/usr/bin/foot")
+        .file(
+            "/usr/share/applications/foot.desktop",
+            "[Desktop Entry]\nType=Application\nName=Foot\nExec=foot\nCategories=System;TerminalEmulator;\n",
+        )
+        .file("/home/user/.config/xdg-terminals.list", "foot.desktop\n");
+    let (code, json) = tree.json(&["check", "--id", "LNCH-005"]);
+    assert_eq!(code, 2);
+    let findings = json["findings"].as_array().unwrap();
+    assert_eq!(findings.len(), 3, "{json:#}");
+    for finding in findings {
+        assert_eq!(finding["severity"], "error");
+        assert_eq!(finding["sessions"], serde_json::json!(["i3"]));
+        assert_eq!(
+            finding["evidence"][0]["path"],
+            "/home/user/.config/xdg-terminals.list"
+        );
+        assert_eq!(finding["evidence"][0]["line"], 1);
+        assert_eq!(
+            finding["evidence"][1]["path"],
+            "/usr/share/applications/foot.desktop"
+        );
+        assert_eq!(finding["evidence"][1]["line"], 4);
+    }
+    // The fix has nothing to edit for these.
+    let (_, plan) = tree.json(&["fix", "--id", "LNCH-005", "--dry-run"]);
+    assert_eq!(plan["changes"], serde_json::json!([]));
+    // The session command's output does not move.
+    assert_eq!(tree.doctor(&["--json", "session"]).stdout, before);
+}

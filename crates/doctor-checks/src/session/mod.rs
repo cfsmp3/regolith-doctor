@@ -1,6 +1,7 @@
 //! The session checks: how each Regolith session is assembled before the
 //! window manager draws anything (environment, autostart, applications,
-//! portals, notifications, polkit, crash reports, input, the compositor).
+//! portals, notifications, polkit, crash reports, input, the compositor,
+//! the terminal each launch path opens).
 //!
 //! Every check works from [`doctor_core::session`]'s model of the
 //! sessions that exist: a root with no Regolith session package gives no
@@ -19,6 +20,7 @@ mod launch;
 mod notify;
 mod portals;
 mod ses;
+mod terminal;
 
 use std::collections::BTreeMap;
 
@@ -133,6 +135,10 @@ session_checks! {
     /// LNCH-004: application folders the session's XDG_DATA_DIRS leaves
     /// out. See `docs/checks/LNCH-004.md`.
     DataDirs = Lnch 4, BOTH, Guided, "Application folders the session's XDG_DATA_DIRS leaves out", launch::data_dirs, fixes: launch::data_dirs_fixes;
+    /// LNCH-005: which terminal each launch path opens, and the paths
+    /// that open nothing, a window that cannot appear, or no new window.
+    /// See `docs/checks/LNCH-005.md`.
+    TerminalPaths = Lnch 5, BOTH, Guided, "A terminal launch path opens nothing, a window that cannot appear, or no new window", terminal::run, fixes: terminal::fixes;
     /// COMP-001: picom's GLX backend where the renderer of screen 0
     /// cannot carry it. See `docs/checks/COMP-001.md`.
     GlxCompositor = Comp 1, I3, Guided, "GLX compositor on a machine where it misbehaves", glx::run, fixes: glx::fixes;
@@ -317,6 +323,7 @@ mod tests {
                 "LNCH-002",
                 "LNCH-003",
                 "LNCH-004",
+                "LNCH-005",
                 "COMP-001",
                 "COMP-002",
                 "COMP-003",
