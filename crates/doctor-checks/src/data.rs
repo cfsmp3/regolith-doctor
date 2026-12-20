@@ -1340,8 +1340,9 @@ mod tests {
             ]
         );
         for project in &c.projects {
-            assert_eq!(project.chroots.len(), 8, "{}", project.name);
+            assert_eq!(project.chroots.len(), 6, "{}", project.name);
             assert!(project.chroots.contains(&"fedora-45-x86_64".to_owned()));
+            assert!(!project.chroots.iter().any(|c| c.starts_with("fedora-43-")));
         }
     }
 

@@ -3,12 +3,13 @@
 #
 # Source: the COPR API of each project,
 # https://copr.fedorainfracloud.org/api_3/project?ownername=%40regolith&projectname=<project>,
-# checked on 2026-12-04: @regolith/regolith-unstable carries packages,
-# @regolith/regolith-testing and @regolith/regolith are empty today, and
-# each lists the chroots fedora-{43,44,45,rawhide}-{x86_64,aarch64}.
+# checked on 2026-12-17: @regolith/regolith-unstable,
+# @regolith/regolith-testing and @regolith/regolith all carry packages,
+# and each lists the chroots fedora-{44,45,rawhide}-{x86_64,aarch64}.
+# Fedora 43 is archived and its chroots are gone from all three projects.
 # @regolith/regolith-stable does not exist; the stable channel's project
 # is `regolith`. The packages.redhat.com prefix is the host COPR redirects
-# repository downloads to, observed the same day.
+# repository downloads to, observed on 2026-12-04.
 #
 # Used by DNF-001 to DNF-006.
 
@@ -24,8 +25,6 @@ prefix = "/api/pulp-content/public-copr/@regolith/"
 name = "regolith-unstable"
 channel = "unstable"
 chroots = [
-    "fedora-43-x86_64",
-    "fedora-43-aarch64",
     "fedora-44-x86_64",
     "fedora-44-aarch64",
     "fedora-45-x86_64",
@@ -38,8 +37,6 @@ chroots = [
 name = "regolith-testing"
 channel = "testing"
 chroots = [
-    "fedora-43-x86_64",
-    "fedora-43-aarch64",
     "fedora-44-x86_64",
     "fedora-44-aarch64",
     "fedora-45-x86_64",
@@ -52,8 +49,6 @@ chroots = [
 name = "regolith"
 channel = "stable"
 chroots = [
-    "fedora-43-x86_64",
-    "fedora-43-aarch64",
     "fedora-44-x86_64",
     "fedora-44-aarch64",
     "fedora-45-x86_64",

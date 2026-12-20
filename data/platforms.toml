@@ -15,8 +15,8 @@ distributions = ["ubuntu", "debian"]
 # Fedora releases Regolith supports, and its development release: the
 # releases Fedora maintains that the @regolith COPR projects build (see
 # data/copr.toml). Source: https://bodhi.fedoraproject.org/releases/,
-# checked on 2026-12-04: Fedora 44 and 45 are current, 46 is rawhide, and
-# 43 is archived (end of life), although COPR still keeps its chroots.
+# checked on 2026-12-17: Fedora 44 and 45 are current, 46 is rawhide, and
+# 43 is archived (end of life); the COPR projects no longer build it.
 # The list is maintained by hand, not computed from the calendar.
 fedora_releases = ["44", "45"]
 fedora_development = ["rawhide"]
