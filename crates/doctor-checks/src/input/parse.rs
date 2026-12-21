@@ -270,10 +270,10 @@ fn xorg_file(path: &str, text: &str) -> Vec<Request> {
 pub(super) fn xorg(fs: &RootFs) -> Result<Vec<Request>, CheckError> {
     let mut requests = Vec::new();
     let mut read = |path: &str| -> Result<(), CheckError> {
-        if fs.kind(path)? == FileKind::File
-            && let Some(text) = fs.read_to_string(path)?
-        {
-            requests.extend(xorg_file(path, &text));
+        if fs.kind(path)? == FileKind::File {
+            if let Some(text) = fs.read_to_string(path)? {
+                requests.extend(xorg_file(path, &text));
+            }
         }
         Ok(())
     };

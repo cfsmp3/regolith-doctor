@@ -230,14 +230,16 @@ fn dropin_wants(text: &str) -> bool {
         if line.starts_with('[') {
             unit = line == "[Unit]";
         }
-        if unit
-            && let Some((key, value)) = line.split_once('=')
-            && key.trim() == "Wants"
-            && value
-                .split_ascii_whitespace()
-                .any(|word| word == INPUTD_UNIT)
-        {
-            return true;
+        if unit {
+            if let Some((key, value)) = line.split_once('=') {
+                if key.trim() == "Wants"
+                    && value
+                        .split_ascii_whitespace()
+                        .any(|word| word == INPUTD_UNIT)
+                {
+                    return true;
+                }
+            }
         }
     }
     false
@@ -254,8 +256,8 @@ pub(super) fn i3(
     session: &SessionInfo,
 ) -> Result<Vec<Proposal>, CheckError> {
     let mut problems = Vec::new();
-    if let Some(resolved) = flashback_setting(settings, session)
-        && resolved.value == Value::Bool(false)
+    if let Some(resolved) =
+        flashback_setting(settings, session).filter(|resolved| resolved.value == Value::Bool(false))
     {
         let layer = match &resolved.origin {
             Origin::User { .. } => "the user's database",
