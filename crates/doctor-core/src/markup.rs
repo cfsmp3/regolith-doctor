@@ -24,6 +24,10 @@ pub struct Element {
     pub line: u32,
     /// The nodes inside.
     pub children: Vec<Node>,
+    /// Whether the element is an empty-element tag (`<name/>`). GMarkup
+    /// calls the text handler, with no text, for `<name></name>` but not
+    /// for `<name/>`.
+    pub empty_tag: bool,
 }
 
 impl Element {
@@ -198,6 +202,7 @@ impl Reader<'_> {
                     attributes,
                     line,
                     children: Vec::new(),
+                    empty_tag: true,
                 });
             }
             if self.at(b">") {
@@ -257,6 +262,7 @@ impl Reader<'_> {
                     attributes,
                     line,
                     children,
+                    empty_tag: false,
                 });
             }
             if self.at(b"<!--") {
@@ -338,6 +344,10 @@ mod tests {
         assert_eq!(kids[0].line, 5);
         assert_eq!(kids[1].name, "c");
         assert!(root.text().contains("<raw>"));
+        assert!(kids[1].empty_tag && !kids[0].empty_tag && !root.empty_tag);
+        // An empty pair is not an empty-element tag, though it holds nothing.
+        let pair = parse("<a></a>").unwrap();
+        assert!(!pair.empty_tag && pair.children.is_empty());
     }
 
     #[test]

@@ -816,3 +816,135 @@ fn load_as_reads_one_release_line() {
     assert!(!Kanshi::load(&fs, CONFIG, None).unwrap().unwrap().refused());
     assert_eq!(Kanshi::load_as(&fs, "/nothing", None, V1_2).unwrap(), None);
 }
+
+/// The configuration `/srv/k/config` holding `text`, read as `version`.
+fn profiles_as(tree: &TempTree, text: &str, version: KanshiVersion) -> Kanshi {
+    tree.file("/srv/k/config", text);
+    let fs = RootFs::new(tree.root()).unwrap();
+    Kanshi::load_as(&fs, "/srv/k/config", Some("/srv/u"), version)
+        .unwrap()
+        .unwrap()
+}
+
+type Shape = (String, u32, String, Vec<(u32, String, bool, Vec<Setting>)>);
+
+fn shapes(kanshi: &Kanshi) -> Vec<Shape> {
+    kanshi
+        .profiles
+        .iter()
+        .map(|p| {
+            let outputs = p
+                .outputs
+                .iter()
+                .map(|o| {
+                    assert_eq!(o.path, p.path);
+                    (o.line, o.criterion.clone(), o.flexible, o.settings.clone())
+                })
+                .collect();
+            (p.path.clone(), p.line, p.name.clone(), outputs)
+        })
+        .collect()
+}
+
+#[test]
+fn profiles_and_global_outputs_are_kept_in_reading_order() {
+    use Setting::*;
+    let tree = TempTree::new();
+    tree.file(
+        "/srv/k/p/b",
+        "profile b {\n output X {\n  scale 2\n  enable\n }\n}\noutput Y alias $y\n",
+    );
+    let kanshi = profiles_as(
+        &tree,
+        "output \"Dell 1\" alias $d\ninclude /srv/k/p/*\nprofile a {\n output eDP-1 enable mode 1920x1080 position 0,0 scale 2 transform 90 adaptive_sync on\n output $d disable\n ...output * mode preferred\n}\nprofile {\n output HDMI-A-1 mode --custom 800x600@60 enable\n}\noutput Z enable\n",
+        V1_9,
+    );
+    assert_eq!(kanshi.refusals, []);
+    let globals: Vec<(String, u32, String, Option<String>)> = kanshi
+        .globals
+        .iter()
+        .map(|g| (g.path.clone(), g.line, g.name.clone(), g.alias.clone()))
+        .collect();
+    assert_eq!(
+        globals,
+        [
+            (
+                "/srv/k/config".into(),
+                1,
+                "Dell 1".into(),
+                Some("$d".into())
+            ),
+            ("/srv/k/p/b".into(), 7, "Y".into(), Some("$y".into())),
+            ("/srv/k/config".into(), 11, "Z".into(), None),
+        ]
+    );
+    assert_eq!(
+        shapes(&kanshi),
+        [
+            (
+                "/srv/k/p/b".into(),
+                1,
+                "b".into(),
+                vec![(2, "X".into(), false, vec![Scale, Enable])]
+            ),
+            (
+                "/srv/k/config".into(),
+                3,
+                "a".into(),
+                vec![
+                    (
+                        4,
+                        "eDP-1".into(),
+                        false,
+                        vec![Enable, Mode, Position, Scale, Transform, AdaptiveSync]
+                    ),
+                    (5, "$d".into(), false, vec![Disable]),
+                    (6, "*".into(), true, vec![Mode]),
+                ]
+            ),
+            (
+                "/srv/k/config".into(),
+                8,
+                "<anonymous profile 1>".into(),
+                vec![(9, "HDMI-A-1".into(), false, vec![Mode, Enable])]
+            ),
+        ]
+    );
+}
+
+#[test]
+fn the_legacy_grammar_keeps_profiles_too() {
+    use Setting::*;
+    let tree = TempTree::new();
+    let kanshi = profiles_as(
+        &tree,
+        "profile a {\n output eDP-1 enable mode 1920x1080 scale 2\n output * disable\n}\n{\n output DP-1 position 0,0 transform normal\n}\n",
+        V1_5,
+    );
+    assert_eq!(kanshi.refusals, []);
+    assert_eq!(kanshi.globals, []);
+    assert_eq!(
+        shapes(&kanshi),
+        [
+            (
+                "/srv/k/config".into(),
+                1,
+                "a".into(),
+                vec![
+                    (2, "eDP-1".into(), false, vec![Enable, Mode, Scale]),
+                    (3, "*".into(), false, vec![Disable]),
+                ]
+            ),
+            (
+                "/srv/k/config".into(),
+                5,
+                "<anonymous profile 1>".into(),
+                vec![(6, "DP-1".into(), false, vec![Position, Transform])]
+            ),
+        ]
+    );
+    // A refused file contributes no profile.
+    let kanshi = profiles_as(&tree, "profile a {\n output eDP-1 bogus\n}\n", V1_5);
+    assert!(kanshi.refused());
+    assert_eq!(kanshi.profiles, []);
+}

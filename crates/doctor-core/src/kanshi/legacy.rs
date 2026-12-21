@@ -273,11 +273,16 @@ impl Reader<'_> {
                 Err(e) => return Ok(Err(Problem::on(lexer.line, e.message()))),
             };
             let result = match &token.token {
-                Token::Open => self.legacy_profile(&mut lexer, path, None, gate, add),
+                Token::Open => self.legacy_profile(&mut lexer, path, None, token.line, gate, add),
                 Token::Word(word) => match word.as_slice() {
-                    b"profile" => {
-                        self.legacy_profile(&mut lexer, path, Some(token.line), gate, add)
-                    }
+                    b"profile" => self.legacy_profile(
+                        &mut lexer,
+                        path,
+                        Some(token.line),
+                        token.line,
+                        gate,
+                        add,
+                    ),
                     b"include" => {
                         self.legacy_include(&mut lexer, path, bytes, &token, depth, gate)?
                     }
@@ -299,12 +304,13 @@ impl Reader<'_> {
     }
 
     /// A profile, after its `profile` keyword (`keyword` is its line) or
-    /// at its bare `{`.
+    /// at its bare `{`; `line` is the line it starts on.
     fn legacy_profile(
         &mut self,
         lexer: &mut Lexer<'_>,
         path: &str,
         keyword: Option<u32>,
+        line: u32,
         gate: Gate<'_>,
         add: &mut Additions,
     ) -> Result<(), Problem> {
@@ -335,10 +341,23 @@ impl Reader<'_> {
             }
         }
         let name = self.profile_name(name.as_deref());
+        let place = self.next_place();
+        let mut outputs = Vec::new();
         loop {
             let token = lex(lexer)?;
             match &token.token {
-                Token::Close => return Ok(()),
+                Token::Close => {
+                    add.profiles.push((
+                        place,
+                        Profile {
+                            path: path.to_owned(),
+                            line,
+                            name,
+                            outputs,
+                        },
+                    ));
+                    return Ok(());
+                }
                 Token::Newline => {}
                 Token::Open => {
                     return Err(Problem::on(
@@ -353,7 +372,9 @@ impl Reader<'_> {
                     ));
                 }
                 Token::Word(word) => match word.as_slice() {
-                    b"output" => self.legacy_output(lexer, path, &token, &name, gate, add)?,
+                    b"output" => {
+                        outputs.push(self.legacy_output(lexer, path, &token, &name, gate, add)?);
+                    }
                     b"exec" => legacy_exec(lexer, token.line)?,
                     b"...output" => {
                         return Err(Problem::on(
@@ -372,7 +393,7 @@ impl Reader<'_> {
         }
     }
 
-    /// An `output` line in a profile.
+    /// An `output` line in a profile, as the profile keeps it.
     fn legacy_output(
         &mut self,
         lexer: &mut Lexer<'_>,
@@ -381,7 +402,7 @@ impl Reader<'_> {
         profile: &str,
         gate: Gate<'_>,
         add: &mut Additions,
-    ) -> Result<(), Problem> {
+    ) -> Result<ProfileOutput, Problem> {
         let line = keyword.line;
         let (whole, single) = (lexer.bytes, lexer.single);
         let readings = || {
@@ -389,8 +410,8 @@ impl Reader<'_> {
             let scfg = scfg_words(&whole[keyword.start..])?;
             Some((legacy, scfg))
         };
-        let criterion = match legacy_output_words(lexer, gate) {
-            Ok(criterion) => criterion,
+        let (criterion, settings) = match legacy_output_words(lexer, gate) {
+            Ok(read) => read,
             Err(reason) => {
                 let message = match readings() {
                     Some((legacy, scfg)) if legacy != scfg => format!(
@@ -424,7 +445,13 @@ impl Reader<'_> {
             name: lossy(&criterion),
             profile: Some(profile.to_owned()),
         });
-        Ok(())
+        Ok(ProfileOutput {
+            path: path.to_owned(),
+            line,
+            criterion: lossy(&criterion),
+            flexible: false,
+            settings,
+        })
     }
 
     /// An `include` line at the top level.
@@ -473,9 +500,13 @@ impl Reader<'_> {
     }
 }
 
-/// The rest of an `output` line, after `output`: its criterion, once every
-/// key word up to the end of the line has been checked.
-fn legacy_output_words(lexer: &mut Lexer<'_>, gate: Gate<'_>) -> Result<Vec<u8>, String> {
+/// The rest of an `output` line, after `output`: its criterion and the
+/// parameters it sets, in order, once every key word up to the end of the
+/// line has been checked.
+fn legacy_output_words(
+    lexer: &mut Lexer<'_>,
+    gate: Gate<'_>,
+) -> Result<(Vec<u8>, Vec<Setting>), String> {
     let lex = |lexer: &mut Lexer<'_>| {
         lexer
             .next()
@@ -487,9 +518,10 @@ fn legacy_output_words(lexer: &mut Lexer<'_>, gate: Gate<'_>) -> Result<Vec<u8>,
     };
     let shown = lossy(&criterion);
     let mut key: Option<Vec<u8>> = None;
+    let mut settings = Vec::new();
     loop {
         let word = match lex(lexer)? {
-            Token::Newline => return Ok(criterion),
+            Token::Newline => return Ok((criterion, settings)),
             Token::Word(word) => word,
             Token::Open | Token::Close => {
                 return Err(format!("unexpected brace in profile output '{shown}'"));
@@ -498,7 +530,8 @@ fn legacy_output_words(lexer: &mut Lexer<'_>, gate: Gate<'_>) -> Result<Vec<u8>,
         };
         let Some(name) = key.take() else {
             match word.as_slice() {
-                b"enable" | b"disable" => {}
+                b"enable" => settings.push(Setting::Enable),
+                b"disable" => settings.push(Setting::Disable),
                 b"mode" | b"position" | b"scale" | b"transform" => key = Some(word),
                 b"adaptive_sync" if gate.level >= KanshiVersion::V1_4 => key = Some(word),
                 b"adaptive_sync" => {
@@ -514,7 +547,7 @@ fn legacy_output_words(lexer: &mut Lexer<'_>, gate: Gate<'_>) -> Result<Vec<u8>,
             }
             continue;
         };
-        let valid = match name.as_slice() {
+        let (valid, setting) = match name.as_slice() {
             b"mode" if word == b"--custom" => {
                 if gate.level < KanshiVersion::V1_5 {
                     return Err(gate.parameter("mode --custom", KanshiVersion::V1_5));
@@ -525,15 +558,16 @@ fn legacy_output_words(lexer: &mut Lexer<'_>, gate: Gate<'_>) -> Result<Vec<u8>,
             b"mode" if word == b"preferred" => {
                 return Err(gate.parameter("mode preferred", KanshiVersion::V1_9));
             }
-            b"mode" => is_mode(&word),
-            b"position" => is_position(&word),
-            b"scale" => is_float(&word),
-            b"transform" => is_transform(&word),
-            _ => is_switch(&word),
+            b"mode" => (is_mode(&word), Setting::Mode),
+            b"position" => (is_position(&word), Setting::Position),
+            b"scale" => (is_float(&word), Setting::Scale),
+            b"transform" => (is_transform(&word), Setting::Transform),
+            _ => (is_switch(&word), Setting::AdaptiveSync),
         };
         if !valid {
             return Err(format!("invalid {} '{}'", lossy(&name), lossy(&word)));
         }
+        settings.push(setting);
     }
 }
 
