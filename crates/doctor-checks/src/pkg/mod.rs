@@ -16,7 +16,7 @@
 mod alternatives;
 mod autoremove;
 mod conflicts;
-mod features;
+pub(crate) mod features;
 mod leftovers;
 mod mixed;
 mod rpm;

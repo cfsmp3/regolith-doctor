@@ -20,7 +20,7 @@ mod idle;
 mod lid;
 mod logind;
 mod swayidle;
-mod units;
+pub(crate) mod units;
 
 use doctor_core::fix::Proposal;
 use doctor_core::gsettings::{Resolved, SessionInfo, Settings, sessions};

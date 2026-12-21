@@ -18,9 +18,10 @@ use crate::wm_view::WmConfig;
 /// Declares checks evaluated over a [`Desktop`]: name, area and number, fix
 /// class, sessions, whether it proposes file edits, whether it proposes
 /// commands or resource lines, title and the function computing its
-/// proposals.
+/// proposals; optionally, after `unjudged:`, the function naming the
+/// sessions the check leaves unjudged, with the reason.
 macro_rules! desktop_checks {
-    ($($(#[$doc:meta])* $name:ident = $area:ident $number:literal, $class:ident, $sessions:expr, files: $files:literal, commands: $commands:literal, $title:literal, $eval:path;)*) => {
+    ($($(#[$doc:meta])* $name:ident = $area:ident $number:literal, $class:ident, $sessions:expr, files: $files:literal, commands: $commands:literal, $title:literal, $eval:path $(, unjudged: $unjudged:path)?;)*) => {
         $(
             $(#[$doc])*
             #[derive(Debug, Clone, Copy, Default)]
@@ -57,6 +58,17 @@ macro_rules! desktop_checks {
                     let mut desktop = $crate::desktop::Desktop::load(cx)?;
                     $eval(&mut desktop)
                 }
+
+                $(
+                fn judge(&self, cx: &doctor_core::Context) -> Result<doctor_core::Judged, doctor_core::CheckError> {
+                    let mut desktop = $crate::desktop::Desktop::load(cx)?;
+                    let findings = $eval(&mut desktop)?.into_iter().map(|p| p.finding).collect();
+                    Ok(doctor_core::Judged {
+                        findings,
+                        unjudged: $unjudged(&desktop),
+                    })
+                }
+                )?
             }
         )*
 
@@ -169,8 +181,8 @@ impl<'a> Desktop<'a> {
         self.sessions.iter().find(|s| s.session == session)
     }
 
-    /// The installed set.
-    pub(crate) fn set(&self) -> Result<InstalledSet<'_>, CheckError> {
+    /// The root's package records.
+    pub(crate) fn packages(&self) -> Result<&[Package], CheckError> {
         let status = match self.status.get() {
             Some(status) => status,
             None => {
@@ -178,7 +190,12 @@ impl<'a> Desktop<'a> {
                 self.status.get_or_init(|| read)
             }
         };
-        Ok(InstalledSet::new(status))
+        Ok(status)
+    }
+
+    /// The installed set.
+    pub(crate) fn set(&self) -> Result<InstalledSet<'_>, CheckError> {
+        Ok(InstalledSet::new(self.packages()?))
     }
 
     /// Whether a (native) package is installed.

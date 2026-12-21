@@ -12,6 +12,15 @@ pub(crate) struct Word {
     raw: String,
 }
 
+impl Word {
+    /// Whether this word is enclosed in single or double quotes.
+    pub(crate) fn quoted(&self) -> bool {
+        self.raw.len() >= 2
+            && matches!(self.raw.as_bytes()[0], b'\'' | b'"')
+            && self.raw.as_bytes().first() == self.raw.as_bytes().last()
+    }
+}
+
 /// The simple commands of a command line, each a list of words, as `sh`
 /// splits them at `;`, `&&`, `||`, `|` and `&`; `None` when a quote is
 /// never closed, which `sh` refuses to run. Nothing is expanded.
@@ -112,6 +121,14 @@ fn is_assignment(raw: &str) -> bool {
 
 /// Programs and arguments after the i3 prefix and leading assignments.
 pub(crate) fn exec_programs(command: &str) -> Vec<(String, Vec<String>)> {
+    exec_words(command)
+        .into_iter()
+        .map(|(program, args)| (program, args.into_iter().map(|word| word.text).collect()))
+        .collect()
+}
+
+/// Like `exec_programs`, retaining the spelling of the argument words.
+pub(crate) fn exec_words(command: &str) -> Vec<(String, Vec<Word>)> {
     let trimmed = command.trim_start();
     let rest = match trimmed.strip_prefix("--no-startup-id") {
         Some(rest) if rest.is_empty() || rest.starts_with([' ', '\t']) => rest,
@@ -126,7 +143,7 @@ pub(crate) fn exec_programs(command: &str) -> Vec<(String, Vec<String>)> {
             if wm::base_name(&program.text) == "env" {
                 program = words.find(|w| !is_assignment(&w.raw))?;
             }
-            Some((program.text, words.map(|w| w.text).collect()))
+            Some((program.text, words.collect()))
         })
         .collect()
 }

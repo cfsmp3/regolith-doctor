@@ -18,7 +18,7 @@ pub(super) const SYSTEM_DIRS: [&str; 3] = [
 ];
 
 /// The directory the packages install user units into.
-pub(super) const PACKAGE_DIR: &str = "/usr/lib/systemd/user";
+pub(crate) const PACKAGE_DIR: &str = "/usr/lib/systemd/user";
 
 /// Where systemd looks for an `ExecStart=` program given without a path.
 const EXEC_PATH: [&str; 4] = ["/usr/local/sbin", "/usr/local/bin", "/usr/sbin", "/usr/bin"];
@@ -28,7 +28,7 @@ const EXEC_PREFIXES: [char; 4] = ['-', '@', '!', '+'];
 
 /// The user-unit directories in priority order: the home's first, when
 /// the run has a home.
-pub(super) fn dirs(home: Option<&str>) -> Vec<String> {
+pub(crate) fn dirs(home: Option<&str>) -> Vec<String> {
     let mut dirs = Vec::new();
     if let Some(home) = home {
         dirs.push(join(home, ".config/systemd/user"));
@@ -54,7 +54,7 @@ pub(super) enum Unit {
 }
 
 /// Whether the entry at `path` is a link that leads to `/dev/null`.
-pub(super) fn links_to_null(fs: &RootFs, path: &str) -> Result<bool, FsError> {
+pub(crate) fn links_to_null(fs: &RootFs, path: &str) -> Result<bool, FsError> {
     if !fs.is_link(path)? {
         return Ok(false);
     }
@@ -122,7 +122,7 @@ pub(super) fn find_with_real(
 
 /// A unit's `ExecStart=` command.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct ExecStart {
+pub(crate) struct ExecStart {
     /// Its line.
     pub line: u32,
     /// Its words, the program first, prefixes removed.
@@ -175,7 +175,7 @@ pub(super) fn command_words(value: &str) -> Vec<String> {
 
 /// The `ExecStart=` of a unit's `[Service]` section that is in force: the
 /// first one after the last empty assignment, which resets the list.
-pub(super) fn exec_start(text: &str) -> Option<ExecStart> {
+pub(crate) fn exec_start(text: &str) -> Option<ExecStart> {
     let mut section = String::new();
     let mut found: Option<ExecStart> = None;
     for (index, line) in text.lines().enumerate() {
@@ -208,7 +208,7 @@ pub(super) fn exec_start(text: &str) -> Option<ExecStart> {
 
 /// Whether a unit's program is present: an absolute path that leads to an
 /// executable file, or a name found in systemd's search path.
-pub(super) fn program_present(fs: &RootFs, program: &str) -> Result<bool, FsError> {
+pub(crate) fn program_present(fs: &RootFs, program: &str) -> Result<bool, FsError> {
     let search: Vec<String> = EXEC_PATH.iter().map(|d| (*d).to_owned()).collect();
     Ok(programs::resolve(fs, program, Some(&search))?.may_exist())
 }
