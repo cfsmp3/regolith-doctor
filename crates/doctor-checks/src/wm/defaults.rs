@@ -134,7 +134,7 @@ pub(super) fn edited_defaults(cx: &Context, facts: &Facts) -> Vec<Proposal> {
         };
         let definition = &entry.definition;
         let wanted = strip_quotes(default.trim());
-        let user_file = facts.world.home().map(|h| h.user_file());
+        let user_file = resolved.layers.user_path("Xresources");
         let line = format!("{key}: {wanted}");
         let advice = if user_file.as_deref() == Some(definition.path.as_str()) {
             format!(

@@ -723,9 +723,13 @@ impl World {
             return config;
         };
         let wm = Wm::of(session);
+        let layers = crate::session::settings::Layers::for_home(fs, self.home.as_ref(), session);
         config.root = Some(RootConfig {
             path: root.to_owned(),
-            user: self.in_home(root),
+            user: match layers.layer_of(root) {
+                Some(layer) => layer == crate::session::settings::Layer::User,
+                None => self.in_home(root),
+            },
         });
         let helper = format!("$({HELPER} {})", wm.name());
         let replacement = lines::logical(&bytes, wm).iter().any(|line| {
@@ -743,7 +747,7 @@ impl World {
             fs,
             world: self,
             wm,
-            resolved: xsession::resolve(fs, self.home.as_ref(), session),
+            resolved: xsession::resolve_in(fs, self.home.as_ref(), session, &layers),
             defaults,
             overrides,
             config,

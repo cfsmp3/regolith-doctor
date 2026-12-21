@@ -104,7 +104,12 @@ pub fn render(time: Option<&str>, sections: &Sections, findings: &str) -> String
     if sections.xresources.files.is_empty() {
         out.push_str("--- [no home]\n");
     }
+    let mut session = None;
     for file in &sections.xresources.files {
+        if let Some(current) = file.session.filter(|&current| Some(current) != session) {
+            let _ = writeln!(out, "[{current}]");
+        }
+        session = file.session;
         dump(&mut out, file);
     }
     for (_, loaded) in sections.xresources.loaded.iter() {
@@ -143,9 +148,13 @@ pub fn render(time: Option<&str>, sections: &Sections, findings: &str) -> String
 /// The file-dump rule.
 fn dump(out: &mut String, file: &FileDump) {
     let path = &file.path;
+    let layer = file
+        .layer
+        .as_ref()
+        .map_or_else(String::new, |layer| format!(" (layer: {layer})"));
     let _ = match (file.state, &file.text) {
         (DumpState::Ok, Some(text)) => {
-            let _ = writeln!(out, "--- {path}:");
+            let _ = writeln!(out, "--- {path}:{layer}");
             out.push_str(text);
             if !text.is_empty() && !text.ends_with('\n') {
                 out.push('\n');
@@ -155,9 +164,9 @@ fn dump(out: &mut String, file: &FileDump) {
         (DumpState::Ok, None) | (DumpState::Missing, _) => {
             writeln!(out, "--- [{path} does not exist]")
         }
-        (DumpState::Unreadable, _) => writeln!(out, "--- [{path} cannot be read]"),
-        (DumpState::TooLarge, _) => writeln!(out, "--- [{path} is larger than 1 MiB]"),
-        (DumpState::NotText, _) => writeln!(out, "--- [{path} is not UTF-8 text]"),
+        (DumpState::Unreadable, _) => writeln!(out, "--- [{path} cannot be read]{layer}"),
+        (DumpState::TooLarge, _) => writeln!(out, "--- [{path} is larger than 1 MiB]{layer}"),
+        (DumpState::NotText, _) => writeln!(out, "--- [{path} is not UTF-8 text]{layer}"),
     };
 }
 
@@ -198,6 +207,9 @@ fn window_manager(out: &mut String, session: Session, wm: &Wm) {
         wm.running.as_deref().unwrap_or("not running")
     );
     dump(out, &wm.config);
+    for file in &wm.administrator_configs {
+        dump(out, file);
+    }
     match &wm.user_config {
         Some(file) => dump(out, file),
         None => out.push_str("--- [no home]\n"),
@@ -254,6 +266,8 @@ mod tests {
             path: path.to_owned(),
             state,
             text: text.map(str::to_owned),
+            layer: None,
+            session: None,
         }
     }
 
@@ -287,6 +301,7 @@ mod tests {
             running: running.map(str::to_owned),
             config: file("/etc/regolith/sway/config", DumpState::Ok, Some("")),
             user_config: user,
+            administrator_configs: Vec::new(),
             partials,
         }
     }

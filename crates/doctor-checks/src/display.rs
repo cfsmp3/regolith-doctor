@@ -123,7 +123,11 @@ impl Setup {
         let config = format!("{home}/{CONFIG}");
         let default_folder = format!("{home}/{PROFILE_FOLDER}");
         let folder = normalize(
-            &desktop.expand_home(desktop.resources.value_or("kanshi.path", &default_folder)),
+            &desktop.expand_home(
+                desktop
+                    .resources(Session::Sway)
+                    .value_or("kanshi.path", &default_folder),
+            ),
         );
         let generated = match desktop.cx.fs.read(&config) {
             Ok(Some(bytes)) if displayd => {
@@ -330,7 +334,7 @@ fn evaluate(desktop: &mut Desktop<'_>) -> Result<Vec<Proposal>, CheckError> {
     {
         // The folder differs from the default only when kanshi.path is set.
         let mut evidence: Vec<_> = desktop
-            .resources
+            .resources(Session::Sway)
             .get("kanshi.path")
             .map(|assignment| {
                 at(

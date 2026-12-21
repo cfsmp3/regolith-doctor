@@ -115,7 +115,7 @@ impl Desktop<'_> {
     /// blocks, so they are not judged. Without a root configuration
     /// nothing tells, and the bar is judged.
     fn i3_bar(&mut self) -> Result<Option<I3Bar>, CheckError> {
-        let Some(model) = i3_bar(&self.cx.fs, &self.resources, self.home())? else {
+        let Some(model) = i3_bar(&self.cx.fs, self.resources(Session::I3), self.home())? else {
             return Ok(None);
         };
         let home = self.home.clone();
@@ -130,7 +130,11 @@ impl Desktop<'_> {
     }
 
     fn sway_bar(&self) -> Result<StatusConfig, CheckError> {
-        Ok(sway_bar(&self.cx.fs, &self.resources, self.home())?)
+        Ok(sway_bar(
+            &self.cx.fs,
+            self.resources(Session::Sway),
+            self.home(),
+        )?)
     }
 
     /// Whether a `bar {}` block of the sway configuration starts

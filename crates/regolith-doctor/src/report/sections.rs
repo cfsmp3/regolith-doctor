@@ -119,6 +119,12 @@ pub struct FileDump {
     pub state: DumpState,
     /// The contents, when `state` is `ok`.
     pub text: Option<String>,
+    /// The settings layer, when the file came from one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub layer: Option<String>,
+    /// The session when its Xresources list differs from another session's.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session: Option<Session>,
 }
 
 /// The session lines.
@@ -290,6 +296,9 @@ pub struct Wm {
     pub config: FileDump,
     /// The user's configuration; `None` without a home.
     pub user_config: Option<FileDump>,
+    /// Administrator configurations in merge order.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub administrator_configs: Vec<FileDump>,
     /// The partials directory.
     pub partials: Listing,
 }
@@ -397,6 +406,8 @@ pub fn dump(fs: &RootFs, path: &str) -> FileDump {
         path: path.to_owned(),
         state,
         text,
+        layer: None,
+        session: None,
     }
 }
 
@@ -583,17 +594,44 @@ fn home_file(home: &str, rel: &str) -> String {
 }
 
 fn xresources(inputs: &Inputs<'_>) -> Xresources {
-    let files = match inputs.home {
-        Some(home) => [
-            ".Xresources",
-            ".config/regolith3/Xresources",
-            ".cache/regolith3/Xresources-generated",
-        ]
-        .iter()
-        .map(|rel| dump(inputs.fs, &home_file(home, rel)))
-        .collect(),
-        None => Vec::new(),
+    use doctor_core::session::settings::{Layer, Layers};
+    let home = inputs.home.map(doctor_core::xres::session::HomeFiles::new);
+    let mut files = Vec::new();
+    if let Some(home) = &home {
+        files.push(dump(inputs.fs, &home.xresources()));
+    }
+    let layered = |session| {
+        let layers = Layers::for_home(inputs.fs, home.as_ref(), session);
+        layers
+            .priority()
+            .rev()
+            .filter_map(|(dir, layer)| {
+                let file = layered_dump(inputs.fs, &format!("{dir}/Xresources"), &layer);
+                (file.state != DumpState::Missing || layer == Layer::User).then_some(file)
+            })
+            .collect::<Vec<_>>()
     };
+    let per_session: Vec<_> = inputs
+        .sessions
+        .iter()
+        .map(|&session| (session, layered(session)))
+        .collect();
+    if per_session.windows(2).any(|pair| pair[0].1 != pair[1].1) {
+        files.extend(per_session.into_iter().flat_map(|(session, files)| {
+            files.into_iter().map(move |mut file| {
+                file.session = Some(session);
+                file
+            })
+        }));
+    } else if let Some((_, first_files)) = per_session.into_iter().next() {
+        files.extend(first_files);
+    }
+    if let Some(home) = &home {
+        files.push(dump(
+            inputs.fs,
+            &home_file(&home.home, ".cache/regolith3/Xresources-generated"),
+        ));
+    }
     let loaded = PerSession::collect(inputs.sessions, |session| {
         let probe = match session {
             Session::Sway => TRAWL_RESOURCES,
@@ -607,6 +645,18 @@ fn xresources(inputs: &Inputs<'_>) -> Xresources {
         }
     });
     Xresources { files, loaded }
+}
+
+fn layered_dump(
+    fs: &RootFs,
+    path: &str,
+    layer: &doctor_core::session::settings::Layer,
+) -> FileDump {
+    let mut file = dump(fs, path);
+    if file.state != DumpState::Missing {
+        file.layer = Some(layer.to_string());
+    }
+    file
 }
 
 /// The package whose file list names `binary`, first by name.
@@ -623,13 +673,14 @@ fn owner_of(fs: &RootFs, packages: &[Package], binary: &str) -> Option<Installed
 }
 
 fn wm(inputs: &Inputs<'_>) -> PerSession<Wm> {
+    use doctor_core::session::settings::{Layer, Layers, wm_dir};
     let fs = inputs.fs;
     let running = view::version(inputs.probes).and_then(|v| v.human_readable);
+    let home = inputs.home.map(doctor_core::xres::session::HomeFiles::new);
     PerSession::collect(inputs.sessions, |session| {
-        let name = match session {
-            Session::Sway => "sway",
-            _ => "i3",
-        };
+        let name = wm_dir(session);
+        let layers = Layers::for_home(fs, home.as_ref(), session);
+        let relative = format!("{name}/config");
         Wm {
             installed: inputs
                 .packages
@@ -638,12 +689,22 @@ fn wm(inputs: &Inputs<'_>) -> PerSession<Wm> {
                 .clone()
                 .filter(|_| inputs.probes.session() == Some(session)),
             config: dump(fs, &format!("/etc/regolith/{name}/config")),
-            user_config: inputs.home.map(|home| {
-                dump(
-                    fs,
-                    &home_file(home, &format!(".config/regolith3/{name}/config")),
-                )
-            }),
+            user_config: layers
+                .user_path(&relative)
+                .map(|path| layered_dump(fs, &path, &Layer::User)),
+            administrator_configs: layers
+                .administrators
+                .iter()
+                .rev()
+                .filter_map(|dir| {
+                    let file = layered_dump(
+                        fs,
+                        &format!("{dir}/{relative}"),
+                        &Layer::Administrator(dir.clone()),
+                    );
+                    (file.state != DumpState::Missing).then_some(file)
+                })
+                .collect(),
             partials: listing(fs, &format!("/usr/share/regolith/{name}/config.d")),
         }
     })
@@ -931,6 +992,51 @@ mod tests {
             1_700_000_000,
         );
         tree
+    }
+
+    #[test]
+    fn resources_keep_distinct_session_orders() {
+        let tree = full_tree();
+        let common = "/etc/xdg/regolith3/Xresources";
+        let i3 = "/etc/xdg/xdg-regolith-x11/regolith3/Xresources";
+        let sway = "/etc/xdg/xdg-regolith-wayland/regolith3/Xresources";
+        let user = "/home/user/.config/regolith3/Xresources";
+        for path in [common, i3, sway, user] {
+            tree.file(path, "sample: value\n");
+        }
+        let admin_config = "/etc/xdg/regolith3/i3/config";
+        tree.file(admin_config, "bindsym Mod4+Return nop\n");
+        let sections = sections_of(
+            &tree,
+            Some("/home/user"),
+            &replay(None, &[]),
+            &[Session::I3, Session::Sway],
+        )
+        .unwrap();
+        let layered: Vec<_> = sections
+            .xresources
+            .files
+            .iter()
+            .filter_map(|file| file.session.map(|session| (session, file.path.as_str())))
+            .collect();
+        assert_eq!(
+            layered,
+            [
+                (Session::I3, common),
+                (Session::I3, i3),
+                (Session::I3, user),
+                (Session::Sway, common),
+                (Session::Sway, sway),
+                (Session::Sway, user),
+            ]
+        );
+        let text = crate::report::text::render(None, &sections, "");
+        assert!(text.contains("[i3]\n--- /etc/xdg/regolith3/Xresources:"));
+        assert!(text.contains("[sway]\n--- /etc/xdg/regolith3/Xresources:"));
+        assert!(text.contains(&format!("--- {user}: (layer: user)\n")));
+        assert!(text.contains(&format!(
+            "--- {admin_config}: (layer: administrator /etc/xdg/regolith3)\nbindsym Mod4+Return nop\n"
+        )));
     }
 
     #[test]

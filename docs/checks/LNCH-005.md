@@ -62,7 +62,7 @@ The evidence starts with the deciding line, then what it leads to: the list line
 
 ## Fix
 
-For `single-instance`, when `/usr/bin/xdg-terminal-exec` is installed and resolves to `org.gnome.Ptyxis.desktop:new-window` in every installed session, the doctor sets `wm.program.terminal: /usr/bin/xdg-terminal-exec` in `~/.config/regolith3/Xresources`: the last plain `wm.program.terminal:` line is rewritten in place, otherwise the line is appended (the file is created when it is missing). When the file has preprocessor lines it leaves the change to you. Otherwise it explains that adding `org.gnome.Ptyxis.desktop:new-window` to `~/.config/xdg-terminals.list` restores a window per press. The other findings say what to change. Guided: applied after you confirm.
+For `single-instance`, when `/usr/bin/xdg-terminal-exec` is installed and resolves to `org.gnome.Ptyxis.desktop:new-window` in every installed session, the doctor sets `wm.program.terminal: /usr/bin/xdg-terminal-exec` in the `Xresources` of each installed session's user settings directory (`$XDG_CONFIG_HOME/regolith3` as the session models it, else `~/.config/regolith3`), once per distinct file, never in an administrator directory: the last plain `wm.program.terminal:` line is rewritten in place, otherwise the line is appended (the file is created when it is missing). When one of those files has preprocessor lines it leaves the change to you. Otherwise it explains that adding `org.gnome.Ptyxis.desktop:new-window` to `~/.config/xdg-terminals.list` restores a window per press. The other findings say what to change. Guided: applied after you confirm.
 
 ## Sources
 

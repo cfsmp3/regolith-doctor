@@ -123,6 +123,8 @@ session_checks! {
     /// SES-015: another display manager starts than the chosen one, or none.
     /// See `docs/checks/SES-015.md`.
     DisplayManagerStart = Ses 15, BOTH, ReportOnly, "The display manager that starts is not the one chosen, or none starts", dm::start;
+    /// SES-016: administrator settings the session cannot read.
+    UnreadableSettings = Ses 16, BOTH, ReportOnly, "Administrator settings cannot be read", ses::unreadable_settings;
     /// LNCH-001: programs not on the session's PATH. See
     /// `docs/checks/LNCH-001.md`.
     SessionPath = Lnch 1, BOTH, Guided, "Programs on the user's PATH are not on the session's PATH", launch::path, fixes: launch::path_fixes;
@@ -319,6 +321,7 @@ mod tests {
                 "SES-013",
                 "SES-014",
                 "SES-015",
+                "SES-016",
                 "LNCH-001",
                 "LNCH-002",
                 "LNCH-003",

@@ -205,6 +205,16 @@ impl Environment {
         desktops: &[String],
         named: bool,
     ) -> Result<Environment, FsError> {
+        Self::build_scopes(inputs, spec, desktops, named, true)
+    }
+
+    pub(super) fn build_scopes(
+        inputs: &Inputs,
+        spec: &Spec,
+        desktops: &[String],
+        named: bool,
+        window_manager: bool,
+    ) -> Result<Environment, FsError> {
         let fs = &inputs.fs;
         let home = inputs.home.as_deref();
         let mut base = BTreeMap::new();
@@ -337,9 +347,33 @@ impl Environment {
             base: &base,
         };
         let env_file = inputs.in_home(spec.env_file);
-        if let Some(path) = &env_file {
+        if window_manager && let Some(path) = &env_file {
             if let Some(bytes) = fs.read(path)? {
                 wm.env_file(path, &bytes);
+            }
+        }
+        if window_manager {
+            let layers =
+                super::settings::Layers::from_vars(spec.session, inputs.home.as_deref(), &session);
+            let wm_dir = super::settings::wm_dir(spec.session);
+            for (dir, _) in layers.priority().rev() {
+                let path = format!("{dir}/{wm_dir}/env");
+                if let Ok(Some(bytes)) = fs.read(&path) {
+                    for (line, name, value) in session_exports(&bytes) {
+                        if wm.vars.get(name).is_some_and(|var| {
+                            var.value.text() == Some(value)
+                                && var.last().and_then(Origin::at) == Some((&path, line))
+                        }) {
+                            continue;
+                        }
+                        wm.set(
+                            name,
+                            Value::Set(value.to_owned()),
+                            Origin::file(Layer::SessionScript, &path, Some(line)),
+                            false,
+                        );
+                    }
+                }
             }
         }
         if spec.kind == SessionType::Wayland {
@@ -393,6 +427,33 @@ impl Environment {
             ),
         }
     }
+}
+
+pub(crate) fn session_exports(bytes: &[u8]) -> impl Iterator<Item = (u32, &str, &str)> {
+    bytes
+        .split(|&byte| byte == b'\n')
+        .enumerate()
+        .filter_map(|(index, bytes)| {
+            let line = std::str::from_utf8(bytes).ok()?;
+            let (name, value) = line.split_once('=')?;
+            let mut chars = name.bytes();
+            if !chars
+                .next()
+                .is_some_and(|c| c.is_ascii_alphabetic() || c == b'_')
+                || !chars.all(|c| c.is_ascii_alphanumeric() || c == b'_')
+                || matches!(
+                    name,
+                    "BASHOPTS" | "BASH_VERSINFO" | "EUID" | "PPID" | "SHELLOPTS" | "UID"
+                )
+            {
+                return None;
+            }
+            let unquoted = ['\'', '"'].into_iter().find_map(|quote| {
+                let inner = value.strip_prefix(quote)?.strip_suffix(quote)?;
+                (!inner.contains(quote)).then_some(inner)
+            });
+            Some((index as u32 + 1, name, unquoted.unwrap_or(value)))
+        })
 }
 
 /// The profile files a session reads, in order.
@@ -838,6 +899,50 @@ mod tests {
         .dir("/etc/X11/Xsession.d")
         .dir("/home/u");
         tree
+    }
+
+    #[test]
+    fn window_manager_exports_follow_settings_priority_after_the_unit_environment_file() {
+        let tree = TempTree::new();
+        let unit = "/home/user/.config/regolith3/i3/env";
+        let weak = "/etc/weak/regolith3/i3/env";
+        let strong = "/etc/strong/regolith3/i3/env";
+        let user = "/home/user/settings/regolith3/i3/env";
+        tree.file(
+            "/home/user/.xsessionrc",
+            "export XDG_CONFIG_DIRS=/etc/strong:/etc/weak\nexport XDG_CONFIG_HOME=/home/user/settings\n",
+        )
+        .dir("/etc/X11/Xsession.d")
+        .file(unit, "GTK_THEME=unit\nUNIT_ONLY=kept\n")
+        .file(weak, "GTK_THEME=weak\nADMIN_SETTING=weak\n")
+        .file(strong, "GTK_THEME=strong\nADMIN_SETTING=strong\n")
+        .file(
+            user,
+            b"# settings\nGTK_THEME='My Theme'\nLITERAL=\"$HOME/bin\"\nexport SKIPPED=1\nUID=42\nINVALID=\xff\n",
+        );
+        let inputs = read_inputs(&tree, Some("/home/user"));
+        let env = Environment::build(&inputs, &SPECS[0], &[], true).unwrap();
+        assert_eq!(env.session_value("GTK_THEME"), None);
+        let wm = &env.window_manager;
+        assert_eq!(value(wm, "UNIT_ONLY"), Some(Some("kept")));
+        assert_eq!(value(wm, "ADMIN_SETTING"), Some(Some("strong")));
+        assert_eq!(value(wm, "GTK_THEME"), Some(Some("My Theme")));
+        assert_eq!(value(wm, "LITERAL"), Some(Some("$HOME/bin")));
+        for name in ["SKIPPED", "UID", "INVALID"] {
+            assert_eq!(value(wm, name), None, "{name}");
+        }
+        assert_eq!(
+            origins(wm, "GTK_THEME"),
+            [file(Layer::SessionScript, user, Some(2))]
+        );
+        assert_eq!(
+            origins(wm, "ADMIN_SETTING"),
+            [file(Layer::SessionScript, strong, Some(2))]
+        );
+        assert_eq!(
+            origins(wm, "UNIT_ONLY"),
+            [file(Layer::EnvFile, unit, Some(2))]
+        );
     }
 
     #[test]

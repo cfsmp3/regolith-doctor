@@ -140,6 +140,16 @@ impl Collector<'_> {
         {
             return;
         }
+        let (fix, edits) = if self.facts.administrator(sessions, path) {
+            (
+                String::from(
+                    "Put the needed settings or a corrected include in your user layer's Xresources. Ask the administrator to repair this file.",
+                ),
+                None,
+            )
+        } else {
+            (fix, edits)
+        };
         let class = if edits.is_some() {
             FixClass::Auto
         } else {

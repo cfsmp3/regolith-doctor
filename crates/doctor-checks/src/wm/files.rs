@@ -351,10 +351,10 @@ pub(super) fn never_read(cx: &Context, facts: &Facts) -> Vec<Proposal> {
         }
     }
     for config in &facts.configs {
-        let Some(root) = config.root.as_ref().filter(|r| r.user) else {
+        let wm = Wm::of(config.session);
+        let Some(root) = config.root.as_ref().filter(|r| r.path != packaged_root(wm)) else {
             continue;
         };
-        let wm = Wm::of(config.session);
         let packaged = world.config_from(&cx.fs, config.session, &packaged_root(wm));
         let read: Vec<&str> = config.files.iter().map(|f| f.path.as_str()).collect();
         let dropped: Vec<&File> = packaged
@@ -369,8 +369,9 @@ pub(super) fn never_read(cx: &Context, facts: &Facts) -> Vec<Proposal> {
             NeverRead::ID,
             Severity::Warning,
             format!(
-                "the {} session reads the user root configuration {}, which leaves out {} shipped partial(s) that {} would load",
+                "the {} session reads the {} root configuration {}, which leaves out {} shipped partial(s) that {} would load",
                 session_name(config.session),
+                if root.user { "user" } else { "administrator" },
                 root.path,
                 dropped.len(),
                 packaged_root(wm)
@@ -383,7 +384,11 @@ pub(super) fn never_read(cx: &Context, facts: &Facts) -> Vec<Proposal> {
         }
         findings.push(finding.with_fix(
             FixClass::ReportOnly,
-            "Remove the user root configuration and put your changes into partials under ~/.config/regolith3, or include the shipped folders from it.",
+            if root.user {
+                "Remove the user root configuration and put your changes into partials under ~/.config/regolith3, or include the shipped folders from it."
+            } else {
+                "Ask the administrator to include the shipped folders, or select a configuration from your user layer that includes them."
+            },
         ));
     }
     if !world.installed.is_empty() {

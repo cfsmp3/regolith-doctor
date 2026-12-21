@@ -147,7 +147,10 @@ pub(super) fn fixes(cx: &Context) -> Result<Vec<Proposal>, CheckError> {
             proposals.push(proposal(f, None));
             continue;
         }
-        let edits = if facts.in_home(&path) {
+        let administrator = facts.administrator(&sessions, &path);
+        let edits = if administrator {
+            facts.overrides(&sessions, &[(&key, &format!("{number}:{shown}"))])
+        } else if facts.in_home(&path) {
             sources.get(&path).and_then(|source| {
                 let start = value_start(source, line, key.as_bytes())?;
                 Some(vec![splice(
@@ -163,7 +166,11 @@ pub(super) fn fixes(cx: &Context) -> Result<Vec<Proposal>, CheckError> {
         let (class, fix) = if edits.is_some() {
             (
                 FixClass::Guided,
-                format!("Start the name with `{number}:`."),
+                if administrator {
+                    format!("Set `{key}: {number}:{shown}` in the user layer's Xresources.")
+                } else {
+                    format!("Start the name with `{number}:`.")
+                },
             )
         } else {
             (

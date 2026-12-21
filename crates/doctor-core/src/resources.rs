@@ -1,8 +1,8 @@
 //! Resource values and XKB environment variables, read literally from
 //! files.
 //!
-//! - A resource comes from a `name: value` line of the user's
-//!   `~/.config/regolith3/Xresources`: the name starts in the first column
+//! - A resource comes from a `name: value` line of a settings layer's
+//!   `Xresources`: the name starts in the first column
 //!   and runs up to the first colon, with no blank in it; the value is the
 //!   rest of the line without the spaces and tabs around it. The last line
 //!   naming a key wins. Nothing is preprocessed: lines of any other form,
@@ -13,12 +13,15 @@
 //!   not the quote inside), from the user's `~/.config/regolith3/sway/env`,
 //!   then `~/.config/environment.d/*.conf` (files by the byte order of their
 //!   names, dotfiles skipped, a later file beating an earlier one), then
-//!   `/etc/environment`. Within a file the last line wins. No variable of
-//!   the doctor's own environment is consulted.
+//!   `/etc/environment`. The session script's layered exports apply after
+//!   these reads. Within a file the last line wins. No variable of the
+//!   doctor's own environment is consulted.
 
 use std::collections::BTreeMap;
 
+use crate::Session;
 use crate::rootfs::{FileKind, FsError, RootFs};
+use crate::session::settings::{Layer, Layers};
 
 /// The user's resource file, relative to the home.
 pub const XRESOURCES: &str = ".config/regolith3/Xresources";
@@ -40,6 +43,8 @@ pub struct Assignment {
     pub path: String,
     /// Its line, counted from 1.
     pub line: u32,
+    /// The settings layer of a literal resource, if any.
+    pub layer: Option<Layer>,
 }
 
 /// The resources of one home.
@@ -49,28 +54,33 @@ pub struct Resources {
 }
 
 impl Resources {
-    /// Reads `<home>/.config/regolith3/Xresources`; no home or no file
-    /// gives no resources.
+    /// Reads i3's literal settings from the inspected root and home.
     pub fn load(fs: &RootFs, home: Option<&str>) -> Result<Resources, FsError> {
+        let home = home.map(crate::xres::session::HomeFiles::new);
+        Self::load_layers(fs, &Layers::for_home(fs, home.as_ref(), Session::I3))
+    }
+
+    /// Reads literal resources for one session, weakest layer first.
+    pub fn load_layers(fs: &RootFs, layers: &Layers) -> Result<Resources, FsError> {
         let mut values = BTreeMap::new();
-        let Some(home) = home else {
-            return Ok(Resources { values });
-        };
-        let path = format!("{}/{XRESOURCES}", home.trim_end_matches('/'));
-        let Some(bytes) = read_file(fs, &path)? else {
-            return Ok(Resources { values });
-        };
-        let text = String::from_utf8_lossy(&bytes);
-        for (index, line) in text.split('\n').enumerate() {
-            if let Some((name, value)) = resource_line(line) {
-                values.insert(
-                    name.to_owned(),
-                    Assignment {
-                        value: value.to_owned(),
-                        path: path.clone(),
-                        line: index as u32 + 1,
-                    },
-                );
+        for (dir, layer) in layers.priority().rev() {
+            let path = format!("{dir}/Xresources");
+            let Ok(Some(bytes)) = read_file(fs, &path) else {
+                continue;
+            };
+            let text = String::from_utf8_lossy(&bytes);
+            for (index, line) in text.split('\n').enumerate() {
+                if let Some((name, value)) = resource_line(line) {
+                    values.insert(
+                        name.to_owned(),
+                        Assignment {
+                            value: value.to_owned(),
+                            path: path.clone(),
+                            line: index as u32 + 1,
+                            layer: Some(layer.clone()),
+                        },
+                    );
+                }
             }
         }
         Ok(Resources { values })
@@ -152,6 +162,27 @@ pub fn xkb_environment(
             }
         }
     }
+    let home = home.map(crate::xres::session::HomeFiles::new);
+    let layers = Layers::for_home(fs, home.as_ref(), Session::Sway);
+    for (dir, layer) in layers.priority().rev() {
+        let path = format!("{dir}/sway/env");
+        let Ok(Some(bytes)) = read_file(fs, &path) else {
+            continue;
+        };
+        for (line, name, value) in crate::session::env::session_exports(&bytes) {
+            if let Some(&variable) = XKB_VARIABLES.iter().find(|&&variable| name == variable) {
+                found.insert(
+                    variable,
+                    Assignment {
+                        value: value.to_owned(),
+                        path: path.clone(),
+                        line,
+                        layer: Some(layer.clone()),
+                    },
+                );
+            }
+        }
+    }
     Ok(found)
 }
 
@@ -172,6 +203,7 @@ pub fn assignments(fs: &RootFs, path: &str) -> Result<BTreeMap<String, Assignmen
                     value: value.to_owned(),
                     path: path.to_owned(),
                     line: index as u32 + 1,
+                    layer: None,
                 },
             );
         }

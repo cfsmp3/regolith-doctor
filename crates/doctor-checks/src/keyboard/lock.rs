@@ -84,7 +84,7 @@ fn lock_program(
     let Some(command) = config.variable(resource) else {
         return Ok(());
     };
-    let source: Option<Evidence> = match desktop.resources.get(resource) {
+    let source: Option<Evidence> = match desktop.resources(session).get(resource) {
         Some(line) => Some(at(
             &line.path,
             Some(line.line),

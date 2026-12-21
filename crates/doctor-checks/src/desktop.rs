@@ -100,8 +100,8 @@ pub(crate) struct Desktop<'a> {
     pub cx: &'a Context,
     /// The home directory inside the root, if there is one.
     pub home: Option<String>,
-    /// The resource values of the home.
-    pub resources: Resources,
+    /// Literal resource values of each session.
+    resources: [Resources; 2],
     /// Both sessions, i3 first.
     pub sessions: Vec<SessionInfo>,
     /// dpkg's status, read when first needed, so that a system without a
@@ -121,7 +121,16 @@ impl<'a> Desktop<'a> {
             .map(|h| h.to_string_lossy().trim_end_matches('/').to_owned());
         Ok(Desktop {
             cx,
-            resources: Resources::load(&cx.fs, home.as_deref())?,
+            resources: [
+                Resources::load_layers(
+                    &cx.fs,
+                    &doctor_core::session::settings::Layers::for_context(cx, Session::I3),
+                )?,
+                Resources::load_layers(
+                    &cx.fs,
+                    &doctor_core::session::settings::Layers::for_context(cx, Session::Sway),
+                )?,
+            ],
             sessions: sessions(&cx.fs)?,
             status: OnceCell::new(),
             owners: None,
@@ -142,6 +151,10 @@ impl<'a> Desktop<'a> {
 
     pub(crate) fn home(&self) -> Option<&str> {
         self.home.as_deref()
+    }
+
+    pub(crate) fn resources(&self, session: Session) -> &Resources {
+        &self.resources[usize::from(session == Session::Sway)]
     }
 
     /// Whether a session is installed.

@@ -35,6 +35,34 @@ fn context(t: &TempTree) -> Context {
     cx
 }
 
+#[test]
+fn wrong_administrator_values_append_user_overrides() {
+    let t = tree();
+    let path = "/etc/xdg/regolith3/Xresources";
+    t.file(path, "wm.palette: tomato\nwm.count:\n");
+    t.file(
+        "/etc/regolith/i3/config",
+        "set_from_resource $palette wm.palette #ff0000\nset_from_resource $count wm.count 3\n",
+    );
+    let proposals = WrongType.fixes(&context(&t)).unwrap();
+    assert_eq!(proposals.len(), 2);
+    for (proposal, line) in proposals
+        .iter()
+        .zip(["wm.count: 3\n", "wm.palette: #ff0000\n"])
+    {
+        assert_eq!(proposal.finding.evidence[0].path.as_deref(), Some(path));
+        assert_eq!(
+            proposal.repair,
+            Repair::Edits(vec![FileEdit {
+                path: USER.to_owned(),
+                edit: Edit::Append {
+                    line: line.as_bytes().to_vec()
+                },
+            }])
+        );
+    }
+}
+
 /// The findings of a check, each as text.
 fn found(check: &dyn Check, t: &TempTree) -> Vec<String> {
     check
@@ -72,6 +100,148 @@ fn messy() -> TempTree {
     let t = tree();
     t.file(USER, MESSY).file(XRESOURCES, "wm.gaps: 9\n");
     t
+}
+
+#[test]
+fn a_renamed_administrator_key_appends_both_names_to_each_user_layer() {
+    let t = tree();
+    let path = "/etc/xdg/regolith3/Xresources";
+    let i3 = "/home/user/.config-i3/regolith3/Xresources";
+    let sway = "/home/user/.config-sway/regolith3/Xresources";
+    t.file(path, "regolith.clamshell.action: suspend\n")
+        .file(
+            "/home/user/.xsessionrc",
+            "export XDG_CONFIG_HOME=/home/user/.config-i3\n",
+        )
+        .file(
+            "/home/user/.profile",
+            "export XDG_CONFIG_HOME=/home/user/.config-sway\n",
+        )
+        .dir("/etc/X11/Xsession.d");
+    let fixes = RenamedKey.fixes(&context(&t)).unwrap();
+    assert_eq!(fixes.len(), 1, "{fixes:#?}");
+    assert_eq!(fixes[0].finding.evidence[0].path.as_deref(), Some(path));
+    assert_eq!(fixes[0].finding.fixes[0].class, FixClass::Guided);
+    let edits = [i3, sway]
+        .into_iter()
+        .flat_map(|path| {
+            [
+                "wm.lidclose.action.battery: suspend\n",
+                "wm.lidclose.action.power: suspend\n",
+            ]
+            .map(|line| FileEdit {
+                path: path.into(),
+                edit: Edit::Append {
+                    line: line.as_bytes().to_vec(),
+                },
+            })
+        })
+        .collect();
+    assert_eq!(fixes[0].repair, Repair::Edits(edits));
+}
+
+#[test]
+fn invalid_administrator_values_without_defaults_are_report_only() {
+    let t = tree();
+    let path = "/etc/xdg/regolith3/Xresources";
+    t.file(
+        path,
+        "gnome.terminal.background-transparency-percent: wide\n",
+    );
+    let fixes = WrongType.fixes(&context(&t)).unwrap();
+    assert_eq!(fixes.len(), 1, "{fixes:#?}");
+    let finding = &fixes[0].finding;
+    assert_eq!(finding.sessions, [Session::I3, Session::Sway]);
+    assert_eq!(finding.evidence[0].path.as_deref(), Some(path));
+    assert_eq!(finding.fixes[0].class, FixClass::ReportOnly);
+    assert!(finding.fixes[0].summary.contains("user layer's Xresources"));
+    assert_eq!(fixes[0].repair, Repair::None);
+}
+
+#[test]
+fn administrator_resource_repairs_append_corrected_values_to_the_user_file() {
+    let t = tree();
+    let path = "/etc/xdg/regolith3/Xresources";
+    t.file(
+        path,
+        "wm.gpas: 8\nwm.workspace.01.key: \"F13\"\nwm.workspace.01.name: web\nregolith.wallpaper.file: $HOME/pictures/lake.jpg\n",
+    )
+    .file("/home/user/pictures/lake.jpg", "")
+    .file("/usr/share/regolith-look/default/root", "regolith.look: default\n");
+    for wm in ["i3", "sway"] {
+        t.file(
+            &format!("/etc/regolith/{wm}/config"),
+            "set_from_resource $gaps wm.gaps 8\n\
+             set_from_resource $ws1 wm.workspace.01.name 1: main\n\
+             set_from_resource $key1 wm.workspace.01.key 1\n\
+             bindsym Mod4+$key1 workspace $ws1\n",
+        );
+    }
+    let cx = context(&t);
+    assert_eq!(
+        unread_key_lines(&cx),
+        [
+            (Session::I3, path.to_owned(), 1),
+            (Session::Sway, path.to_owned(), 1)
+        ]
+        .into(),
+    );
+    for (check, line) in [
+        (&UnknownKey as &dyn Check, "wm.gaps: 8\n"),
+        (&WrongType, "wm.workspace.01.key: F13\n"),
+        (&WorkspaceName, "wm.workspace.01.name: 1:web\n"),
+        (
+            &LookProblem,
+            "regolith.wallpaper.file: ~/pictures/lake.jpg\n",
+        ),
+    ] {
+        let fixes = check.fixes(&cx).unwrap();
+        assert_eq!(fixes.len(), 1, "{fixes:#?}");
+        let fix = &fixes[0];
+        assert_eq!(fix.finding.sessions, [Session::I3, Session::Sway]);
+        assert_eq!(fix.finding.evidence[0].path.as_deref(), Some(path));
+        assert_eq!(fix.finding.fixes[0].class, FixClass::Guided);
+        assert_eq!(
+            fix.repair,
+            Repair::Edits(vec![FileEdit {
+                path: USER.into(),
+                edit: Edit::Append {
+                    line: line.as_bytes().to_vec(),
+                },
+            }])
+        );
+    }
+}
+
+#[test]
+fn mangled_administrator_lines_are_report_only() {
+    let t = tree();
+    let path = "/etc/xdg/regolith3/Xresources";
+    t.file(path, "## site settings\n");
+    let fixes = Mangled.fixes(&context(&t)).unwrap();
+    assert_eq!(fixes.len(), 1, "{fixes:#?}");
+    let finding = &fixes[0].finding;
+    assert_eq!(finding.evidence[0].path.as_deref(), Some(path));
+    assert_eq!(finding.evidence[0].line, Some(1));
+    assert_eq!(finding.fixes[0].class, FixClass::ReportOnly);
+    assert!(finding.fixes[0].summary.contains("Ask the administrator"));
+    assert_eq!(fixes[0].repair, Repair::None);
+}
+
+#[test]
+fn invalid_utf8_in_administrator_resources_is_reported_for_sway() {
+    let t = tree();
+    let path = "/etc/xdg/regolith3/Xresources";
+    t.file(path, b"wm.gaps: 8\nwm.bar.font: Sans\xff\n");
+    let fixes = Mangled.fixes(&context(&t)).unwrap();
+    assert_eq!(fixes.len(), 1, "{fixes:#?}");
+    let finding = &fixes[0].finding;
+    assert_eq!(finding.sessions, [Session::Sway]);
+    assert_eq!(finding.evidence[0].path.as_deref(), Some(path));
+    assert_eq!(finding.evidence[0].line, Some(2));
+    assert!(finding.message.contains("sway drops every setting"));
+    assert_eq!(finding.fixes[0].class, FixClass::ReportOnly);
+    assert_eq!(fixes[0].repair, Repair::None);
 }
 
 #[test]
@@ -167,6 +337,9 @@ fn lines_of_keys_regolith_never_reads_draw_no_mangling_warning() {
 #[test]
 fn renamed_unknown_and_mistyped_keys() {
     let t = messy();
+    // The preprocessing error is exercised by the mangling check. The
+    // other checks require the file's definitions to reach the session.
+    t.file("/home/user/.config/regolith3/missing-file", "");
     let renamed = RenamedKey.fixes(&context(&t)).unwrap();
     assert_eq!(
         renamed
@@ -266,12 +439,12 @@ fn includes_home_paths_bytes_sway_drops_and_lines_outside_the_home() {
         fixes[0].repair,
         splices(&[(USER, 152..157, b"$HOME", b"/home/user")])
     );
-    // sway drops ~/.Xresources whole; for i3, the file the user file
-    // includes sets wm.gaps again later.
+    // Sway drops the invalid UTF-8 home file. For i3 it stays in effect
+    // because the user layer's failed include discards that entire layer file.
     assert_eq!(
         found(&XresourcesKeys, &t),
         [format!(
-            "Warning `wm.gaps` in ~/.Xresources does nothing: /etc/xres-extra:2 loads later and sets it again\n  at {XRESOURCES}:1 wm.gaps\n  fix ReportOnly: Move the line to ~/.config/regolith3/Xresources, which is where Regolith settings belong."
+            "Info `wm.gaps` is set in ~/.Xresources, which loads first and is easy to forget\n  at {XRESOURCES}:1 wm.gaps\n  fix ReportOnly: Move the line to ~/.config/regolith3/Xresources, which is where Regolith settings belong."
         )]
     );
     // One fix joins all three lines.
@@ -582,7 +755,7 @@ fn look_settings_that_load_another_look_or_none() {
         ),
         (
             "/usr/share/regolith-look/empty",
-            "Error `regolith.look.path` names /usr/share/regolith-look/empty, a folder without a `root` file, so no look loads at all",
+            "Warning `regolith.look.path` names /usr/share/regolith-look/empty, a folder without a readable `root` file, so the default look loads instead",
             "Install the look with `sudo apt install regolith-look-empty`, or choose an installed one with `regolith-look set <name>`.",
         ),
     ];

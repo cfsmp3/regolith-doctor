@@ -5,7 +5,8 @@ use std::ops::Range;
 
 use doctor_core::fix::{Edit, FileEdit, Proposal, Repair};
 use doctor_core::session::env::{Layer, Scope};
-use doctor_core::session::{Spec, envd, join};
+use doctor_core::session::settings::{Layers, wm_dir};
+use doctor_core::session::{envd, join};
 use doctor_core::{CheckError, Evidence, Finding, FixClass, Session, Severity};
 
 use super::{
@@ -61,11 +62,11 @@ impl Class {
     }
 
     /// The session's environment file a line of this class belongs in.
-    fn destination(self) -> Option<&'static str> {
+    fn destination(self) -> Option<Session> {
         match self {
             Class::Identity => None,
-            Class::WaylandOnly => Spec::of(Session::Sway).map(|s| s.env_file),
-            Class::X11Only => Spec::of(Session::I3).map(|s| s.env_file),
+            Class::WaylandOnly => Some(Session::Sway),
+            Class::X11Only => Some(Session::I3),
         }
     }
 }
@@ -305,10 +306,16 @@ pub(super) fn override_fixes(world: &World) -> Result<Vec<Proposal>, CheckError>
         };
         let evidence =
             vec![at(&cause.entry, Some(line)).with_note(format!("{name}={}", cause.value))];
-        let destination = cause
-            .class
-            .destination()
-            .and_then(|rel| world.inputs.in_home(rel));
+        let destination = cause.class.destination().and_then(|session| {
+            let model = world
+                .models
+                .iter()
+                .find(|model| model.spec.session == session);
+            let empty = Default::default();
+            let vars = model.map_or(&empty, |model| &model.env.session);
+            Layers::from_vars(session, world.inputs.home.as_deref(), vars)
+                .user_path(&format!("{}/env", wm_dir(session)))
+        });
         let movable = match &cause.step {
             Some(step) => {
                 let bytes = fs.read(&path)?.unwrap_or_default();

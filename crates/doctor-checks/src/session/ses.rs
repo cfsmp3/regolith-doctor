@@ -467,12 +467,71 @@ pub(super) fn accounts(world: &World) -> Result<Vec<Finding>, CheckError> {
     Ok(out)
 }
 
-/// Where the session writes its state, under the home.
-const STATE: [&str; 3] = [
-    ".config/regolith3",
-    ".config/regolith3/flags",
-    ".config/regolith3/kanshi/profiles",
-];
+/// SES-016.
+pub(super) fn unreadable_settings(world: &World) -> Result<Vec<Finding>, CheckError> {
+    use super::UnreadableSettings;
+    use doctor_core::FsError;
+    use doctor_core::session::settings::{Layer, Layers, wm_dir};
+    use std::io::ErrorKind::PermissionDenied;
+
+    let fs = &world.inputs.fs;
+    let mut problems = std::collections::BTreeMap::<_, Vec<_>>::new();
+    let cannot_enter = |dir: &str| {
+        fs.kind(dir).ok() == Some(FileKind::Dir)
+            && fs
+                .canonical(dir)
+                .ok()
+                .flatten()
+                .and_then(|path| fs.host_path(path).ok())
+                .is_some_and(|host| {
+                    std::fs::metadata(host.join("."))
+                        .is_err_and(|error| error.kind() == PermissionDenied)
+                })
+    };
+    for model in &world.models {
+        let session = model.spec.session;
+        let layers = Layers::from_vars(session, world.inputs.home.as_deref(), &model.env.session);
+        for dir in layers.administrators {
+            let wm = format!("{dir}/{}", wm_dir(session));
+            let mut record = |path: String| {
+                problems
+                    .entry((dir.clone(), path))
+                    .or_default()
+                    .push(session);
+            };
+            if cannot_enter(&dir) {
+                record(dir.clone());
+                continue;
+            }
+            if cannot_enter(&wm) {
+                record(wm.clone());
+            } else {
+                for name in ["config", "env"] {
+                    let path = format!("{wm}/{name}");
+                    if matches!(fs.open(&path), Err(FsError::Io { source, .. }) if source.kind() == PermissionDenied)
+                    {
+                        record(path);
+                    }
+                }
+            }
+            let path = format!("{dir}/Xresources");
+            if matches!(fs.open(&path), Err(FsError::Io { source, .. }) if source.kind() == PermissionDenied)
+            {
+                record(path);
+            }
+        }
+    }
+    Ok(problems.into_iter().map(|((dir, path), sessions)| {
+        let mut evidence = Evidence::file(&path);
+        evidence.layer = Some(Layer::Administrator(dir).to_string());
+        finding(
+            UnreadableSettings::ID, Severity::Warning, &sessions,
+            format!("The session cannot read administrator settings at {path}"),
+            vec![evidence], UnreadableSettings::FIX_CLASS,
+            format!("Ask an administrator to make {path} accessible. You can override the setting in your own user layer."),
+        )
+    }).collect())
+}
 
 /// Where a linked state folder ends up.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -538,9 +597,27 @@ pub(super) fn linked_state(world: &World) -> Result<Vec<Finding>, CheckError> {
     // One finding per link and repository, naming the outermost state
     // folder it covers.
     let mut found: Vec<(String, Repository, String, String)> = Vec::new();
-    for rel in STATE {
-        let path = join(home, rel);
-        let Some(link) = link_below(fs, home, &path)? else {
+    let mut state = vec![join(home, ".config/regolith3")];
+    for model in &world.models {
+        let layers = doctor_core::session::settings::Layers::from_vars(
+            model.spec.session,
+            Some(home),
+            &model.env.session,
+        );
+        if let Some(path) = layers.user_path("flags") {
+            if !state.contains(&path) {
+                state.push(path);
+            }
+        }
+    }
+    state.push(join(home, ".config/regolith3/kanshi/profiles"));
+    for path in state {
+        let boundary = if path.starts_with(&join(home, "")) {
+            home
+        } else {
+            "/"
+        };
+        let Some(link) = link_below(fs, boundary, &path)? else {
             continue;
         };
         let Some(target) = fs.canonical(&path)? else {
@@ -1104,6 +1181,67 @@ mod tests {
     use super::*;
 
     const MACHINE: &str = "9c3b3d5554084989a752c32291c948bd";
+
+    #[test]
+    fn unreadable_settings_reports_files_and_unsearchable_subdirectories() {
+        use crate::session::UnreadableSettings;
+
+        let tree = TempTree::new();
+        let layer = "/etc/xdg/regolith3";
+        let resources = format!("{layer}/Xresources");
+        let config = format!("{layer}/i3/config");
+        let env = format!("{layer}/i3/env");
+        let sway = format!("{layer}/sway");
+        let x11_layer = "/etc/xdg/xdg-regolith-x11/regolith3";
+        tree.file(
+            "/usr/share/xsessions/regolith-x11.desktop",
+            "[Desktop Entry]\n",
+        );
+        tree.file(
+            "/usr/share/wayland-sessions/regolith-wayland.desktop",
+            "[Desktop Entry]\n",
+        );
+        tree.file(
+            "/var/lib/dpkg/status",
+            "Package: regolith-session-flashback\nStatus: install ok installed\nArchitecture: all\nVersion: 1\n\nPackage: regolith-session-sway\nStatus: install ok installed\nArchitecture: all\nVersion: 1\n",
+        );
+        tree.file(&resources, "wm.gaps: 1\n");
+        tree.file(&config, "");
+        tree.file(&env, "GTK_THEME=Adwaita\n");
+        tree.file(&format!("{x11_layer}/Xresources"), "wm.gaps: 2\n");
+        tree.dir(&sway);
+        let locked = [resources.as_str(), &config, &env, &sway, x11_layer];
+        for path in locked {
+            std::fs::set_permissions(tree.path(path), std::fs::Permissions::from_mode(0o000))
+                .unwrap();
+        }
+        let cx = Context::new(RootFs::new(tree.root()).unwrap());
+        let findings = UnreadableSettings.run(&cx).unwrap();
+        for path in locked {
+            std::fs::set_permissions(tree.path(path), std::fs::Permissions::from_mode(0o700))
+                .unwrap();
+        }
+        let both = &[Session::I3, Session::Sway][..];
+        let i3 = &[Session::I3][..];
+        let sway_session = &[Session::Sway][..];
+        let expected = [
+            (locked[0], both, layer),
+            (locked[1], i3, layer),
+            (locked[2], i3, layer),
+            (locked[3], sway_session, layer),
+            (x11_layer, i3, x11_layer),
+        ];
+        assert_eq!(findings.len(), expected.len(), "{findings:#?}");
+        for (finding, (path, sessions, dir)) in findings.iter().zip(expected) {
+            assert_eq!(finding.severity, Severity::Warning);
+            assert_eq!(finding.sessions, sessions);
+            assert_eq!(finding.evidence[0].path.as_deref(), Some(path));
+            assert_eq!(
+                finding.evidence[0].layer,
+                Some(format!("administrator {dir}"))
+            );
+        }
+    }
 
     /// The i3 partial regolith-wm-config ships to start the compositor.
     const COMPOSITOR_PARTIAL: &str = "set_from_resource $wm.program.compositor wm.program.compositor /usr/share/regolith-compositor/init\nexec_always --no-startup-id regolith-compositor-stop-replaced; $wm.program.compositor\n";

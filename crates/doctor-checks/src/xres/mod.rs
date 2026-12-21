@@ -19,6 +19,7 @@ use std::rc::Rc;
 
 use doctor_core::fix::{Edit, FileEdit, Proposal, Repair};
 use doctor_core::registry::installed_sessions;
+use doctor_core::session::settings::{Layer, Layers};
 use doctor_core::xres::catalogue::{self, Reader};
 use doctor_core::xres::db::Definition;
 use doctor_core::xres::lex::Source;
@@ -163,8 +164,18 @@ impl Facts {
             .and_then(|h| h.to_str())
             .map(HomeFiles::new);
         Ok(Some(Facts {
-            i3: session::resolve(&cx.fs, home.as_ref(), Session::I3),
-            sway: session::resolve(&cx.fs, home.as_ref(), Session::Sway),
+            i3: session::resolve_in(
+                &cx.fs,
+                home.as_ref(),
+                Session::I3,
+                &Layers::for_context(cx, Session::I3),
+            ),
+            sway: session::resolve_in(
+                &cx.fs,
+                home.as_ref(),
+                Session::Sway,
+                &Layers::for_context(cx, Session::Sway),
+            ),
             home,
         }))
     }
@@ -180,6 +191,44 @@ impl Facts {
     /// Whether a path lies in the home directory.
     pub fn in_home(&self, path: &str) -> bool {
         self.home.as_ref().is_some_and(|h| h.contains(path))
+            || SESSIONS
+                .iter()
+                .any(|&s| self.session(s).layers.layer_of(path).is_some())
+    }
+
+    /// Whether any affected session reads this as administrator settings.
+    pub fn administrator(&self, sessions: &[Session], path: &str) -> bool {
+        sessions.iter().any(|&session| {
+            matches!(
+                self.session(session).layers.layer_of(path),
+                Some(Layer::Administrator(_))
+            )
+        })
+    }
+
+    /// Append the corrected values to each affected session's user layer.
+    pub fn overrides(
+        &self,
+        sessions: &[Session],
+        settings: &[(&str, &str)],
+    ) -> Option<Vec<FileEdit>> {
+        let mut paths = std::collections::BTreeSet::new();
+        let mut edits = Vec::new();
+        for &session in sessions {
+            let layers = &self.session(session).layers;
+            let path = layers.user_path("Xresources")?;
+            if paths.insert(path.clone()) {
+                for &(key, value) in settings {
+                    edits.push(FileEdit {
+                        path: path.clone(),
+                        edit: Edit::Append {
+                            line: format!("{key}: {value}\n").into_bytes(),
+                        },
+                    });
+                }
+            }
+        }
+        (!edits.is_empty()).then_some(edits)
     }
 
     /// The merges of the home's own resource files (`~/.Xresources` and
@@ -187,7 +236,8 @@ impl Facts {
     pub fn home_merges(&self, session: Session) -> impl Iterator<Item = &Merge> {
         let home = self.home.as_ref();
         self.session(session).merges.iter().filter(move |m| {
-            home.is_some_and(|h| m.path == h.xresources() || m.path == h.user_file())
+            m.layer.is_some() && m.path.ends_with("/Xresources")
+                || home.is_some_and(|h| m.path == h.xresources())
         })
     }
 
@@ -196,6 +246,9 @@ impl Facts {
     pub fn home_definitions(&self, session: Session) -> Vec<&Definition> {
         let mut seen: Vec<&Definition> = Vec::new();
         for merge in self.home_merges(session) {
+            if merge.layer.is_some() && merge.output.fatal.is_some() {
+                continue;
+            }
             for def in &merge.parsed.definitions {
                 if self.in_home(&def.path) && !seen.contains(&def) {
                     seen.push(def);

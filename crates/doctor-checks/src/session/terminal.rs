@@ -27,6 +27,7 @@ use std::collections::BTreeSet;
 use doctor_core::fix::{Edit, FileEdit, Proposal, Repair};
 use doctor_core::session::SessionType;
 use doctor_core::session::programs;
+use doctor_core::session::settings::Layers;
 use doctor_core::session::terminal::{
     self as resolver, Cause, Item, LaunchPath, Outcome, PathResult, Picked, RuleSet,
     SessionTerminals, Settled, Terminal,
@@ -188,8 +189,8 @@ fn undefined_items(script: &str, candidates: &[Picked]) -> Vec<Item> {
 
 /// The guided fix of `single-instance`, the same for every session.
 enum SingleFix {
-    /// Edit the user's Xresources file.
-    Edit(FileEdit, String),
+    /// Edit the user's Xresources file of each session's user layer.
+    Edit(Vec<FileEdit>, String),
     /// The fix applies, but the file has preprocessor lines.
     Declined(String),
     /// Advice only.
@@ -204,9 +205,28 @@ fn single_instance_fix(
     sessions: &[SessionTerminals],
 ) -> Result<SingleFix, CheckError> {
     let fs = &world.inputs.fs;
-    let Some(home) = world.inputs.home.as_deref().map(HomeFiles::new) else {
+    let home = world.inputs.home.as_deref().map(HomeFiles::new);
+    // Each session's user-layer Xresources, once per distinct file.
+    let mut paths: Vec<String> = Vec::new();
+    for s in sessions {
+        let empty = Default::default();
+        let vars = world
+            .models
+            .iter()
+            .find(|model| model.spec.session == s.session)
+            .map_or(&empty, |model| &model.env.session);
+        let Some(path) = Layers::from_vars(s.session, world.inputs.home.as_deref(), vars)
+            .user_path("Xresources")
+        else {
+            return Ok(SingleFix::Advice);
+        };
+        if !paths.contains(&path) {
+            paths.push(path);
+        }
+    }
+    if paths.is_empty() {
         return Ok(SingleFix::Advice);
-    };
+    }
     let installed = programs::executable(fs, HELPER_PATH)? == Some(true);
     let everywhere = !sessions.is_empty()
         && sessions.iter().all(|s| {
@@ -218,38 +238,48 @@ fn single_instance_fix(
     if !installed || !everywhere {
         return Ok(SingleFix::Advice);
     }
-    let path = home.user_file();
-    let shown = home.tilde(&path);
+    let shown = paths
+        .iter()
+        .map(|path| match &home {
+            Some(home) => home.tilde(path),
+            None => path.clone(),
+        })
+        .collect::<Vec<_>>()
+        .join(" and ");
     let line = format!("{}: {HELPER_PATH}", resolver::RESOURCE);
     let summary = format!(
         "Set `{line}` in {shown}: xdg-terminal-exec opens {}:{} in every session, a new window on each press. The change takes effect after `regolith-look refresh` and a window manager reload.",
         resolver::PTYXIS_ID,
         resolver::NEW_WINDOW
     );
-    let edit = match fs.read_to_string(&path)? {
-        Some(text) if text.lines().any(is_preprocessor) => {
-            return Ok(SingleFix::Declined(format!(
-                "{summary} The file has preprocessor lines, so the doctor leaves the change to you."
-            )));
-        }
-        Some(text) => match literals(&text)
-            .into_iter()
-            .rfind(|l| l.name == resolver::RESOURCE)
-        {
-            Some(literal) => Edit::Splice {
-                expect: text.as_bytes()[literal.span.clone()].to_vec(),
-                range: literal.span,
-                with: line.into_bytes(),
+    let mut edits = Vec::new();
+    for path in paths {
+        let edit = match fs.read_to_string(&path)? {
+            Some(text) if text.lines().any(is_preprocessor) => {
+                return Ok(SingleFix::Declined(format!(
+                    "{summary} The file has preprocessor lines, so the doctor leaves the change to you."
+                )));
+            }
+            Some(text) => match literals(&text)
+                .into_iter()
+                .rfind(|l| l.name == resolver::RESOURCE)
+            {
+                Some(literal) => Edit::Splice {
+                    expect: text.as_bytes()[literal.span.clone()].to_vec(),
+                    range: literal.span,
+                    with: line.clone().into_bytes(),
+                },
+                None => Edit::Append {
+                    line: format!("{line}\n").into_bytes(),
+                },
             },
             None => Edit::Append {
                 line: format!("{line}\n").into_bytes(),
             },
-        },
-        None => Edit::Append {
-            line: format!("{line}\n").into_bytes(),
-        },
-    };
-    Ok(SingleFix::Edit(FileEdit { path, edit }, summary))
+        };
+        edits.push(FileEdit { path, edit });
+    }
+    Ok(SingleFix::Edit(edits, summary))
 }
 
 /// `single-instance`: Super+Enter lands on plain Ptyxis.
@@ -283,9 +313,9 @@ fn single_instance(terminals: &SessionTerminals, fix: &SingleFix, out: &mut Vec<
         },
     );
     out.push(match fix {
-        SingleFix::Edit(edit, _) => Proposal {
+        SingleFix::Edit(edits, _) => Proposal {
             finding: found,
-            repair: Repair::Edits(vec![edit.clone()]),
+            repair: Repair::Edits(edits.clone()),
         },
         _ => Proposal::manual(found),
     });

@@ -132,7 +132,7 @@ pub(crate) fn blocklet_keys(cx: &Context) -> Result<BlockletKeys, CheckError> {
     for bytes in &files {
         keys.extend(blocklet::calls(bytes).into_iter().map(|c| c.key));
     }
-    if let Some(i3) = i3_bar(&cx.fs, &desktop.resources, desktop.home())? {
+    if let Some(i3) = i3_bar(&cx.fs, desktop.resources(Session::I3), desktop.home())? {
         let values = i3
             .bar
             .blocks

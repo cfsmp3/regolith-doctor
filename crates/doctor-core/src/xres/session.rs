@@ -7,10 +7,9 @@
 //!    Fedora, where `/etc/X11/Xresources` is one file, that file, without
 //!    the preprocessor, as its X login and the session script merge it;
 //! 2. `~/.Xresources`, when it exists;
-//! 3. `~/.config/regolith3/Xresources`, when it exists, with
-//!    `-I ~/.config/regolith3/Xresources.d`;
+//! 3. the layer files, weakest first, with the layer include directories;
 //! 4. the look's `root`, with the same `-I`, when it exists;
-//! 5. the user file again;
+//! 5. the layer files again, then the last numeric home or layer DPI;
 //! 6. then every entry whose line `name:<TAB>value` (valid UTF-8) matches
 //!    the regular expression `wm.workspace.` gets each `"` of its value
 //!    turned into `'`.
@@ -18,14 +17,14 @@
 //! The sway session (Wayland) merges, with trawld and `cpp`:
 //!
 //! 1. `~/.Xresources`, when it is a regular file;
-//! 2. twice: the user file, the look's `root`, the user file, each when it
+//! 2. twice: the layer files, the look's `root`, the layer files, each when it
 //!    is a regular file, with the same `-I`; the look is selected anew in
 //!    each pass from what has been merged so far;
 //! 3. then every key that contains `wm.workspace.` gets each `"` of its
 //!    value turned into `'`.
 //!
 //! The look is the folder `regolith.look.path` names when that is an
-//! existing directory (a relative path from the home, where the session
+//! directory with a readable root (a relative path from the home, where the session
 //! scripts run), otherwise the default look: the newest folder of
 //! `/usr/share/regolith-look` by birth time (by modification time when
 //! some folder has no birth time), or `/usr/share/regolith-look/default`
@@ -40,6 +39,7 @@ use super::db::{self, Database, Definition, Entry, Grammar, Parsed};
 use super::xrm;
 use crate::finding::Session;
 use crate::rootfs::{FileKind, RootFs};
+use crate::session::settings::{Layer, Layers, readable_file};
 
 /// The directory of the shipped looks.
 pub const LOOK_ROOT: &str = "/usr/share/regolith-look";
@@ -118,6 +118,8 @@ impl HomeFiles {
 pub struct Merge {
     /// The file, as a path inside the root.
     pub path: String,
+    /// The layer of a settings file, if it came from one.
+    pub layer: Option<Layer>,
     /// What the preprocessor made of it.
     pub output: Output,
     /// What the session's grammar made of that.
@@ -145,6 +147,8 @@ pub struct LookChoice {
 pub struct Resolved {
     /// The session.
     pub session: Session,
+    /// The modeled settings directories for this session.
+    pub layers: Layers,
     /// The database after the last step.
     pub db: Database,
     /// The files merged, in order.
@@ -190,11 +194,23 @@ impl Resolved {
 
 /// Resolves `session` for the tree `fs` with the given home.
 pub fn resolve(fs: &RootFs, home: Option<&HomeFiles>, session: Session) -> Resolved {
+    resolve_in(fs, home, session, &Layers::for_home(fs, home, session))
+}
+
+/// Resolves resources with the caller's already modeled settings directories.
+pub fn resolve_in(
+    fs: &RootFs,
+    home: Option<&HomeFiles>,
+    session: Session,
+    layers: &Layers,
+) -> Resolved {
     let mut resolver = Resolver {
         fs,
         home,
+        layers,
         resolved: Resolved {
             session,
+            layers: layers.clone(),
             db: Database::default(),
             merges: Vec::new(),
             looks: Vec::new(),
@@ -210,6 +226,7 @@ pub fn resolve(fs: &RootFs, home: Option<&HomeFiles>, session: Session) -> Resol
 struct Resolver<'a> {
     fs: &'a RootFs,
     home: Option<&'a HomeFiles>,
+    layers: &'a Layers,
     resolved: Resolved,
 }
 
@@ -219,9 +236,13 @@ impl Resolver<'_> {
     }
 
     fn options(&self, layout: Layout, with_include_dir: bool) -> Options {
-        let include_dirs = match (with_include_dir, self.home) {
-            (true, Some(home)) => vec![home.include_dir()],
-            _ => Vec::new(),
+        let include_dirs = if with_include_dir {
+            self.layers
+                .priority()
+                .map(|(dir, _)| format!("{dir}/Xresources.d"))
+                .collect()
+        } else {
+            Vec::new()
         };
         Options {
             layout,
@@ -238,28 +259,69 @@ impl Resolver<'_> {
         let Some(output) = cpp::preprocess(self.fs, path, options) else {
             return;
         };
-        self.merge_output(path, output, options.layout);
+        self.merge_output(path, output, options.layout, None, false);
     }
 
     /// Merges a file as `xrdb -nocpp` does.
     fn merge_unprocessed(&mut self, path: &str) {
         if let Some(output) = cpp::unprocessed(self.fs, path) {
-            self.merge_output(path, output, Layout::Logical);
+            self.merge_output(path, output, Layout::Logical, None, false);
         }
     }
 
-    fn merge_output(&mut self, path: &str, output: cpp::Output, layout: Layout) {
+    fn merge_output(
+        &mut self,
+        path: &str,
+        output: cpp::Output,
+        layout: Layout,
+        layer: Option<Layer>,
+        discard_on_failure: bool,
+    ) {
         let grammar = match layout {
             Layout::Logical => Grammar::Xrdb,
             Layout::Physical => Grammar::Trawl,
         };
         let parsed = db::parse(&output, grammar);
-        self.resolved.db.merge(&parsed.definitions);
+        if !discard_on_failure || output.fatal.is_none() {
+            self.resolved.db.merge(&parsed.definitions);
+        }
         self.resolved.merges.push(Merge {
             path: path.to_owned(),
+            layer,
             output,
             parsed,
         });
+    }
+
+    fn merge_layers(&mut self, options: &Options) {
+        for (dir, layer) in self.layers.priority().rev() {
+            let path = format!("{dir}/Xresources");
+            if let Some(output) = cpp::preprocess_layer(self.fs, &path, options) {
+                self.merge_output(&path, output, options.layout, Some(layer), true);
+            }
+        }
+    }
+
+    fn merge_look(
+        &mut self,
+        setting: Option<Definition>,
+        setting_path: Option<Vec<u8>>,
+        options: &Options,
+    ) {
+        let mut choice = self.choose_look(setting, setting_path);
+        if let Some(folder) = &choice.folder {
+            let root = format!("{}/root", folder.trim_end_matches('/'));
+            if let Some(output) = cpp::preprocess_layer(self.fs, &root, options) {
+                let layer = self.layers.priority().find_map(|(dir, layer)| {
+                    root.strip_prefix(dir)
+                        .filter(|suffix| suffix.starts_with("/looks/"))
+                        .map(|_| layer)
+                });
+                self.merge_output(&root, output, options.layout, layer, true);
+                choice.root = Some(root);
+            }
+        }
+        self.resolved.looks.push(choice);
     }
 
     fn i3(&mut self) {
@@ -285,29 +347,36 @@ impl Resolver<'_> {
                 self.merge(&home.xresources(), &plain);
             }
         }
-        let user = home
-            .as_ref()
-            .map(HomeFiles::user_file)
-            .filter(|p| self.kind(p) != FileKind::Missing);
-        if let Some(user) = &user {
-            self.merge(user, &with_dir);
-        }
+        self.merge_layers(&with_dir);
+        let home_path = home.as_ref().map(HomeFiles::xresources);
+        let dpi = self
+            .resolved
+            .merges
+            .iter()
+            .rev()
+            .filter(|merge| {
+                merge.output.fatal.is_none()
+                    && (merge.layer.is_some() || home_path.as_deref() == Some(merge.path.as_str()))
+            })
+            .filter_map(|merge| {
+                merge
+                    .parsed
+                    .definitions
+                    .iter()
+                    .rev()
+                    .find(|def| def.name == b"Xft.dpi")
+            })
+            .find(|def| numeric_dpi(&def.value))
+            .cloned();
         let setting = self
             .resolved
             .lookup(LOOK_KEY.as_bytes())
             .map(|e| e.definition.clone());
         let setting_path = setting.as_ref().map(|d| xrm::xlib_value(&d.value));
-        let mut choice = self.choose_look(setting, setting_path);
-        if let Some(folder) = &choice.folder {
-            let root = format!("{}/root", folder.trim_end_matches('/'));
-            if self.kind(&root) != FileKind::Missing {
-                self.merge(&root, &with_dir);
-                choice.root = Some(root);
-            }
-        }
-        self.resolved.looks.push(choice);
-        if let Some(user) = &user {
-            self.merge(user, &with_dir);
+        self.merge_look(setting, setting_path, &with_dir);
+        self.merge_layers(&with_dir);
+        if let Some(dpi) = dpi {
+            self.resolved.db.merge(&[dpi]);
         }
         self.resolved.db.rewrite(|name, value| {
             let mut line = name.to_vec();
@@ -327,32 +396,16 @@ impl Resolver<'_> {
                 self.merge(&home.xresources(), &plain);
             }
         }
-        let user = home
-            .as_ref()
-            .map(HomeFiles::user_file)
-            .filter(|p| self.kind(p) == FileKind::File);
         for _ in 0..2 {
-            if let Some(user) = &user {
-                self.merge(user, &with_dir);
-            }
+            self.merge_layers(&with_dir);
             let setting = self
                 .resolved
                 .db
                 .get(LOOK_KEY.as_bytes())
                 .map(|e| e.definition.clone());
             let setting_path = setting.as_ref().map(|d| d.value.clone());
-            let mut choice = self.choose_look(setting, setting_path);
-            if let Some(folder) = &choice.folder {
-                let root = format!("{}/root", folder.trim_end_matches('/'));
-                if self.kind(&root) == FileKind::File {
-                    self.merge(&root, &with_dir);
-                    choice.root = Some(root);
-                }
-            }
-            self.resolved.looks.push(choice);
-            if let Some(user) = &user {
-                self.merge(user, &with_dir);
-            }
+            self.merge_look(setting, setting_path, &with_dir);
+            self.merge_layers(&with_dir);
         }
         self.resolved.db.rewrite(|name, value| {
             let key = std::str::from_utf8(name).ok()?;
@@ -361,8 +414,8 @@ impl Resolver<'_> {
     }
 
     /// The folder for a setting (or its absence): the setting's path when
-    /// it is an existing directory, otherwise the default look. The
-    /// session scripts test the path with `[ -d ]` from their working
+    /// it has a readable root, otherwise the default look. The
+    /// session scripts test the path from their working
     /// directory, the home, so a relative path is read from there.
     fn choose_look(
         &self,
@@ -378,7 +431,7 @@ impl Resolver<'_> {
                 (false, Some(home)) => cpp::resolve(self.fs, &home.join(p)),
                 (false, None) => None,
             })
-            .filter(|p| self.kind(p) == FileKind::Dir);
+            .filter(|p| readable_file(self.fs, &format!("{}/root", p.trim_end_matches('/'))));
         let (from_setting, candidate) = match as_dir {
             Some(dir) => (true, dir),
             None => (false, default_look(self.fs)),
@@ -392,6 +445,14 @@ impl Resolver<'_> {
             root: None,
         }
     }
+}
+
+fn numeric_dpi(value: &[u8]) -> bool {
+    value.first().is_some_and(u8::is_ascii_digit)
+        && value
+            .iter()
+            .all(|byte| byte.is_ascii_digit() || *byte == b'.')
+        && value.iter().filter(|&&byte| byte == b'.').count() <= 1
 }
 
 /// The default look: the newest folder of [`LOOK_ROOT`] by birth time, or
@@ -549,6 +610,59 @@ mod tests {
     }
 
     #[test]
+    fn a_layered_look_and_its_includes_follow_the_resource_merge_order() {
+        let tree = tree();
+        let weak = "/etc/weak/regolith3";
+        let strong = "/etc/strong/regolith3";
+        let user = "/home/user/.config/regolith3";
+        let look = format!("{strong}/looks/site");
+        let root = format!("{look}/root");
+        tree.file(
+            &format!("{weak}/Xresources"),
+            "wm.gaps.inner.size: 2\nwm.weak: kept\n",
+        )
+        .file(
+            &format!("{strong}/Xresources"),
+            format!("regolith.look.path: {look}\n#include <colors>\nXft.dpi: 126\nwm.gaps.inner.size: 7\n"),
+        )
+        .file(
+            &root,
+            "#include <look-colors>\nXft.dpi: 96\nwm.gaps.inner.size: 5\n",
+        )
+        .file(&format!("{weak}/Xresources.d/colors"), "wm.color: weak\n")
+        .file(&format!("{strong}/Xresources.d/colors"), "wm.color: strong\n")
+        .file(&format!("{user}/Xresources.d/colors"), "wm.color: user\n")
+        .file(&format!("{weak}/Xresources.d/look-colors"), "wm.look-color: weak\n")
+        .file(&format!("{strong}/Xresources.d/look-colors"), "wm.look-color: strong\n")
+        .file(&format!("{user}/Xresources"), "wm.gaps.inner.size: 9\n");
+        let fs = RootFs::new(tree.root()).unwrap();
+        let home = HomeFiles::new("/home/user");
+        let layers = Layers {
+            administrators: vec![strong.into(), weak.into()],
+            user: Some(user.into()),
+        };
+        for session in [Session::I3, Session::Sway] {
+            let resources = resolve_in(&fs, Some(&home), session, &layers);
+            assert_eq!(resources.look().root.as_deref(), Some(root.as_str()));
+            let merge = resources.merges.iter().find(|m| m.path == root).unwrap();
+            assert_eq!(merge.layer, Some(Layer::Administrator(strong.into())));
+            for (key, expected) in [
+                ("wm.gaps.inner.size", "9"),
+                ("wm.color", "user"),
+                ("wm.look-color", "strong"),
+                ("wm.weak", "kept"),
+                ("Xft.dpi", "126"),
+            ] {
+                assert_eq!(
+                    value(&resources, key).as_deref(),
+                    Some(expected),
+                    "{session} {key}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn a_quoted_or_loose_setting_selects_a_look_for_i3_only() {
         let tree = tree();
         tree.file(
@@ -628,7 +742,7 @@ mod tests {
     }
 
     #[test]
-    fn a_folder_without_root_loads_no_look() {
+    fn a_folder_without_root_falls_back_to_default_look() {
         let tree = tree();
         tree.file(
             &format!("{HOME}/.config/regolith3/Xresources"),
@@ -636,9 +750,12 @@ mod tests {
         );
         tree.file(&format!("{HOME}/mylook/wm"), "wm.extra: x\n");
         let (i3, sway) = both(&tree);
-        assert_eq!(value(&i3, "regolith.look"), None);
-        assert_eq!(value(&sway, "regolith.look"), None);
-        assert_eq!(i3.look().root, None);
+        assert_eq!(value(&i3, "regolith.look").as_deref(), Some("default"));
+        assert_eq!(value(&sway, "regolith.look").as_deref(), Some("default"));
+        assert_eq!(
+            i3.look().root.as_deref(),
+            Some("/usr/share/regolith-look/default/root")
+        );
     }
 
     #[test]

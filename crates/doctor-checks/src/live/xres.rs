@@ -1,7 +1,8 @@
-//! XRES-009: the loaded resources differ from the user's Xresources file.
+//! XRES-009: the loaded resources differ from layered Xresources files.
 
 use doctor_core::fix::{Command, Proposal, Repair};
 use doctor_core::probe::view::{self, is_blank};
+use doctor_core::session::settings::Layers;
 use doctor_core::{CheckError, Severity};
 
 use super::{Live, LoadedResources, at, probe};
@@ -74,29 +75,33 @@ pub(crate) fn literals(text: &str) -> Vec<Literal> {
 }
 
 pub(crate) fn differ(live: &Live<'_>) -> Result<Vec<Proposal>, CheckError> {
-    let Some(path) = live.xresources() else {
-        return Ok(Vec::new());
-    };
-    let Some(text) = live.cx.fs.read_to_string(&path)? else {
-        return Ok(Vec::new());
-    };
-    if text.lines().any(is_preprocessor) {
-        return Ok(Vec::new());
-    }
     let Some(database) = view::resources(live.probes, live.session) else {
         return Ok(Vec::new());
     };
     let probe_name = view::resources_probe(live.session);
     let mut proposals = Vec::new();
-    let literals: Vec<Literal> = literals(&text)
-        .into_iter()
-        .filter(|l| is_plain_name(&l.name))
-        .collect();
-    for (index, literal) in literals.iter().enumerate() {
+    let layers = Layers::for_context(live.cx, live.session);
+    let mut lines = Vec::new();
+    for (dir, _) in layers.priority().rev() {
+        let path = format!("{dir}/Xresources");
+        let Ok(Some(text)) = live.cx.fs.read_to_string(&path) else {
+            continue;
+        };
+        if text.lines().any(is_preprocessor) {
+            return Ok(Vec::new());
+        }
+        lines.extend(
+            literals(&text)
+                .into_iter()
+                .filter(|l| is_plain_name(&l.name))
+                .map(|literal| (path.clone(), literal)),
+        );
+    }
+    for (index, (path, literal)) in lines.iter().enumerate() {
         // The loaded database keeps the last line of a name; the earlier
         // ones were replaced and are not compared.
-        let (before, after) = (&literals[..index], &literals[index + 1..]);
-        if after.iter().any(|l| l.name == literal.name) {
+        let (before, after) = (&lines[..index], &lines[index + 1..]);
+        if after.iter().any(|(_, l)| l.name == literal.name) {
             continue;
         }
         let loaded = database
@@ -121,12 +126,17 @@ pub(crate) fn differ(live: &Live<'_>) -> Result<Vec<Proposal>, CheckError> {
         };
         let mut finding = live
             .finding(LoadedResources::ID, Severity::Warning, message)
-            .with_evidence(at(&path, Some(literal.line)))
+            .with_evidence(at(path, Some(literal.line)))
             .with_evidence(probe(probe_name, note));
-        for replaced in before.iter().filter(|l| l.name == literal.name) {
-            finding = finding.with_evidence(at(&path, Some(replaced.line)).with_note(format!(
-                "{} is set again on line {}, which replaces this line",
-                literal.name, literal.line
+        for (earlier, replaced) in before.iter().filter(|(_, l)| l.name == literal.name) {
+            let winner = if earlier == path {
+                format!("line {}", literal.line)
+            } else {
+                format!("{path}:{}", literal.line)
+            };
+            finding = finding.with_evidence(at(earlier, Some(replaced.line)).with_note(format!(
+                "{} is set again on {winner}, which replaces this line",
+                literal.name
             )));
         }
         let finding = finding.with_fix(

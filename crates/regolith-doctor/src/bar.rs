@@ -204,14 +204,20 @@ pub fn bar(global: &Global, session: SessionArg) -> Result<ExitStatus, Failure> 
     let home = crate::home(global).map(|h| h.to_string_lossy().trim_end_matches('/').to_owned());
     let home = home.as_deref();
     let error = |e: doctor_core::FsError| Failure::Error(e.to_string());
-    let resources = Resources::load(&fs, home).map_err(error)?;
+    let context = program_context(global, fs.clone());
+    let resources = |session| {
+        Resources::load_layers(
+            &fs,
+            &doctor_core::session::settings::Layers::for_context(&context, session),
+        )
+    };
     let wanted = |s: Session| session.session().is_none_or(|only| only == s);
     let i3 = wanted(Session::I3)
-        .then(|| i3_bar(&fs, &resources, home))
+        .then(|| i3_bar(&fs, &resources(Session::I3)?, home))
         .transpose()
         .map_err(error)?;
     let sway = wanted(Session::Sway)
-        .then(|| sway_bar(&fs, &resources, home))
+        .then(|| sway_bar(&fs, &resources(Session::Sway)?, home))
         .transpose()
         .map_err(error)?;
     // The bar whose configuration `sway.config` shows: the first sway bar

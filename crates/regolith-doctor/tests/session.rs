@@ -1278,6 +1278,29 @@ fn state_in_a_folded_config_folder_names_the_link_above_it() {
 }
 
 #[test]
+fn relocated_flags_linked_into_a_git_checkout_are_reported() {
+    let tree = Tree::new("relocated-flags");
+    let flags = "/srv/regolith-settings/regolith3/flags";
+    let target = "/home/user/dotfiles/flags";
+    tree.file(
+        "/home/user/.profile",
+        "export XDG_CONFIG_HOME=/srv/regolith-settings\n",
+    )
+    .dir("/home/user/dotfiles/.git")
+    .dir(target)
+    .link(flags, target);
+    let found = messages(&tree, "SES-008");
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].1, flags);
+    assert!(
+        found[0]
+            .0
+            .contains("into the git working tree /home/user/dotfiles"),
+        "{found:?}"
+    );
+}
+
+#[test]
 fn state_linked_into_a_git_directory_or_a_plain_folder() {
     let tree = Tree::new("gitdir");
     tree.dir("/home/user/repo/.git/regolith3/flags").link(
