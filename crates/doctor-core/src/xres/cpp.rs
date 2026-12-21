@@ -161,8 +161,18 @@ impl Output {
 /// Preprocesses the file at `path` (inside the root). `None` when it is
 /// not a regular file that can be read.
 pub fn preprocess(fs: &RootFs, path: &str, options: &Options) -> Option<Output> {
+    preprocess_with(fs, path, options, false)
+}
+
+/// Preprocess a layer or look file, with only readable include candidates.
+pub(super) fn preprocess_layer(fs: &RootFs, path: &str, options: &Options) -> Option<Output> {
+    preprocess_with(fs, path, options, true)
+}
+
+fn preprocess_with(fs: &RootFs, path: &str, options: &Options, layer: bool) -> Option<Output> {
     let bytes = fs.read(path).ok().flatten()?;
     let mut engine = Engine::new(fs, options);
+    engine.layer = layer;
     engine.run(path, bytes);
     Some(engine.finish())
 }
@@ -333,6 +343,7 @@ struct Frame {
 struct Engine<'a> {
     fs: &'a RootFs,
     options: &'a Options,
+    layer: bool,
     files: Vec<File>,
     frames: Vec<Frame>,
     macros: HashMap<Rc<[u8]>, Rc<Macro>>,
@@ -361,6 +372,7 @@ impl<'a> Engine<'a> {
         let mut engine = Engine {
             fs,
             options,
+            layer: false,
             files: Vec::new(),
             frames: Vec::new(),
             macros: HashMap::new(),
@@ -1238,7 +1250,7 @@ impl<'a> Engine<'a> {
                 angled,
                 found: None,
             });
-            if self.opened >= MAX_FILES_OPENED {
+            if self.layer || self.opened >= MAX_FILES_OPENED {
                 self.stop(at);
             }
             return None;
@@ -1266,7 +1278,12 @@ impl<'a> Engine<'a> {
         }
         let found = candidates.into_iter().find_map(|(path, display)| {
             let normal = resolve(self.fs, &path)?;
-            (self.fs.kind(&normal).ok()? == FileKind::File).then_some((normal, display))
+            let readable = if self.layer {
+                crate::session::settings::readable_file(self.fs, &normal)
+            } else {
+                self.fs.kind(&normal).ok()? == FileKind::File
+            };
+            readable.then_some((normal, display))
         });
         let bytes = found
             .as_ref()

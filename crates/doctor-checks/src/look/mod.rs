@@ -73,18 +73,22 @@ impl<'a> Looks<'a> {
         self.world.installed().find(|s| s.session == session)
     }
 
-    /// `~/.config/regolith3/flags`.
-    pub fn flags(&self) -> String {
-        format!(
-            "{}/.config/regolith3/flags",
-            self.home.home.trim_end_matches('/')
-        )
+    /// The user-layer flags directory of this session.
+    pub fn flags(&self, session: Session) -> Option<String> {
+        self.layers(session).user_path("flags")
     }
 
     /// Whether the flags directory exists, links followed: while it does,
     /// no login applies the look.
-    pub fn has_flags(&self) -> Result<bool, CheckError> {
-        Ok(self.world.cx.fs.kind(self.flags())? != doctor_core::FileKind::Missing)
+    pub fn has_flags(&self, session: Session) -> Result<bool, CheckError> {
+        match self.flags(session) {
+            Some(path) => Ok(self.world.cx.fs.kind(path)? != doctor_core::FileKind::Missing),
+            None => Ok(false),
+        }
+    }
+
+    fn layers(&self, session: Session) -> doctor_core::session::settings::Layers {
+        doctor_core::session::settings::Layers::for_context(self.world.cx, session)
     }
 }
 

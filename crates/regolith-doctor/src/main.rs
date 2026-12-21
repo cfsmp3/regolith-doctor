@@ -348,9 +348,13 @@ pub(crate) fn findings_text(report: &Report) -> String {
         );
         for evidence in &finding.evidence {
             if let Some(path) = &evidence.path {
+                let layer = evidence
+                    .layer
+                    .as_ref()
+                    .map_or_else(String::new, |layer| format!(" (layer: {layer})"));
                 let _ = match evidence.line {
-                    Some(line) => writeln!(out, "  at {path}:{line}"),
-                    None => writeln!(out, "  at {path}"),
+                    Some(line) => writeln!(out, "  at {path}:{line}{layer}"),
+                    None => writeln!(out, "  at {path}{layer}"),
                 };
             }
             if let Some(note) = &evidence.note {

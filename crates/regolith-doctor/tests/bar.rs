@@ -728,21 +728,7 @@ fn bar_text_shows_what_i3xrocks_reads_and_loads() {
         text(&out),
         "i3: i3xrocks -u ~/.config/regolith3/i3xrocks/conf.d -d /usr/share/i3xrocks/conf.d\n  reads /home/user/.config/regolith3/i3xrocks/conf.d\n  failed /home/user/.config/regolith3/i3xrocks/conf.d/10_a: unreadable\n  the bar shows a single error entry\nsway: /etc/regolith/i3status-rust/config.toml (missing)\n  program: the status command does not start i3status-rs\n"
     );
-    // Resources the user may not read fail the command.
-    let locked = Tree::new("text-i3-locked");
-    locked.file("/home/user/.config/regolith3/Xresources", "wm.gaps: 1\n");
-    std::fs::set_permissions(
-        locked.host("/home/user/.config/regolith3/Xresources"),
-        std::fs::Permissions::from_mode(0o000),
-    )
-    .unwrap();
-    let out = locked.doctor(&["bar"]);
-    assert_eq!(out.status.code(), Some(3));
-    assert_eq!(
-        String::from_utf8_lossy(&out.stderr),
-        "regolith-doctor: cannot read `/home/user/.config/regolith3/Xresources`: Permission denied (os error 13)\n"
-    );
-    // So does a session file the sway bar's program is looked up with.
+    // An unreadable session file still fails the sway bar lookup.
     let locked = Tree::new("text-sway-locked");
     std::fs::set_permissions(
         locked.host("/usr/share/xsessions/regolith-x11.desktop"),
@@ -765,6 +751,27 @@ fn bar_text_shows_what_i3xrocks_reads_and_loads() {
         text(&tree.doctor(&["bar", "--session", "i3"])),
         "i3: the status command is not the shipped i3xrocks form; not modelled\n"
     );
+}
+
+#[test]
+fn bar_skips_unreadable_user_resources() {
+    let locked = Tree::new("text-i3-locked");
+    let args = ["--json", "bar", "--session", "i3"];
+    let without_resources = locked.doctor(&args);
+    assert_eq!(without_resources.status.code(), Some(0));
+    locked.file(
+        "/home/user/.config/regolith3/Xresources",
+        "wm.bar.status_command: i3status\n",
+    );
+    std::fs::set_permissions(
+        locked.host("/home/user/.config/regolith3/Xresources"),
+        std::fs::Permissions::from_mode(0o000),
+    )
+    .unwrap();
+    let out = locked.doctor(&args);
+    assert_eq!(out.status.code(), Some(0));
+    assert!(out.stderr.is_empty());
+    assert_eq!(out.stdout, without_resources.stdout);
 }
 
 #[test]

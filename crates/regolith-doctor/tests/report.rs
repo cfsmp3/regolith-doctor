@@ -173,6 +173,58 @@ fn private_data_is_replaced_with_stable_tokens() {
 }
 
 #[test]
+fn redaction_keeps_the_user_layer_label_and_anonymizes_administrator_paths() {
+    let root = TempTree::new();
+    root.file(
+        "/etc/passwd",
+        "user:x:1000:1000:User:/home/user:/bin/bash\n",
+    )
+    .file("/etc/X11/Xsession.d/01-test", "# Xsession\n")
+    .file(
+        "/home/user/.xsessionrc",
+        "export XDG_CONFIG_DIRS=/home/user/site\n",
+    )
+    .file("/home/user/site/regolith3/Xresources", "wm.gaps: 8\n")
+    .file("/home/user/.config/regolith3/Xresources", "wm.gaps: 12\n");
+    let options = [
+        "--root",
+        root.root().to_str().unwrap(),
+        "--home",
+        "/home/user",
+    ];
+    let out = doctor(&[&options[..], &["--json", "report", "--session", "i3"]].concat());
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let files = doc["sections"]["xresources"]["files"].as_array().unwrap();
+    for (path, layer) in [
+        (
+            "<home-1>/site/regolith3/Xresources",
+            "administrator <home-1>/site/regolith3",
+        ),
+        ("<home-1>/.config/regolith3/Xresources", "user"),
+    ] {
+        assert!(
+            files
+                .iter()
+                .any(|f| f["path"] == path && f["layer"] == layer),
+            "{files:#?}"
+        );
+    }
+    let out = doctor(&[&options[..], &["report", "--session", "i3"]].concat());
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let text = text(&out);
+    assert!(
+        text.contains("--- <home-1>/.config/regolith3/Xresources: (layer: user)\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("(layer: administrator <home-1>/site/regolith3)"),
+        "{text}"
+    );
+    assert!(!text.contains("/home/user"), "{text}");
+}
+
+#[test]
 fn the_session_type_decides_which_sessions_are_reported() {
     let root = system();
     let snap = TempTree::new();

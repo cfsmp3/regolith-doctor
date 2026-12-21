@@ -58,16 +58,20 @@ pub(super) fn run(cx: &Context) -> Result<Vec<Finding>, CheckError> {
     };
     let is_file = |path: &str| cx.fs.kind(path).ok() == Some(FileKind::File);
     let base = home.home.trim_end_matches('/');
-    let user = home.user_file();
     let xresources = home.xresources();
-    // (file, where its settings belong)
-    let mut misplaced: Vec<(String, String)> = Vec::new();
+    let users = SESSIONS
+        .iter()
+        .filter_map(|&session| facts.session(session).layers.user_path("Xresources"))
+        .collect::<std::collections::BTreeSet<_>>();
+    let mut misplaced = std::collections::BTreeSet::new();
 
-    let regolith3 = format!("{base}/.config/regolith3");
-    for name in cx.fs.read_dir(&regolith3)? {
-        let path = format!("{regolith3}/{name}");
-        if near_user_file(&name) && is_file(&path) {
-            misplaced.push((path, user.clone()));
+    for user in &users {
+        let regolith3 = user.trim_end_matches("/Xresources");
+        for name in cx.fs.read_dir(regolith3)? {
+            let path = format!("{regolith3}/{name}");
+            if near_user_file(&name) && is_file(&path) {
+                misplaced.insert((path, user.clone()));
+            }
         }
     }
     for name in cx.fs.read_dir(&home.home)? {
@@ -77,8 +81,11 @@ pub(super) fn run(cx: &Context) -> Result<Vec<Finding>, CheckError> {
         let legacy = name == ".Xdefaults";
         let regolith1 = name == ".Xresources-regolith";
         if (near || legacy || regolith1) && is_file(&path) {
-            let target = if regolith1 { &user } else { &xresources };
-            misplaced.push((path, target.clone()));
+            if regolith1 {
+                misplaced.extend(users.iter().map(|target| (path.clone(), target.clone())));
+            } else {
+                misplaced.insert((path, xresources.clone()));
+            }
         }
     }
     for dir in ["regolith", "regolith2"] {
@@ -86,7 +93,7 @@ pub(super) fn run(cx: &Context) -> Result<Vec<Finding>, CheckError> {
         for name in cx.fs.read_dir(&folder)? {
             let path = format!("{folder}/{name}");
             if (name == "Xresources" || near_user_file(&name)) && is_file(&path) {
-                misplaced.push((path, user.clone()));
+                misplaced.extend(users.iter().map(|target| (path.clone(), target.clone())));
             }
         }
     }

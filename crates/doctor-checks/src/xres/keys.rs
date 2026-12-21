@@ -276,9 +276,13 @@ pub(super) fn unknown(cx: &Context) -> Result<Vec<Proposal>, CheckError> {
             Some((_, new)) if new.len() == 1 => suggestion(&known, &new[0]),
             _ => None,
         });
+        let administrator = facts.administrator(sessions, &def.path);
         let edits: Option<Vec<FileEdit>> = suggested
             .filter(|s| !set_in_file(&defs, def, s))
             .and_then(|s| {
+                if administrator {
+                    return facts.overrides(sessions, &[(s, &text(&def.value))]);
+                }
                 let source = sources.get(&def.path)?;
                 let range = key_range(source, def.line, &def.name)?;
                 Some(vec![splice(
@@ -306,6 +310,7 @@ pub(super) fn unknown(cx: &Context) -> Result<Vec<Proposal>, CheckError> {
                 FixClass::ReportOnly,
                 programs.clone().unwrap_or_default(),
             ),
+            (Some(s), Some(_)) if administrator => (FixClass::Guided, format!("Append `{s}` with this value to the user layer's Xresources.")),
             (Some(s), Some(_)) => (FixClass::Guided, format!("Rename the key to `{s}`.")),
             (Some(s), None) => (
                 FixClass::ReportOnly,
@@ -355,7 +360,15 @@ pub(super) fn renamed(cx: &Context) -> Result<Vec<Proposal>, CheckError> {
         }
         let taken = new.iter().any(|n| set_in_file(&defs, def, n));
         let source = sources.get(&def.path);
-        let edits = if taken {
+        let administrator = facts.administrator(SESSIONS, &def.path);
+        let value = text(&def.value);
+        let edits = if administrator {
+            let settings: Vec<_> = new
+                .iter()
+                .map(|key| (key.as_str(), value.as_str()))
+                .collect();
+            facts.overrides(SESSIONS, &settings)
+        } else if taken {
             None
         } else if new.len() == 1 {
             source.and_then(|source| {
@@ -380,6 +393,10 @@ pub(super) fn renamed(cx: &Context) -> Result<Vec<Proposal>, CheckError> {
             rename.release
         );
         let (class, fix) = match (&edits, new.len()) {
+            (Some(_), _) if administrator => (
+                FixClass::Guided,
+                format!("Append {names} with this value to the user layer's Xresources."),
+            ),
             (Some(_), 1) => (FixClass::Auto, format!("Rename the key to {names}.")),
             (Some(_), _) => (
                 FixClass::Guided,
@@ -509,10 +526,10 @@ impl Mismatch {
 /// start scripts run the loader at login while `~/.config/regolith3/flags`
 /// does not exist (they create it after the loader succeeds);
 /// `regolith-look refresh` and `regolith-look set` run it at any time.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum TermProfile {
     /// At every login, until the loader once succeeds.
-    AtLogin,
+    AtLogin { default_path: bool },
     /// Only when the look is applied again.
     OnRefresh,
 }
@@ -521,27 +538,46 @@ impl TermProfile {
     const SCRIPT: &str = "/usr/share/regolith-ftue/regolith-init-term-profile";
     const TERMINAL: &str = "/usr/bin/gnome-terminal";
 
-    fn of(cx: &Context, facts: &Facts) -> Option<TermProfile> {
-        let home = facts.home.as_ref()?;
+    fn of(cx: &Context, resources: &doctor_core::xres::session::Resolved) -> Option<TermProfile> {
         let file = |path: &str| cx.fs.kind(path).ok() == Some(FileKind::File);
         if !file(Self::SCRIPT) || !file(Self::TERMINAL) {
             return None;
         }
-        let update = facts
-            .i3
+        let update = resources
             .lookup(b"gnome.terminal.update")
             .is_none_or(|e| e.definition.value == b"true");
         if !update {
             return None;
         }
-        let flags = format!(
-            "{}/.config/regolith3/flags",
-            home.home.trim_end_matches('/')
-        );
+        let flags = resources.layers.user_path("flags")?;
         Some(match cx.fs.kind(&flags).ok() {
-            Some(FileKind::Missing) | None => TermProfile::AtLogin,
+            Some(FileKind::Missing) | None => TermProfile::AtLogin {
+                default_path: cx.home.as_deref().is_some_and(|home| {
+                    home.join(".config/regolith3/flags") == std::path::Path::new(&flags)
+                }),
+            },
             Some(_) => TermProfile::OnRefresh,
         })
+    }
+
+    fn diagnostic(self) -> (Severity, String) {
+        match self {
+            Self::AtLogin { default_path } => {
+                let flags = if default_path {
+                    "~/.config/regolith3/flags"
+                } else {
+                    "the user layer's flags directory"
+                };
+                (
+                    Severity::Error,
+                    format!("the look loader runs regolith-init-term-profile at login while {flags} does not exist, its `dconf write` refuses the value, and the session start script stops with it: no session starts"),
+                )
+            }
+            Self::OnRefresh => (
+                Severity::Warning,
+                "regolith-init-term-profile's `dconf write` refuses the value, so `regolith-look refresh` and `regolith-look set` stop there, and so would the next login that applies the look".into(),
+            ),
+        }
     }
 }
 
@@ -600,16 +636,7 @@ fn term_profile_value(
             )
         })
         .unwrap_or_default();
-    let (severity, effect) = match profile {
-        TermProfile::AtLogin => (
-            Severity::Error,
-            "the look loader runs regolith-init-term-profile at login while ~/.config/regolith3/flags does not exist, its `dconf write` refuses the value, and the session start script stops with it: no session starts",
-        ),
-        TermProfile::OnRefresh => (
-            Severity::Warning,
-            "regolith-init-term-profile's `dconf write` refuses the value, so `regolith-look refresh` and `regolith-look set` stop there, and so would the next login that applies the look",
-        ),
-    };
+    let (severity, effect) = profile.diagnostic();
     let message = format!("`{key}` expects {expected}, not `{value}`: {effect}.{glued_note}");
     let (class, fix, edits) = match (split, glue) {
         (Some(edits), Some(at)) => (
@@ -807,13 +834,14 @@ pub(super) fn wrong_type(cx: &Context) -> Result<Vec<Proposal>, CheckError> {
         }
         types.insert(*session, by_key);
     }
-    // (path, line, key) → the value and the sessions that expect another type.
-    let mut wrong: BTreeMap<(String, u32, String), Mismatch> = BTreeMap::new();
+    // Group mismatches only when the terminal profile loader runs at the same time.
+    let mut wrong = BTreeMap::new();
     // (path, line, key) → a key name written in quotes and the sessions
     // whose bindings press it.
     let mut quoted: BTreeMap<(String, u32, String), (Definition, Vec<Session>)> = BTreeMap::new();
     let mut findings = Vec::new();
     for session in SESSIONS {
+        let profile = TermProfile::of(cx, facts.session(*session));
         for def in facts.home_definitions(*session) {
             let Some(key) = plain_key(def) else {
                 continue;
@@ -822,8 +850,17 @@ pub(super) fn wrong_type(cx: &Context) -> Result<Vec<Proposal>, CheckError> {
             if value.is_empty() {
                 if *session == Session::I3 {
                     if let Some(default) = catalogue_defaults.get(key) {
-                        let edits = reset_to_default(&sources, &all_defs, def, key);
+                        let administrator = facts.administrator(&[Session::I3], &def.path);
+                        let edits = if administrator {
+                            facts.overrides(&[Session::I3], &[(key, default)])
+                        } else {
+                            reset_to_default(&sources, &all_defs, def, key)
+                        };
                         let (class, fix) = match edits {
+                            Some(_) if administrator => (
+                                FixClass::Guided,
+                                format!("Set `{key}: {default}` in the user layer's Xresources."),
+                            ),
                             Some(_) => (
                                 FixClass::Guided,
                                 format!(
@@ -879,7 +916,12 @@ pub(super) fn wrong_type(cx: &Context) -> Result<Vec<Proposal>, CheckError> {
                 .unwrap_or_default();
             if !kind.accepts(&value) && !extra.contains(&value.to_ascii_lowercase().as_str()) {
                 wrong
-                    .entry((def.path.clone(), def.line, key.to_owned()))
+                    .entry((
+                        def.path.clone(),
+                        def.line,
+                        key.to_owned(),
+                        if program { profile } else { None },
+                    ))
                     .or_insert_with(|| Mismatch {
                         value: value.clone(),
                         kind,
@@ -893,9 +935,47 @@ pub(super) fn wrong_type(cx: &Context) -> Result<Vec<Proposal>, CheckError> {
             }
         }
     }
-    let profile = TermProfile::of(cx, &facts);
-    for ((path, line, key), mismatch) in wrong {
+    for ((path, line, key, profile), mismatch) in wrong {
         let (value, expected) = (&mismatch.value, mismatch.expected());
+        if facts.administrator(&mismatch.sessions, &path) {
+            let good = catalogue_defaults
+                .get(&key)
+                .filter(|default| mismatch.kind.accepts(default))
+                .map(String::as_str)
+                .or_else(|| glued(mismatch.kind, value).map(|at| &value[..at]));
+            let edits =
+                good.and_then(|value| facts.overrides(&mismatch.sessions, &[(&key, value)]));
+            let (class, fix) = match (good, &edits) {
+                (Some(value), Some(_)) => (
+                    FixClass::Guided,
+                    format!("Set `{key}: {value}` in the user layer's Xresources."),
+                ),
+                _ => (
+                    FixClass::ReportOnly,
+                    format!("Set `{key}` to {expected} in the user layer's Xresources."),
+                ),
+            };
+            let mut message = format!("`{key}` expects {expected}, not `{value}`");
+            let mut severity = Severity::Warning;
+            if let Some(profile) = profile {
+                let (level, effect) = profile.diagnostic();
+                severity = level;
+                message.push_str(&format!(": {effect}."));
+            }
+            findings.push(proposal(
+                finding(
+                    WrongType::ID,
+                    severity,
+                    &mismatch.sessions,
+                    message,
+                    at(&path, line, format!("{key}: {value}")),
+                    class,
+                    fix,
+                ),
+                edits,
+            ));
+            continue;
+        }
         if mismatch.program {
             if let Some(profile) = profile {
                 findings.push(term_profile_value(
@@ -946,13 +1026,22 @@ pub(super) fn wrong_type(cx: &Context) -> Result<Vec<Proposal>, CheckError> {
         let value = text(&def.value);
         let name = quoted_key(&value).unwrap_or_default();
         // The value as it stands on the line, not continued.
-        let edits = sources.get(&path).and_then(|source| {
-            let start = value_start(source, line, &def.name)?;
-            let range = start..start + def.value.len();
-            (source.bytes.get(range.clone()) == Some(def.value.as_slice()))
-                .then(|| vec![splice(&path, source, range, name.as_bytes().to_vec())])
-        });
+        let administrator = facts.administrator(&sessions, &path);
+        let edits = if administrator {
+            facts.overrides(&sessions, &[(&key, name)])
+        } else {
+            sources.get(&path).and_then(|source| {
+                let start = value_start(source, line, &def.name)?;
+                let range = start..start + def.value.len();
+                (source.bytes.get(range.clone()) == Some(def.value.as_slice()))
+                    .then(|| vec![splice(&path, source, range, name.as_bytes().to_vec())])
+            })
+        };
         let (class, fix) = match edits {
+            Some(_) if administrator => (
+                FixClass::Guided,
+                format!("Set `{key}: {name}` in the user layer's Xresources."),
+            ),
             Some(_) => (
                 FixClass::Guided,
                 format!("Remove the quotes, so that the key is `{name}`."),
@@ -988,7 +1077,6 @@ pub(super) fn run_in_xresources(cx: &Context) -> Result<Vec<Finding>, CheckError
         return Ok(Vec::new());
     };
     let path = home.xresources();
-    let user = home.tilde(&home.user_file());
     let sway_defs = facts.home_definitions(Session::Sway);
     let mut findings = Vec::new();
     for def in facts.home_definitions(Session::I3) {
@@ -1023,7 +1111,15 @@ pub(super) fn run_in_xresources(cx: &Context) -> Result<Vec<Finding>, CheckError
                 later.get_or_insert_with(|| format!("{}:{}", winner.path, winner.line));
             }
         }
-        let fix = format!("Move the line to {user}, which is where Regolith settings belong.");
+        let fix = |sessions: &[Session]| {
+            let destinations: BTreeSet<_> = sessions
+                .iter()
+                .filter_map(|&session| facts.session(session).layers.user_path("Xresources"))
+                .map(|path| home.tilde(&path))
+                .collect();
+            let user = destinations.into_iter().collect::<Vec<_>>().join(" or ");
+            format!("Move the line to {user}, which is where Regolith settings belong.")
+        };
         if let Some(later) = later {
             findings.push(finding(
                 XresourcesKeys::ID,
@@ -1034,7 +1130,7 @@ pub(super) fn run_in_xresources(cx: &Context) -> Result<Vec<Finding>, CheckError
                 ),
                 at(&def.path, def.line, key),
                 FixClass::ReportOnly,
-                fix.clone(),
+                fix(&overridden),
             ));
         }
         if !in_effect.is_empty() {
@@ -1045,7 +1141,7 @@ pub(super) fn run_in_xresources(cx: &Context) -> Result<Vec<Finding>, CheckError
                 format!("`{key}` is set in ~/.Xresources, which loads first and is easy to forget"),
                 at(&def.path, def.line, key),
                 FixClass::ReportOnly,
-                fix,
+                fix(&in_effect),
             ));
         }
     }
@@ -1227,11 +1323,80 @@ mod tests {
         assert!(!finding.message.contains("regolith-init-term-profile"));
     }
 
+    #[test]
+    fn terminal_profile_severity_uses_each_sessions_flags() {
+        let home = "/home/user";
+        let i3_home = format!("{home}/.config-i3");
+        let sway_home = format!("{home}/.config-sway");
+        let tree = judged_tree(false, "");
+        tree.file(TermProfile::SCRIPT, "")
+            .file(TermProfile::TERMINAL, "")
+            .file(
+                "/home/user/.Xresources",
+                "gnome.terminal.use-transparent-background: yes\n",
+            )
+            .file(
+                "/home/user/.profile",
+                format!("export XDG_CONFIG_HOME={sway_home}\n"),
+            )
+            .file(
+                "/home/user/.xsessionrc",
+                format!("export XDG_CONFIG_HOME={i3_home}\n"),
+            )
+            .dir("/etc/X11/Xsession.d")
+            .dir(&format!("{i3_home}/regolith3/flags"));
+        let mut cx = Context::new(RootFs::new(tree.root()).unwrap());
+        cx.home = Some(home.into());
+        let findings = wrong_type(&cx).unwrap();
+        assert_eq!(
+            findings
+                .iter()
+                .map(|p| (p.finding.sessions.as_slice(), p.finding.severity))
+                .collect::<Vec<_>>(),
+            [
+                ([Session::Sway].as_slice(), Severity::Error),
+                ([Session::I3].as_slice(), Severity::Warning)
+            ],
+        );
+    }
+
     const DEBIAN_PROGRAMS: &str = "\
 wm.program.1: /usr/lib/policykit-1-gnome/polkit-gnome-authentication-agent-1
 wm.program.2: x-terminal-emulator -e htop
 wm.program.3: /usr/bin/nm-applet
 ";
+
+    #[test]
+    fn a_glued_administrator_terminal_value_gets_a_user_override() {
+        use doctor_core::fix::{Edit, Repair};
+
+        let tree = judged_tree(false, "");
+        let path = "/etc/xdg/regolith3/Xresources";
+        tree.file(TermProfile::SCRIPT, "")
+            .file(TermProfile::TERMINAL, "")
+            .file(
+                path,
+                "gnome.terminal.use-transparent-background: falseregolith.wallpaper.file: ~/wall.jpg\n",
+            );
+        let mut cx = Context::new(RootFs::new(tree.root()).unwrap());
+        cx.home = Some("/home/user".into());
+        let fixes = wrong_type(&cx).unwrap();
+        assert_eq!(fixes.len(), 1, "{fixes:#?}");
+        let fix = &fixes[0];
+        assert_eq!(fix.finding.sessions, [Session::I3, Session::Sway]);
+        assert_eq!(fix.finding.severity, Severity::Error);
+        assert_eq!(fix.finding.evidence[0].path.as_deref(), Some(path));
+        assert_eq!(fix.finding.fixes[0].class, FixClass::Guided);
+        assert_eq!(
+            fix.repair,
+            Repair::Edits(vec![FileEdit {
+                path: "/home/user/.config/regolith3/Xresources".into(),
+                edit: Edit::Append {
+                    line: b"gnome.terminal.use-transparent-background: false\n".to_vec(),
+                },
+            }])
+        );
+    }
 
     #[test]
     fn user_program_keys_with_debian_programs_ask_for_the_fedora_ones_on_rpm() {

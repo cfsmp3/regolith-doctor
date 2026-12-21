@@ -394,7 +394,7 @@ fn findings_name_only_the_installed_sessions() {
 }
 
 #[test]
-fn a_look_that_falls_back_is_a_warning_and_no_look_an_error() {
+fn a_look_that_falls_back_is_a_warning() {
     let tree = Tree::new("severity");
     let looks = "/home/user/.config/regolith3/looks";
     tree.file(&format!("{looks}/bare/wm"), "wm.gaps.inner.size: 2\n");
@@ -418,15 +418,15 @@ fn a_look_that_falls_back_is_a_warning_and_no_look_an_error() {
         look("\"/usr/share/regolith-look/default\""),
         [pair("warning", r#"["sway"]"#)]
     );
-    // A folder without `root`: no look loads at all.
+    // A folder without `root`: both sessions load the default look.
     assert_eq!(
         look(&format!("{looks}/bare")),
-        [pair("error", r#"["i3","sway"]"#)]
+        [pair("warning", r#"["i3","sway"]"#)]
     );
-    let out = tree.doctor(&["check", "--area", "xres"], "");
-    assert_eq!(out.status.code(), Some(2));
+    let out = tree.doctor(&["check", "--id", "XRES-006"], "");
+    assert_eq!(out.status.code(), Some(1));
     assert!(
-        String::from_utf8_lossy(&out.stdout).contains("so no look loads at all"),
+        String::from_utf8_lossy(&out.stdout).contains("so the default look loads instead"),
         "{}",
         String::from_utf8_lossy(&out.stdout)
     );
@@ -860,11 +860,11 @@ fn terminal_profile_keys_are_known_and_their_dconf_values_checked() {
 }
 
 #[test]
-fn a_look_root_whose_include_is_missing_stops_the_session() {
+fn a_look_root_whose_include_is_missing_drops_its_resources() {
     // jbylsma--dotfiles: a relative look path, which the session reads from
     // the home, and a root whose includes were written relative to
     // ~/.config/regolith3/Xresources.d. That folder does not exist, so the
-    // preprocessor finds none of them and the session never starts.
+    // preprocessor drops the root's resources and the session falls back.
     let tree = Tree::new("look-root-include");
     let look = "/home/user/.config/regolith3/looks/jb";
     let root = format!("{look}/root");
@@ -880,14 +880,14 @@ fn a_look_root_whose_include_is_missing_stops_the_session() {
     let found = json["findings"].as_array().unwrap();
     assert_eq!(found.len(), 1, "{found:?}");
     let message = found[0]["message"].as_str().unwrap();
-    assert_eq!(found[0]["severity"], "error");
+    assert_eq!(found[0]["severity"], "warning");
     assert_eq!(found[0]["sessions"].to_string(), r#"["i3","sway"]"#);
     assert_eq!(found[0]["fixes"][0]["class"], "guided");
     for part in [
         "selects /home/user/.config/regolith3/looks/jb (the session reads a relative path from the home folder)",
         "`#include \"../looks/jb/i3xrocks\"` at /home/user/.config/regolith3/looks/jb/root:3",
         "~/.config/regolith3/Xresources.d",
-        "no session starts",
+        "skips this look's resource file and keeps the other resource files",
     ] {
         assert!(message.contains(part), "{part}: {message}");
     }
@@ -903,7 +903,7 @@ fn a_look_root_whose_include_is_missing_stops_the_session() {
         String::from_utf8(tree.read(&root)).unwrap(),
         "regolith.look: jb\n! Relative paths from $HOME/.config/regolith3/Xresources.d\n#include \"i3xrocks\"\n# include \"/home/user/.config/regolith3/shared/colors\"\n#include \"wm\"\n#include <angled>\n"
     );
-    // The angled include stops it now: nothing to rewrite, the advice only.
+    // The angled include still drops the root's resources.
     let (_, json) = tree.json(&["check", "--id", "XRES-006"]);
     let found = json["findings"].as_array().unwrap();
     assert_eq!(found.len(), 1, "{found:?}");
@@ -914,7 +914,9 @@ fn a_look_root_whose_include_is_missing_stops_the_session() {
             .contains("`#include <angled>` at /home/user/.config/regolith3/looks/jb/root:6"),
         "{found:?}"
     );
+    assert_eq!(found[0]["severity"], "warning");
     assert_eq!(found[0]["fixes"][0]["class"], "report-only");
+    assert_eq!(found[0]["evidence"][1]["line"], 6);
     // An absolute look path gets no note, and a target nobody can find
     // the advice only.
     tree.file(USER_FILE, format!("regolith.look.path: {look}\n"));
@@ -924,6 +926,8 @@ fn a_look_root_whose_include_is_missing_stops_the_session() {
     assert_eq!(found.len(), 1, "{found:?}");
     let message = found[0]["message"].as_str().unwrap();
     assert!(!message.contains("relative path"), "{message}");
+    assert_eq!(found[0]["evidence"][1]["line"], 2);
+    assert_eq!(found[0]["severity"], "warning");
     assert_eq!(found[0]["fixes"][0]["class"], "report-only");
     assert!(
         found[0]["fixes"][0]["summary"]

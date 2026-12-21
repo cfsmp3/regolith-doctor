@@ -1253,6 +1253,26 @@ fn loaded_resources_judge_the_last_line_of_a_name() {
 }
 
 #[test]
+fn loaded_resources_compare_the_winning_layer() {
+    let tree = tree();
+    let administrator = "/etc/xdg/regolith3/Xresources";
+    let user = "/home/user/.config/regolith3/Xresources";
+    tree.file(administrator, "a.b: weak\nx.y: admin\n");
+    tree.file(user, "a.b: strong\n");
+    let mut cx = context(
+        &tree,
+        Some(Session::Sway),
+        &[(probe::TRAWL_RESOURCES, json!("a.b: stale\nx.y: old"))],
+    );
+    cx.home = Some(PathBuf::from("/home/user"));
+    let findings = LoadedResources.run(&cx).unwrap();
+    assert_eq!(findings.len(), 2);
+    assert_eq!(findings[0].evidence[0].path.as_deref(), Some(administrator));
+    assert_eq!(findings[1].evidence[0].path.as_deref(), Some(user));
+    assert_eq!(findings[1].evidence[2].path.as_deref(), Some(administrator));
+}
+
+#[test]
 fn loaded_resources_without_a_home_a_file_or_an_answer() {
     let tree = tree();
     let answer = [(probe::TRAWL_RESOURCES, json!("a.b :\t2"))];

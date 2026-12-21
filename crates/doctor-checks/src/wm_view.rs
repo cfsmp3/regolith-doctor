@@ -31,6 +31,7 @@
 use std::collections::{BTreeSet, HashMap};
 
 use doctor_core::Session;
+use doctor_core::session::settings::Layer;
 use doctor_core::wm::bind::BindKind;
 use doctor_core::wm::{Config, Role, Statement};
 use doctor_core::xkb::keysym;
@@ -426,7 +427,8 @@ impl WmConfig {
 
     /// The user resource a `set_from_resource` definition takes its value
     /// from: the session reads the key, does not fall back to the line's
-    /// default, and the line in effect lies in the home.
+    /// default, and the line in effect lies in the user's settings layer
+    /// (or, outside every settings layer, in the home).
     fn user_resource(
         &self,
         definition: &Definition,
@@ -438,8 +440,11 @@ impl WmConfig {
             return None;
         }
         let entry = resources.lookup(key.as_bytes())?;
-        let home = home?;
-        home.contains(&entry.definition.path).then(|| UserResource {
+        let user = match resources.layers.layer_of(&entry.definition.path) {
+            Some(layer) => layer == Layer::User,
+            None => home.is_some_and(|home| home.contains(&entry.definition.path)),
+        };
+        user.then(|| UserResource {
             key: key.clone(),
             value: definition.value.clone(),
             path: entry.definition.path.clone(),
@@ -688,6 +693,54 @@ mod tests {
         assert_eq!(workspace_key("$mod+$ws10_key"), Some("10".into()));
         assert_eq!(workspace_key("$mod+Shift+$WS3_KEY"), Some("03".into()));
         assert_eq!(workspace_key("$mod+$ws1"), None);
+    }
+
+    #[test]
+    fn key_provenance_distinguishes_home_resources_from_administrator_layers() {
+        let tree = TempTree::new();
+        let home = HomeFiles::new("/home/user");
+        let standalone = "/home/user/.Xresources";
+        let administrator = "/home/user/site/regolith3/Xresources";
+        tree.file(
+            "/etc/regolith/i3/config",
+            "set_from_resource $home_key wm.key.home h\nset_from_resource $site_key wm.key.site s\n\
+             bindsym Mod4+$home_key exec home\nbindsym Mod4+$site_key exec site\n",
+        )
+        .file(
+            "/home/user/.xsessionrc",
+            "export XDG_CONFIG_DIRS=/home/user/site\n",
+        )
+        .dir("/etc/X11/Xsession.d")
+        .file(standalone, "! my keys\nwm.key.home: j\n")
+        .file(administrator, "wm.key.site: k\n");
+        let fs = RootFs::new(tree.root()).unwrap();
+        let world = World::read(&fs, Some("/home/user"));
+        let view = WmConfig::new(&world.config(&fs, Session::I3));
+        let resources = doctor_core::xres::session::resolve(&fs, Some(&home), Session::I3);
+        assert_eq!(resources.layers.layer_of(standalone), None);
+        assert_eq!(
+            resources.layers.layer_of(administrator),
+            Some(Layer::Administrator("/home/user/site/regolith3".into()))
+        );
+        assert_eq!(view.bindings.len(), 2);
+        assert_eq!(view.bindings[0].combo, "Mod4+j");
+        assert_eq!(
+            view.provenance(&view.bindings[0], &resources, Some(&home)),
+            Provenance {
+                user: true,
+                key_resources: vec![UserResource {
+                    key: "wm.key.home".into(),
+                    value: "j".into(),
+                    path: standalone.into(),
+                    line: 2,
+                }],
+            }
+        );
+        assert_eq!(view.bindings[1].combo, "Mod4+k");
+        assert_eq!(
+            view.provenance(&view.bindings[1], &resources, Some(&home)),
+            Provenance::default()
+        );
     }
 
     #[test]

@@ -1198,8 +1198,8 @@ fn reconciling_needs_a_readable_home_and_a_configuration() {
     let mut findings = refused();
     BarDoctor.reconcile(&cx(&tree), &mut findings);
     assert_eq!(findings, refused());
-    // A home whose resources cannot be read (the tests do not run as
-    // root): nothing is withdrawn.
+    // An unreadable settings file is absent. The probed configuration
+    // still reconciles the refusal when it has no file-level problems.
     tree.file(STATUS_CONFIG, "[[block]]\nblock = \"time\"\n")
         .file(XRESOURCES, "wm.bar.position: top\n");
     std::fs::set_permissions(
@@ -1216,7 +1216,7 @@ fn reconciling_needs_a_readable_home_and_a_configuration() {
     );
     let mut findings = refused();
     BarDoctor.reconcile(&cx, &mut findings);
-    assert_eq!(findings, refused());
+    assert!(findings.is_empty());
 }
 
 // The models

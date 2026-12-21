@@ -17,6 +17,7 @@ use crate::finding::{Finding, FixClass};
 use crate::id::CheckId;
 use crate::probe::action::{Kind, SessionAction};
 use crate::registry::{Context, Registry};
+use crate::session::settings::Layers;
 use crate::sources::{self, Format, is_false, is_true};
 use crate::{apt_conf, diff, report, sha256};
 
@@ -428,6 +429,7 @@ impl Plan {
             stale_actions: Vec::new(),
             manual_actions: Vec::new(),
         };
+        let mut protected = None;
         for proposal in proposals {
             let mut command = None;
             let mut resources = None;
@@ -446,7 +448,10 @@ impl Plan {
                     resources = Some(lines);
                     Outcome::Manual(Reason::Manual)
                 }
-                Repair::Edits(edits) => plan.resolve(cx, &proposal.finding, edits)?,
+                Repair::Edits(edits) => {
+                    let protected = protected.get_or_insert_with(|| administrator_dirs(cx));
+                    plan.resolve(cx, &proposal.finding, edits, protected)?
+                }
             };
             plan.items.push(Item {
                 finding: proposal.finding,
@@ -551,11 +556,22 @@ impl Plan {
         cx: &Context,
         finding: &Finding,
         edits: Vec<super::FileEdit>,
+        protected: &BTreeSet<String>,
     ) -> Result<Outcome, FixError> {
         let mut resolved = Vec::new();
         for mut edit in edits {
             let error = |e: &dyn std::fmt::Display| FixError::Plan(e.to_string());
+            let protected_path = |path: &str| {
+                let path = Path::new(path);
+                protected.iter().any(|dir| path.starts_with(dir))
+            };
+            if protected_path(&lexical(&edit.path)) {
+                return Ok(Outcome::Manual(Reason::Manual));
+            }
             if let Edit::Move { to } = &edit.edit {
+                if protected_path(&lexical(to)) {
+                    return Ok(Outcome::Manual(Reason::Manual));
+                }
                 // A move renames the file itself: no link on its path.
                 let path = lexical(&edit.path);
                 let canonical = cx.fs.canonical(&path).map_err(|e| error(&e))?;
@@ -610,6 +626,9 @@ impl Plan {
                 ));
                 return Ok(Outcome::Manual(Reason::Manual));
             };
+            if protected_path(&path) {
+                return Ok(Outcome::Manual(Reason::Manual));
+            }
             if !self.files.contains_key(&path) {
                 let host = cx.fs.host_path(&path).map_err(|e| error(&e))?;
                 let meta = fs::symlink_metadata(&host).map_err(|e| error(&e))?;
@@ -1314,6 +1333,33 @@ struct Rendered {
     kind: Option<ChangeKind>,
 }
 
+/// Administrator settings paths a fix must leave alone.
+fn administrator_dirs(cx: &Context) -> BTreeSet<String> {
+    let mut protected = BTreeSet::new();
+    for session in [Session::I3, Session::Sway] {
+        let layers = Layers::for_context(cx, session);
+        let paths = |dir: &str| {
+            let path = lexical(dir);
+            let canonical = cx.fs.canonical(&path).ok().flatten();
+            [
+                Some(path),
+                canonical.and_then(|path| path.into_os_string().into_string().ok()),
+            ]
+            .into_iter()
+            .flatten()
+        };
+        let user: BTreeSet<_> = layers.user.iter().flat_map(|dir| paths(dir)).collect();
+        protected.extend(
+            layers
+                .administrators
+                .iter()
+                .flat_map(|dir| paths(dir))
+                .filter(|dir| !user.contains(dir)),
+        );
+    }
+    protected
+}
+
 /// A path given by a check, with repeated and trailing `/` removed.
 fn lexical(path: &str) -> String {
     let mut out = String::new();
@@ -1644,6 +1690,34 @@ mod tests {
 
     fn manual_reasons(plan: &Plan) -> Vec<Reason> {
         plan.manual_docs().iter().map(|m| m.reason).collect()
+    }
+
+    #[test]
+    fn fixes_cannot_edit_administrator_settings_through_an_alias() {
+        let tree = TempTree::new();
+        let path = "/etc/xdg/regolith3/Xresources";
+        tree.file(path, "wm.gaps: 10\n");
+        tree.link("/alias", path);
+        let move_to = Edit::Move {
+            to: format!("{path}.old"),
+        };
+        tree.file("/ordinary", "ordinary\n");
+        let proposals = vec![
+            fix(
+                1,
+                "canonical alias",
+                vec![edit("/alias", splice(9..11, "10", "20"))],
+            ),
+            fix(
+                1,
+                "direct source",
+                vec![edit(path, splice(9..11, "10", "20"))],
+            ),
+            fix(1, "move destination", vec![edit("/ordinary", move_to)]),
+        ];
+        let plan = build(&tree, vec![check(1, proposals)]).unwrap();
+        assert!(plan.changes(&[true; 3]).unwrap().is_empty());
+        assert_eq!(manual_reasons(&plan), [Reason::Manual; 3]);
     }
 
     #[test]

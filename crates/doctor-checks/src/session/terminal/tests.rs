@@ -202,6 +202,49 @@ fn a_file_with_preprocessor_lines_is_left_to_the_user() {
 }
 
 #[test]
+fn the_single_instance_fix_uses_both_sessions_user_layers() {
+    let tree = stock();
+    let i3 = "/home/user/.config-i3/regolith3/Xresources";
+    let sway = "/home/user/.config-sway/regolith3/Xresources";
+    tree.file(
+        "/home/user/.xsessionrc",
+        "export XDG_CONFIG_HOME=/home/user/.config-i3\n",
+    )
+    .file(
+        "/home/user/.profile",
+        "export XDG_CONFIG_HOME=/home/user/.config-sway\n",
+    )
+    .dir("/etc/X11/Xsession.d")
+    .file(i3, "wm.gaps: 1\n")
+    .file(sway, "wm.gaps: 2\n");
+    let fixes = proposals(&TerminalPaths, &tree);
+    assert_eq!(fixes.len(), 2);
+    let edits = [i3, sway]
+        .into_iter()
+        .map(|path| FileEdit {
+            path: path.into(),
+            edit: Edit::Append {
+                line: b"wm.program.terminal: /usr/bin/xdg-terminal-exec\n".to_vec(),
+            },
+        })
+        .collect();
+    let expected = Repair::Edits(edits);
+    assert!(fixes.iter().all(|p| p.repair == expected), "{fixes:?}");
+
+    tree.file(sway, "#define SMALL_GAPS 2\nwm.gaps: SMALL_GAPS\n");
+    let fixes = proposals(&TerminalPaths, &tree);
+    assert_eq!(fixes.len(), 2);
+    for proposal in fixes {
+        assert_eq!(proposal.repair, Repair::None);
+        assert!(
+            proposal.finding.fixes[0]
+                .summary
+                .contains("preprocessor lines")
+        );
+    }
+}
+
+#[test]
 fn advice_when_a_session_does_not_resolve_to_a_new_window() {
     let tree = stock();
     tree.file(

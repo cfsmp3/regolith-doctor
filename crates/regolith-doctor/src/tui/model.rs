@@ -572,6 +572,7 @@ mod tests {
             package: Some("pkg".into()),
             probe: None,
             note: Some("n".into()),
+            layer: None,
         };
         assert_eq!(evidence_label(&evidence), "/etc/x:3, pkg, n");
         assert_eq!(

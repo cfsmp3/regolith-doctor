@@ -59,8 +59,9 @@ impl Problem {
     /// error.
     fn severity(&self) -> Severity {
         match self {
-            Problem::NotAbsolute | Problem::NoDirectory | Problem::OnlyI3 => Severity::Warning,
-            Problem::NoRoot => Severity::Error,
+            Problem::NotAbsolute | Problem::NoDirectory | Problem::OnlyI3 | Problem::NoRoot => {
+                Severity::Warning
+            }
         }
     }
 }
@@ -165,7 +166,19 @@ fn findings(cx: &Context, facts: &Facts) -> Vec<Proposal> {
         let def = choice.setting.clone()?;
         let path = text(choice.setting_path.as_deref().unwrap_or_default());
         if !choice.from_setting {
-            let problem = if path.starts_with('/') {
+            let resolved_path = if path.starts_with('/') {
+                Some(path.clone())
+            } else {
+                facts
+                    .home
+                    .as_ref()
+                    .map(|home| doctor_core::session::join(&home.home, &path))
+            };
+            let problem = if !path.is_empty()
+                && resolved_path.is_some_and(|path| cx.fs.kind(path).ok() == Some(FileKind::Dir))
+            {
+                Problem::NoRoot
+            } else if path.starts_with('/') {
                 Problem::NoDirectory
             } else {
                 Problem::NotAbsolute
@@ -232,7 +245,7 @@ fn findings(cx: &Context, facts: &Facts) -> Vec<Proposal> {
                 "`{name}` names {path}, which is not an existing folder, so the default look loads instead"
             ),
             Problem::NoRoot => format!(
-                "`{name}` names {path}, a folder without a `root` file, so no look loads at all"
+                "`{name}` names {path}, a folder without a readable `root` file, so the default look loads instead"
             ),
             Problem::OnlyI3 => format!(
                 "only i3 can read `{name}` (a quoted value or a pattern), so sway loads the default look instead"
@@ -257,14 +270,15 @@ fn findings(cx: &Context, facts: &Facts) -> Vec<Proposal> {
             fix,
         ));
     }
-    let mut no_folder = session::look_folders(&cx.fs, LOOK_ROOT).is_empty();
-    if let Some(home) = &facts.home {
-        no_folder &= session::look_folders(&cx.fs, &home.looks()).is_empty();
-    }
-    if no_folder {
+    if session::look_folders(&cx.fs, LOOK_ROOT).is_empty() {
         let sessions: Vec<Session> = [Session::I3, Session::Sway]
             .into_iter()
             .filter(|s| facts.session(*s).look().root.is_none())
+            .filter(|s| {
+                facts.session(*s).layers.priority().all(|(dir, _)| {
+                    session::look_folders(&cx.fs, &format!("{dir}/looks")).is_empty()
+                })
+            })
             .collect();
         if !sessions.is_empty() {
             let exists = cx.fs.kind(LOOK_ROOT).ok() == Some(FileKind::Dir);
@@ -449,7 +463,9 @@ fn stopping_roots(fs: &RootFs, facts: &Facts) -> Vec<Proposal> {
             .map(|f| f.source.clone());
         let mut edits = Vec::new();
         let mut fixed_stop = None;
-        if let Some(source) = source.filter(|_| facts.in_home(&path)) {
+        if let Some(source) =
+            source.filter(|_| facts.in_home(&path) && !facts.administrator(&sessions, &path))
+        {
             for number in 1..=source.line_count() {
                 let Some((range, written)) = quoted_include(source.line(number)) else {
                     continue;
@@ -477,7 +493,7 @@ fn stopping_roots(fs: &RootFs, facts: &Facts) -> Vec<Proposal> {
             }
         }
         let message = format!(
-            "`{name}` selects {}{relative}, but `#include {target}` at {path}:{line} names no file the preprocessor finds (it looks next to the including file and in {}), so it stops with a fatal error, the session's resource step fails, and the session stops at login: no session starts",
+            "`{name}` selects {}{relative}, but `#include {target}` at {path}:{line} names no file the preprocessor finds (it looks next to the including file and in {}), so the session skips this look's resource file and keeps the other resource files",
             dir_of_root(&merge.path),
             home.tilde(&include_dir),
         );
@@ -500,7 +516,7 @@ fn stopping_roots(fs: &RootFs, facts: &Facts) -> Vec<Proposal> {
         };
         let finding = finding(
             LookProblem::ID,
-            Severity::Error,
+            Severity::Warning,
             &sessions,
             message,
             Evidence::file(&def.path)
@@ -609,7 +625,12 @@ fn missing_wallpapers(cx: &Context, facts: &Facts) -> Vec<Proposal> {
                 .map_or("the picture", |(_, what)| what);
             let file = home.tilde(&def.path);
             // `~` in place of the variable, as the value starts on its line.
-            let edits = sources
+            let administrator = facts.administrator(&sessions, &def.path);
+            let edits = if administrator {
+                home_rest(&value).filter(|_| fixable).and_then(|rest| {
+                    facts.overrides(&sessions, &[(key, &format!("~/{rest}"))])
+                })
+            } else { sources
                 .get(&def.path)
                 .zip(home_variable(&def.value))
                 .filter(|_| fixable)
@@ -618,7 +639,7 @@ fn missing_wallpapers(cx: &Context, facts: &Facts) -> Vec<Proposal> {
                     let range = start..start + variable.len();
                     (source.bytes.get(range.clone()) == Some(variable))
                         .then(|| vec![splice(&def.path, source, range, b"~".to_vec())])
-                });
+                }) };
             let (message, fix) = if value.starts_with('$') {
                 let fix = match home_rest(&value) {
                     Some(rest) if edits.is_some() => format!(

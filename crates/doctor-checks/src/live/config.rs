@@ -4,9 +4,9 @@
 
 use doctor_core::fix::{Proposal, Repair, SessionAction};
 use doctor_core::probe::view::{self, LoadedConfig};
+use doctor_core::session::settings::{Layers, wm_dir};
 use doctor_core::wm::{Wm, lines};
-use doctor_core::xres::catalogue::root_config;
-use doctor_core::xres::session::HomeFiles;
+use doctor_core::xres::catalogue::root_config_in;
 use doctor_core::{CheckError, FileKind, Finding, FixClass, Severity};
 
 use super::{Live, RunningConfig, at};
@@ -149,21 +149,20 @@ fn switched_root(live: &Live<'_>, config: &LoadedConfig) -> Option<Proposal> {
         LoadedConfig::Root(_) => view::version(live.probes)?.loaded_config_file_name?,
         LoadedConfig::Files(files) => files.first()?.path.clone(),
     };
-    let home = live.home()?;
-    let session_dir = if live.session == doctor_core::Session::Sway {
-        "sway"
-    } else {
-        "i3"
-    };
-    let user = format!("{home}/.config/regolith3/{session_dir}/config");
+    let layers = Layers::for_context(live.cx, live.session);
+    let session_dir = wm_dir(live.session);
     let shipped = format!("/etc/regolith/{session_dir}/config");
-    if loaded != user && loaded != shipped {
+    if loaded != shipped
+        && !layers
+            .priority()
+            .any(|(dir, _)| loaded == format!("{dir}/{session_dir}/config"))
+    {
         return None;
     }
     if live.cx.fs.kind(&loaded).ok()? == FileKind::Missing {
         return None;
     }
-    let selected = root_config(&live.cx.fs, Some(&HomeFiles::new(&home)), live.session);
+    let selected = root_config_in(&live.cx.fs, &layers, live.session);
     if selected == loaded {
         return None;
     }

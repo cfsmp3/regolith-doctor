@@ -72,7 +72,7 @@ pub(super) fn evaluate(desktop: &mut Desktop<'_>) -> Result<Vec<Proposal>, Check
             .map(|b| matches(session, b, first, first))
             .collect();
         let report = Report { session, first };
-        let parked = parked_workspaces(&desktop.resources, &bindings, &sets);
+        let parked = parked_workspaces(desktop.resources(session), &bindings, &sets);
         // The key `none` switches a binding off: i3 leaves it unbound, and
         // so does sway-regolith; upstream sway rejects the line.
         let none_off = session == Session::I3 || crate::wm::sway_switches_none_off(&desktop.cx.fs);

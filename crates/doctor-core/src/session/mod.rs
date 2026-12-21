@@ -40,6 +40,7 @@ pub mod notify;
 pub mod pam;
 pub mod portal;
 pub mod programs;
+pub mod settings;
 pub mod shell;
 pub mod terminal;
 

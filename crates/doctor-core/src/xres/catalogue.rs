@@ -19,6 +19,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::session::HomeFiles;
 use crate::finding::Session;
 use crate::rootfs::{FileKind, RootFs};
+use crate::session::settings::{Layers, readable_file};
 
 /// One `set_from_resource` line.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -45,22 +46,17 @@ fn session_dir(session: Session) -> &'static str {
 
 /// The root configuration a session reads.
 pub fn root_config(fs: &RootFs, home: Option<&HomeFiles>, session: Session) -> String {
+    root_config_in(fs, &Layers::for_home(fs, home, session), session)
+}
+
+/// Select the root using the session's resolved settings directories.
+pub fn root_config_in(fs: &RootFs, layers: &Layers, session: Session) -> String {
     let name = session_dir(session);
-    if let Some(home) = home {
-        let user = format!(
-            "{}/.config/regolith3/{name}/config",
-            home.home.trim_end_matches('/')
-        );
-        let kind = fs.kind(&user).unwrap_or(FileKind::Missing);
-        let taken = match session {
-            Session::Sway => kind == FileKind::File,
-            _ => kind != FileKind::Missing,
-        };
-        if taken {
-            return user;
-        }
-    }
-    format!("/etc/regolith/{name}/config")
+    layers
+        .priority()
+        .map(|(dir, _)| format!("{dir}/{name}/config"))
+        .find(|path| readable_file(fs, path))
+        .unwrap_or_else(|| format!("/etc/regolith/{name}/config"))
 }
 
 /// The catalogue of `session`: every reader, in order.

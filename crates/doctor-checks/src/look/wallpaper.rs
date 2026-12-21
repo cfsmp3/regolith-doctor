@@ -118,7 +118,7 @@ fn chosen_picture(looks: &Looks<'_>) -> Result<Vec<Proposal>, CheckError> {
             .and_then(|p| p.get(BACKGROUND, "picture-uri"));
         if let (Some(_), Some(write)) = (flashback_draws(world, i3), expected) {
             if !shown(&write.value) {
-                let when = if looks.has_flags()? {
+                let when = if looks.has_flags(Session::I3)? {
                     "when `regolith-look refresh` or `regolith-look set` next runs"
                 } else {
                     "at the next login"
@@ -199,7 +199,7 @@ fn safe_path(path: &[u8]) -> bool {
 }
 
 /// The guided fix: the chosen picture (and its options, when the loader
-/// would write others) in the user's Xresources file.
+/// would write others) in each affected session's user Xresources file.
 fn resource_fix(
     looks: &Looks<'_>,
     finding: Finding,
@@ -207,8 +207,19 @@ fn resource_fix(
     sessions: &[Session],
 ) -> Result<Proposal, CheckError> {
     let fs = &looks.world.cx.fs;
-    let file = looks.home.user_file();
-    let shown = looks.home.tilde(&file);
+    let mut destinations = std::collections::BTreeMap::<String, Vec<Session>>::new();
+    for &session in sessions {
+        let Some(file) = looks.layers(session).user_path("Xresources") else {
+            return Ok(Proposal::manual(finding));
+        };
+        destinations.entry(file).or_default().push(session);
+    }
+    let shown = join_names(
+        &destinations
+            .keys()
+            .map(|file| looks.home.tilde(file))
+            .collect::<Vec<_>>(),
+    );
     let manual = |why: &str| {
         Proposal::manual(finding.clone().with_fix(
             Wallpaper::FIX_CLASS,
@@ -228,15 +239,42 @@ fn resource_fix(
             "The picture is not a regular file, so the doctor leaves the change to you.",
         ));
     }
-    let text = fs.read_to_string(&file)?;
-    if text
-        .as_deref()
-        .is_some_and(|t| t.lines().any(is_preprocessor))
-    {
-        return Ok(manual(
-            "The file has preprocessor lines, so the doctor leaves the change to you.",
+    let mut edits = Vec::new();
+    let mut summary = Vec::new();
+    for (file, sessions) in destinations {
+        let text = fs.read_to_string(&file)?;
+        if text
+            .as_deref()
+            .is_some_and(|t| t.lines().any(is_preprocessor))
+        {
+            return Ok(manual(
+                "The file has preprocessor lines, so the doctor leaves the change to you.",
+            ));
+        }
+        let (changes, names) = wallpaper_edits(looks, &file, &sessions, path, text.as_deref());
+        edits.extend(changes);
+        summary.push(format!(
+            "{} in {}",
+            names.join(" and "),
+            looks.home.tilde(&file)
         ));
     }
+    Ok(Proposal {
+        finding: finding.with_fix(
+            Wallpaper::FIX_CLASS,
+            format!("Set {}; {TAKES_EFFECT}.", join_names(&summary)),
+        ),
+        repair: Repair::Edits(edits),
+    })
+}
+
+fn wallpaper_edits(
+    looks: &Looks<'_>,
+    file: &str,
+    sessions: &[Session],
+    path: &str,
+    text: Option<&str>,
+) -> (Vec<FileEdit>, Vec<String>) {
     let mut lines = vec![(WALLPAPER_FILE, path.to_owned())];
     // The options, when the effective ones are not what the loader would
     // write once the picture is the resource's.
@@ -256,15 +294,14 @@ fn resource_fix(
             lines.push((WALLPAPER_OPTIONS, options));
         }
     }
-    let found = text.as_deref().map(literals).unwrap_or_default();
+    let found = text.map(literals).unwrap_or_default();
     let mut edits = Vec::new();
     let mut summary = Vec::new();
     for (name, value) in lines {
         let line = format!("{name}: {value}");
         let edit = match found.iter().rfind(|l| l.name == name) {
             Some(literal) => Edit::Splice {
-                expect: text.as_deref().unwrap_or_default().as_bytes()[literal.span.clone()]
-                    .to_vec(),
+                expect: text.unwrap_or_default().as_bytes()[literal.span.clone()].to_vec(),
                 range: literal.span.clone(),
                 with: line.into_bytes(),
             },
@@ -273,18 +310,12 @@ fn resource_fix(
             },
         };
         edits.push(FileEdit {
-            path: file.clone(),
+            path: file.to_owned(),
             edit,
         });
         summary.push(format!("{name} to {value}"));
     }
-    Ok(Proposal {
-        finding: finding.with_fix(
-            Wallpaper::FIX_CLASS,
-            format!("Set {} in {shown}; {TAKES_EFFECT}.", summary.join(" and ")),
-        ),
-        repair: Repair::Edits(edits),
-    })
+    (edits, summary)
 }
 
 /// A picture a session draws, and where it is named.

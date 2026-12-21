@@ -17,7 +17,11 @@ use crate::settings::{
 const NEXT_APPLY: &str = "no login applies the look while ~/.config/regolith3/flags exists; the next `regolith-look refresh` or `regolith-look set` does";
 
 pub(super) fn evaluate(looks: &mut Looks<'_>) -> Result<Vec<Proposal>, CheckError> {
-    if !looks.has_flags()? {
+    let flags = [
+        looks.has_flags(Session::I3)?,
+        looks.has_flags(Session::Sway)?,
+    ];
+    if !flags.contains(&true) {
         return Ok(Vec::new());
     }
     // LOOK-003 owns color-scheme in the sessions where it reports.
@@ -29,6 +33,9 @@ pub(super) fn evaluate(looks: &mut Looks<'_>) -> Result<Vec<Proposal>, CheckErro
     let themes = Themes::new(&world.cx.fs, world.home.as_deref());
     let mut proposals = Vec::new();
     for prediction in &looks.predictions {
+        if !flags[usize::from(prediction.session == Session::Sway)] {
+            continue;
+        }
         let Some(session) = looks.installed(prediction.session) else {
             continue;
         };

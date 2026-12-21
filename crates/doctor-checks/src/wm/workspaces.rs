@@ -605,10 +605,15 @@ struct Judged {
 
 /// The user's lines with workspace targets, in reading order.
 fn judged(config: &Config, wm: Wm) -> Vec<Judged> {
+    let check_file = |file: &doctor_core::wm::File| {
+        is_home(config, file)
+            || file.kind == doctor_core::wm::Role::Root
+                && file.path != format!("/etc/regolith/{}/config", wm.name())
+    };
     let mut out = Vec::new();
     for statement in &config.statements {
         let file = &config.files[statement.file];
-        if !is_home(config, file) || statement.opens {
+        if !check_file(file) || statement.opens {
             continue;
         }
         let rest = first_word(&statement.text).1;
@@ -637,7 +642,7 @@ fn judged(config: &Config, wm: Wm) -> Vec<Judged> {
     }
     for binding in &config.bindings {
         let file = &config.files[binding.file];
-        if !is_home(config, file) {
+        if !check_file(file) {
             continue;
         }
         out.push(Judged {

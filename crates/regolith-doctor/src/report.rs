@@ -179,7 +179,16 @@ pub fn report(
         document.redactions = redactor.counts();
         json = redact::map_json_strings(&pretty(&document)?, |s| redactor.apply(s));
         snapshot_json = redact::map_json_strings(&snapshot_json, |s| redactor.apply(s));
-        redactor.apply(&text)
+        // The role is a fixed label even when the account is named "user".
+        // Paths inside administrator labels remain subject to redaction.
+        let user = redactor.apply("user");
+        if user != "user" {
+            let encoded = serde_json::Value::from(user.as_str());
+            json = json.replace(&format!("\"layer\": {encoded}"), "\"layer\": \"user\"");
+        }
+        redactor
+            .apply(&text)
+            .replace(&format!(" (layer: {user})"), " (layer: user)")
     } else {
         text
     };

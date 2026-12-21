@@ -438,6 +438,64 @@ fn a_wallpaper_chosen_in_gnome() {
 }
 
 #[test]
+fn a_shared_wallpaper_fix_edits_each_sessions_user_resources() {
+    const PICTURE_URI: &str = concat!(
+        "file://",
+        "/home/user",
+        "/.local/share/backgrounds/mine.jpg"
+    );
+    let home = "/home/user";
+    let i3_home = format!("{home}/.config-i3");
+    let sway_home = format!("{home}/.config-sway");
+    let mine = PICTURE_URI.strip_prefix("file://").unwrap();
+    let old = format!("{home}/.local/share/backgrounds/old.jpg");
+    let tree = system(
+        false,
+        &with(&[
+            ("/org/gnome/desktop/background/picture-uri", PICTURE_URI),
+            (
+                "/org/gnome/desktop/background/picture-uri-dark",
+                PICTURE_URI,
+            ),
+            ("/org/gnome/desktop/background/picture-options", "zoom"),
+        ]),
+    );
+    let i3 = format!("{i3_home}/regolith3/Xresources");
+    let sway = format!("{sway_home}/regolith3/Xresources");
+    tree.file(mine, "jpg")
+        .file(&old, "jpg")
+        .file(
+            "/home/user/.profile",
+            format!("export XDG_CONFIG_HOME={sway_home}\n"),
+        )
+        .file(
+            "/home/user/.xsessionrc",
+            format!("export XDG_CONFIG_HOME={i3_home}\n"),
+        )
+        .file(&i3, format!("regolith.wallpaper.file: {old}\n"))
+        .dir("/etc/X11/Xsession.d");
+    let found = proposals(&tree, &Wallpaper);
+    assert_eq!(found.len(), 1, "{found:#?}");
+    assert_eq!(found[0].finding.sessions, [Session::I3, Session::Sway]);
+    let Repair::Edits(edits) = &found[0].repair else {
+        panic!("{:?}", found[0].repair);
+    };
+    assert_eq!(
+        edits.iter().map(|e| e.path.as_str()).collect::<Vec<_>>(),
+        [i3.as_str(), i3.as_str(), sway.as_str(), sway.as_str()]
+    );
+    let resource = format!("regolith.wallpaper.file: {mine}");
+    let resource_line = format!("{resource}\n");
+    assert!(matches!(&edits[0].edit, Edit::Splice { with, .. }
+        if with == resource.as_bytes()));
+    assert!(matches!(&edits[2].edit, Edit::Append { line }
+        if line == resource_line.as_bytes()));
+    let summary = &found[0].finding.fixes[0].summary;
+    assert!(summary.contains("~/.config-i3/regolith3/Xresources"));
+    assert!(summary.contains("~/.config-sway/regolith3/Xresources"));
+}
+
+#[test]
 fn the_same_picture_spelled_another_way_is_shown() {
     let tree = system(
         true,

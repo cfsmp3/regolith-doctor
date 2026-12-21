@@ -357,9 +357,10 @@ impl ShippedMoves {
             &mut self.chosen,
             accept,
         )?;
-        let home = self.facts.world.home()?;
+        let path = doctor_core::session::settings::Layers::for_context(cx, session)
+            .user_path("Xresources")?;
         let edit = FileEdit {
-            path: home.user_file(),
+            path,
             edit: Edit::Append {
                 line: format!("{}: {}\n", remap.key, remap.value).into_bytes(),
             },
@@ -422,6 +423,7 @@ fn rekey(
     chosen: &mut Vec<(String, String)>,
 ) -> Option<Rekey> {
     let home = facts.world.home()?;
+    let resource_file = resolved.layers.user_path("Xresources")?;
     // The bindings whose key combination differs, each alone on its key.
     let alone = |before: &Config, after: &Config| {
         let gone = covered(after);
@@ -506,7 +508,7 @@ fn rekey(
             chosen.push((key.clone(), value.clone()));
         }
         let edit = FileEdit {
-            path: home.user_file(),
+            path: resource_file.clone(),
             edit: Edit::Append {
                 line: format!("{key}: {value}\n").into_bytes(),
             },
@@ -528,7 +530,13 @@ fn rekey(
         let Some(def) = resolved
             .lookup(key.as_bytes())
             .map(|e| &e.definition)
-            .filter(|d| d.name == key.as_bytes() && home.contains(&d.path))
+            .filter(|d| {
+                d.name == key.as_bytes()
+                    && match resolved.layers.layer_of(&d.path) {
+                        Some(layer) => layer == doctor_core::session::settings::Layer::User,
+                        None => home.contains(&d.path),
+                    }
+            })
         else {
             continue;
         };
@@ -662,7 +670,10 @@ fn duplicates_choosing(
                 .is_none()
                 .then(|| remap(cx, facts, config, [binding, twin], chosen, &|_| true))
                 .flatten();
-            if let (Some(remap), Some(home)) = (&moved, facts.world.home()) {
+            let resource_path =
+                doctor_core::session::settings::Layers::for_context(cx, config.session)
+                    .user_path("Xresources");
+            if let (Some(remap), Some(path)) = (&moved, resource_path) {
                 let finding = finding.with_fix(
                     FixClass::Guided,
                     format!(
@@ -671,7 +682,7 @@ fn duplicates_choosing(
                     ),
                 );
                 let edit = FileEdit {
-                    path: home.user_file(),
+                    path,
                     edit: Edit::Append {
                         line: format!("{}: {}\n", remap.key, remap.value).into_bytes(),
                     },

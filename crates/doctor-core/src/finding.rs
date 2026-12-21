@@ -92,6 +92,9 @@ pub struct Evidence {
     /// Short extra detail, such as the offending value.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    /// The session settings layer that supplied this path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layer: Option<String>,
 }
 
 impl Evidence {

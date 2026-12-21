@@ -387,6 +387,37 @@ impl Registry {
             .map(|f| if atomic { crate::atomic::finding(f) } else { f })
             .filter_map(|f| selection.scope(only_installed(f, &installed)))
             .collect();
+        use crate::session::settings::Layers;
+        let layers =
+            [Session::I3, Session::Sway].map(|session| (session, std::cell::OnceCell::new()));
+        for finding in &mut report.findings {
+            for evidence in &mut finding.evidence {
+                if evidence.layer.is_some() {
+                    continue;
+                }
+                let Some(path) = evidence.path.as_deref() else {
+                    continue;
+                };
+                if !["Xresources", "looks", "/flags", "/config", "/env"]
+                    .iter()
+                    .any(|part| path.contains(part))
+                {
+                    continue;
+                }
+                evidence.layer = layers
+                    .iter()
+                    .filter(|(session, _)| {
+                        finding.sessions.is_empty() || finding.sessions.contains(session)
+                    })
+                    .filter_map(|(session, layer)| {
+                        layer
+                            .get_or_init(|| Layers::for_context(cx, *session))
+                            .layer_of(path)
+                    })
+                    .min()
+                    .map(|layer| layer.to_string());
+            }
+        }
         report.finish_keeping(|id| self.keeps_order(id));
         report
     }

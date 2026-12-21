@@ -29,9 +29,6 @@ use doctor_core::{
 const BOTH: &[Session] = &[Session::I3, Session::Sway];
 const I3: &[Session] = &[Session::I3];
 
-/// The user's Xresources file, relative to the home.
-const XRESOURCES: &str = ".config/regolith3/Xresources";
-
 macro_rules! live_checks {
     ($($(#[$doc:meta])* $name:ident = $area:ident $number:literal, $sessions:ident, $class:ident, $title:literal, $fixes:path $(, $extra:ident)*;)*) => {
         $(
@@ -159,7 +156,8 @@ impl<'a> Live<'a> {
 
     /// The user's Xresources file; `None` without a home.
     pub fn xresources(&self) -> Option<String> {
-        self.home().map(|home| join(&home, XRESOURCES))
+        doctor_core::session::settings::Layers::for_context(self.cx, self.session)
+            .user_path("Xresources")
     }
 
     /// A finding about this session.
