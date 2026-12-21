@@ -594,7 +594,7 @@ fn binding_runs(command: &str) -> Vec<Run> {
 }
 
 /// A command cut at every `;` and `,` outside double quotes.
-fn split_commands(command: &str) -> Vec<&str> {
+pub(crate) fn split_commands(command: &str) -> Vec<&str> {
     let mut parts = Vec::new();
     let mut start = 0;
     let mut quoted = false;
@@ -617,7 +617,7 @@ fn split_commands(command: &str) -> Vec<&str> {
 
 /// A command without its leading `[criteria]`; `None` when the criteria
 /// never close.
-fn drop_criteria(command: &str) -> Option<&str> {
+pub(crate) fn drop_criteria(command: &str) -> Option<&str> {
     if !command.starts_with('[') {
         return Some(command);
     }

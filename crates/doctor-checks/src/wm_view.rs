@@ -230,8 +230,12 @@ pub struct WmConfig {
     pub codes: Vec<Binding>,
     /// The `input … xkb_*` settings, in reading order.
     pub inputs: Vec<InputSetting>,
+    /// Other `input` directives in the sway configuration.
+    pub(crate) pointer_inputs: Vec<InputSetting>,
     /// The `exec` and `exec_always` lines, in reading order.
     pub execs: Vec<Exec>,
+    /// Commands of key and mouse bindings, before filtering for key inspection.
+    pub(crate) binding_commands: Vec<Exec>,
     /// The `bar` blocks, in reading order.
     pub bars: Vec<Bar>,
     /// Whether the root configuration was read: without it the session
@@ -274,6 +278,12 @@ impl WmConfig {
             .iter()
             .filter_map(|b| Some((b, *statements.get(&(b.file, b.line))?)));
         for (b, statement) in keys {
+            if matches!(b.kind, BindKind::Bindsym | BindKind::Bindcode) {
+                view.binding_commands.push(Exec {
+                    place: place(b.file, b.line),
+                    command: b.command.clone(),
+                });
+            }
             let mode = (b.mode != "default").then(|| b.mode.clone());
             let written = written_combo(config.raw(b.file, b.line));
             let found = binding(session, statement, written, place(b.file, b.line), mode);
@@ -302,7 +312,14 @@ impl WmConfig {
                     }
                 };
                 if let Some(input) = line.and_then(|l| input(&l, place(s.file, s.line))) {
-                    view.inputs.push(input);
+                    if matches!(
+                        input.key.as_str(),
+                        "xkb_layout" | "xkb_variant" | "xkb_options" | "xkb_model"
+                    ) {
+                        view.inputs.push(input);
+                    } else {
+                        view.pointer_inputs.push(input);
+                    }
                 }
             }
         }
@@ -547,7 +564,7 @@ fn code(session: Session, mut binding: Binding) -> Option<Binding> {
     Some(binding)
 }
 
-/// An `input IDENTIFIER xkb_* VALUE` line.
+/// An `input IDENTIFIER PROPERTY VALUE` line.
 fn input(line: &str, place: Place) -> Option<InputSetting> {
     let (keyword, rest) = first_word(line);
     if !keyword.eq_ignore_ascii_case("input") {
@@ -557,11 +574,7 @@ fn input(line: &str, place: Place) -> Option<InputSetting> {
     let [identifier, key, value, ..] = words.as_slice() else {
         return None;
     };
-    matches!(
-        key.as_str(),
-        "xkb_layout" | "xkb_variant" | "xkb_options" | "xkb_model"
-    )
-    .then(|| InputSetting {
+    Some(InputSetting {
         place,
         identifier: identifier.clone(),
         key: key.clone(),

@@ -19,6 +19,7 @@ pub mod display;
 pub mod dnf;
 pub mod docs;
 pub mod env;
+mod input;
 pub mod keyboard;
 pub mod live;
 pub mod look;
@@ -50,6 +51,7 @@ pub fn registry() -> Registry {
         .chain(power::checks())
         .chain(look::checks())
         .chain(session::checks())
+        .chain(input::checks())
         .chain(live::checks())
         .chain(xres::checks())
         .chain(wm::checks())

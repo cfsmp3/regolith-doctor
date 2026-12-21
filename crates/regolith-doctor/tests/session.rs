@@ -5,6 +5,9 @@ use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::PathBuf;
 use std::process::{Command, Output};
 
+#[path = "session/input.rs"]
+mod input;
+
 /// A system tree with both Regolith sessions installed, removed on drop.
 struct Tree(PathBuf);
 
@@ -369,6 +372,8 @@ fn check_reports_checks_that_need_the_newer_session_layout() {
     let expected = [
         "COMP-001",
         "COMP-002",
+        "INPUT-002",
+        "INPUT-005",
         "KBD-005",
         "LNCH-001",
         "LNCH-002",
@@ -458,6 +463,7 @@ fn check_keeps_the_modern_session_findings_on_a_mixed_root() {
 #[test]
 fn a_healthy_tree_reports_nothing_and_needs_no_fix() {
     let tree = Tree::new("healthy");
+    tree.with_input_mirrors();
     tree.with_archive();
     assert_eq!(tree.findings(), []);
     let out = tree.doctor(&["fix", "--dry-run"]);
@@ -852,6 +858,7 @@ fn ses002_leaves_a_toolkit_move_to_a_builtin_session_manual() {
 #[test]
 fn a_wayland_value_in_environment_d_moves_to_the_sway_file() {
     let tree = Tree::new("move");
+    tree.with_input_mirrors();
     tree.with_archive();
     let conf = "/home/user/.config/environment.d/50-mess.conf";
     tree.file(conf, "# mine\nQT_QPA_PLATFORM=wayland\nOTHER=1");
@@ -908,6 +915,7 @@ fn a_wayland_value_in_environment_d_moves_to_the_sway_file() {
 #[test]
 fn an_identity_variable_in_environment_d_has_no_effect_and_its_line_goes() {
     let tree = Tree::new("identity");
+    tree.with_input_mirrors();
     let conf = "/home/user/.config/environment.d/10-desk.conf";
     tree.file(conf, "XDG_CURRENT_DESKTOP=GNOME\n");
     assert_eq!(
@@ -1170,6 +1178,7 @@ fn an_export_folder_fix_names_each_profile_once() {
 #[test]
 fn a_path_only_bashrc_adds_reaches_the_session_through_profile() {
     let tree = Tree::new("path");
+    tree.with_input_mirrors();
     tree.file("/home/user/.bashrc", "export PATH=\"$HOME/tools:$PATH\"\n")
         .program("/home/user/tools/mytool")
         .file(
@@ -1264,6 +1273,7 @@ fn a_path_entry_the_doctor_may_not_look_into_fails_no_check() {
 #[test]
 fn a_compositor_from_autostart_is_hidden_for_the_user() {
     let tree = Tree::new("compositor");
+    tree.with_input_mirrors();
     tree.with_archive();
     tree.remove("/etc/xdg/xdg-regolith-x11/autostart/picom.desktop");
     assert_eq!(
@@ -1559,6 +1569,7 @@ fn state_linked_into_a_git_directory_or_a_plain_folder() {
 #[test]
 fn every_identity_line_of_the_users_environment_d_goes_in_one_run() {
     let tree = Tree::new("identity-twice");
+    tree.with_input_mirrors();
     let first = "/home/user/.config/environment.d/10-tools.conf";
     let second = "/home/user/.config/environment.d/20-desk.conf";
     tree.file(first, "A=1\nXDG_CURRENT_DESKTOP=sway\n")
@@ -1604,6 +1615,7 @@ fn every_identity_line_of_the_users_environment_d_goes_in_one_run() {
 #[test]
 fn a_hidden_toolkit_line_moves_with_the_one_that_hides_it() {
     let tree = Tree::new("toolkit-twice");
+    tree.with_input_mirrors();
     let first = "/home/user/.config/environment.d/10-x.conf";
     let second = "/home/user/.config/environment.d/20-w.conf";
     tree.file(first, "QT_QPA_PLATFORM=xcb\n")
@@ -1648,6 +1660,7 @@ fn a_hidden_toolkit_line_moves_with_the_one_that_hides_it() {
 #[test]
 fn a_linked_environment_d_is_named_as_the_user_knows_it() {
     let tree = Tree::new("linked-envd");
+    tree.with_input_mirrors();
     tree.with_archive();
     let target = "/home/user/dotfiles/envd/sway_env.conf";
     tree.file(target, "XDG_CURRENT_DESKTOP=sway\n")
@@ -1686,6 +1699,7 @@ fn a_sway_only_system_names_only_sway() {
         "/home/user/.config/environment.d/10-desk.conf",
         "XDG_CURRENT_DESKTOP=sway\nQT_QPA_PLATFORM=xcb\n",
     );
+    tree.with_sway_inputd("0.6.1-1regolith-resolute");
     assert_eq!(
         tree.findings(),
         [
@@ -2570,6 +2584,7 @@ fn a_backend_without_a_bus_name_and_a_users_file_with_nothing_after_it() {
 #[test]
 fn moz_enable_wayland_breaks_only_the_i3_session() {
     let tree = Tree::new("moz-wayland");
+    tree.with_input_mirrors();
     let conf = "/home/user/.config/environment.d/50-firefox.conf";
     tree.file(conf, "MOZ_ENABLE_WAYLAND=1\n");
     assert_eq!(
