@@ -15,6 +15,8 @@ picom runs with its `glx` backend on a renderer that cannot carry it: software r
 
 ## How it is detected
 
+The doctor skips builtin sessions from Regolith 3.0 and 3.1 with reason `needs-3.2-session`.
+
 Only for the i3 session, when it is installed (see the session model in [architecture](../architecture.md)); sway composites by itself, and its proprietary-driver problem is SES-003's. Only on Debian and Ubuntu, with picom 11 or 12; rpm systems are left out. Everything comes from files under `--root` and `--home`: the doctor starts no program, and reads the same files with `--snapshot`.
 
 **Compositor starts.** Every top-level `exec` and `exec_always` line of the i3 session's effective configuration, as `config` shows it (variables replaced with the user's resources), is read the way `sh` reads it, without expanding anything: a leading `--no-startup-id` is dropped; the text is split into simple commands at `;`, `&&`, `||`, `|` and `&` outside quotes and backslash escapes; leading `NAME=value` words are skipped (names of `[A-Za-z_][A-Za-z0-9_]*`); quotes and backslashes are removed (a backslash outside quotes keeps the next character, single quotes keep everything, inside double quotes a backslash counts only before `$`, a backquote, `"`, `\` or a newline, and adjacent pieces make one word). A leading `env` and its assignments are skipped too. The first word left is the program. [PKG-004](PKG-004.md) uses the same compositor command parsing.

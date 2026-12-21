@@ -5,9 +5,8 @@
 //! cannot be read, or whose lookup follows too many links, makes that check
 //! fail to run; an absent file means there is nothing to report.
 //!
-//! A *Regolith package* is one whose recorded version ends in
-//! `regolith-<codename>`, the suffix of every package the Regolith archive
-//! builds. Package names play no part in that.
+//! Regolith builds are identified by their version tag or the obsolete
+//! package table, as documented by PKG-001.
 //!
 //! The checks with an honest rpm counterpart also run on rpm systems
 //! (Fedora), from rpm's database and dnf's state ([`rpm`]); the others
@@ -178,16 +177,25 @@ fn build_codename(version: &str) -> Option<&str> {
 }
 
 /// The build codename of a stanza, from `Version:` (`Config-Version:` for
-/// a `config-files` stanza); `None` when it is not a Regolith package.
+/// a `config-files` stanza); `None` without a codename tag.
 fn regolith_codename(package: &dpkg::Package) -> Option<&str> {
     package.recorded_version().and_then(build_codename)
 }
 
-/// Whether a stanza is a Regolith package: its version (`Config-Version:`
-/// for a `config-files` stanza) ends in `regolith-<codename>`, the rule
-/// PKG-001 documents.
+/// An older build tag at the end of the Debian revision.
+fn bare_build(package: &dpkg::Package) -> bool {
+    package
+        .recorded_version()
+        .and_then(|v| v.rsplit_once('-'))
+        .and_then(|(_, revision)| revision.rsplit_once("regolith"))
+        .is_some_and(|(_, suffix)| suffix.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// The dpkg membership rule documented by PKG-001.
 pub fn is_regolith(package: &dpkg::Package) -> bool {
     regolith_codename(package).is_some()
+        || bare_build(package)
+        || tables::obsolete(&package.name).is_some()
 }
 
 /// Whether an rpm package is a Regolith package: the Regolith COPR built
@@ -308,6 +316,44 @@ pub(crate) mod testing {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dpkg_membership_includes_older_builds_and_obsolete_names() {
+        for (name, version, bare, regolith) in [
+            ("regolith-desktop", "4.3.0-1regolith", true, true),
+            ("i3status-rs", "0.2.2-1-1regolith", true, true),
+            ("i3-wm", "4.18.2-1~regolith2", true, true),
+            ("i3-wm", "1.0-1regolithx", false, false),
+            ("i3-wm", "1.0-1regolith-", false, false),
+            ("i3-wm", "4.24-1", false, false),
+            ("regolith-look-foo", "1.0-1ubuntu1", false, false),
+            ("i3-gaps-wm", "2.3.6-1ubuntu1~ppa1", false, true),
+            (
+                "regolith-i3-gaps-config",
+                "2.3.6-1ubuntu1~ppa1",
+                false,
+                true,
+            ),
+            ("regolith-styles", "1.0.11-1", false, true),
+        ] {
+            let packages = dpkg::parse_status(&testing::installed(name, version, &[]));
+            assert_eq!(bare_build(&packages[0]), bare, "{name} {version}");
+            assert_eq!(is_regolith(&packages[0]), regolith, "{name} {version}");
+        }
+    }
+
+    #[test]
+    fn dpkg_membership_checks_the_version_of_leftover_config_files() {
+        for (version, regolith) in [("4.3.0-1regolith", true), ("4.3.0-1ubuntu1", false)] {
+            let packages = dpkg::parse_status(&testing::stanza(
+                "regolith-desktop",
+                "deinstall ok config-files",
+                "4.3.0-1",
+                &[&format!("Config-Version: {version}")],
+            ));
+            assert_eq!(is_regolith(&packages[0]), regolith, "{version}");
+        }
+    }
 
     #[test]
     fn infos_match_the_docs() {

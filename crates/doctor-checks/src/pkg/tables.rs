@@ -87,18 +87,22 @@ pub(super) fn run_known_bugs(cx: &Context) -> Result<Vec<Finding>, CheckError> {
     Ok(findings)
 }
 
+pub(super) fn obsolete(name: &str) -> Option<&'static str> {
+    data::packages()
+        .obsolete
+        .iter()
+        .find(|entry| entry.package == name)
+        .map(|entry| entry.replaced_by.as_str())
+}
+
 pub(super) fn run_obsolete(cx: &Context) -> Result<Vec<Finding>, CheckError> {
     let packages = read_status(cx)?;
     let mut findings = Vec::new();
     for package in packages.iter().filter(|p| p.is_present()) {
-        let Some(entry) = data::packages()
-            .obsolete
-            .iter()
-            .find(|o| o.package == package.name)
-        else {
+        let name = &package.name;
+        let Some(replacement) = obsolete(name) else {
             continue;
         };
-        let (name, replacement) = (&package.name, &entry.replaced_by);
         findings.push(finding(
             Obsolete::ID,
             Obsolete::FIX_CLASS,

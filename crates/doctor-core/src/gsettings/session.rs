@@ -3,8 +3,11 @@
 //! and the GNOME components its gnome-session file requires.
 
 use super::keyfile;
+use crate::dpkg;
 use crate::finding::Session;
+use crate::installed::PackageSystem;
 use crate::rootfs::{FsError, RootFs};
+use crate::session::SPECS;
 
 /// One Regolith session.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,28 +33,6 @@ impl SessionInfo {
         self.components.iter().any(|c| c == component)
     }
 }
-
-struct Layout {
-    session: Session,
-    desktop_file: &'static str,
-    session_file: &'static str,
-    default_desktops: &'static [&'static str],
-}
-
-const LAYOUTS: [Layout; 2] = [
-    Layout {
-        session: Session::I3,
-        desktop_file: "/usr/share/xsessions/regolith-x11.desktop",
-        session_file: "/usr/share/gnome-session/sessions/regolith-x11.session",
-        default_desktops: &["Regolith", "GNOME-Flashback", "GNOME"],
-    },
-    Layout {
-        session: Session::Sway,
-        desktop_file: "/usr/share/wayland-sessions/regolith-wayland.desktop",
-        session_file: "/usr/share/gnome-session/sessions/regolith-wayland.session",
-        default_desktops: &["Regolith-Wayland", "GNOME", "sway"],
-    },
-];
 
 /// A `;`-separated list, empty entries left out.
 fn list(value: &str) -> Vec<String> {
@@ -83,32 +64,98 @@ fn entry(
 /// The i3 and the sway session, in that order.
 pub fn sessions(fs: &RootFs) -> Result<Vec<SessionInfo>, FsError> {
     let mut out = Vec::new();
-    for layout in &LAYOUTS {
-        let (installed, names) = entry(fs, layout.desktop_file, "Desktop Entry", "DesktopNames")?;
+    let mut packages = None;
+    for modern in &SPECS {
+        let mut spec = modern;
+        if let Some(old) = modern.builtin(fs)? {
+            if packages.is_none() {
+                packages = Some(if PackageSystem::of(fs)? == PackageSystem::Dpkg {
+                    dpkg::read_status(fs)?.unwrap_or_default()
+                } else {
+                    Vec::new()
+                });
+            }
+            if packages
+                .iter()
+                .flatten()
+                .any(|p| p.name == old.package && p.is_installed())
+            {
+                spec = old;
+            }
+        }
+        let (installed, names) = entry(fs, spec.session_file, "Desktop Entry", "DesktopNames")?;
         let desktops = names
             .map(|v| list(&v))
             .filter(|l| !l.is_empty())
             .unwrap_or_else(|| {
-                layout
-                    .default_desktops
+                spec.default_desktops
                     .iter()
                     .map(|s| (*s).to_owned())
                     .collect()
             });
         let (_, components) = entry(
             fs,
-            layout.session_file,
+            spec.gnome_session_file,
             "GNOME Session",
             "RequiredComponents",
         )?;
         out.push(SessionInfo {
-            session: layout.session,
-            desktop_file: layout.desktop_file,
+            session: spec.session,
+            desktop_file: spec.session_file,
             installed,
             desktops,
-            session_file: layout.session_file,
+            session_file: spec.gnome_session_file,
             components: components.map(|v| list(&v)).unwrap_or_default(),
         });
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testutil::TempTree;
+
+    #[test]
+    fn builtin_session_files_need_installed_dpkg_packages() {
+        let tree = TempTree::new();
+        tree.file("/usr/share/xsessions/regolith.desktop", "[Desktop Entry]\nExec=/usr/bin/regolith-session\n")
+            .file("/usr/share/wayland-sessions/regolith-sway.desktop", "[Desktop Entry]\nExec=/usr/bin/gnome-session --builtin --session=regolith-wayland\n")
+            .file("/usr/share/gnome-session/sessions/regolith.session", "[GNOME Session]\nRequiredComponents=gnome-flashback;i3;\n")
+            .file("/usr/share/gnome-session/sessions/regolith-wayland.session", "[GNOME Session]\nRequiredComponents=sway-regolith;\n")
+            .file("/var/lib/dpkg/status", "Package: regolith-session-flashback\nStatus: install ok installed\nVersion: 0.9.6-1regolith-jammy\n\nPackage: regolith-session-sway\nStatus: install ok installed\nVersion: 0.9.6-1regolith-jammy\n");
+        let fs = RootFs::new(tree.root()).unwrap();
+        let installed = sessions(&fs).unwrap();
+        let [x11, sway] = installed.as_slice() else {
+            panic!("{installed:?}")
+        };
+        assert!(x11.installed);
+        assert_eq!(x11.desktop_file, "/usr/share/xsessions/regolith.desktop");
+        assert_eq!(
+            x11.session_file,
+            "/usr/share/gnome-session/sessions/regolith.session"
+        );
+        assert_eq!(x11.components, ["gnome-flashback", "i3"]);
+        assert!(sway.installed);
+        assert_eq!(
+            sway.desktop_file,
+            "/usr/share/wayland-sessions/regolith-sway.desktop"
+        );
+        assert_eq!(
+            sway.session_file,
+            "/usr/share/gnome-session/sessions/regolith-wayland.session"
+        );
+        assert_eq!(sway.components, ["sway-regolith"]);
+
+        tree.file("/etc/os-release", "ID=fedora\n");
+        let rpm = sessions(&fs).unwrap();
+        tree.file("/etc/os-release", "ID=ubuntu\n")
+            .file("/var/lib/dpkg/status", "");
+        assert_eq!(sessions(&fs).unwrap(), rpm);
+        for (session, spec) in rpm.iter().zip(&SPECS) {
+            assert!(!session.installed);
+            assert_eq!(session.desktop_file, spec.session_file);
+            assert_eq!(session.session_file, spec.gnome_session_file);
+        }
+    }
 }

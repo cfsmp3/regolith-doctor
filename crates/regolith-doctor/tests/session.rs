@@ -119,6 +119,29 @@ impl Tree {
         tree
     }
 
+    fn builtin(name: &str, version: &str) -> Self {
+        let tree = Self::new(name);
+        let status: String = ["regolith-session-flashback", "regolith-session-sway"]
+            .iter()
+            .map(|package| format!("Package: {package}\nStatus: install ok installed\nArchitecture: amd64\nVersion: {version}\n\n"))
+            .collect();
+        tree.remove("/usr/share/xsessions/regolith-x11.desktop")
+            .remove("/usr/share/wayland-sessions/regolith-wayland.desktop")
+            .remove("/usr/lib/systemd/user/regolith-x11.service")
+            .remove("/usr/lib/systemd/user/regolith-wayland.service")
+            .remove("/usr/lib/systemd/user/regolith-x11.target")
+            .remove("/usr/lib/systemd/user/regolith-wayland.target")
+            .remove("/usr/share/gnome-session/sessions/regolith-x11.session")
+            .file("/etc/os-release", "ID=ubuntu\nVERSION_ID=22.04\nVERSION_CODENAME=jammy\n")
+            .file("/var/lib/dpkg/status", &status)
+            .file("/usr/share/xsessions/regolith.desktop", "[Desktop Entry]\nName=Regolith\nExec=/usr/bin/regolith-session\n")
+            .file("/usr/share/wayland-sessions/regolith-sway.desktop", "[Desktop Entry]\nName=Regolith\nExec=/usr/bin/gnome-session --builtin --session=regolith-wayland\n")
+            .file("/usr/share/gnome-session/sessions/regolith.session", "[GNOME Session]\nRequiredComponents=gnome-flashback;i3;\n")
+            .program("/usr/bin/regolith-session")
+            .program("/usr/bin/regolith-session-init")
+            .program("/usr/bin/sway-regolith");
+        tree
+    }
     fn host(&self, path: &str) -> PathBuf {
         self.0.join(path.trim_start_matches('/'))
     }
@@ -244,6 +267,191 @@ impl Tree {
 impl Drop for Tree {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn the_session_command_names_the_builtin_startup_layout() {
+    let older = Tree::builtin("layout-3-0", "0.9.6-1regolith-jammy");
+    let newer = Tree::builtin("layout-3-1", "1.0.5-1regolith-jammy");
+    let modern = Tree::new("layout-modern");
+    for (tree, layout) in [
+        (&older, Some("builtin-3.0")),
+        (&newer, Some("builtin-3.1")),
+        (&modern, None),
+    ] {
+        let (code, report) = tree.json(&["session"]);
+        assert_eq!(code, 0);
+        for session in ["i3", "sway"] {
+            let model = report["sessions"][session].as_object().unwrap();
+            assert_eq!(model.contains_key("layout"), layout.is_some());
+            assert_eq!(
+                model.get("layout").and_then(serde_json::Value::as_str),
+                layout
+            );
+        }
+    }
+    let out = older.doctor(&["session"]);
+    assert!(out.status.success());
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(
+        text.lines()
+            .filter(|line| *line == "  layout: builtin-3.0")
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn builtin_sessions_select_the_fixed_window_manager_configs() {
+    for (name, version) in [
+        ("fixed-3-0", "0.9.6-1regolith-jammy"),
+        ("fixed-3-1", "1.0.5-1regolith-jammy"),
+    ] {
+        let tree = Tree::builtin(name, version);
+        tree.file(
+            "/etc/environment",
+            "XDG_CONFIG_DIRS=/etc/site:/etc/xdg\nXDG_CONFIG_HOME=/home/user/settings\n",
+        )
+        .file("/etc/site/regolith3/i3/config", "")
+        .file("/etc/site/regolith3/sway/config", "")
+        .file("/etc/site/regolith3/Xresources", "wm.gaps.inner.size: 2\n")
+        .file(
+            "/home/user/settings/regolith3/Xresources",
+            "wm.gaps.inner.size: 3\n",
+        )
+        .file(
+            "/home/user/.config/regolith3/Xresources",
+            "wm.gaps.inner.size: 5\n",
+        );
+        let (_, session) = tree.json(&["session", "XDG_CONFIG_DIRS"]);
+        assert_eq!(
+            session["sessions"]["sway"]["environment"]["XDG_CONFIG_DIRS"]["session"]["value"],
+            "/etc/site:/etc/xdg"
+        );
+        let (_, config) = tree.json(&["config"]);
+        for wm in ["i3", "sway"] {
+            assert_eq!(
+                config["sessions"][wm]["root"]["path"],
+                format!("/etc/regolith/{wm}/config")
+            );
+            tree.file(&format!("/home/user/.config/regolith3/{wm}/config"), "");
+        }
+        let (_, config) = tree.json(&["config"]);
+        let (_, keys) = tree.json(&["keys", "wm.gaps.inner.size"]);
+        for wm in ["i3", "sway"] {
+            assert_eq!(
+                config["sessions"][wm]["root"]["path"],
+                format!("/home/user/.config/regolith3/{wm}/config")
+            );
+            let key = &keys["keys"][0]["sessions"][wm];
+            assert_eq!(key["value"], "5");
+            assert_eq!(
+                key["origin"]["path"],
+                "/home/user/.config/regolith3/Xresources"
+            );
+        }
+    }
+}
+
+#[test]
+fn check_reports_checks_that_need_the_newer_session_layout() {
+    let tree = Tree::builtin("builtin-skips", "0.9.6-1regolith-jammy");
+    let (_, report) = tree.json(&["check"]);
+    assert!(report.get("failures").is_none(), "{}", report["failures"]);
+    let skipped: Vec<_> = report["skipped"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|entry| entry["reason"] == "needs-3.2-session")
+        .map(|entry| entry["id"].as_str().unwrap())
+        .collect();
+    let expected = [
+        "COMP-001",
+        "COMP-002",
+        "KBD-005",
+        "LNCH-001",
+        "LNCH-002",
+        "LNCH-004",
+        "LNCH-005",
+        "NOTIF-001",
+        "PORT-001",
+        "PORT-003",
+        "PORT-004",
+        "PWR-004",
+        "PWR-005",
+        "PWR-006",
+        "SES-004",
+        "SES-009",
+        "SES-013",
+        "SES-016",
+    ];
+    assert_eq!(skipped, expected);
+    assert!(
+        report["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|f| { !skipped.contains(&f["id"].as_str().unwrap()) })
+    );
+
+    let out = tree.doctor(&["check"]);
+    let text = String::from_utf8(out.stdout).unwrap();
+    let skip_line = format!(
+        "skipped, needs-3.2-session (a builtin session uses the older startup layout): {}",
+        expected.join(", ")
+    );
+    assert!(text.lines().any(|line| line == skip_line), "{text}");
+}
+
+#[test]
+fn check_keeps_the_modern_session_findings_on_a_mixed_root() {
+    let tree = Tree::builtin("mixed-layout", "0.9.6-1regolith-jammy");
+    let resources = "/etc/xdg/regolith3/Xresources";
+    tree.file(
+        "/usr/share/wayland-sessions/regolith-wayland.desktop",
+        "[Desktop Entry]\nName=Regolith\nExec=/usr/bin/regolith-session-wayland-launch\n",
+    )
+    .file(
+        "/var/lib/dpkg/status",
+        "Package: regolith-session-flashback\nStatus: install ok installed\nArchitecture: amd64\nVersion: 0.9.6-1regolith-jammy\n\nPackage: regolith-session-sway\nStatus: install ok installed\nArchitecture: amd64\nVersion: 1.3.1-1regolith-jammy\n",
+    )
+    .file("/home/user/.config/environment.d/60-im.conf", "GTK_IM_MODULE=xim\n")
+    .file(resources, "wm.gaps: 2\n");
+    std::fs::set_permissions(tree.host(resources), std::fs::Permissions::from_mode(0o000)).unwrap();
+    let (_, report) = tree.json(&["check"]);
+    assert!(report.get("failures").is_none(), "{}", report["failures"]);
+    let findings: Vec<_> = report["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|f| f["id"] == "KBD-005")
+        .collect();
+    assert_eq!(findings.len(), 1);
+    assert_eq!(findings[0]["sessions"], serde_json::json!(["sway"]));
+    assert!(
+        findings[0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("GTK_IM_MODULE=xim")
+    );
+    let unreadable: Vec<_> = report["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|f| f["id"] == "SES-016")
+        .collect();
+    assert_eq!(unreadable.len(), 1);
+    assert_eq!(unreadable[0]["sessions"], serde_json::json!(["sway"]));
+    assert_eq!(unreadable[0]["evidence"][0]["path"], resources);
+    for id in ["KBD-005", "SES-016"] {
+        assert!(
+            report["skipped"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|s| s["id"] == id && s["reason"] == "needs-3.2-session")
+        );
     }
 }
 
@@ -617,6 +825,28 @@ fn no_regolith_session_means_no_model_and_no_finding() {
     assert_eq!(code, 0);
     assert_eq!(json["sessions"], serde_json::json!({}));
     assert_eq!(tree.findings(), []);
+}
+
+#[test]
+fn ses002_leaves_a_toolkit_move_to_a_builtin_session_manual() {
+    let tree = Tree::builtin("builtin-toolkit", "1.0.5-1regolith-jammy");
+    let conf = "/home/user/.config/environment.d/50-toolkit.conf";
+    tree.file(
+        "/usr/share/xsessions/regolith-x11.desktop",
+        "[Desktop Entry]\nExec=/usr/bin/regolith-session-x11-launch\n",
+    )
+    .file(conf, "QT_QPA_PLATFORM=wayland\n");
+    let (_, report) = tree.json(&["check", "--id", "SES-002"]);
+    let findings = report["findings"].as_array().unwrap();
+    assert_eq!(findings.len(), 1);
+    assert_eq!(findings[0]["sessions"], serde_json::json!(["i3"]));
+    let out = tree.doctor(&["fix", "--yes", "--id", "SES-002"]);
+    assert_ne!(out.status.code(), Some(3));
+    assert_eq!(
+        tree.read(conf).as_deref(),
+        Some("QT_QPA_PLATFORM=wayland\n")
+    );
+    assert!(!tree.exists("/home/user/.config/regolith3/sway/env"));
 }
 
 #[test]

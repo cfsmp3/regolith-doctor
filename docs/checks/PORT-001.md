@@ -15,6 +15,8 @@ The file chooser or screen sharing does not work, or applications take long to s
 
 ## How it is detected
 
+The doctor skips builtin sessions from Regolith 3.0 and 3.1 with reason `needs-3.2-session`.
+
 The doctor works from its model of each Regolith session that is installed (see the session model in [architecture](../architecture.md) and the `session` command in [cli](../cli.md)); with no Regolith session package installed it reports nothing. One finding per cause names every session it affects. Portal selection follows xdg-desktop-portal: backends from `.portal` files, the configuration files found for the session's desktop list, and the choice per interface (see the `session` command). For FileChooser, AppChooser, Screenshot, ScreenCast, Settings, Secret, Notification, Inhibit and Print, per session, one warning for:
 
 - a chosen backend whose `.portal` file names a D-Bus service no service file provides (requests time out), at the `.portal` file;

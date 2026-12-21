@@ -51,6 +51,7 @@ use std::sync::OnceLock;
 use crate::finding::Session;
 use crate::registry::Context;
 use crate::rootfs::{FileKind, FsError, RootFs};
+use crate::version::Version;
 use crate::{dpkg, installed};
 
 /// Whether a session runs on X11 or Wayland.
@@ -60,6 +61,36 @@ pub enum SessionType {
     X11,
     /// The Wayland session.
     Wayland,
+}
+
+/// The two releases that launched gnome-session in builtin mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Builtin {
+    /// The layout before session package version 1.0.
+    V30,
+    /// The layout from session package version 1.0.
+    V31,
+}
+
+impl Builtin {
+    /// The name shown by the session command.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::V30 => "builtin-3.0",
+            Self::V31 => "builtin-3.1",
+        }
+    }
+}
+
+/// The systemd files used by a session started through the user manager.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UserUnits {
+    /// The unit that runs the window manager.
+    pub unit: &'static str,
+    /// The target the unit belongs to.
+    pub target: &'static str,
+    /// The drop-in that makes gnome-session's target want the session.
+    pub session_dropin: &'static str,
 }
 
 /// What the doctor knows about one Regolith session.
@@ -79,19 +110,15 @@ pub struct Spec {
     pub default_desktops: &'static [&'static str],
     /// The launcher the session file runs.
     pub launcher: &'static str,
-    /// The user unit that runs the window manager.
-    pub unit: &'static str,
-    /// The target that unit belongs to.
-    pub target: &'static str,
+    /// The user units, absent in the builtin layout.
+    pub user_units: Option<UserUnits>,
     /// gnome-session's session file.
     pub gnome_session_file: &'static str,
-    /// The drop-in that makes gnome-session's target want the session.
-    pub session_dropin: &'static str,
     /// The window manager's program.
     pub wm: &'static str,
     /// The window manager's system configuration.
     pub wm_config: &'static str,
-    /// The script the user unit runs.
+    /// The script that starts the window manager.
     pub session_script: &'static str,
     /// The session's environment file, relative to the home.
     pub env_file: &'static str,
@@ -109,10 +136,12 @@ pub const SPECS: [Spec; 2] = [
         session_file: "/usr/share/xsessions/regolith-x11.desktop",
         default_desktops: &["Regolith", "GNOME-Flashback", "GNOME"],
         launcher: "/usr/bin/regolith-session-x11-launch",
-        unit: "regolith-x11.service",
-        target: "regolith-x11.target",
+        user_units: Some(UserUnits {
+            unit: "regolith-x11.service",
+            target: "regolith-x11.target",
+            session_dropin: "gnome-session@regolith-x11.target.d/session.conf",
+        }),
         gnome_session_file: "/usr/share/gnome-session/sessions/regolith-x11.session",
-        session_dropin: "gnome-session@regolith-x11.target.d/session.conf",
         wm: "i3",
         wm_config: "/etc/regolith/i3/config",
         session_script: "/usr/bin/regolith-session-x11",
@@ -127,10 +156,12 @@ pub const SPECS: [Spec; 2] = [
         session_file: "/usr/share/wayland-sessions/regolith-wayland.desktop",
         default_desktops: &["Regolith-Wayland", "GNOME", "sway"],
         launcher: "/usr/bin/regolith-session-wayland-launch",
-        unit: "regolith-wayland.service",
-        target: "regolith-wayland.target",
+        user_units: Some(UserUnits {
+            unit: "regolith-wayland.service",
+            target: "regolith-wayland.target",
+            session_dropin: "gnome-session@regolith-wayland.target.d/session.conf",
+        }),
         gnome_session_file: "/usr/share/gnome-session/sessions/regolith-wayland.session",
-        session_dropin: "gnome-session@regolith-wayland.target.d/session.conf",
         wm: "sway",
         wm_config: "/etc/regolith/sway/config",
         session_script: "/usr/bin/regolith-session-wayland",
@@ -139,10 +170,52 @@ pub const SPECS: [Spec; 2] = [
     },
 ];
 
+const BUILTIN_SPECS: [Spec; 2] = [
+    Spec {
+        name: "regolith",
+        session_file: "/usr/share/xsessions/regolith.desktop",
+        launcher: "/usr/bin/regolith-session",
+        user_units: None,
+        gnome_session_file: "/usr/share/gnome-session/sessions/regolith.session",
+        session_script: "/usr/bin/regolith-session-init",
+        ..SPECS[0]
+    },
+    Spec {
+        name: "regolith-sway",
+        session_file: "/usr/share/wayland-sessions/regolith-sway.desktop",
+        launcher: "/usr/bin/gnome-session",
+        user_units: None,
+        wm: "sway-regolith",
+        ..SPECS[1]
+    },
+];
+
 impl Spec {
     /// The spec of a session.
     pub fn of(session: Session) -> Option<&'static Spec> {
         SPECS.iter().find(|s| s.session == session)
+    }
+
+    /// Looks for the builtin launch signature where the newer file is absent.
+    pub(crate) fn builtin(&self, fs: &RootFs) -> Result<Option<&'static Spec>, FsError> {
+        let old = match self.kind {
+            SessionType::X11 => &BUILTIN_SPECS[0],
+            SessionType::Wayland => &BUILTIN_SPECS[1],
+        };
+        if fs.exists(self.session_file)? {
+            return Ok(None);
+        }
+        let Some(bytes) = fs.read(old.session_file)? else {
+            return Ok(None);
+        };
+        let Some(exec) = desktop::KeyFile::parse(&bytes).string("Exec") else {
+            return Ok(None);
+        };
+        let matches = match self.kind {
+            SessionType::X11 => exec == old.launcher,
+            SessionType::Wayland => desktop::runs_gnome_wayland(&exec),
+        };
+        Ok(matches.then_some(old))
     }
 }
 
@@ -273,6 +346,15 @@ impl Inputs {
         self.installed.contains_key(package)
     }
 
+    /// The builtin spec when the installed package and launcher match it.
+    fn builtin_spec(&self, spec: &Spec) -> Result<Option<&'static Spec>, FsError> {
+        if self.system == installed::PackageSystem::Dpkg && self.is_installed(spec.package) {
+            spec.builtin(&self.fs)
+        } else {
+            Ok(None)
+        }
+    }
+
     /// The sessions whose package is installed, X11 first.
     pub fn sessions(&self) -> Vec<&'static Spec> {
         SPECS
@@ -371,6 +453,8 @@ pub const DEFAULT_CONFIG_DIRS: &str = "/etc/xdg";
 pub struct SessionModel {
     /// The session.
     pub spec: &'static Spec,
+    /// The builtin release, when this session uses that layout.
+    pub builtin: Option<Builtin>,
     /// The desktop list, in order.
     pub desktops: Vec<String>,
     /// Where the list comes from: the session file's `DesktopNames` key,
@@ -383,10 +467,26 @@ pub struct SessionModel {
 impl SessionModel {
     /// Works out a session's desktop list and environment.
     pub fn build(inputs: &Inputs, spec: &'static Spec) -> Result<SessionModel, FsError> {
+        let spec = inputs.builtin_spec(spec)?.unwrap_or(spec);
         let (desktops, desktops_from) = desktop_list(&inputs.fs, spec)?;
-        let env = env::Environment::build(inputs, spec, &desktops, desktops_from.is_some())?;
+        let builtin = spec.user_units.is_none().then(|| {
+            let before_1 = inputs
+                .installed
+                .get(spec.package)
+                .and_then(|v| Version::parse(v).ok())
+                .is_some_and(|v| v < Version::parse("1.0").expect("valid version"));
+            if before_1 { Builtin::V30 } else { Builtin::V31 }
+        });
+        let env = env::Environment::with_layout(
+            inputs,
+            spec,
+            &desktops,
+            desktops_from.is_some(),
+            builtin,
+        )?;
         Ok(SessionModel {
             spec,
+            builtin,
             desktops,
             desktops_from,
             env,
@@ -525,6 +625,73 @@ pub(crate) mod tests {
             env::display_manager_path(installed::PackageSystem::Rpm),
             "/usr/local/bin:/usr/bin"
         );
+    }
+
+    #[test]
+    fn builtin_layout_needs_the_older_launch_signature() {
+        let tree = crate::testutil::TempTree::new();
+        let fs = RootFs::new(tree.root()).unwrap();
+        let [x11, wayland] = &SPECS;
+        let [old_x11, old_wayland] = &BUILTIN_SPECS;
+        for entry in [
+            "[Desktop Entry]\nName=Regolith\n",
+            "[Desktop Entry]\nExec=/usr/bin/regolith-session --debug\n",
+        ] {
+            tree.file(old_x11.session_file, entry);
+            assert_eq!(x11.builtin(&fs).unwrap(), None);
+        }
+        tree.file(
+            old_x11.session_file,
+            "[Desktop Entry]\nExec=/usr/bin/regolith-session\n",
+        )
+        .file(
+            old_wayland.session_file,
+            "[Desktop Entry]\nExec=gnome-session --builtin --session=regolith\n",
+        );
+        assert_eq!(wayland.builtin(&fs).unwrap(), None);
+        tree.file(
+            old_wayland.session_file,
+            "[Desktop Entry]\nExec=gnome-session --builtin --session=regolith-wayland\n",
+        );
+        assert_eq!(x11.builtin(&fs).unwrap(), Some(old_x11));
+        assert_eq!(wayland.builtin(&fs).unwrap(), Some(old_wayland));
+
+        for spec in &SPECS {
+            tree.file(spec.session_file, "[Desktop Entry]\nName=Regolith\n");
+            assert_eq!(spec.builtin(&fs).unwrap(), None);
+        }
+    }
+
+    #[test]
+    fn builtin_layout_uses_the_installed_dpkg_session_version() {
+        let tree = sway_tree();
+        let sway = &SPECS[1];
+        tree.file(
+            BUILTIN_SPECS[1].session_file,
+            "[Desktop Entry]\nExec=/usr/bin/gnome-session --builtin --session=regolith-wayland\n",
+        );
+        let status = "/var/lib/dpkg/status";
+        let model =
+            || SessionModel::build(&read_inputs(&tree, Some("/home/u"), None), sway).unwrap();
+        for (version, release, name) in [
+            ("0.9.6-1regolith-jammy", Builtin::V30, "builtin-3.0"),
+            ("1.0.5-1regolith-jammy", Builtin::V31, "builtin-3.1"),
+        ] {
+            tree.file(status, format!("Package: regolith-session-sway\nStatus: install ok installed\nArchitecture: all\nVersion: {version}\n"));
+            let model = model();
+            assert_eq!(model.builtin, Some(release));
+            assert_eq!(release.as_str(), name);
+            assert_eq!(model.spec, &BUILTIN_SPECS[1]);
+        }
+
+        tree.file("/etc/os-release", "ID=fedora\n");
+        assert_eq!(model().builtin, None);
+        assert_eq!(model().spec, sway);
+
+        tree.file("/etc/os-release", "ID=ubuntu\n")
+            .file(status, "Package: regolith-session-sway\nStatus: deinstall ok config-files\nArchitecture: all\nConfig-Version: 1.0.5-1regolith-jammy\n");
+        assert_eq!(model().builtin, None);
+        assert_eq!(model().spec, sway);
     }
 
     /// A Debian tree with the sway session installed, its package listing

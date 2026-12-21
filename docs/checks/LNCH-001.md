@@ -15,6 +15,8 @@ A program works in a terminal but not from the launcher, a key binding or autost
 
 ## How it is detected
 
+The doctor skips builtin sessions from Regolith 3.0 and 3.1 with reason `needs-3.2-session`.
+
 The doctor works from its model of each Regolith session that is installed (see the session model in [architecture](../architecture.md) and the `session` command in [cli](../cli.md)); with no Regolith session package installed it reports nothing. One finding per cause names every session it affects. The programs are the ones started autostart entries name (looked up on the session's `PATH`), the listed applications' `Exec` programs and the `exec` programs of the installed partials (both looked up on the window manager's `PATH`). For one that is not found, the doctor looks in the directories that only these files add to `PATH`: a user `environment.d` file (the login environment always replaces `PATH`), `~/.bashrc`, `~/.zshrc`, and the user's profiles the session does not read (the i3 session reads `~/.profile`, `~/.xprofile` and `~/.xsessionrc`; the sway session reads what the login shell reads, so `~/.profile` is not read when `~/.bash_profile` exists). One warning per program and directory, naming the sessions affected, at the line that adds the directory. A `PATH` directory the doctor may not look into (for example one under another user's home with mode 0750, which a copied `~/.profile` can name) is skipped: a program that could be there counts as found, and that directory is never named as the place of a program.
 
 ## Fix

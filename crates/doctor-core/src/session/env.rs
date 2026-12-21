@@ -22,7 +22,7 @@
 
 use std::collections::BTreeMap;
 
-use super::{Inputs, SessionType, Spec, X11Startup, envd, envfile, join, pam, shell};
+use super::{Builtin, Inputs, SessionType, Spec, X11Startup, envd, envfile, join, pam, shell};
 use crate::installed::PackageSystem;
 use crate::rootfs::{FileKind, FsError};
 
@@ -205,7 +205,17 @@ impl Environment {
         desktops: &[String],
         named: bool,
     ) -> Result<Environment, FsError> {
-        Self::build_scopes(inputs, spec, desktops, named, true)
+        Self::with_layout(inputs, spec, desktops, named, None)
+    }
+
+    pub(super) fn with_layout(
+        inputs: &Inputs,
+        spec: &Spec,
+        desktops: &[String],
+        named: bool,
+        builtin: Option<Builtin>,
+    ) -> Result<Environment, FsError> {
+        Self::build_scopes(inputs, spec, desktops, named, builtin, true)
     }
 
     pub(super) fn build_scopes(
@@ -213,6 +223,7 @@ impl Environment {
         spec: &Spec,
         desktops: &[String],
         named: bool,
+        builtin: Option<Builtin>,
         window_manager: bool,
     ) -> Result<Environment, FsError> {
         let fs = &inputs.fs;
@@ -308,7 +319,7 @@ impl Environment {
         }
         let login = login.vars;
 
-        let mut session: Vars = base
+        let mut inherited: Vars = base
             .iter()
             .map(|(name, value)| {
                 (
@@ -328,7 +339,7 @@ impl Environment {
                     Origin::file(Layer::EnvironmentD, &step.path, Some(step.line))
                 })
                 .collect();
-            session.insert(
+            inherited.insert(
                 name.clone(),
                 Var {
                     value: Value::Set(value.clone()),
@@ -336,23 +347,31 @@ impl Environment {
                 },
             );
         }
-        for (name, var) in &login {
-            if !NOT_UPLOADED.contains(&name.as_str()) {
-                session.insert(name.clone(), var.clone());
+        let session = if builtin.is_some() {
+            login.clone()
+        } else {
+            for (name, var) in &login {
+                if !NOT_UPLOADED.contains(&name.as_str()) {
+                    inherited.insert(name.clone(), var.clone());
+                }
             }
-        }
+            inherited.clone()
+        };
 
         let mut wm = Builder {
             vars: session.clone(),
             base: &base,
         };
-        let env_file = inputs.in_home(spec.env_file);
+        let env_file = builtin
+            .is_none()
+            .then(|| inputs.in_home(spec.env_file))
+            .flatten();
         if window_manager && let Some(path) = &env_file {
             if let Some(bytes) = fs.read(path)? {
                 wm.env_file(path, &bytes);
             }
         }
-        if window_manager {
+        if window_manager && builtin.is_none() {
             let layers =
                 super::settings::Layers::from_vars(spec.session, inputs.home.as_deref(), &session);
             let wm_dir = super::settings::wm_dir(spec.session);
@@ -378,16 +397,32 @@ impl Environment {
         }
         if spec.kind == SessionType::Wayland {
             let script = Origin::file(Layer::SessionScript, spec.session_script, None);
-            let java = "_JAVA_AWT_WM_NONREPARENTING";
-            if wm.vars.get(java).is_none_or(|v| v.value.text() == Some("")) {
-                wm.set(java, Value::Set("1".to_owned()), script.clone(), false);
+            if let Some(release) = builtin {
+                for name in envd.vars.keys() {
+                    if let Some(var) = inherited.remove(name) {
+                        wm.vars.insert(name.clone(), var);
+                    }
+                }
+                if release == Builtin::V31 {
+                    wm.set(
+                        "XDG_CURRENT_DESKTOP",
+                        Value::Set(spec.default_desktops.join(":")),
+                        script,
+                        false,
+                    );
+                }
+            } else {
+                let java = "_JAVA_AWT_WM_NONREPARENTING";
+                if wm.vars.get(java).is_none_or(|v| v.value.text() == Some("")) {
+                    wm.set(java, Value::Set("1".to_owned()), script.clone(), false);
+                }
+                wm.set(
+                    "XDG_CURRENT_DESKTOP",
+                    Value::Set(spec.default_desktops.join(":")),
+                    script,
+                    false,
+                );
             }
-            wm.set(
-                "XDG_CURRENT_DESKTOP",
-                Value::Set(spec.default_desktops.join(":")),
-                script,
-                false,
-            );
         }
         Ok(Environment {
             session,
@@ -740,6 +775,9 @@ impl<'a> Builder<'a> {
             ),
             _ => {}
         }
+        if spec.user_units.is_none() {
+            return;
+        }
         match self.lookup("XDG_CONFIG_DIRS") {
             None => {}
             Some(current) => {
@@ -890,6 +928,41 @@ mod tests {
     }
 
     /// A Debian-like tree with a user `u` whose login shell is `shell`.
+
+    #[test]
+    fn builtin_sway_reads_environment_d_at_the_window_manager() {
+        let tree = debian("/bin/bash");
+        tree.file(
+            "/etc/environment",
+            "XDG_CONFIG_DIRS=/etc/xdg\nTEST_VALUE=login\n",
+        )
+        .file(
+            "/home/u/.config/environment.d/50-user.conf",
+            "TEST_VALUE=envd\nXDG_CURRENT_DESKTOP=sway\n",
+        )
+        .file("/home/u/.config/regolith3/sway/env", "ONLY_IN_ENV_FILE=1\n");
+        let spec = &super::super::BUILTIN_SPECS[1];
+        let inputs = read_inputs(&tree, Some("/home/u"));
+        for (release, desktop) in [
+            (Builtin::V30, "sway"),
+            (Builtin::V31, "Regolith-Wayland:GNOME:sway"),
+        ] {
+            let env = Environment::with_layout(&inputs, spec, &[], false, Some(release)).unwrap();
+            assert_eq!(env.session, env.login);
+            assert_eq!(value(&env.session, "TEST_VALUE"), Some(Some("login")));
+            assert_eq!(value(&env.window_manager, "TEST_VALUE"), Some(Some("envd")));
+            assert_eq!(
+                value(&env.window_manager, "XDG_CURRENT_DESKTOP"),
+                Some(Some(desktop))
+            );
+            assert_eq!(
+                value(&env.session, "XDG_CONFIG_DIRS"),
+                Some(Some("/etc/xdg"))
+            );
+            assert_eq!(env.env_file, None);
+            assert!(!env.window_manager.contains_key("ONLY_IN_ENV_FILE"));
+        }
+    }
     fn debian(shell: &str) -> TempTree {
         let tree = TempTree::new();
         tree.file(

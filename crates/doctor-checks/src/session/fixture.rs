@@ -64,6 +64,65 @@ pub(crate) fn regolith(extra: &str) -> TempTree {
     tree
 }
 
+/// Both builtin sessions with the specified dpkg session package version.
+pub(crate) fn builtin(version: &str) -> TempTree {
+    let tree = regolith("");
+    tree.file(
+        "/etc/os-release",
+        "ID=ubuntu\nVERSION_ID=22.04\nVERSION_CODENAME=jammy\n",
+    )
+    .file(
+        "/var/lib/dpkg/status",
+        [
+            package("regolith-session-flashback", version),
+            package("regolith-session-sway", version),
+            package("gnome-flashback", "3.44.0-1"),
+        ]
+        .concat(),
+    );
+    builtin_desktop(
+        &tree,
+        "/usr/share/xsessions/regolith-x11.desktop",
+        "/usr/share/xsessions/regolith.desktop",
+        "/usr/bin/regolith-session",
+    );
+    builtin_desktop(
+        &tree,
+        "/usr/share/wayland-sessions/regolith-wayland.desktop",
+        "/usr/share/wayland-sessions/regolith-sway.desktop",
+        "/usr/bin/gnome-session --builtin --session=regolith-wayland",
+    );
+    tree.file(
+        "/usr/share/gnome-session/sessions/regolith.session",
+        "[GNOME Session]\nRequiredComponents=gnome-flashback;i3;\n",
+    )
+    .file(
+        "/usr/share/gnome-session/sessions/regolith-wayland.session",
+        "[GNOME Session]\nRequiredComponents=sway-regolith;\n",
+    )
+    .file("/etc/regolith/i3/config", "")
+    .file("/etc/regolith/sway/config", "");
+    for program in [
+        "/usr/bin/gnome-session",
+        "/usr/bin/regolith-session",
+        "/usr/bin/regolith-session-init",
+        "/usr/bin/regolith-session-wayland",
+        "/usr/bin/sway-regolith",
+    ] {
+        tree.file(program, "#!/bin/sh\n");
+        std::fs::set_permissions(tree.path(program), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+    }
+    tree
+}
+
+fn builtin_desktop(tree: &TempTree, modern: &str, older: &str, exec: &str) {
+    std::fs::remove_file(tree.path(modern)).unwrap();
+    tree.file(
+        older,
+        format!("[Desktop Entry]\nType=Application\nName=Regolith\nExec={exec}\n"),
+    );
+}
 /// An application's desktop entry with `extra` lines.
 pub(crate) fn app(extra: &str) -> String {
     format!("[Desktop Entry]\nType=Application\nName=App\nExec=app\n{extra}")

@@ -15,6 +15,8 @@ A second compositor starts from autostart: the distribution's `picom.desktop` (o
 
 ## How it is detected
 
+The doctor skips builtin sessions from Regolith 3.0 and 3.1 with reason `needs-3.2-session`.
+
 The doctor works from its model of each Regolith session that is installed (see the session model in [architecture](../architecture.md) and the `session` command in [cli](../cli.md)); with no Regolith session package installed it reports nothing. One finding per cause names every session it affects. Autostart is evaluated as gnome-session does it (see the `session` command). A started entry whose program is `picom`, `compiz`, `compton` or `xcompmgr` is one warning: in the i3 session while a Regolith compositor package (`regolith-compositor-*` other than `regolith-compositor-none`) is installed, and in the sway session always. The evidence is the winning autostart file.
 
 ## Fix

@@ -380,6 +380,10 @@ pub(crate) fn findings_text(report: &Report) -> String {
             Skipped::RUNS_COMMANDS,
             "an include line would run a command, so the window manager's checker was not started (`validate` names the line)",
         ),
+        (
+            Skipped::NEEDS_32_SESSION,
+            "needs-3.2-session (a builtin session uses the older startup layout)",
+        ),
     ] {
         let ids: Vec<String> = report
             .skipped

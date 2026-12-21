@@ -15,6 +15,8 @@ Super+Enter, ilia or an application that asks for a terminal does nothing in "Re
 
 ## How it is detected
 
+The doctor skips builtin sessions from Regolith 3.0 and 3.1 with reason `needs-3.2-session`.
+
 The doctor works from its model of each Regolith session that is installed (see the session model in [architecture](../architecture.md) and the `session` command in [cli](../cli.md)); with no Regolith session package installed it reports nothing, and the parts that read a home report nothing without one. One resolver works out, from files alone, which terminal each launch path ends at in each session, and every finding comes from it. Environment variables come from the session model: the window manager scope for Super+Enter (its binding runs through `systemd-run --user --scope`) and ilia, the session scope for a `Terminal=true` application opened outside ilia. A variable set by a line the model cannot follow leaves what depends on it unjudged. Unset or empty, `XDG_CONFIG_HOME` is `~/.config`, `XDG_CONFIG_DIRS` `/etc/xdg` (`/etc/xdg:/usr/etc/xdg` for the snapshot below), `XDG_DATA_HOME` `~/.local/share`, `XDG_DATA_DIRS` `/usr/local/share:/usr/share` and `XDG_CURRENT_DESKTOP` the session's desktop names (`Regolith:GNOME-Flashback:GNOME` for i3, `Regolith-Wayland:GNOME:sway` for sway); `PATH` has no default.
 
 A path ends at a desktop entry (its id, with an action when one was asked for), at a program (an `Exec` first word, the alternative's target, or the first word of a resource or `TERMINAL` value, quotes stripped), at nothing, or at an undefined choice. Two terminals are the same when their programs have the same base name; the entry id and the action do not count.

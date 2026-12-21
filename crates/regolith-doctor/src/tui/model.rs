@@ -335,6 +335,7 @@ fn skip_reason(reason: &str) -> &'static str {
         }
         Skipped::NEEDS_DPKG => "it reads dpkg and apt, and this system's packages are rpm's.",
         Skipped::NEEDS_RPM => "it reads rpm and dnf, and this system's packages are dpkg's.",
+        Skipped::NEEDS_32_SESSION => "it needs the 3.2+ session startup layout.",
         Skipped::RUNS_COMMANDS => {
             "an include line would run a command, so the window manager's checker was not started; `validate` names the line."
         }
@@ -500,6 +501,14 @@ pub fn transaction_label(tx: &Transaction) -> String {
 mod tests {
     use super::*;
     use doctor_core::Area;
+
+    #[test]
+    fn a_builtin_session_skip_explains_the_required_layout() {
+        assert_eq!(
+            skip_reason("needs-3.2-session"),
+            "it needs the 3.2+ session startup layout."
+        );
+    }
 
     fn finding(area: Area, n: u16, severity: Severity, message: &str) -> Finding {
         Finding::new(CheckId::new(area, n), severity, message)

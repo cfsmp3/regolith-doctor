@@ -2,9 +2,7 @@
 //! configuration reads with `set_from_resource`.
 //!
 //! For each session the readers come from the session's root
-//! configuration (the user's, `~/.config/regolith3/<session>/config`, when
-//! it exists (i3) or is a regular file (sway), otherwise
-//! `/etc/regolith/<session>/config`) and from every regular file whose name
+//! configuration selected by the launcher and from every regular file whose name
 //! does not start with `.` in the four partial directories
 //! (`/usr/share/regolith/common/config.d`,
 //! `/usr/share/regolith/<session>/config.d`,
@@ -18,6 +16,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::session::HomeFiles;
 use crate::finding::Session;
+use crate::registry::Context;
 use crate::rootfs::{FileKind, RootFs};
 use crate::session::settings::{Layers, readable_file};
 
@@ -46,10 +45,30 @@ fn session_dir(session: Session) -> &'static str {
 
 /// The root configuration a session reads.
 pub fn root_config(fs: &RootFs, home: Option<&HomeFiles>, session: Session) -> String {
-    root_config_in(fs, &Layers::for_home(fs, home, session), session)
+    let mut cx = Context::new(fs.clone());
+    cx.home = home.map(|home| home.home.clone().into());
+    root_config_and_layers(&cx, session).0
 }
 
-/// Select the root using the session's resolved settings directories.
+/// Select the root and resolve the session's settings directories.
+pub fn root_config_and_layers(cx: &Context, session: Session) -> (String, Layers) {
+    let (layers, builtin) = Layers::for_context_with_layout(cx, session);
+    let name = session_dir(session);
+    let root = if builtin {
+        layers
+            .user_path(&format!("{name}/config"))
+            .filter(|path| match session {
+                Session::Sway => cx.fs.kind(path).ok() == Some(FileKind::File),
+                _ => cx.fs.exists(path).unwrap_or(false),
+            })
+            .unwrap_or_else(|| format!("/etc/regolith/{name}/config"))
+    } else {
+        root_config_in(&cx.fs, &layers, session)
+    };
+    (root, layers)
+}
+
+/// Select the root using the layered settings directories.
 pub fn root_config_in(fs: &RootFs, layers: &Layers, session: Session) -> String {
     let name = session_dir(session);
     layers

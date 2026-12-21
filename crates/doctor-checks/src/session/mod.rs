@@ -13,7 +13,7 @@ mod cotenants;
 mod dm;
 mod env_vars;
 #[cfg(test)]
-mod fixture;
+pub(crate) mod fixture;
 mod glx;
 mod input;
 mod launch;
@@ -25,11 +25,12 @@ mod terminal;
 use std::collections::BTreeMap;
 
 use doctor_core::fix::Proposal;
+use doctor_core::report::Skipped;
 use doctor_core::session::autostart;
 use doctor_core::session::{Inputs, SessionModel};
 use doctor_core::{
-    Area, Check, CheckError, CheckId, CheckInfo, Context, Evidence, Finding, FixClass, Session,
-    Severity,
+    Area, Check, CheckError, CheckId, CheckInfo, Context, Evidence, Finding, FixClass, Judged,
+    Session, Severity,
 };
 
 const BOTH: &[Session] = &[Session::I3, Session::Sway];
@@ -37,7 +38,9 @@ const I3: &[Session] = &[Session::I3];
 const SWAY: &[Session] = &[Session::Sway];
 
 macro_rules! session_checks {
-    ($($(#[$doc:meta])* $name:ident = $area:ident $number:literal, $sessions:ident, $class:ident, $title:literal, $run:path $(, fixes: $fixes:path)?;)*) => {
+    (@modern) => { false };
+    (@modern true) => { true };
+    ($($(#[$doc:meta])* $name:ident = $area:ident $number:literal, $sessions:ident, $class:ident, $title:literal, $run:path $(, modern: $modern:tt)? $(, fixes: $fixes:path)?;)*) => {
         $(
             $(#[$doc])*
             #[derive(Debug, Clone, Copy, Default)]
@@ -48,6 +51,7 @@ macro_rules! session_checks {
                 pub const ID: CheckId = CheckId::new(Area::$area, $number);
                 /// The fix class of the check.
                 pub const FIX_CLASS: FixClass = FixClass::$class;
+                const NEEDS_MODERN: bool = session_checks!(@modern $($modern)?);
             }
 
             impl Check for $name {
@@ -61,11 +65,18 @@ macro_rules! session_checks {
                 }
 
                 fn run(&self, cx: &Context) -> Result<Vec<Finding>, CheckError> {
-                    let world = World::read(cx)?;
-                    if world.models.is_empty() {
-                        return Ok(Vec::new());
-                    }
-                    $run(&world)
+                    Ok(self.judge(cx)?.findings)
+                }
+
+                fn judge(&self, cx: &Context) -> Result<Judged, CheckError> {
+                    let mut world = World::read(cx)?;
+                    let unjudged = world.require_modern(Self::NEEDS_MODERN, $sessions);
+                    let findings = if world.models.is_empty() {
+                        Vec::new()
+                    } else {
+                        $run(&world)?
+                    };
+                    Ok(Judged { findings, unjudged })
                 }
 
                 $(
@@ -74,7 +85,8 @@ macro_rules! session_checks {
                     }
 
                     fn fixes(&self, cx: &Context) -> Result<Vec<Proposal>, CheckError> {
-                        let world = World::read(cx)?;
+                        let mut world = World::read(cx)?;
+                        world.require_modern(Self::NEEDS_MODERN, $sessions);
                         if world.models.is_empty() {
                             return Ok(Vec::new());
                         }
@@ -101,7 +113,7 @@ session_checks! {
     /// See `docs/checks/SES-003.md`.
     NvidiaSway = Ses 3, SWAY, Guided, "Proprietary NVIDIA driver with the sway session", ses::nvidia;
     /// SES-004: no polkit agent. See `docs/checks/SES-004.md`.
-    PolkitAgent = Ses 4, BOTH, Guided, "No polkit agent in the session", ses::polkit;
+    PolkitAgent = Ses 4, BOTH, Guided, "No polkit agent in the session", ses::polkit, modern: true;
     /// SES-006: the display manager starts another session. See
     /// `docs/checks/SES-006.md`.
     AccountsSession = Ses 6, BOTH, ReportOnly, "The display manager starts another session by default", dm::choice;
@@ -110,13 +122,13 @@ session_checks! {
     LinkedState = Ses 8, BOTH, ReportOnly, "Regolith runtime state is a symlink into a version-controlled checkout", ses::linked_state;
     /// SES-009: crash reports of Regolith components. See
     /// `docs/checks/SES-009.md`.
-    CrashReports = Ses 9, BOTH, ReportOnly, "Regolith components crashed recently", ses::crashes;
+    CrashReports = Ses 9, BOTH, ReportOnly, "Regolith components crashed recently", ses::crashes, modern: true;
     /// SES-010: systemd-oomd may kill the session. See
     /// `docs/checks/SES-010.md`.
     Oomd = Ses 10, BOTH, ReportOnly, "systemd-oomd kills the whole session", ses::oomd;
     /// SES-013: another desktop's programs start in the session. See
     /// `docs/checks/SES-013.md`.
-    Cotenants = Ses 13, BOTH, Auto, "Another desktop's programs start in the Regolith session", cotenants::run, fixes: cotenants::fixes;
+    Cotenants = Ses 13, BOTH, Auto, "Another desktop's programs start in the Regolith session", cotenants::run, modern: true, fixes: cotenants::fixes;
     /// SES-014: the login screen does not list a Regolith session. See
     /// `docs/checks/SES-014.md`.
     LoginOffer = Ses 14, BOTH, ReportOnly, "The login screen does not offer a Regolith session", dm::offer;
@@ -124,47 +136,47 @@ session_checks! {
     /// See `docs/checks/SES-015.md`.
     DisplayManagerStart = Ses 15, BOTH, ReportOnly, "The display manager that starts is not the one chosen, or none starts", dm::start;
     /// SES-016: administrator settings the session cannot read.
-    UnreadableSettings = Ses 16, BOTH, ReportOnly, "Administrator settings cannot be read", ses::unreadable_settings;
+    UnreadableSettings = Ses 16, BOTH, ReportOnly, "Administrator settings cannot be read", ses::unreadable_settings, modern: true;
     /// LNCH-001: programs not on the session's PATH. See
     /// `docs/checks/LNCH-001.md`.
-    SessionPath = Lnch 1, BOTH, Guided, "Programs on the user's PATH are not on the session's PATH", launch::path, fixes: launch::path_fixes;
+    SessionPath = Lnch 1, BOTH, Guided, "Programs on the user's PATH are not on the session's PATH", launch::path, modern: true, fixes: launch::path_fixes;
     /// LNCH-002: desktop entries the launcher cannot see. See
     /// `docs/checks/LNCH-002.md`.
-    HiddenApps = Lnch 2, BOTH, Guided, "Desktop entries the launcher cannot see", launch::apps, fixes: launch::apps_fixes;
+    HiddenApps = Lnch 2, BOTH, Guided, "Desktop entries the launcher cannot see", launch::apps, modern: true, fixes: launch::apps_fixes;
     /// LNCH-003: ilia schema missing or not compiled. See
     /// `docs/checks/LNCH-003.md`.
     IliaSchema = Lnch 3, BOTH, Guided, "ilia GSettings schema missing or not compiled", launch::schema;
     /// LNCH-004: application folders the session's XDG_DATA_DIRS leaves
     /// out. See `docs/checks/LNCH-004.md`.
-    DataDirs = Lnch 4, BOTH, Guided, "Application folders the session's XDG_DATA_DIRS leaves out", launch::data_dirs, fixes: launch::data_dirs_fixes;
+    DataDirs = Lnch 4, BOTH, Guided, "Application folders the session's XDG_DATA_DIRS leaves out", launch::data_dirs, modern: true, fixes: launch::data_dirs_fixes;
     /// LNCH-005: which terminal each launch path opens, and the paths
     /// that open nothing, a window that cannot appear, or no new window.
     /// See `docs/checks/LNCH-005.md`.
-    TerminalPaths = Lnch 5, BOTH, Guided, "A terminal launch path opens nothing, a window that cannot appear, or no new window", terminal::run, fixes: terminal::fixes;
+    TerminalPaths = Lnch 5, BOTH, Guided, "A terminal launch path opens nothing, a window that cannot appear, or no new window", terminal::run, modern: true, fixes: terminal::fixes;
     /// COMP-001: picom's GLX backend where the renderer of screen 0
     /// cannot carry it. See `docs/checks/COMP-001.md`.
-    GlxCompositor = Comp 1, I3, Guided, "GLX compositor on a machine where it misbehaves", glx::run, fixes: glx::fixes;
+    GlxCompositor = Comp 1, I3, Guided, "GLX compositor on a machine where it misbehaves", glx::run, modern: true, fixes: glx::fixes;
     /// COMP-002: a second compositor in autostart. See
     /// `docs/checks/COMP-002.md`.
-    SecondCompositor = Comp 2, BOTH, Auto, "A second compositor starts from the distribution's autostart", compositor::second, fixes: compositor::second_fixes;
+    SecondCompositor = Comp 2, BOTH, Auto, "A second compositor starts from the distribution's autostart", compositor::second, modern: true, fixes: compositor::second_fixes;
     /// COMP-003: compositor configuration where it is not read. See
     /// `docs/checks/COMP-003.md`.
     CompositorConfig = Comp 3, I3, ReportOnly, "User compositor config is stale or in a place that is not read", compositor::config;
     /// NOTIF-001: another notification daemon, or none. See
     /// `docs/checks/NOTIF-001.md`.
-    NotificationDaemon = Notif 1, BOTH, Guided, "Another notification daemon takes the notifications", notify::daemon, fixes: notify::daemon_fixes;
+    NotificationDaemon = Notif 1, BOTH, Guided, "Another notification daemon takes the notifications", notify::daemon, modern: true, fixes: notify::daemon_fixes;
     /// PORT-001: portal configuration picks an absent backend. See
     /// `docs/checks/PORT-001.md`.
-    PortalBackend = Port 1, BOTH, Guided, "Portal configuration picks a backend that is not installed", portals::backends;
+    PortalBackend = Port 1, BOTH, Guided, "Portal configuration picks a backend that is not installed", portals::backends, modern: true;
     /// PORT-003: the backend chosen for an interface cannot serve it in
     /// the session. See `docs/checks/PORT-003.md`.
-    UnfitBackend = Port 3, BOTH, Guided, "The portal backend chosen for an interface cannot serve it", portals::unfit;
+    UnfitBackend = Port 3, BOTH, Guided, "The portal backend chosen for an interface cannot serve it", portals::unfit, modern: true;
     /// PORT-004: xdg-desktop-portal older than 1.17 ignores the portal
     /// configuration. See `docs/checks/PORT-004.md`.
-    LegacyFrontend = Port 4, BOTH, Guided, "xdg-desktop-portal older than 1.17 ignores the portal configuration", portals::legacy;
+    LegacyFrontend = Port 4, BOTH, Guided, "xdg-desktop-portal older than 1.17 ignores the portal configuration", portals::legacy, modern: true;
     /// KBD-005: input method forced for every session. See
     /// `docs/checks/KBD-005.md`.
-    InputMethod = Kbd 5, BOTH, ReportOnly, "Input method forced in a way that breaks typing", env_vars::input_method;
+    InputMethod = Kbd 5, BOTH, ReportOnly, "Input method forced in a way that breaks typing", env_vars::input_method, modern: true;
     /// INPUT-001: synaptics overrides libinput on touchpads. See
     /// `docs/checks/INPUT-001.md`.
     Synaptics = Input 1, I3, ReportOnly, "Touchpad settings not applied", input::synaptics;
@@ -181,6 +193,34 @@ impl World {
         let inputs = Inputs::read(cx)?;
         let models = SessionModel::all(&inputs)?;
         Ok(World { inputs, models })
+    }
+
+    fn require_modern(
+        &mut self,
+        required: bool,
+        applies_to: &[Session],
+    ) -> Vec<(Session, &'static str)> {
+        let mut skipped = Vec::new();
+        if required {
+            self.models.retain(|model| {
+                if model.builtin.is_none() {
+                    return true;
+                }
+                if applies_to.contains(&model.spec.session) {
+                    skipped.push((model.spec.session, Skipped::NEEDS_32_SESSION));
+                }
+                false
+            });
+        }
+        skipped
+    }
+
+    fn accepts_session_name(&self, name: &str) -> bool {
+        doctor_core::session::dm::is_regolith(name)
+            || self
+                .models
+                .iter()
+                .any(|model| model.builtin.is_some() && model.spec.name == name)
     }
 
     /// Each session's autostart entries.
@@ -283,7 +323,45 @@ pub(crate) fn home_relative(home: Option<&str>, dir: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::session::fixture::{HOME, builtin, context};
 
+    #[test]
+    fn a_builtin_session_does_not_hide_a_modern_sessions_findings() {
+        let tree = builtin("0.9.6-1regolith-jammy");
+        tree.file(
+            &format!("{HOME}/.config/environment.d/60-im.conf"),
+            "GTK_IM_MODULE=xim\n",
+        );
+        let cx = context(&tree);
+        let world = World::read(&cx).unwrap();
+        assert!(world.accepts_session_name("regolith"));
+        assert!(world.accepts_session_name("regolith-sway"));
+        tree.file(
+            "/usr/share/wayland-sessions/regolith-wayland.desktop",
+            "[Desktop Entry]\nName=Regolith\n",
+        )
+        .file(
+            "/var/lib/dpkg/status",
+            [
+                fixture::package("regolith-session-flashback", "0.9.6-1regolith-jammy"),
+                fixture::package("regolith-session-sway", "1.3.1-1regolith-jammy"),
+            ]
+            .concat(),
+        );
+        let judged = InputMethod.judge(&cx).unwrap();
+        assert_eq!(judged.unjudged, [(Session::I3, "needs-3.2-session")]);
+        assert_eq!(judged.findings.len(), 1);
+        assert_eq!(judged.findings[0].sessions, [Session::Sway]);
+        assert!(judged.findings[0].message.contains("GTK_IM_MODULE=xim"));
+
+        tree.file(
+            "/usr/share/xsessions/regolith-x11.desktop",
+            "[Desktop Entry]\nName=Regolith\n",
+        );
+        let world = World::read(&cx).unwrap();
+        assert!(!world.accepts_session_name("regolith"));
+        assert!(!world.accepts_session_name("regolith-sway"));
+    }
     #[test]
     fn infos_match_the_docs() {
         for check in checks() {
