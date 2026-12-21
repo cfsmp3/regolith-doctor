@@ -39,7 +39,7 @@ pub(crate) fn dirs(home: Option<&str>) -> Vec<String> {
 
 /// The first entry of a unit name.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum Unit {
+pub(crate) enum Unit {
     /// No entry of that name.
     Absent,
     /// The first entry masks the unit.
@@ -92,7 +92,7 @@ fn entry(fs: &RootFs, path: &str) -> Result<Option<Unit>, FsError> {
 }
 
 /// The first entry of a unit name in the user-unit order.
-pub(super) fn find(fs: &RootFs, home: Option<&str>, name: &str) -> Result<Unit, FsError> {
+pub(crate) fn find(fs: &RootFs, home: Option<&str>, name: &str) -> Result<Unit, FsError> {
     for dir in dirs(home) {
         if let Some(unit) = entry(fs, &join(&dir, name))? {
             return Ok(unit);
@@ -138,7 +138,7 @@ impl ExecStart {
 
 /// Splits a command line into words: blanks separate them except inside
 /// double or single quotes, which are removed.
-pub(super) fn command_words(value: &str) -> Vec<String> {
+pub(crate) fn command_words(value: &str) -> Vec<String> {
     let mut words = Vec::new();
     let mut current = String::new();
     let mut started = false;
@@ -215,7 +215,7 @@ pub(crate) fn program_present(fs: &RootFs, program: &str) -> Result<bool, FsErro
 
 /// Why a unit cannot run, as evidence.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum Unusable {
+pub(crate) enum Unusable {
     /// No entry of that name.
     Absent(String),
     /// The first entry masks it.
@@ -258,7 +258,7 @@ impl Unusable {
 
 /// A usable unit: its file and command.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct Usable {
+pub(crate) struct Usable {
     /// The unit file.
     pub path: String,
     /// Its command.
@@ -266,7 +266,7 @@ pub(super) struct Usable {
 }
 
 /// Whether a unit can run, and why not.
-pub(super) fn usable(
+pub(crate) fn usable(
     fs: &RootFs,
     home: Option<&str>,
     name: &str,

@@ -224,6 +224,8 @@ impl Spec {
 pub struct User {
     /// Login name.
     pub name: String,
+    /// Numeric user ID, when the passwd entry provides one.
+    pub uid: Option<u32>,
     /// Home directory.
     pub home: String,
     /// Login shell; may be empty.
@@ -239,6 +241,7 @@ pub fn read_passwd(fs: &RootFs) -> Result<Vec<User>, FsError> {
             let fields: Vec<&str> = line.split(':').collect();
             (fields.len() >= 7 && !fields[0].is_empty()).then(|| User {
                 name: fields[0].to_owned(),
+                uid: fields[2].parse().ok(),
                 home: fields[5].to_owned(),
                 shell: fields[6].to_owned(),
             })
