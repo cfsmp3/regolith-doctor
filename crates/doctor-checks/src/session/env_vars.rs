@@ -86,14 +86,21 @@ struct Cause {
 }
 
 /// SES-002's causes, grouped by variable and source line.
-fn causes(world: &World) -> Grouped<(String, String, u32), Cause> {
+fn causes(world: &World) -> Grouped<(String, String, u32, Option<Severity>), Cause> {
     let mut grouped = Grouped::new();
     let home = world.inputs.home.as_deref();
+    // Keep the original grouping on modern-only systems. A builtin
+    // session can give the same assignment a distinct severity.
+    let split = world.models.iter().any(|model| model.builtin.is_some());
+    let group = |severity| split.then_some(severity);
     for model in &world.models {
         let session = model.spec.session;
         let env = &model.env;
-        // An identity variable set in environment.d loses to the login
-        // environment, which always sets it.
+        let scope = if model.builtin.is_some() {
+            &env.window_manager
+        } else {
+            &env.session
+        };
         for name in IDENTITY {
             let Some((value, steps)) = env.envd.vars.get(name) else {
                 continue;
@@ -103,21 +110,27 @@ fn causes(world: &World) -> Grouped<(String, String, u32), Cause> {
             };
             let step = &env.envd.steps[last];
             // A line of /etc/environment also arrives through pam, in effect.
-            let pam = env
-                .session
-                .get(name)
-                .and_then(|v| v.last())
-                .is_some_and(|o| {
-                    o.layer == Layer::Pam && o.at() == Some((step.path.as_str(), step.line))
-                });
-            let replaced = env.login.contains_key(name) && !pam;
+            let origin = scope.get(name).and_then(|v| v.last());
+            let pam = origin.is_some_and(|o| {
+                o.layer == Layer::Pam && o.at() == Some((step.path.as_str(), step.line))
+            });
+            let replaced = if model.builtin.is_some() && session == Session::Sway {
+                origin.is_some_and(|o| o.layer != Layer::EnvironmentD) && !pam
+            } else {
+                env.login.contains_key(name) && !pam
+            };
             let severity = if replaced {
                 Severity::Info
             } else {
                 Severity::Warning
             };
             grouped.add(
-                (name.to_owned(), step.path.clone(), step.line),
+                (
+                    name.to_owned(),
+                    step.path.clone(),
+                    step.line,
+                    group(severity),
+                ),
                 session,
                 Cause {
                     severity,
@@ -132,7 +145,12 @@ fn causes(world: &World) -> Grouped<(String, String, u32), Cause> {
             // run, so that one `fix` leaves none.
             for earlier in hidden(&env.envd, name, last, home) {
                 grouped.add(
-                    (name.to_owned(), earlier.path.clone(), earlier.line),
+                    (
+                        name.to_owned(),
+                        earlier.path.clone(),
+                        earlier.line,
+                        group(severity),
+                    ),
                     session,
                     Cause {
                         severity,
@@ -144,7 +162,7 @@ fn causes(world: &World) -> Grouped<(String, String, u32), Cause> {
                 );
             }
         }
-        for (name, var) in &env.session {
+        for (name, var) in scope {
             let Some(value) = var.value.text() else {
                 continue;
             };
@@ -177,7 +195,12 @@ fn causes(world: &World) -> Grouped<(String, String, u32), Cause> {
                 None => path.to_owned(),
             };
             grouped.add(
-                (name.clone(), path.to_owned(), line),
+                (
+                    name.clone(),
+                    path.to_owned(),
+                    line,
+                    group(Severity::Warning),
+                ),
                 session,
                 Cause {
                     severity: Severity::Warning,
@@ -191,7 +214,7 @@ fn causes(world: &World) -> Grouped<(String, String, u32), Cause> {
         // A toolkit value from environment.d: earlier lines of the user's
         // own files that the effective one hides would count once it has
         // moved, so the ones that break this session move in the same run.
-        for (name, var) in &env.session {
+        for (name, var) in scope {
             let Some(origin) = var.last() else {
                 continue;
             };
@@ -207,7 +230,12 @@ fn causes(world: &World) -> Grouped<(String, String, u32), Cause> {
                     continue;
                 };
                 grouped.add(
-                    (name.clone(), earlier.path.clone(), earlier.line),
+                    (
+                        name.clone(),
+                        earlier.path.clone(),
+                        earlier.line,
+                        group(Severity::Warning),
+                    ),
                     session,
                     Cause {
                         severity: Severity::Warning,
@@ -280,7 +308,7 @@ pub(super) fn overrides(world: &World) -> Result<Vec<Finding>, CheckError> {
 pub(super) fn override_fixes(world: &World) -> Result<Vec<Proposal>, CheckError> {
     let fs = &world.inputs.fs;
     let mut out = Vec::new();
-    for ((name, path, line), sessions, cause) in causes(world).into_iter() {
+    for ((name, path, line, _), sessions, cause) in causes(world).into_iter() {
         let file = shown(&cause.entry, &path);
         let message = match (cause.class, cause.severity) {
             (Class::Identity, Severity::Info) => format!(
@@ -306,16 +334,22 @@ pub(super) fn override_fixes(world: &World) -> Result<Vec<Proposal>, CheckError>
         };
         let evidence =
             vec![at(&cause.entry, Some(line)).with_note(format!("{name}={}", cause.value))];
-        let destination = cause.class.destination().and_then(|session| {
-            let model = world
+        let target_session = cause.class.destination();
+        let target_model = target_session.and_then(|session| {
+            world
                 .models
                 .iter()
-                .find(|model| model.spec.session == session);
-            let empty = Default::default();
-            let vars = model.map_or(&empty, |model| &model.env.session);
-            Layers::from_vars(session, world.inputs.home.as_deref(), vars)
-                .user_path(&format!("{}/env", wm_dir(session)))
+                .find(|model| model.spec.session == session)
         });
+        let builtin_target = target_model.is_some_and(|model| model.builtin.is_some());
+        let destination = target_session
+            .filter(|_| !builtin_target)
+            .and_then(|session| {
+                let empty = Default::default();
+                let vars = target_model.map_or(&empty, |model| &model.env.session);
+                Layers::from_vars(session, world.inputs.home.as_deref(), vars)
+                    .user_path(&format!("{}/env", wm_dir(session)))
+            });
         let movable = match &cause.step {
             Some(step) => {
                 let bytes = fs.read(&path)?.unwrap_or_default();
@@ -324,6 +358,13 @@ pub(super) fn override_fixes(world: &World) -> Result<Vec<Proposal>, CheckError>
             None => None,
         };
         let (repair, class, summary) = match movable {
+            _ if builtin_target => (
+                Repair::None,
+                FixClass::Guided,
+                format!(
+                    "Review the {name} line in {file}. The builtin launcher has no per-session environment file."
+                ),
+            ),
             Some((bytes, range, text)) => {
                 let mut edits = vec![FileEdit {
                     path: path.clone(),
@@ -543,7 +584,76 @@ pub(super) fn input_method(world: &World) -> Result<Vec<Finding>, CheckError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::session::fixture::{HOME, builtin, regolith, run};
 
+    #[test]
+    fn modern_sessions_keep_their_shared_environment_finding() {
+        let tree = regolith("");
+        tree.file("/etc/environment", "XDG_CURRENT_DESKTOP=sway\n")
+            .link(
+                "/usr/lib/environment.d/99-environment.conf",
+                "/etc/environment",
+            )
+            .file(
+                &format!("{HOME}/.xsessionrc"),
+                "export XDG_CURRENT_DESKTOP=Regolith\n",
+            );
+        let findings = run(&EnvironmentOverrides, &tree);
+        let common: Vec<_> = findings
+            .iter()
+            .filter(|f| f.evidence[0].path.as_deref() == Some("/etc/environment"))
+            .collect();
+        assert_eq!(common.len(), 1);
+        assert_eq!(common[0].severity, Severity::Info);
+        assert_eq!(common[0].sessions, [Session::I3, Session::Sway]);
+    }
+
+    #[test]
+    fn builtin_sway_overrides_the_desktop_from_environment_d_only_in_3_1() {
+        let path = format!("{HOME}/.config/environment.d/50-desktop.conf");
+        for (version, expected) in [
+            (
+                "0.9.6-1regolith-jammy",
+                vec![
+                    (Severity::Info, vec![Session::I3]),
+                    (Severity::Warning, vec![Session::Sway]),
+                ],
+            ),
+            (
+                "1.0.5-1regolith-jammy",
+                vec![(Severity::Info, vec![Session::I3, Session::Sway])],
+            ),
+        ] {
+            let tree = builtin(version);
+            tree.file(&path, "XDG_CURRENT_DESKTOP=sway\n");
+            let mut actual: Vec<_> = run(&EnvironmentOverrides, &tree)
+                .into_iter()
+                .map(|f| {
+                    assert_eq!(f.evidence[0].path.as_deref(), Some(path.as_str()));
+                    (f.severity, f.sessions)
+                })
+                .collect();
+            actual.sort_by(|a, b| a.1.cmp(&b.1));
+            assert_eq!(actual, expected, "{version}");
+        }
+    }
+
+    #[test]
+    fn builtin_sway_3_1_keeps_the_session_type_from_environment_d() {
+        let tree = builtin("1.0.5-1regolith-jammy");
+        tree.file(
+            &format!("{HOME}/.config/environment.d/50-type.conf"),
+            "XDG_SESSION_TYPE=x11\n",
+        );
+        let findings = run(&EnvironmentOverrides, &tree);
+        let sway: Vec<_> = findings
+            .iter()
+            .filter(|f| f.sessions.contains(&Session::Sway))
+            .collect();
+        assert_eq!(sway.len(), 1);
+        assert_eq!(sway[0].severity, Severity::Warning);
+        assert!(sway[0].message.contains("XDG_SESSION_TYPE=x11"));
+    }
     #[test]
     fn classes() {
         assert_eq!(

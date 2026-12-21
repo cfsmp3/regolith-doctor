@@ -274,10 +274,51 @@ pub fn exec_program(exec: &str) -> Option<String> {
     (!word.is_empty()).then_some(word)
 }
 
+/// Whether this desktop command invokes gnome-session for Regolith Wayland.
+pub(super) fn runs_gnome_wayland(exec: &str) -> bool {
+    let mut chars = exec.chars().peekable();
+    let mut word = || {
+        while chars.next_if(|c| c.is_ascii_whitespace()).is_some() {}
+        chars.peek()?;
+        let mut token = String::new();
+        let mut quoted = false;
+        while let Some(c) = chars.next() {
+            match c {
+                '"' => quoted = !quoted,
+                '\\' if quoted => token.push(chars.next()?),
+                c if !quoted && c.is_ascii_whitespace() => break,
+                c => token.push(c),
+            }
+        }
+        (!quoted).then_some(token)
+    };
+    word().is_some_and(|program| program.rsplit('/').next() == Some("gnome-session"))
+        && std::iter::from_fn(word).any(|arg| arg == "--session=regolith-wayland")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    #[test]
+    fn builtin_wayland_exec_names_the_gnome_session() {
+        for exec in [
+            "/usr/bin/gnome-session --builtin --session=regolith-wayland",
+            "gnome-session --session=regolith-wayland",
+            r#"gnome-session --builtin "--session=regolith-wayland""#,
+        ] {
+            assert!(runs_gnome_wayland(exec), "{exec}");
+        }
+        for exec in [
+            "gnome-session --session=regolith",
+            "/usr/bin/sway --session=regolith-wayland",
+            r#"gnome-session "--session=regolith-wayland"#,
+            r#"gnome-session "--session=regolith\_wayland""#,
+            "gnome-session",
+        ] {
+            assert!(!runs_gnome_wayland(exec), "{exec}");
+        }
+    }
     fn desktops(list: &str) -> Vec<String> {
         list.split(':').map(str::to_owned).collect()
     }

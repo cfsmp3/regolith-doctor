@@ -11,7 +11,10 @@
 //! file, the settings model, the session model and the window manager
 //! configuration model. Nothing is started, queried or written. A session
 //! is judged when its session file exists; every finding names one
-//! session, and its first evidence item's note is the finding's kind.
+//! session, and its first evidence item's note is the finding's kind. A
+//! builtin session of Regolith 3.0 or 3.1 has none of the user units and
+//! drop-ins these checks read, so it is left unjudged with
+//! `needs-3.2-session`.
 
 mod idle;
 mod lid;
@@ -22,6 +25,7 @@ mod units;
 use doctor_core::fix::Proposal;
 use doctor_core::gsettings::{Resolved, SessionInfo, Settings, sessions};
 use doctor_core::gvariant::Value;
+use doctor_core::report::Skipped;
 use doctor_core::session::{Inputs, SessionModel, Spec, join};
 use doctor_core::version::Version;
 use doctor_core::{
@@ -90,7 +94,20 @@ macro_rules! power_checks {
                 }
 
                 fn run(&self, cx: &Context) -> Result<Vec<Finding>, CheckError> {
-                    Ok(self.fixes(cx)?.into_iter().map(|p| p.finding).collect())
+                    Ok(self.judge(cx)?.findings)
+                }
+
+                fn judge(&self, cx: &Context) -> Result<doctor_core::Judged, CheckError> {
+                    Ok(match Facts::gather(cx)? {
+                        Some(facts) => doctor_core::Judged {
+                            findings: $eval(&facts)?.into_iter().map(|p| p.finding).collect(),
+                            unjudged: facts.unjudged,
+                        },
+                        None => doctor_core::Judged {
+                            findings: Vec::new(),
+                            unjudged: Vec::new(),
+                        },
+                    })
                 }
 
                 fn has_file_fixes(&self) -> bool {
@@ -140,6 +157,8 @@ struct Facts {
     pub settings: Settings,
     /// The judged sessions, i3 first.
     pub judged: Vec<Judged>,
+    /// The installed sessions left unjudged, with the reason.
+    pub unjudged: Vec<(Session, &'static str)>,
     /// The session user, when the passwd database names it.
     pub account: Option<Account>,
 }
@@ -159,11 +178,16 @@ impl Facts {
         let home = inputs.home.clone();
         let settings = Settings::load(&cx.fs, home.as_deref())?;
         let mut judged = Vec::new();
+        let mut unjudged = Vec::new();
         for info in installed {
             let Some(spec) = Spec::of(info.session) else {
                 continue;
             };
             let model = SessionModel::build(&inputs, spec)?;
+            if model.builtin.is_some() {
+                unjudged.push((info.session, Skipped::NEEDS_32_SESSION));
+                continue;
+            }
             judged.push(Judged { info, model });
         }
         let account = match &inputs.user {
@@ -176,6 +200,7 @@ impl Facts {
             inputs,
             settings,
             judged,
+            unjudged,
             account,
         }))
     }

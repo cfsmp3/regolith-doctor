@@ -23,6 +23,8 @@ struct Doc {
 
 #[derive(Serialize)]
 struct SessionDoc {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    layout: Option<&'static str>,
     desktops: Vec<String>,
     desktops_from: DesktopsFrom,
     environment: BTreeMap<String, VarDoc>,
@@ -174,6 +176,7 @@ fn session_doc(
         })
         .collect();
     Ok(SessionDoc {
+        layout: model.builtin.map(|release| release.as_str()),
         desktops: model.desktops.clone(),
         desktops_from: match &model.desktops_from {
             Some((path, line)) => DesktopsFrom::File {
@@ -260,6 +263,9 @@ fn print_text(doc: &Doc) {
     }
     for (name, s) in &doc.sessions {
         println!("{name}");
+        if let Some(layout) = s.layout {
+            println!("  layout: {layout}");
+        }
         let from = match &s.desktops_from {
             DesktopsFrom::File { path, line } => format!("{path}:{line}"),
             DesktopsFrom::Default(_) => "the launcher's default".to_owned(),

@@ -182,24 +182,32 @@ pub(super) fn files(world: &World) -> Result<Vec<Finding>, CheckError> {
                 Evidence::file(spec.launcher),
             ));
         }
-        match user_unit(world, spec.unit)? {
-            None => missing.push(file(&join(USER_UNIT_DIRS[2], spec.unit), "The user unit")),
-            Some(unit) => {
-                if let Some((name, line)) = exec_start(world, &unit)? {
-                    let search: Vec<String> =
-                        SYSTEMD_EXEC_PATH.iter().map(|d| (*d).to_owned()).collect();
-                    if programs::resolve(fs, &name, Some(&search))? == Resolution::Missing {
-                        missing.push(program(
-                            &name,
-                            "The session script the user unit runs,",
-                            at(&unit, Some(line)),
-                        ));
+        if let Some(units) = spec.user_units {
+            match user_unit(world, units.unit)? {
+                None => missing.push(file(&join(USER_UNIT_DIRS[2], units.unit), "The user unit")),
+                Some(unit) => {
+                    if let Some((name, line)) = exec_start(world, &unit)? {
+                        let search: Vec<String> =
+                            SYSTEMD_EXEC_PATH.iter().map(|d| (*d).to_owned()).collect();
+                        if programs::resolve(fs, &name, Some(&search))? == Resolution::Missing {
+                            missing.push(program(
+                                &name,
+                                "The session script the user unit runs,",
+                                at(&unit, Some(line)),
+                            ));
+                        }
                     }
                 }
             }
-        }
-        if user_unit(world, spec.target)?.is_none() {
-            missing.push(file(&join(USER_UNIT_DIRS[2], spec.target), "The user unit"));
+            if user_unit(world, units.target)?.is_none() {
+                missing.push(file(
+                    &join(USER_UNIT_DIRS[2], units.target),
+                    "The user unit",
+                ));
+            }
+        } else if programs::resolve(fs, spec.session_script, Some(&dm_path))? == Resolution::Missing
+        {
+            missing.push(file(spec.session_script, "The window-manager script"));
         }
         if programs::resolve(fs, spec.wm, model.wm_path().as_deref())? == Resolution::Missing {
             missing.push(program(
@@ -439,7 +447,7 @@ pub(super) fn accounts(world: &World) -> Result<Vec<Finding>, CheckError> {
         if name.is_empty() {
             continue;
         }
-        let regolith = ["regolith-x11", "regolith-wayland"].contains(&name);
+        let regolith = world.accepts_session_name(name);
         let file_exists = fs.kind(format!("/usr/share/xsessions/{name}.desktop"))?
             == FileKind::File
             || fs.kind(format!("/usr/share/wayland-sessions/{name}.desktop"))? == FileKind::File;
@@ -599,11 +607,12 @@ pub(super) fn linked_state(world: &World) -> Result<Vec<Finding>, CheckError> {
     let mut found: Vec<(String, Repository, String, String)> = Vec::new();
     let mut state = vec![join(home, ".config/regolith3")];
     for model in &world.models {
-        let layers = doctor_core::session::settings::Layers::from_vars(
-            model.spec.session,
-            Some(home),
-            &model.env.session,
-        );
+        use doctor_core::session::settings::Layers;
+        let layers = if model.builtin.is_some() {
+            Layers::builtin(Some(home))
+        } else {
+            Layers::from_vars(model.spec.session, Some(home), &model.env.session)
+        };
         if let Some(path) = layers.user_path("flags") {
             if !state.contains(&path) {
                 state.push(path);
@@ -1180,6 +1189,47 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn builtin_sessions_need_their_scripts_and_programs() {
+        use crate::session::SessionFiles;
+        use crate::session::fixture::{builtin, run};
+
+        for version in ["0.9.6-1regolith-jammy", "1.0.5-1regolith-jammy"] {
+            assert!(
+                run(&SessionFiles, &builtin(version)).is_empty(),
+                "{version}"
+            );
+        }
+        for (path, session, message) in [
+            (
+                "/usr/bin/regolith-session-init",
+                Session::I3,
+                "The window-manager script /usr/bin/regolith-session-init is missing",
+            ),
+            (
+                "/usr/bin/regolith-session",
+                Session::I3,
+                "The launcher the session file's Exec names,",
+            ),
+            (
+                "/usr/share/gnome-session/sessions/regolith.session",
+                Session::I3,
+                "gnome-session's session file /usr/share/gnome-session/sessions/regolith.session is missing",
+            ),
+            (
+                "/usr/bin/sway-regolith",
+                Session::Sway,
+                "The window manager",
+            ),
+        ] {
+            let tree = builtin("0.9.6-1regolith-jammy");
+            std::fs::remove_file(tree.path(path)).unwrap();
+            let findings = run(&SessionFiles, &tree);
+            assert_eq!(findings.len(), 1, "{path}: {findings:?}");
+            assert_eq!(findings[0].sessions, [session]);
+            assert!(findings[0].message.contains(message), "{findings:?}");
+        }
+    }
     const MACHINE: &str = "9c3b3d5554084989a752c32291c948bd";
 
     #[test]

@@ -15,6 +15,8 @@ A folder of applications was added to `XDG_DATA_DIRS` and a terminal lists it, b
 
 ## How it is detected
 
+The doctor skips builtin sessions from Regolith 3.0 and 3.1 with reason `needs-3.2-session`.
+
 The doctor works from its model of each Regolith session that is installed (see the session model in [architecture](../architecture.md) and the `session` command in [cli](../cli.md)); with no Regolith session package installed it reports nothing. One finding per cause names every session it affects. Only a session whose session-scope `XDG_DATA_DIRS` the doctor can follow is judged; a value it cannot follow (the `session` command shows it as unknown) could hold any folder. An unset value counts as GLib's default, `/usr/local/share:/usr/share`.
 
 A folder adds applications to a session when appending it to the end of the session's `XDG_DATA_DIRS` gives the session's application list a desktop-file id it does not have, whose winning file lies in the folder's `applications`. The list is built as LNCH-002 builds it: the user's own `~/.local/share/applications` first, then the system folders, the first file of an id winning, files in subfolders giving `dir-name.desktop` ids, `TryExec` looked up on the session's `PATH`, and `Hidden`, `OnlyShowIn` and `NotShowIn` applied. The note names the first new file: the winning file of the smallest such id, in byte order.

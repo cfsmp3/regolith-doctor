@@ -4,7 +4,7 @@
 |---|---|
 | Area | INPUT |
 | Sessions | i3 (X11) |
-| Releases | Regolith 3.4, 3.5 |
+| Releases | Regolith 3.0, 3.1, 3.4, 3.5 |
 | Needs | files only |
 | Fix class | report-only |
 | Status | implemented |

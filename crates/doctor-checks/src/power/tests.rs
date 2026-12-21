@@ -140,6 +140,62 @@ fn fresh() -> TempTree {
     tree
 }
 
+#[test]
+fn builtin_sessions_leave_power_checks_unjudged() {
+    use crate::session::fixture::{builtin, context};
+
+    let tree = builtin("0.9.6-1regolith-jammy");
+    tree.file(
+        "/etc/systemd/logind.conf",
+        "[Login]\nHandleLidSwitch=ignore\n",
+    );
+    let cx = context(&tree);
+    for check in [&IdleTwice as &dyn Check, &SleepNotDone, &LogindLid] {
+        let judged = check.judge(&cx).unwrap();
+        assert_eq!(
+            judged.unjudged,
+            [
+                (Session::I3, "needs-3.2-session"),
+                (Session::Sway, "needs-3.2-session")
+            ]
+        );
+        assert!(judged.findings.is_empty());
+        assert!(check.fixes(&cx).unwrap().is_empty());
+    }
+}
+
+#[test]
+fn power_checks_keep_the_modern_sessions_findings() {
+    let tree = fresh();
+    tree.file(
+        "/etc/systemd/logind.conf",
+        "[Login]\nHandleLidSwitch=ignore\n",
+    )
+    .file(
+        "/usr/share/wayland-sessions/regolith-sway.desktop",
+        "[Desktop Entry]\nExec=/usr/bin/gnome-session --builtin --session=regolith-wayland\n",
+    );
+    std::fs::remove_file(tree.path("/usr/libexec/gsd-power")).unwrap();
+    std::fs::remove_file(tree.path("/usr/share/wayland-sessions/regolith-wayland.desktop"))
+        .unwrap();
+
+    let cx = context(&tree);
+    let keeps_i3_finding = |check: &dyn Check, note| {
+        let judged = check.judge(&cx).unwrap();
+        assert_eq!(judged.unjudged, [(Session::Sway, "needs-3.2-session")]);
+        assert_eq!(judged.findings.len(), 1, "{:?}", judged.findings);
+        assert_eq!(judged.findings[0].sessions, [Session::I3]);
+        assert_eq!(judged.findings[0].evidence[0].note.as_deref(), Some(note));
+    };
+    keeps_i3_finding(&SleepNotDone, "idle-suspend");
+    keeps_i3_finding(&LogindLid, "lid-no-sleep");
+    tree.file(
+        "/fixture/user/.config/regolith3/i3/config.d/90_lock",
+        "exec --no-startup-id xss-lock -- i3lock\n",
+    );
+    keeps_i3_finding(&IdleTwice, "second-instance");
+}
+
 /// Writes the user's settings database.
 fn user_values(tree: &TempTree, values: &[(&str, Value)]) {
     let bytes: Vec<(&str, Vec<u8>)> = values.iter().map(|(p, v)| (*p, variant(v))).collect();

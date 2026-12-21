@@ -24,6 +24,61 @@ fn check_json(root: &str) -> (i32, serde_json::Value) {
 }
 
 #[test]
+fn package_checks_include_older_regolith_builds_and_obsolete_packages() {
+    use doctor_core::testutil::TempTree;
+
+    let tree = TempTree::new();
+    let deleted_desktop = "/etc/regolith/i3/config";
+    let deleted_gaps = "/etc/regolith/i3/gaps.conf";
+    let leftover = "/etc/regolith/styles";
+    let hash = "d41d8cd98f00b204e9800998ecf8427e";
+    tree.file("/etc/os-release", "ID=ubuntu\nVERSION_CODENAME=resolute\n")
+        .file("/var/lib/dpkg/status", format!(
+            "Package: dpkg\nStatus: install ok installed\nArchitecture: amd64\nVersion: 1.23.7\n\n\
+             Package: regolith-desktop\nStatus: hold ok installed\nArchitecture: amd64\nVersion: 4.3.0-1regolith\nConffiles:\n {deleted_desktop} {hash}\n\n\
+             Package: i3-gaps-wm\nStatus: install ok installed\nArchitecture: amd64\nVersion: 2.3.6-1ubuntu1~ppa1\nConffiles:\n {deleted_gaps} {hash}\n\n\
+             Package: regolith-styles\nStatus: deinstall ok config-files\nArchitecture: amd64\nConfig-Version: 1.0.11-1\nConffiles:\n {leftover} {hash}\n"
+        ))
+        .file("/var/lib/dpkg/info/regolith-desktop.list", format!("{deleted_desktop}\n"))
+        .file("/var/lib/dpkg/info/i3-gaps-wm.list", format!("{deleted_gaps}\n"))
+        .file(leftover, "");
+    let out = doctor(&["--root", tree.root().to_str().unwrap(), "--json", "check"]);
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(report.get("failures").is_none(), "{}", report["failures"]);
+    let findings = |id| {
+        report["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|f| f["id"] == id)
+            .collect::<Vec<_>>()
+    };
+    let deleted = findings("PKG-007");
+    assert_eq!(deleted.len(), 2, "{deleted:?}");
+    for (name, path) in [
+        ("regolith-desktop", deleted_desktop),
+        ("i3-gaps-wm", deleted_gaps),
+    ] {
+        assert!(
+            deleted.iter().any(|f| {
+                f["evidence"][0]["path"] == path
+                    && f["evidence"][0]["package"] == name
+                    && f["evidence"][0]["note"] == "missing-conffile"
+            }),
+            "{deleted:?}"
+        );
+    }
+    let leftovers = findings("PKG-006");
+    assert_eq!(leftovers.len(), 1, "{leftovers:?}");
+    assert_eq!(leftovers[0]["evidence"][1]["path"], leftover);
+    assert_eq!(leftovers[0]["evidence"][1]["package"], "regolith-styles");
+    let held = findings("PKG-003");
+    assert_eq!(held.len(), 1, "{held:?}");
+    assert_eq!(held[0]["evidence"][0]["package"], "regolith-desktop");
+    assert!(held[0]["message"].as_str().unwrap().contains("is held"));
+}
+
+#[test]
 fn clean_system_exits_zero_with_an_empty_report() {
     let (code, json) = check_json("ubuntu-noble");
     assert_eq!(code, 0);

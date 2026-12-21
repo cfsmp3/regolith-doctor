@@ -3,7 +3,10 @@
 
 use doctor_core::{CheckError, Context, Finding, Severity};
 
-use super::{MixedReleases, at_stanza, finding, of_package, read_status, regolith_codename};
+use super::{
+    MixedReleases, at_stanza, bare_build, finding, of_package, read_status, regolith_codename,
+    tables,
+};
 use crate::apt::System;
 
 pub(super) fn run(cx: &Context) -> Result<Vec<Finding>, CheckError> {
@@ -12,24 +15,32 @@ pub(super) fn run(cx: &Context) -> Result<Vec<Finding>, CheckError> {
     let Some(expected) = system.and_then(|s| s.expected) else {
         return Ok(Vec::new());
     };
+    let current = packages
+        .iter()
+        .any(|p| p.is_present() && regolith_codename(p) == Some(expected.as_str()));
     let mut findings = Vec::new();
     for package in packages.iter().filter(|p| p.is_present()) {
-        let Some(codename) = regolith_codename(package) else {
-            continue;
-        };
-        if codename == expected {
-            continue;
-        }
         let name = &package.name;
         let version = package.recorded_version().unwrap_or_default();
+        let (message, note) = match regolith_codename(package) {
+            Some(codename) if codename != expected => (
+                format!(
+                    "{name} {version} was built for {codename}, but this system's Regolith packages should be built for {expected}"
+                ),
+                codename,
+            ),
+            None if current && bare_build(package) && tables::obsolete(name).is_none() => (
+                format!("{name} {version} was built for an older Regolith release"),
+                "older-build",
+            ),
+            _ => continue,
+        };
         findings.push(finding(
             MixedReleases::ID,
             MixedReleases::FIX_CLASS,
             Severity::Warning,
-            format!(
-                "{name} {version} was built for {codename}, but this system's Regolith packages should be built for {expected}"
-            ),
-            vec![of_package(at_stanza(package), name).with_note(codename)],
+            message,
+            vec![of_package(at_stanza(package), name).with_note(note)],
             format!(
                 "Install the {expected} build of {name} from the Regolith archive for this release (`apt update`, then `apt install {name}`)."
             ),
@@ -45,6 +56,36 @@ mod tests {
     use super::super::testing::{dpkg, installed, stanza, tuples};
     use super::*;
     use crate::apt::testing::Tree;
+
+    #[test]
+    fn unqualified_builds_warn_alongside_builds_for_the_current_codename() {
+        let tree = Tree::new();
+        let older = installed("regolith-desktop", "4.3.0-1regolith", &[]);
+        let obsolete = installed("i3-gaps-wm", "1.0-1regolith", &[]);
+        tree.ubuntu("resolute").file(
+            "/var/lib/dpkg/status",
+            [&older, &obsolete].map(String::as_str).concat(),
+        );
+        assert!(tree.run(MixedReleases).is_empty());
+
+        let current = installed("ilia", "0.20.1-1regolith-resolute", &[]);
+        tree.file("/var/lib/dpkg/status", [older, current, obsolete].concat());
+        let findings = tree.run(MixedReleases);
+        assert_eq!(
+            tuples(&findings),
+            [(
+                Warning,
+                "/var/lib/dpkg/status".into(),
+                Some(1),
+                Some("regolith-desktop".into()),
+                Some("older-build".into())
+            )],
+        );
+        assert_eq!(
+            findings[0].message,
+            "regolith-desktop 4.3.0-1regolith was built for an older Regolith release"
+        );
+    }
 
     fn status() -> String {
         [

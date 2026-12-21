@@ -15,6 +15,8 @@ File dialogs never open in browsers and Flatpak applications, or the application
 
 ## How it is detected
 
+The doctor skips builtin sessions from Regolith 3.0 and 3.1 with reason `needs-3.2-session`.
+
 The doctor works from its model of each Regolith session that is installed (see the session model in [architecture](../architecture.md) and the `session` command in [cli](../cli.md)); with no Regolith session package installed it reports nothing. For FileChooser, AppChooser, Screenshot, ScreenCast, Settings, Secret, Notification, Inhibit and Print, the backend chosen under the rules the session's xdg-desktop-portal follows (see PORT-004 for releases older than 1.17) gets the reason of the first row that matches:
 
 | backend | session | interface | reason |

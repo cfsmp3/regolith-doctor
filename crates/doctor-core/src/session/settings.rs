@@ -71,19 +71,39 @@ impl Layers {
         }
     }
 
+    /// The fixed settings directory used by the builtin launchers.
+    pub fn builtin(home: Option<&str>) -> Self {
+        Self {
+            administrators: Vec::new(),
+            user: home.map(|home| super::join(home, ".config/regolith3")),
+        }
+    }
+
     /// Resolve the list for the same user and session as the caller.
     pub fn for_context(cx: &Context, session: Session) -> Self {
+        Self::for_context_with_layout(cx, session).0
+    }
+
+    pub(crate) fn for_context_with_layout(cx: &Context, session: Session) -> (Self, bool) {
         let home = cx.home.as_deref().and_then(std::path::Path::to_str);
-        if let Some(env) = Spec::of(session).and_then(|spec| {
+        let resolved = Spec::of(session).and_then(|spec| {
             let inputs = Inputs::read(cx).ok()?;
+            if inputs.builtin_spec(spec).ok().flatten().is_some() {
+                return Some((Self::builtin(home), true));
+            }
             let (desktops, from) = super::desktop_list(&inputs.fs, spec).ok()?;
-            super::env::Environment::build_scopes(&inputs, spec, &desktops, from.is_some(), false)
-                .ok()
-        }) {
-            Self::from_vars(session, home, &env.session)
-        } else {
-            Self::from_vars(session, home, &Vars::new())
-        }
+            let env = super::env::Environment::build_scopes(
+                &inputs,
+                spec,
+                &desktops,
+                from.is_some(),
+                None,
+                false,
+            )
+            .ok()?;
+            Some((Self::from_vars(session, home, &env.session), false))
+        });
+        resolved.unwrap_or_else(|| (Self::from_vars(session, home, &Vars::new()), false))
     }
 
     /// Resolve for a file-based caller that already has a root and home.

@@ -412,7 +412,7 @@ fn gdm_choice(world: &World, gdm: &Gdm) -> Result<Vec<Finding>, CheckError> {
     let remembered = accounts.session();
     if let Some(r) = remembered {
         if Gdm::session(fs, &dirs, &r.name)?.is_some() {
-            if dm::is_regolith(&r.name) {
+            if world.accepts_session_name(&r.name) {
                 return Ok(Vec::new());
             }
             return Ok(vec![starts_another(
@@ -429,7 +429,7 @@ fn gdm_choice(world: &World, gdm: &Gdm) -> Result<Vec<Finding>, CheckError> {
         return Ok(Vec::new());
     };
     let name = session_name(&file.path);
-    if dm::is_regolith(&name) {
+    if world.accepts_session_name(&name) {
         return Ok(Vec::new());
     }
     let why = match remembered {
@@ -545,7 +545,7 @@ fn lightdm_choice(world: &World, lightdm: &LightDm) -> Result<Vec<Finding>, Chec
     {
         return Ok(match dm::slick_greeter_choice(fs, &version, &name)? {
             SlickChoice::Given(chosen) => {
-                if dm::is_regolith(&chosen) {
+                if world.accepts_session_name(&chosen) {
                     return Ok(Vec::new());
                 }
                 let file = ["/usr/share/xsessions", "/usr/share/wayland-sessions"]
@@ -563,7 +563,7 @@ fn lightdm_choice(world: &World, lightdm: &LightDm) -> Result<Vec<Finding>, Chec
                 )]
             }
             SlickChoice::Listed(chosen, file) => {
-                if dm::is_regolith(&chosen) {
+                if world.accepts_session_name(&chosen) {
                     return Ok(Vec::new());
                 }
                 let mut evidence = vec![first("fallback", &file)];
@@ -585,7 +585,7 @@ fn lightdm_choice(world: &World, lightdm: &LightDm) -> Result<Vec<Finding>, Chec
     let Some(file) = lightdm.daemon_session(fs, &name)? else {
         return Ok(Vec::new());
     };
-    if dm::is_regolith(&name) {
+    if world.accepts_session_name(&name) {
         return Ok(Vec::new());
     }
     Ok(vec![starts_another(
@@ -607,6 +607,57 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn display_managers_recognize_remembered_builtin_sessions() {
+        for (tree, account_key) in [
+            (gdm("50.0-1ubuntu1"), "Session"),
+            (lightdm(&[("accountsservice", "23.13.9")]), "XSession"),
+            (system(&[]), "XSession"),
+        ] {
+            tree.file(
+                LIGHTDM_CONF,
+                "[LightDM]\nsessions-directory=/usr/share/xsessions:/usr/share/wayland-sessions\n",
+            );
+            desktop(
+                &tree,
+                "/usr/share/xsessions/regolith.desktop",
+                "Exec=/usr/bin/regolith-session\n",
+            );
+            desktop(
+                &tree,
+                "/usr/share/wayland-sessions/regolith-sway.desktop",
+                "Exec=/usr/bin/gnome-session --builtin --session=regolith-wayland\n",
+            );
+            for name in ["regolith", "regolith-sway"] {
+                tree.file(ACCOUNTS, format!("[User]\n{account_key}={name}\n"));
+                let findings = run(&AccountsSession, &tree);
+                assert!(only(&findings).message.contains(name), "{findings:?}");
+            }
+            for path in [X11, WAYLAND] {
+                std::fs::remove_file(tree.path(path)).unwrap();
+            }
+            for name in ["regolith", "regolith-sway"] {
+                tree.file(ACCOUNTS, format!("[User]\n{account_key}={name}\n"));
+                assert!(run(&AccountsSession, &tree).is_empty(), "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_greeter_checks_the_builtin_desktop_entry() {
+        let tree = gdm("50.0-1ubuntu1");
+        let path = "/usr/share/xsessions/regolith.desktop";
+        std::fs::remove_file(tree.path(X11)).unwrap();
+        desktop(&tree, path, "Exec=/usr/bin/regolith-session\n");
+        assert!(run(&LoginOffer, &tree).is_empty());
+
+        desktop(&tree, path, "Exec=/usr/bin/regolith-session\nHidden=true\n");
+        let findings = run(&LoginOffer, &tree);
+        let finding = only(&findings);
+        assert_eq!(finding.sessions, [Session::I3]);
+        assert_eq!(finding.evidence[0].path.as_deref(), Some(path));
+        assert!(finding.message.contains("Hidden=true"), "{finding:?}");
+    }
     const GDM_UNIT: &str = "/usr/lib/systemd/system/gdm3.service";
     const LIGHTDM_UNIT: &str = "/usr/lib/systemd/system/lightdm.service";
     const ACCOUNTS: &str = "/var/lib/AccountsService/users/lee";
