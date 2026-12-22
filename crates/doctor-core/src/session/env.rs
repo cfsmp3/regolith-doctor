@@ -366,9 +366,11 @@ impl Environment {
             .is_none()
             .then(|| inputs.in_home(spec.env_file))
             .flatten();
-        if window_manager && let Some(path) = &env_file {
-            if let Some(bytes) = fs.read(path)? {
-                wm.env_file(path, &bytes);
+        if window_manager {
+            if let Some(path) = &env_file {
+                if let Some(bytes) = fs.read(path)? {
+                    wm.env_file(path, &bytes);
+                }
             }
         }
         if window_manager && builtin.is_none() {

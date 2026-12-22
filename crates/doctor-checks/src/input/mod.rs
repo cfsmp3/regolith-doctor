@@ -247,10 +247,10 @@ fn parity(desktop: &mut Desktop<'_>) -> Result<Vec<Proposal>, CheckError> {
 
 fn missing_mirror(desktop: &mut Desktop<'_>) -> Result<Vec<Proposal>, CheckError> {
     let mut findings = Vec::new();
-    if judged_sway(desktop).is_some()
-        && let SwayMirror::Unavailable(problem) = gate::sway(desktop)?
-    {
-        findings.push(problem);
+    if judged_sway(desktop).is_some() {
+        if let SwayMirror::Unavailable(problem) = gate::sway(desktop)? {
+            findings.push(problem);
+        }
     }
     if let Some(session) = installed_session(desktop, Session::I3).cloned() {
         findings.extend(gate::i3(&desktop.cx.fs, desktop.settings()?, &session)?);
