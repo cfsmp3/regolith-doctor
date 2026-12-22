@@ -32,6 +32,10 @@ docs![
     "BAR-005",
     "BAR-006",
     "BAR-007",
+    "CAP-001",
+    "CAP-002",
+    "CAP-003",
+    "CAP-004",
     "CFG-001",
     "CFG-002",
     "CFG-003",
@@ -123,6 +127,7 @@ docs![
     "PORT-002",
     "PORT-003",
     "PORT-004",
+    "PORT-005",
     "PWR-001",
     "PWR-002",
     "PWR-003",
@@ -248,6 +253,6 @@ mod tests {
         sorted.sort_unstable();
         sorted.dedup();
         assert_eq!(ids, sorted);
-        assert_eq!(ids.len(), 146);
+        assert_eq!(ids.len(), 151);
     }
 }

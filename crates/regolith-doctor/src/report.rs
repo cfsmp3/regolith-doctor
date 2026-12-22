@@ -164,7 +164,11 @@ pub fn report(
         sections: &sections,
         findings: &findings,
     };
-    let text = text::render(time.as_deref(), &sections, &crate::findings_text(&findings));
+    let text = text::render(
+        time.as_deref(),
+        &sections,
+        &crate::findings_text(&findings, false),
+    );
     let mut json = pretty(&document)?;
     let mut snapshot_json = pretty(&snapshot_doc)?;
     let text = if args.redact {

@@ -29,7 +29,7 @@ use clap::parser::ValueSource;
 use clap::{ArgMatches, CommandFactory, FromArgMatches};
 use doctor_core::probe::{LiveEnv, Probes};
 use doctor_core::report::Skipped;
-use doctor_core::{CheckId, Context, ExitStatus, Report, RootFs, Selection, Severity};
+use doctor_core::{Area, CheckId, Context, ExitStatus, Report, RootFs, Selection, Severity};
 use serde::Serialize;
 
 use cli::{Cli, Command, Global, SessionArg, SnapshotAction};
@@ -178,7 +178,7 @@ fn run(cli: &Cli, root_or_snapshot_given: bool) -> Result<ExitStatus, Failure> {
             if global.json {
                 print_json(&report)?;
             } else {
-                print!("{}", findings_text(&report));
+                print!("{}", findings_text(&report, true));
             }
             Ok(report.exit_status())
         }
@@ -332,7 +332,7 @@ pub(crate) fn print_json<T: Serialize>(value: &T) -> Result<(), Failure> {
 }
 
 /// The text form of a `check` report, summary line included.
-pub(crate) fn findings_text(report: &Report) -> String {
+pub(crate) fn findings_text(report: &Report, show_capture_checks: bool) -> String {
     use std::fmt::Write as _;
     // Writing to a String cannot fail, so the results are ignored.
     let mut out = String::new();
@@ -393,6 +393,21 @@ pub(crate) fn findings_text(report: &Report) -> String {
             .collect();
         if !ids.is_empty() {
             let _ = writeln!(out, "skipped, {why}: {}", ids.join(", "));
+        }
+    }
+    if show_capture_checks {
+        let capture_checks: Vec<_> = report
+            .checks
+            .iter()
+            .filter(|&&id| id.area() == Area::Cap || id == CheckId::new(Area::Port, 5))
+            .map(ToString::to_string)
+            .collect();
+        if !capture_checks.is_empty() {
+            let _ = writeln!(
+                out,
+                "Screen capture checks run: {}",
+                capture_checks.join(", ")
+            );
         }
     }
     let plural = |n: usize, word: &str| format!("{n} {word}{}", if n == 1 { "" } else { "s" });

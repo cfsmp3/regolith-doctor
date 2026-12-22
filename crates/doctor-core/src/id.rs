@@ -17,6 +17,8 @@ pub enum Area {
     Apt,
     /// Status bars and their blocks.
     Bar,
+    /// Screenshot capture and its settings.
+    Cap,
     /// Window manager configuration (partials, bindings).
     Cfg,
     /// Compositor.
@@ -53,9 +55,10 @@ pub enum Area {
 
 impl Area {
     /// Every area, in sort order.
-    pub const ALL: [Area; 18] = [
+    pub const ALL: [Area; 19] = [
         Area::Apt,
         Area::Bar,
+        Area::Cap,
         Area::Cfg,
         Area::Comp,
         Area::Disp,
@@ -79,6 +82,7 @@ impl Area {
         match self {
             Area::Apt => "APT",
             Area::Bar => "BAR",
+            Area::Cap => "CAP",
             Area::Cfg => "CFG",
             Area::Comp => "COMP",
             Area::Disp => "DISP",
