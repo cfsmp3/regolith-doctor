@@ -1,5 +1,7 @@
 //! End-to-end tests of the `regolith-doctor` binary against fixture trees.
 
+#![recursion_limit = "256"]
+
 use std::path::PathBuf;
 use std::process::{Command, Output};
 
@@ -206,6 +208,10 @@ fn clean_system_exits_zero_with_an_empty_report() {
             "SES-014",
             "SES-015",
             "SES-016",
+            "SES-017",
+            "SES-018",
+            "SES-019",
+            "SES-020",
             "XRES-001",
             "XRES-002",
             "XRES-003",
@@ -288,7 +294,7 @@ fn text_output_names_the_check_and_the_file() {
     assert!(text.contains("ENV-001 error [i3, sway]:"), "{text}");
     assert!(text.contains("at /proc/sys/kernel/arch"), "{text}");
     assert!(
-        text.contains("124 checks run: 1 error, 0 warnings, 0 info"),
+        text.contains("128 checks run: 1 error, 0 warnings, 0 info"),
         "{text}"
     );
 }
@@ -326,11 +332,11 @@ fn apt_checks_can_be_selected_by_id_and_session() {
     assert_eq!(out.status.code(), Some(0));
     let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(json["checks"], serde_json::json!(["APT-001", "APT-010"]));
-    // Twelve checks concern one session only: SES-003, PWR-001, DISP-001,
-    // DISP-007, BAR-006 and BAR-007 sway, COMP-001, COMP-003, COMP-004,
-    // INPUT-001, BAR-001 and DISP-005 i3; LOOK-006 concerns GNOME. CFG-003 is
-    // also i3-only. INPUT-002 is sway-only and INPUT-003 is i3-only.
-    for (session, count) in [("i3", 116), ("sway", 115)] {
+    // Sway-only checks: SES-003, SES-017, PWR-001, DISP-001, DISP-007,
+    // BAR-006, BAR-007 and INPUT-002. i3-only checks: COMP-001, COMP-003,
+    // COMP-004, INPUT-001, INPUT-003, BAR-001, DISP-005 and CFG-003.
+    // LOOK-006 concerns GNOME.
+    for (session, count) in [("i3", 119), ("sway", 119)] {
         let out = doctor(&["--json", "check", "--root", root, "--session", session]);
         let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
         assert_eq!(json["checks"].as_array().unwrap().len(), count, "{session}");
@@ -584,10 +590,14 @@ fn link_loops_fail_only_the_checks_that_need_the_file() {
             "SES-013",
             "SES-014",
             "SES-015",
-            "SES-016"
+            "SES-016",
+            "SES-017",
+            "SES-018",
+            "SES-019",
+            "SES-020"
         ]
     );
-    assert_eq!(json["checks"].as_array().unwrap().len(), 124);
+    assert_eq!(json["checks"].as_array().unwrap().len(), 128);
     assert_eq!(json["findings"][0]["id"], "APT-002");
 }
 

@@ -19,6 +19,7 @@ mod input;
 mod launch;
 mod notify;
 mod portals;
+mod services;
 mod ses;
 mod terminal;
 
@@ -137,6 +138,14 @@ session_checks! {
     DisplayManagerStart = Ses 15, BOTH, ReportOnly, "The display manager that starts is not the one chosen, or none starts", dm::start;
     /// SES-016: administrator settings the session cannot read.
     UnreadableSettings = Ses 16, BOTH, ReportOnly, "Administrator settings cannot be read", ses::unreadable_settings, modern: true;
+    /// SES-017: the sway session needs a working Night Light color plugin.
+    NightLight = Ses 17, SWAY, Auto, "Night Light is on but the sway session cannot apply it", services::night_light::run, fixes: services::night_light::fixes;
+    /// SES-018: the login keyring and the provider that answers.
+    LoginKeyring = Ses 18, BOTH, Auto, "The login keyring stays locked or the wrong provider answers", services::keyring::run, fixes: services::keyring::fixes;
+    /// SES-019: the SSH agent the session uses.
+    SshAgent = Ses 19, BOTH, Auto, "The session has no working SSH agent or uses a different one", services::ssh::run, fixes: services::ssh::fixes;
+    /// SES-020: NetworkManager needs a secret agent.
+    NetworkAgent = Ses 20, BOTH, Guided, "No NetworkManager secret agent in the session", services::network::run;
     /// LNCH-001: programs not on the session's PATH. See
     /// `docs/checks/LNCH-001.md`.
     SessionPath = Lnch 1, BOTH, Guided, "Programs on the user's PATH are not on the session's PATH", launch::path, modern: true, fixes: launch::path_fixes;
@@ -383,7 +392,7 @@ mod tests {
     }
 
     #[test]
-    fn twenty_one_checks() {
+    fn session_check_ids() {
         let ids: Vec<String> = checks().iter().map(|c| c.info().id.to_string()).collect();
         assert_eq!(
             ids,
@@ -400,6 +409,10 @@ mod tests {
                 "SES-014",
                 "SES-015",
                 "SES-016",
+                "SES-017",
+                "SES-018",
+                "SES-019",
+                "SES-020",
                 "LNCH-001",
                 "LNCH-002",
                 "LNCH-003",

@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use super::Inputs;
 use super::desktop::KeyFile;
-use crate::rootfs::FsError;
+use crate::rootfs::{FsError, RootFs};
 
 /// The service directories after the user's own, in priority order.
 pub const SYSTEM_DIRS: [&str; 2] = [
@@ -23,17 +23,48 @@ pub struct Service {
     pub line: u32,
     /// The program `Exec=` starts, if any.
     pub program: Option<String>,
+    /// The line of `Exec=`.
+    pub exec_line: Option<u32>,
+    /// The value and line of `SystemdService=`, if any.
+    pub systemd_service: Option<(String, u32)>,
+}
+
+/// The session service directories, in priority order.
+pub fn dirs(inputs: &Inputs) -> Vec<String> {
+    let mut dirs: Vec<String> = Vec::new();
+    dirs.extend(inputs.in_home(".local/share/dbus-1/services"));
+    dirs.extend(SYSTEM_DIRS.iter().map(|d| (*d).to_owned()));
+    dirs
+}
+
+/// Reads one session service file.
+pub fn service(fs: &RootFs, path: &str) -> Result<Option<Service>, FsError> {
+    let Some(bytes) = fs.read(path)? else {
+        return Ok(None);
+    };
+    let file = KeyFile::parse_group(&bytes, "D-BUS Service");
+    let Some(name) = file.get("Name") else {
+        return Ok(None);
+    };
+    let exec = file.get("Exec");
+    Ok(Some(Service {
+        path: path.to_owned(),
+        name: name.value.trim().to_owned(),
+        line: name.line,
+        program: exec.and_then(|e| e.value.split_whitespace().next().map(str::to_owned)),
+        exec_line: exec.map(|e| e.line),
+        systemd_service: file
+            .get("SystemdService")
+            .map(|e| (e.value.trim().to_owned(), e.line)),
+    }))
 }
 
 /// The service files of `~/.local/share/dbus-1/services`,
 /// `/usr/local/share/dbus-1/services` and `/usr/share/dbus-1/services`;
 /// for each file name the first directory wins. Sorted by path.
 pub fn services(inputs: &Inputs) -> Result<Vec<Service>, FsError> {
-    let mut dirs: Vec<String> = Vec::new();
-    dirs.extend(inputs.in_home(".local/share/dbus-1/services"));
-    dirs.extend(SYSTEM_DIRS.iter().map(|d| (*d).to_owned()));
     let mut by_name: BTreeMap<String, String> = BTreeMap::new();
-    for dir in &dirs {
+    for dir in &dirs(inputs) {
         for name in inputs.fs.read_dir(dir)? {
             if name.ends_with(".service") && !by_name.contains_key(&name) {
                 by_name.insert(name.clone(), super::join(dir, &name));
@@ -42,21 +73,7 @@ pub fn services(inputs: &Inputs) -> Result<Vec<Service>, FsError> {
     }
     let mut out = Vec::new();
     for path in by_name.into_values() {
-        let Some(bytes) = inputs.fs.read(&path)? else {
-            continue;
-        };
-        let file = KeyFile::parse_group(&bytes, "D-BUS Service");
-        let Some(name) = file.get("Name") else {
-            continue;
-        };
-        out.push(Service {
-            path: path.clone(),
-            name: name.value.trim().to_owned(),
-            line: name.line,
-            program: file
-                .get("Exec")
-                .and_then(|e| e.value.split_whitespace().next().map(str::to_owned)),
-        });
+        out.extend(service(&inputs.fs, &path)?);
     }
     out.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(out)
@@ -101,12 +118,16 @@ mod tests {
                     name: NOTIFICATIONS.into(),
                     line: 2,
                     program: Some("/usr/bin/dunst".into()),
+                    exec_line: Some(3),
+                    systemd_service: None,
                 },
                 Service {
                     path: "/usr/local/share/dbus-1/services/noexec.service".into(),
                     name: "a.b".into(),
                     line: 2,
                     program: None,
+                    exec_line: None,
+                    systemd_service: None,
                 },
             ]
         );
