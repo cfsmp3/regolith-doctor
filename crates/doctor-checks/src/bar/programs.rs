@@ -316,6 +316,30 @@ pub(crate) fn substitute(command: &str, name: &str, instance: &str) -> String {
         .replace("$BLOCK_INSTANCE", instance)
 }
 
+/// Whether the bar can run a Rofication block's guard. Resolve the common
+/// command lookup guard without executing the user's command.
+pub(crate) fn guard_allows(
+    fs: &doctor_core::RootFs,
+    command: &str,
+    instance: &str,
+    path: Option<&[String]>,
+    home: Option<&str>,
+) -> Result<bool, CheckError> {
+    let command = substitute(command, "rofication", instance);
+    let words = program::split_words(&command);
+    match words.as_slice() {
+        [command, flag, name] if command == "command" && flag == "-v" => {
+            use doctor_core::session::programs;
+            Ok(program::is_builtin(name) || programs::resolve(fs, name, path)?.may_exist())
+        }
+        [name] if name == "false" || name == "/bin/false" || name == "/usr/bin/false" => Ok(false),
+        _ => Ok(!matches!(
+            program::resolve(fs, &command, home)?,
+            Program::Missing(_)
+        )),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use doctor_core::testutil::TempTree;

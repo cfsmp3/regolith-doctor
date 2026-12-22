@@ -169,12 +169,18 @@ fn id_list(ids: &[CheckId]) -> String {
 }
 
 /// What a dry run says about a change whose kind its patch does not show:
-/// a keyring replaced whole.
+/// a keyring or a notification queue replaced whole.
 fn kind_note(change: &ChangeDoc) -> Option<String> {
     match change.kind {
         Some(ChangeKind::KeyringReplaced) => Some(format!(
             "{} {} ({}): its bytes are replaced with the Regolith archive keyring the doctor carries; undo restores them",
             ChangeKind::KeyringReplaced,
+            change.path,
+            id_list(&change.ids)
+        )),
+        Some(ChangeKind::NotificationQueueReplaced) => Some(format!(
+            "{} {} ({}): invalid saved notifications are removed; undo restores the original bytes",
+            ChangeKind::NotificationQueueReplaced,
             change.path,
             id_list(&change.ids)
         )),

@@ -403,6 +403,8 @@ pub struct Startup {
     /// The names (without `$`) replaced in it with their final values, each
     /// once, in order.
     pub names: Vec<String>,
+    /// The definitions that supplied ranges of the final command.
+    pub substitutions: Vec<Substitution>,
 }
 
 /// The configuration of one session.
@@ -686,7 +688,7 @@ impl World {
     /// neither `i3 -C` nor `sway -C` consults the user's resources.
     pub fn config_at_defaults(&self, fs: &RootFs, session: Session) -> Config {
         let root = catalogue::root_config(fs, self.home.as_ref(), session);
-        self.build(fs, session, &root, true, &[])
+        self.build(fs, session, &root, true, &[], &[])
     }
 
     /// The configuration of a session as it would be with each resource
@@ -699,13 +701,24 @@ impl World {
         resources: &[(String, String)],
     ) -> Config {
         let root = catalogue::root_config(fs, self.home.as_ref(), session);
-        self.build(fs, session, &root, false, resources)
+        self.build(fs, session, &root, false, resources, &[])
+    }
+
+    /// Builds a configuration with selected resources left at their defaults.
+    pub fn config_ignoring_resources(
+        &self,
+        fs: &RootFs,
+        session: Session,
+        keys: &[&str],
+    ) -> Config {
+        let root = catalogue::root_config(fs, self.home.as_ref(), session);
+        self.build(fs, session, &root, false, &[], keys)
     }
 
     /// The configuration a session would have with `root` as its root
     /// configuration.
     pub fn config_from(&self, fs: &RootFs, session: Session, root: &str) -> Config {
-        self.build(fs, session, root, false, &[])
+        self.build(fs, session, root, false, &[], &[])
     }
 
     /// The configuration from `root`; with `defaults`, every
@@ -718,6 +731,7 @@ impl World {
         root: &str,
         defaults: bool,
         overrides: &[(String, String)],
+        ignored_resources: &[&str],
     ) -> Config {
         let mut config = Config::empty(session, self.is_installed(session));
         let bytes = match fs.kind(root) {
@@ -755,6 +769,7 @@ impl World {
             resolved: xsession::resolve_in(fs, self.home.as_ref(), session, &layers),
             defaults,
             overrides,
+            ignored_resources,
             config,
             read: HashSet::new(),
             table: Table::default(),
@@ -823,6 +838,7 @@ struct Walker<'a> {
     defaults: bool,
     /// Resources given another value than the files give.
     overrides: &'a [(String, String)],
+    ignored_resources: &'a [&'a str],
     config: Config,
     read: HashSet<PathBuf>,
     table: Table,
@@ -908,6 +924,9 @@ impl Walker<'_> {
     /// The value a `set_from_resource` line gives, whether it is the default,
     /// and the origin of a resolved resource value.
     fn resource(&self, key: &str, default: &str) -> (String, bool, Option<Origin>) {
+        if self.ignored_resources.contains(&key) {
+            return (default.to_owned(), true, None);
+        }
         if let Some((_, value)) = self.overrides.iter().find(|(k, _)| k == key) {
             return (value.clone(), false, None);
         }
@@ -963,8 +982,7 @@ impl Walker<'_> {
     fn run_startup(&mut self) {
         for (file, line) in std::mem::take(&mut self.startup) {
             let raw = split_args(self.config.files[file].lines[line].text.trim()).join(" ");
-            let expanded = self.table.expand_sway(&raw);
-            let command = split_args(&expanded).get(1..).unwrap_or_default().join(" ");
+            let command = self.table.trace_sway(&raw).join_args(1);
             let names = self
                 .table
                 .uses_sway(&raw)
@@ -974,8 +992,9 @@ impl Walker<'_> {
             self.config.startup.push(Startup {
                 file,
                 line,
-                command,
+                command: command.text,
                 names,
+                substitutions: command.substitutions,
             });
         }
     }

@@ -36,6 +36,7 @@ pub mod dm;
 pub mod env;
 pub mod envd;
 pub mod envfile;
+pub mod notification_chain;
 pub mod notify;
 pub mod pam;
 pub mod portal;
