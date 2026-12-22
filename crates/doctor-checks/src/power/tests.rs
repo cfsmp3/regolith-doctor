@@ -30,6 +30,7 @@ const SCHEMA_XML: &str = r#"<schemalist>
     <key name="sleep-inactive-ac-type" enum="org.gnome.settings-daemon.GsdPowerActionType"><default>'suspend'</default></key>
     <key name="sleep-inactive-battery-timeout" type="i"><default>900</default></key>
     <key name="sleep-inactive-battery-type" enum="org.gnome.settings-daemon.GsdPowerActionType"><default>'suspend'</default></key>
+    <key name="power-button-action" enum="org.gnome.settings-daemon.GsdPowerActionType"><default>'interactive'</default></key>
   </schema>
   <schema id="org.gnome.desktop.screensaver" path="/org/gnome/desktop/screensaver/">
     <key name="lock-enabled" type="b"><default>true</default></key>
@@ -40,6 +41,7 @@ const SCHEMA_XML: &str = r#"<schemalist>
   </schema>
   <schema id="org.gnome.gnome-flashback" path="/org/gnome/gnome-flashback/">
     <key name="screensaver" type="b"><default>true</default></key>
+    <key name="end-session-dialog" type="b"><default>true</default></key>
   </schema>
 </schemalist>
 "#;
@@ -150,15 +152,21 @@ fn builtin_sessions_leave_power_checks_unjudged() {
         "[Login]\nHandleLidSwitch=ignore\n",
     );
     let cx = context(&tree);
-    for check in [&IdleTwice as &dyn Check, &SleepNotDone, &LogindLid] {
+    let both = &[
+        (Session::I3, "needs-3.2-session"),
+        (Session::Sway, "needs-3.2-session"),
+    ];
+    for (check, expected) in [
+        (&IdleTwice as &dyn Check, both.as_slice()),
+        (&SleepNotDone, both.as_slice()),
+        (&LogindLid, both.as_slice()),
+        (&PowerBinding, &both[1..]),
+        (&BlockedPowerAction, both.as_slice()),
+        (&LogindKeys, both.as_slice()),
+        (&VmShutdown, &both[1..]),
+    ] {
         let judged = check.judge(&cx).unwrap();
-        assert_eq!(
-            judged.unjudged,
-            [
-                (Session::I3, "needs-3.2-session"),
-                (Session::Sway, "needs-3.2-session")
-            ]
-        );
+        assert_eq!(judged.unjudged, expected);
         assert!(judged.findings.is_empty());
         assert!(check.fixes(&cx).unwrap().is_empty());
     }
@@ -243,6 +251,399 @@ fn k(kind: &str, session: Session) -> (String, Session) {
     (kind.to_owned(), session)
 }
 
+const POWER_ACTION: &str = "/org/gnome/settings-daemon/plugins/power/power-button-action";
+const LOGIND_CONFIG: &str = "/etc/systemd/logind.conf";
+const SLEEP_CONFIG: &str = "/etc/systemd/sleep.conf";
+const MACHINE_INFO: &str = "/etc/machine-info";
+const POWERD_PROGRAM: &str = "/usr/bin/regolith-powerd";
+const KEY_BINDINGS: &str = "/fixture/user/.config/regolith3/sway/config.d/90_keys";
+const X11_SESSION: &str = "/usr/share/gnome-session/sessions/regolith-x11.session";
+
+fn media_keys(tree: &TempTree) {
+    tree.file(
+        X11_SESSION,
+        "[GNOME Session]\nName=Regolith\nRequiredComponents=org.gnome.SettingsDaemon.MediaKeys;gnome-flashback;regolith-x11;\n",
+    );
+}
+
+fn current_powerd(tree: &TempTree) {
+    tree.file(
+        POWERD_PROGRAM,
+        "#!/bin/sh\n# nop regolith-powerd power-key\nexit 0\n",
+    );
+}
+
+fn power_action(tree: &TempTree, value: &str) {
+    user_values(tree, &[(POWER_ACTION, Value::String(value.into()))]);
+}
+
+#[test]
+fn powerd_replaces_plain_bindings_and_only_current_powerd_replaces_locked_ones() {
+    let tree = fresh();
+    tree.file(
+        "/etc/regolith/sway/config",
+        "bindsym XF86PowerOff nop vendor\ninclude $HOME/.config/regolith3/sway/config.d/*\n",
+    )
+    .file(
+        KEY_BINDINGS,
+        "bindsym XF86PowerOff nop replaced\nbindsym xf86poweroff nop user\nbindsym --locked XF86PowerOff nop locked\nbindsym Ctrl+XF86PowerOff nop keep\n",
+    );
+    for (value, effect) in [
+        ("suspend", "runs systemctl suspend"),
+        ("hibernate", "runs systemctl hibernate"),
+        ("interactive", "opens the shutdown confirmation prompt"),
+        ("nothing", "has no effect"),
+    ] {
+        power_action(&tree, value);
+        let proposals = PowerBinding.fixes(&context(&tree)).unwrap();
+        let [plain, locked] = proposals.as_slice() else {
+            panic!("{proposals:?}");
+        };
+        for (proposal, line, severity, class) in [
+            (plain, 2, Severity::Warning, FixClass::Guided),
+            (locked, 3, Severity::Info, FixClass::ReportOnly),
+        ] {
+            let finding = &proposal.finding;
+            assert_eq!(finding.sessions, [Session::Sway]);
+            assert_eq!(finding.severity, severity);
+            assert_eq!(finding.fixes[0].class, class);
+            assert!(finding.message.contains(effect), "{finding:?}");
+            assert_eq!(finding.evidence[0].path.as_deref(), Some(KEY_BINDINGS));
+            assert_eq!(finding.evidence[0].line, Some(line));
+            assert_eq!(finding.evidence[1].path.as_deref(), Some(USER_DB));
+            assert_eq!(finding.evidence[2].path.as_deref(), Some(POWERD_PROGRAM));
+        }
+        assert!(matches!(&plain.repair, Repair::Edits(edits) if edits.len() == 1));
+        assert_eq!(locked.repair, Repair::None);
+    }
+    current_powerd(&tree);
+    assert_eq!(
+        kinds(&tree, &PowerBinding),
+        [
+            k("power-key-replaced", Session::Sway),
+            k("power-key-replaced", Session::Sway)
+        ]
+    );
+    for proposal in PowerBinding.fixes(&context(&tree)).unwrap() {
+        assert_eq!(proposal.finding.severity, Severity::Warning);
+        assert_eq!(proposal.finding.fixes[0].class, FixClass::Guided);
+    }
+    power_action(&tree, "invalid");
+    assert_eq!(kinds(&tree, &PowerBinding), []);
+    power_action(&tree, "shutdown");
+    assert_eq!(kinds(&tree, &PowerBinding), []);
+    power_action(&tree, "interactive");
+    std::fs::remove_file(tree.path(KEY_BINDINGS)).unwrap();
+    let proposals = PowerBinding.fixes(&context(&tree)).unwrap();
+    let [vendor] = proposals.as_slice() else {
+        panic!("{proposals:?}");
+    };
+    assert_eq!(vendor.finding.severity, Severity::Warning);
+    assert_eq!(vendor.finding.fixes[0].class, FixClass::ReportOnly);
+    assert_eq!(vendor.repair, Repair::None);
+}
+
+#[test]
+fn a_powerd_unit_that_cannot_start_cannot_replace_bindings() {
+    let tree = fresh();
+    tree.file(KEY_BINDINGS, "bindsym XF86PowerOff nop user\n");
+    assert_eq!(
+        kinds(&tree, &PowerBinding),
+        [k("power-key-replaced", Session::Sway)]
+    );
+    std::fs::remove_file(tree.path(POWERD_LINK)).unwrap();
+    assert_eq!(kinds(&tree, &PowerBinding), []);
+    tree.link(
+        POWERD_LINK,
+        "/usr/lib/systemd/user/regolith-init-powerd.service",
+    );
+    std::fs::remove_file(tree.path(POWERD_PROGRAM)).unwrap();
+    assert_eq!(kinds(&tree, &PowerBinding), []);
+    program(&tree, POWERD_PROGRAM);
+    tree.link(
+        "/etc/systemd/user/regolith-init-powerd.service",
+        "/dev/null",
+    );
+    assert_eq!(kinds(&tree, &PowerBinding), []);
+}
+
+#[test]
+fn sleep_policy_reports_each_handlers_consequence_and_effective_assignment() {
+    for (action, permission) in [
+        ("suspend", "AllowSuspend"),
+        ("hibernate", "AllowHibernation"),
+    ] {
+        let tree = fresh();
+        media_keys(&tree);
+        power_action(&tree, action);
+        let dropin = "/etc/systemd/sleep.conf.d/20-local.conf";
+        tree.file(SLEEP_CONFIG, format!("[Sleep]\n{permission}=yes\n"));
+        for value in ["no", "false", "off", "0"] {
+            tree.file(
+                dropin,
+                format!("[Sleep]\n{permission}={value}\n{permission}=invalid\n"),
+            );
+            assert_eq!(
+                found(&tree, &BlockedPowerAction),
+                [
+                    (
+                        "power-key-sleep-fallback".into(),
+                        Severity::Info,
+                        Session::I3,
+                        format!("{dropin}:2")
+                    ),
+                    (
+                        "power-key-sleep-blocked".into(),
+                        Severity::Error,
+                        Session::Sway,
+                        format!("{dropin}:2")
+                    ),
+                ]
+            );
+        }
+        tree.file(SLEEP_CONFIG, format!("[Sleep]\n{permission}=no\n"));
+        tree.file(dropin, format!("[Sleep]\n{permission}=true\n"));
+        assert_eq!(kinds(&tree, &BlockedPowerAction), []);
+        std::fs::remove_file(tree.path(dropin)).unwrap();
+        current_powerd(&tree);
+        let findings = BlockedPowerAction.run(&context(&tree)).unwrap();
+        let [x11, sway] = findings.as_slice() else {
+            panic!("{findings:?}");
+        };
+        assert!(
+            x11.message
+                .contains("Media-keys requests the end-session dialog")
+        );
+        assert!(
+            sway.message
+                .contains("Powerd opens the shutdown prompt instead")
+        );
+        for finding in findings {
+            assert_eq!(finding.severity, Severity::Info);
+            assert!(finding.message.contains(&format!("{permission}=no")));
+            assert_eq!(finding.evidence[0].path.as_deref(), Some(SLEEP_CONFIG));
+            assert_eq!(finding.evidence[1].path.as_deref(), Some(USER_DB));
+        }
+        tree.file(MACHINE_INFO, "CHASSIS=vm\n");
+        assert_eq!(kinds(&tree, &BlockedPowerAction), []);
+        program(&tree, POWERD_PROGRAM);
+        assert_eq!(
+            kinds(&tree, &BlockedPowerAction),
+            [k("power-key-sleep-blocked", Session::Sway)]
+        );
+        power_action(&tree, "nothing");
+        assert_eq!(kinds(&tree, &BlockedPowerAction), []);
+    }
+}
+
+#[test]
+fn media_keys_requests_the_dialog_only_when_it_owns_the_key() {
+    let tree = fresh();
+    tree.file(SLEEP_CONFIG, "[Sleep]\nAllowSuspend=no\n");
+    for (action, path, line) in [
+        ("interactive", X11_SESSION, None),
+        ("suspend", SLEEP_CONFIG, Some(2)),
+    ] {
+        user_values(
+            &tree,
+            &[
+                (POWER_ACTION, Value::String(action.into())),
+                (
+                    "/org/gnome/gnome-flashback/end-session-dialog",
+                    Value::Bool(false),
+                ),
+            ],
+        );
+        current_powerd(&tree);
+        std::fs::remove_file(tree.path(POWERD_LINK)).unwrap();
+        assert_eq!(kinds(&tree, &BlockedPowerAction), []);
+        let without_media_keys = std::fs::read(tree.path(X11_SESSION)).unwrap();
+        media_keys(&tree);
+        let findings = BlockedPowerAction.run(&context(&tree)).unwrap();
+        let [finding] = findings.as_slice() else {
+            panic!("{findings:?}");
+        };
+        assert_eq!(finding.sessions, [Session::I3]);
+        assert_eq!(finding.severity, Severity::Error);
+        assert_eq!(
+            finding.evidence[0].note.as_deref(),
+            Some("power-key-dialog-disabled")
+        );
+        assert_eq!(finding.evidence[0].path.as_deref(), Some(path));
+        assert_eq!(finding.evidence[0].line, line);
+        assert_eq!(finding.evidence[2].path.as_deref(), Some(USER_DB));
+        assert!(
+            finding.evidence[2]
+                .note
+                .as_deref()
+                .unwrap()
+                .contains("end-session-dialog = false")
+        );
+        tree.file(X11_SESSION, without_media_keys).link(
+            POWERD_LINK,
+            "/usr/lib/systemd/user/regolith-init-powerd.service",
+        );
+    }
+}
+
+#[test]
+fn logind_uses_the_session_inhibitors_for_all_six_key_settings() {
+    let tree = fresh();
+    media_keys(&tree);
+    let settings = [
+        "HandlePowerKey=halt",
+        "HandlePowerKeyLongPress=lock",
+        "HandleSuspendKey=ignore",
+        "HandleSuspendKeyLongPress=halt",
+        "HandleHibernateKey=suspend",
+        "HandleHibernateKeyLongPress=poweroff",
+    ];
+    tree.file(LOGIND_CONFIG, format!("[Login]\n{}\n", settings.join("\n")));
+    for count in [2, 1] {
+        let findings = LogindKeys.run(&context(&tree)).unwrap();
+        assert_eq!(findings.len(), count, "{findings:?}");
+        for (finding, (session, settings)) in findings.iter().zip([
+            (Session::I3, settings.as_slice()),
+            (Session::Sway, &settings[..2]),
+        ]) {
+            assert_eq!(finding.sessions, [session]);
+            assert_eq!(finding.severity, Severity::Info);
+            assert!(finding.message.ends_with(&settings.join(", ")));
+            assert_eq!(finding.evidence.len(), settings.len());
+            for (offset, evidence) in finding.evidence.iter().enumerate() {
+                assert_eq!(evidence.path.as_deref(), Some(LOGIND_CONFIG));
+                assert_eq!(evidence.line, Some(offset as u32 + 2));
+            }
+        }
+        if count == 2 {
+            std::fs::remove_file(tree.path(POWERD_LINK)).unwrap();
+        }
+    }
+}
+
+#[test]
+fn sway_bindings_and_logind_can_both_handle_short_presses() {
+    for (key, setting, default) in [
+        ("XF86PowerOff", "HandlePowerKey", "poweroff"),
+        ("XF86Sleep", "HandleSuspendKey", "suspend"),
+        ("XF86Suspend", "HandleHibernateKey", "hibernate"),
+    ] {
+        let tree = fresh();
+        std::fs::remove_file(tree.path(POWERD_LINK)).unwrap();
+        tree.file(
+            KEY_BINDINGS,
+            format!("# custom keys\nbindsym {key} nop user\n"),
+        );
+        for (value, evidence_count) in [(default, 1), ("halt", 2)] {
+            let findings = LogindKeys.run(&context(&tree)).unwrap();
+            let [finding] = findings.as_slice() else {
+                panic!("{findings:?}");
+            };
+            assert_eq!(finding.sessions, [Session::Sway]);
+            assert_eq!(finding.severity, Severity::Warning);
+            assert!(finding.message.contains(&format!("{setting}={value}")));
+            assert_eq!(finding.evidence.len(), evidence_count);
+            assert_eq!(finding.evidence[0].path.as_deref(), Some(KEY_BINDINGS));
+            assert_eq!(finding.evidence[0].line, Some(2));
+            if let Some(evidence) = finding.evidence.get(1) {
+                assert_eq!(evidence.path.as_deref(), Some(LOGIND_CONFIG));
+                assert_eq!(evidence.line, Some(2));
+            }
+            tree.file(LOGIND_CONFIG, format!("[Login]\n{setting}=halt\n"));
+        }
+        tree.file(LOGIND_CONFIG, format!("[Login]\n{setting}=ignore\n"));
+        assert_eq!(kinds(&tree, &LogindKeys), []);
+    }
+}
+
+#[test]
+fn only_classic_powerd_uses_the_configured_action_for_vm_shutdown() {
+    let tree = fresh();
+    for chassis in ["vm", "'vm'", "\"vm\""] {
+        tree.file(
+            MACHINE_INFO,
+            format!("# CHASSIS=vm\nCHASSIS=server\nCHASSIS={chassis}\nCHASSIS=\"invalid\n"),
+        );
+        assert_eq!(
+            found(&tree, &VmShutdown),
+            [(
+                "vm-shutdown-uses-power-key-action".into(),
+                Severity::Info,
+                Session::Sway,
+                format!("{MACHINE_INFO}:3")
+            )]
+        );
+    }
+    tree.file(MACHINE_INFO, "CHASSIS=vm\nCHASSIS=desktop\n");
+    assert_eq!(kinds(&tree, &VmShutdown), []);
+    tree.file(MACHINE_INFO, "CHASSIS=vm\n");
+    power_action(&tree, "nothing");
+    assert_eq!(kinds(&tree, &VmShutdown), []);
+    power_action(&tree, "interactive");
+    current_powerd(&tree);
+    assert_eq!(kinds(&tree, &VmShutdown), []);
+    program(&tree, POWERD_PROGRAM);
+    std::fs::remove_file(tree.path("/usr/share/wayland-sessions/regolith-wayland.desktop"))
+        .unwrap();
+    std::fs::remove_file(tree.path("/usr/share/gnome-session/sessions/regolith-wayland.session"))
+        .unwrap();
+    tree.file(
+        "/var/lib/dpkg/status",
+        "Package: regolith-session-flashback\nStatus: install ok installed\nVersion: 1\n",
+    );
+    assert_eq!(kinds(&tree, &VmShutdown), []);
+    assert_eq!(kinds(&tree, &PowerBinding), []);
+}
+
+#[test]
+fn lid_reader_keeps_the_last_valid_action_and_its_location() {
+    let tree = fresh();
+    tree.file(
+        LOGIND_CONFIG,
+        "[Login]\nHandleLidSwitch=lock\nHandleLidSwitch=invalid\n",
+    );
+    let lid = logind::read(&context(&tree).fs).unwrap();
+    let (action, assignment) = lid.action(logind::LID);
+    assert_eq!(action, "lock");
+    let assignment = assignment.unwrap();
+    assert_eq!(
+        (assignment.path.as_str(), assignment.line),
+        (LOGIND_CONFIG, 2)
+    );
+}
+
+#[test]
+fn power_key_checks_report_unreadable_inputs_only_when_they_need_them() {
+    let tree = fresh();
+    tree.file(KEY_BINDINGS, "bindsym XF86PowerOff nop user\n")
+        .link(MACHINE_INFO, MACHINE_INFO);
+    let failed_at = |check: &dyn Check, path: &str| {
+        let error = check.run(&context(&tree)).unwrap_err().to_string();
+        assert!(error.contains(path), "{error}");
+        assert!(
+            error.contains("too many levels of symbolic links"),
+            "{error}"
+        );
+    };
+    failed_at(&VmShutdown, MACHINE_INFO);
+    assert_eq!(
+        kinds(&tree, &PowerBinding),
+        [k("power-key-replaced", Session::Sway)]
+    );
+    std::fs::remove_file(tree.path(MACHINE_INFO)).unwrap();
+
+    std::fs::remove_file(tree.path(POWERD_PROGRAM)).unwrap();
+    tree.link(POWERD_PROGRAM, POWERD_PROGRAM);
+    program(&tree, "/usr/local/bin/regolith-powerd");
+    unit(&tree, POWERD_UNIT, "/usr/local/bin/regolith-powerd");
+    failed_at(&PowerBinding, POWERD_PROGRAM);
+    assert_eq!(kinds(&tree, &LogindKeys), []);
+
+    let service = "/etc/systemd/user/regolith-init-powerd.service";
+    tree.link(service, service);
+    failed_at(&PowerBinding, service);
+}
+
 #[test]
 fn infos_match_the_docs() {
     for check in checks() {
@@ -262,7 +663,12 @@ fn infos_match_the_docs() {
         assert!(doc.contains("| Status | implemented |"), "{}", info.id);
     }
     let ids: Vec<String> = checks().iter().map(|c| c.info().id.to_string()).collect();
-    assert_eq!(ids, ["PWR-004", "PWR-005", "PWR-006"]);
+    assert_eq!(
+        ids,
+        [
+            "PWR-004", "PWR-005", "PWR-006", "PWR-007", "PWR-008", "PWR-009", "PWR-010"
+        ]
+    );
 }
 
 #[test]

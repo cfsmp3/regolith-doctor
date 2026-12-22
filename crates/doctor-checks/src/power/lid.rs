@@ -3,7 +3,7 @@
 //! not run (with it, PWR-001 judges the lid).
 
 use doctor_core::fix::Proposal;
-use doctor_core::{CheckError, Evidence, FixClass, Session, Severity};
+use doctor_core::{CheckError, FixClass, Session, Severity};
 
 use super::logind::{self, Assignment, LID, LID_AC, LID_DOCKED, sleeps};
 use super::{Facts, LogindLid, Sway, finding, gsd_power};
@@ -22,7 +22,7 @@ fn lid_finding(
         session,
         kind,
         message,
-        vec![Evidence::file(&assignment.path).at_line(assignment.line)],
+        vec![assignment.evidence()],
         FixClass::ReportOnly,
         fix,
     ))

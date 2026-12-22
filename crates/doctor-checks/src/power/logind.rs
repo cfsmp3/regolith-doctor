@@ -1,4 +1,4 @@
-//! logind's lid settings, as systemd 259 layers `logind.conf`.
+//! Layered systemd configuration for logind and sleep policy.
 //!
 //! The main file is the first `systemd/logind.conf` under `/etc`, `/run`,
 //! `/usr/local/lib` and `/usr/lib`. Drop-ins are the `*.conf` files of
@@ -11,15 +11,15 @@
 use std::collections::BTreeMap;
 
 use doctor_core::session::join;
-use doctor_core::{FileKind, FsError, RootFs};
+use doctor_core::{Evidence, FileKind, FsError, RootFs};
 
 use super::units::links_to_null;
 
 /// The configuration directories, highest priority first.
 const DIRS: [&str; 4] = ["/etc", "/run", "/usr/local/lib", "/usr/lib"];
 
-/// Every action a `HandleLidSwitch*` key accepts.
-const ACTIONS: [&str; 13] = [
+/// Actions accepted by logind's key and lid settings.
+pub(super) const ACTIONS: [&str; 13] = [
     "ignore",
     "poweroff",
     "reboot",
@@ -57,12 +57,18 @@ pub(super) const LID_DOCKED: &str = "HandleLidSwitchDocked";
 /// An assignment in force.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Assignment {
-    /// The action.
+    /// The setting's value.
     pub value: String,
     /// The file.
     pub path: String,
     /// The line.
     pub line: u32,
+}
+
+impl Assignment {
+    pub fn evidence(&self) -> Evidence {
+        Evidence::file(&self.path).at_line(self.line)
+    }
 }
 
 /// The lid keys set by a valid assignment, by key.
@@ -89,10 +95,11 @@ impl Lid {
 }
 
 /// The files that make up the configuration, in the order they apply.
-fn files(fs: &RootFs) -> Result<Vec<String>, FsError> {
+fn files(fs: &RootFs, config: &str) -> Result<Vec<String>, FsError> {
     let mut out = Vec::new();
+    let main = format!("systemd/{config}");
     for dir in DIRS {
-        let path = join(dir, "systemd/logind.conf");
+        let path = join(dir, &main);
         if !fs.entry_exists(&path)? {
             continue;
         }
@@ -102,8 +109,9 @@ fn files(fs: &RootFs) -> Result<Vec<String>, FsError> {
         break;
     }
     let mut dropins: BTreeMap<String, Option<String>> = BTreeMap::new();
+    let dropin_dir = format!("{main}.d");
     for dir in DIRS {
-        let folder = join(dir, "systemd/logind.conf.d");
+        let folder = join(dir, &dropin_dir);
         for name in fs.read_dir(&folder)? {
             if !name.ends_with(".conf") || dropins.contains_key(&name) {
                 continue;
@@ -122,20 +130,39 @@ fn files(fs: &RootFs) -> Result<Vec<String>, FsError> {
 
 /// Reads the lid keys from the layered configuration.
 pub(super) fn read(fs: &RootFs) -> Result<Lid, FsError> {
-    let mut lid = Lid::default();
-    for path in files(fs)? {
+    Ok(Lid {
+        set: assignments(
+            fs,
+            "logind.conf",
+            "Login",
+            &[LID, LID_AC, LID_DOCKED],
+            |value| ACTIONS.contains(&value),
+        )?,
+    })
+}
+
+/// The last valid assignment of each selected key in a section.
+pub(super) fn assignments(
+    fs: &RootFs,
+    config: &str,
+    wanted_section: &str,
+    keys: &[&'static str],
+    valid: impl Fn(&str) -> bool,
+) -> Result<BTreeMap<&'static str, Assignment>, FsError> {
+    let mut result = BTreeMap::new();
+    for path in files(fs, config)? {
         let text = fs.read_to_string(&path)?.unwrap_or_default();
-        let mut section = String::new();
+        let mut in_section = false;
         for (index, line) in text.lines().enumerate() {
             let line = line.trim();
             if line.is_empty() || line.starts_with(['#', ';']) {
                 continue;
             }
             if line.starts_with('[') && line.ends_with(']') {
-                section = line[1..line.len() - 1].to_owned();
+                in_section = &line[1..line.len() - 1] == wanted_section;
                 continue;
             }
-            if section != "Login" {
+            if !in_section {
                 continue;
             }
             let Some((key, value)) = line.split_once('=') else {
@@ -143,13 +170,13 @@ pub(super) fn read(fs: &RootFs) -> Result<Lid, FsError> {
             };
             let key = key.trim();
             let value = value.trim();
-            let Some(key) = [LID, LID_AC, LID_DOCKED].into_iter().find(|k| *k == key) else {
+            let Some(key) = keys.iter().copied().find(|k| *k == key) else {
                 continue;
             };
-            if !ACTIONS.contains(&value) {
+            if !valid(value) {
                 continue;
             }
-            lid.set.insert(
+            result.insert(
                 key,
                 Assignment {
                     value: value.to_owned(),
@@ -159,5 +186,5 @@ pub(super) fn read(fs: &RootFs) -> Result<Lid, FsError> {
             );
         }
     }
-    Ok(lid)
+    Ok(result)
 }

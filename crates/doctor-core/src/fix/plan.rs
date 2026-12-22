@@ -396,6 +396,7 @@ impl Plan {
     pub fn build(cx: &Context, registry: &Registry, ids: &[CheckId]) -> Result<Plan, FixError> {
         let mut selected = Vec::new();
         let mut proposals: Vec<Proposal> = Vec::new();
+        let mut run = crate::registry::CheckRun::default();
         for check in registry.iter() {
             let id = check.info().id;
             let wanted = if ids.is_empty() {
@@ -408,7 +409,7 @@ impl Plan {
             }
             selected.push(id);
             let found = check
-                .fixes(cx)
+                .fixes_in(cx, &mut run)
                 .map_err(|e| FixError::Plan(format!("{id} failed to run: {e}")))?;
             proposals.extend(found);
         }

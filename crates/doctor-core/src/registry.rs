@@ -1,5 +1,7 @@
 //! The [`Check`] trait and the [`Registry`] that runs checks.
 
+use std::any::{Any, TypeId};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -84,6 +86,28 @@ pub enum CheckError {
     Other(String),
 }
 
+/// Models shared by selected checks during one report or fix plan.
+#[derive(Default)]
+pub struct CheckRun {
+    models: HashMap<TypeId, Box<dyn Any>>,
+}
+
+impl CheckRun {
+    /// Loads the model once for this run and returns the saved value thereafter.
+    pub fn model<T: 'static>(
+        &mut self,
+        load: impl FnOnce() -> Result<T, CheckError>,
+    ) -> Result<&T, CheckError> {
+        use std::collections::hash_map::Entry;
+
+        let model = match self.models.entry(TypeId::of::<T>()) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => entry.insert(Box::new(load()?)),
+        };
+        Ok(model.downcast_ref().expect("model stored by its type"))
+    }
+}
+
 /// One diagnostic check.
 ///
 /// A check reads facts through the [`Context`] only and returns findings. It
@@ -158,6 +182,11 @@ pub trait Check: Send + Sync {
         Ok(self.run(cx)?.into_iter().map(Proposal::manual).collect())
     }
 
+    /// Collects proposals using models shared within this plan.
+    fn fixes_in(&self, cx: &Context, _run: &mut CheckRun) -> Result<Vec<Proposal>, CheckError> {
+        self.fixes(cx)
+    }
+
     /// Runs the check for a report: the findings [`Check::run`] reports,
     /// and the sessions the check ran for but could not judge, which only
     /// running it can tell. By default it judges every session.
@@ -166,6 +195,11 @@ pub trait Check: Send + Sync {
             findings: self.run(cx)?,
             unjudged: Vec::new(),
         })
+    }
+
+    /// Judges the check using models shared within this report.
+    fn judge_in(&self, cx: &Context, _run: &mut CheckRun) -> Result<Judged, CheckError> {
+        self.judge(cx)
     }
 }
 
@@ -321,6 +355,7 @@ impl Registry {
         let mut report = Report::default();
         let mut ran = Vec::new();
         let mut findings = Vec::new();
+        let mut run = CheckRun::default();
         let installed = installed_sessions(&cx.fs);
         let system = PackageSystem::of(&cx.fs).ok();
         for check in self.iter().filter(|c| selection.matches(&c.info())) {
@@ -353,7 +388,7 @@ impl Registry {
                 });
                 continue;
             }
-            match check.judge(cx) {
+            match check.judge_in(cx, &mut run) {
                 Ok(judged) => {
                     findings.extend(judged.findings);
                     let reason = judged

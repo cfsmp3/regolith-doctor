@@ -1,5 +1,5 @@
-//! The power checks: who handles idle, sleep and the lid in each Regolith
-//! session (PWR-004, PWR-005, PWR-006).
+//! The power checks: who handles idle, sleep, the lid and the power and
+//! sleep keys in each Regolith session (PWR-004 through PWR-010).
 //!
 //! In the i3 session GNOME Settings Daemon's power plugin suspends on idle
 //! (with gnome-flashback's idle monitor), gnome-flashback's screensaver
@@ -17,6 +17,7 @@
 //! `needs-3.2-session`.
 
 mod idle;
+mod keys;
 mod lid;
 mod logind;
 mod swayidle;
@@ -25,6 +26,7 @@ pub(crate) mod units;
 use doctor_core::fix::Proposal;
 use doctor_core::gsettings::{Resolved, SessionInfo, Settings, sessions};
 use doctor_core::gvariant::Value;
+use doctor_core::registry::CheckRun;
 use doctor_core::report::Skipped;
 use doctor_core::session::{Inputs, SessionModel, Spec, join};
 use doctor_core::version::Version;
@@ -36,8 +38,8 @@ use doctor_core::{
 use swayidle::Account;
 use units::{Unit, Unusable};
 
-/// Sessions every check of this module concerns.
 const SESSIONS: &[Session] = &[Session::I3, Session::Sway];
+const SWAY_ONLY: &[Session] = &[Session::Sway];
 
 const POWER: &str = "org.gnome.settings-daemon.plugins.power";
 const SCREENSAVER: &str = "org.gnome.desktop.screensaver";
@@ -70,7 +72,7 @@ const DPKG_STATUS: &str = "/var/lib/dpkg/status";
 const LOCK_SETTING_VERSION: &str = "0.8.0";
 
 macro_rules! power_checks {
-    ($($(#[$doc:meta])* $name:ident = $number:literal, $class:ident, $files:literal, $title:literal, $eval:path;)*) => {
+    ($($(#[$doc:meta])* $name:ident = $number:literal, $class:ident, $files:literal, $sessions:ident, $title:literal, $eval:path;)*) => {
         $(
             $(#[$doc])*
             #[derive(Debug, Clone, Copy, Default)]
@@ -88,7 +90,7 @@ macro_rules! power_checks {
                     CheckInfo {
                         id: Self::ID,
                         title: $title,
-                        sessions: SESSIONS,
+                        sessions: $sessions,
                         fix_class: Self::FIX_CLASS,
                     }
                 }
@@ -98,10 +100,15 @@ macro_rules! power_checks {
                 }
 
                 fn judge(&self, cx: &Context) -> Result<doctor_core::Judged, CheckError> {
-                    Ok(match Facts::gather(cx)? {
+                    self.judge_in(cx, &mut CheckRun::default())
+                }
+
+                fn judge_in(&self, cx: &Context, run: &mut CheckRun) -> Result<doctor_core::Judged, CheckError> {
+                    Ok(match run.model(|| Facts::gather(cx))? {
                         Some(facts) => doctor_core::Judged {
-                            findings: $eval(&facts)?.into_iter().map(|p| p.finding).collect(),
-                            unjudged: facts.unjudged,
+                            findings: $eval(facts)?.into_iter().map(|p| p.finding).collect(),
+                            unjudged: facts.unjudged.iter().copied()
+                                .filter(|(session, _)| $sessions.contains(session)).collect(),
                         },
                         None => doctor_core::Judged {
                             findings: Vec::new(),
@@ -115,8 +122,12 @@ macro_rules! power_checks {
                 }
 
                 fn fixes(&self, cx: &Context) -> Result<Vec<Proposal>, CheckError> {
-                    match Facts::gather(cx)? {
-                        Some(facts) => $eval(&facts),
+                    self.fixes_in(cx, &mut CheckRun::default())
+                }
+
+                fn fixes_in(&self, cx: &Context, run: &mut CheckRun) -> Result<Vec<Proposal>, CheckError> {
+                    match run.model(|| Facts::gather(cx))? {
+                        Some(facts) => $eval(facts),
                         None => Ok(Vec::new()),
                     }
                 }
@@ -132,12 +143,20 @@ macro_rules! power_checks {
 
 power_checks! {
     /// PWR-004: idle or sleep handled twice. See `docs/checks/PWR-004.md`.
-    IdleTwice = 4, Guided, true, "Idle or sleep handled twice, or by a swayidle file that stops or changes Regolith's", idle::pwr004;
+    IdleTwice = 4, Guided, true, SESSIONS, "Idle or sleep handled twice, or by a swayidle file that stops or changes Regolith's", idle::pwr004;
     /// PWR-005: idle suspend and the lock before sleep the settings ask
     /// for but nothing does. See `docs/checks/PWR-005.md`.
-    SleepNotDone = 5, ReportOnly, false, "Idle suspend or the lock before sleep asked for but not done", idle::pwr005;
+    SleepNotDone = 5, ReportOnly, false, SESSIONS, "Idle suspend or the lock before sleep asked for but not done", idle::pwr005;
     /// PWR-006: the lid where logind decides. See `docs/checks/PWR-006.md`.
-    LogindLid = 6, ReportOnly, false, "The lid where logind decides does not sleep, or sleeps while docked", lid::pwr006;
+    LogindLid = 6, ReportOnly, false, SESSIONS, "The lid where logind decides does not sleep, or sleeps while docked", lid::pwr006;
+    /// PWR-007: a power-key binding that powerd changes.
+    PowerBinding = 7, Guided, true, SWAY_ONLY, "A power-key binding Regolith powerd changes", keys::pwr007;
+    /// PWR-008: a configured power-button action blocked by system settings.
+    BlockedPowerAction = 8, ReportOnly, false, SESSIONS, "The configured power-button action is blocked", keys::pwr008;
+    /// PWR-009: logind's power and sleep key handling.
+    LogindKeys = 9, ReportOnly, false, SESSIONS, "Logind key settings ignored or a key handled twice", keys::pwr009;
+    /// PWR-010: the classic powerd build on a virtual machine.
+    VmShutdown = 10, ReportOnly, false, SWAY_ONLY, "A virtual machine shutdown request runs the power-key action", keys::pwr010;
 }
 
 /// One judged session.
@@ -161,6 +180,7 @@ struct Facts {
     pub unjudged: Vec<(Session, &'static str)>,
     /// The session user, when the passwd database names it.
     pub account: Option<Account>,
+    keys: keys::Inputs,
 }
 
 impl Facts {
@@ -202,6 +222,7 @@ impl Facts {
             judged,
             unjudged,
             account,
+            keys: keys::Inputs::default(),
         }))
     }
 
@@ -268,35 +289,7 @@ impl Sway {
     pub fn read(facts: &Facts) -> Result<Sway, FsError> {
         let fs = &facts.fs;
         let home = facts.home.as_deref();
-        // The chain, in order: the package, the unit, the link that makes
-        // the session target want it, the unit's program.
-        let broken = if !facts.inputs.is_installed(POWERD) {
-            Some(Evidence::file(DPKG_STATUS).with_note(format!("{POWERD} is not installed")))
-        } else {
-            match units::find(fs, home, POWERD_UNIT)? {
-                Unit::Absent => Some(
-                    Unusable::Absent(join(units::PACKAGE_DIR, POWERD_UNIT)).evidence(POWERD_UNIT),
-                ),
-                Unit::Masked(path) => Some(Unusable::Masked(path).evidence(POWERD_UNIT)),
-                Unit::Real { path, text } => {
-                    match units::wanted(fs, home, WAYLAND_TARGET, POWERD_UNIT)? {
-                        Err(evidence) => Some(evidence),
-                        Ok(_) => match units::exec_start(&text) {
-                            None => Some(Unusable::NoCommand(path).evidence(POWERD_UNIT)),
-                            Some(exec) if !units::program_present(fs, exec.program())? => Some(
-                                Unusable::NoProgram {
-                                    unit: path,
-                                    line: exec.line,
-                                    program: exec.program().to_owned(),
-                                }
-                                .evidence(POWERD_UNIT),
-                            ),
-                            Some(_) => None,
-                        },
-                    }
-                }
-            }
-        };
+        let broken = facts.powerd_problem()?;
         // With no real entry anywhere (none, or masks only) powerd starts
         // swayidle itself; otherwise the first entry decides.
         let regime = match units::find_with_real(fs, home, SWAYIDLE_UNIT)? {
@@ -342,6 +335,45 @@ impl Sway {
             }
             _ => None,
         }
+    }
+}
+
+impl Facts {
+    /// The first reason powerd does not start in sway, if any.
+    pub(super) fn powerd_problem(&self) -> Result<Option<Evidence>, FsError> {
+        let fs = &self.fs;
+        let home = self.home.as_deref();
+        if !self.inputs.is_installed(POWERD) {
+            return Ok(Some(
+                Evidence::file(DPKG_STATUS).with_note(format!("{POWERD} is not installed")),
+            ));
+        }
+        let (path, text) = match units::find(fs, home, POWERD_UNIT)? {
+            Unit::Absent => {
+                return Ok(Some(
+                    Unusable::Absent(join(units::PACKAGE_DIR, POWERD_UNIT)).evidence(POWERD_UNIT),
+                ));
+            }
+            Unit::Masked(path) => return Ok(Some(Unusable::Masked(path).evidence(POWERD_UNIT))),
+            Unit::Real { path, text } => (path, text),
+        };
+        if let Err(evidence) = units::wanted(fs, home, WAYLAND_TARGET, POWERD_UNIT)? {
+            return Ok(Some(evidence));
+        }
+        let Some(exec) = units::exec_start(&text) else {
+            return Ok(Some(Unusable::NoCommand(path).evidence(POWERD_UNIT)));
+        };
+        if !units::program_present(fs, exec.program())? {
+            return Ok(Some(
+                Unusable::NoProgram {
+                    unit: path,
+                    line: exec.line,
+                    program: exec.program().to_owned(),
+                }
+                .evidence(POWERD_UNIT),
+            ));
+        }
+        Ok(None)
     }
 }
 
