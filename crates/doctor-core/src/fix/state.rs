@@ -12,6 +12,7 @@
 
 use std::fs::{self, DirBuilder, File, OpenOptions, Permissions};
 use std::io::{self, ErrorKind, Write};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt, fchown};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -108,6 +109,13 @@ struct Step {
     /// For a moved file: where the transaction moved it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     destination: Option<String>,
+    /// A move of the directory entry of a symbolic link.
+    #[serde(default, skip_serializing_if = "is_false")]
+    link: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !value
 }
 
 /// The journal of a transaction.
@@ -192,6 +200,10 @@ impl State {
     /// none in its last component. A write then never follows a link,
     /// planted since or named by a damaged journal, out of the root.
     fn host(&self, path: &str) -> io::Result<PathBuf> {
+        self.host_entry(path, false)
+    }
+
+    fn host_entry(&self, path: &str, link: bool) -> io::Result<PathBuf> {
         let invalid = |what: String| io::Error::new(ErrorKind::InvalidInput, what);
         let (parent, name) = path.rsplit_once('/').unwrap_or(("", path));
         if !path.starts_with('/')
@@ -214,7 +226,7 @@ impl State {
             .fs
             .host_path(path)
             .map_err(|e| invalid(e.to_string()))?;
-        if fs::symlink_metadata(&host).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        if !link && fs::symlink_metadata(&host).is_ok_and(|meta| meta.is_symlink()) {
             return Err(invalid(format!("{path} has become a link")));
         }
         Ok(host)
@@ -394,6 +406,24 @@ impl State {
         }
     }
 
+    /// Whether a planned entry still has its original contents and metadata.
+    pub(crate) fn matches_before(&self, change: &Change) -> bool {
+        if !change.link {
+            return self.read(&change.path).ok().flatten().as_deref() == Some(&change.before)
+                && self.owner(&change.path).ok().flatten() == Some(change.owner);
+        }
+        let Ok(host) = self.host_entry(&change.path, true) else {
+            return false;
+        };
+        fs::symlink_metadata(&host).is_ok_and(|meta| {
+            meta.is_symlink()
+                && meta.mode() & 0o7777 == change.owner.mode
+                && meta.uid() == change.owner.uid
+                && meta.gid() == change.owner.gid
+                && read_entry(&host, true).is_ok_and(|bytes| bytes == change.before)
+        })
+    }
+
     /// Whether the doctor can replace `path` with a file of the given
     /// owner, group and mode, found out by doing it with an empty file
     /// next to it, removed straight away.
@@ -465,6 +495,7 @@ impl State {
                         _ => Vec::new(),
                     },
                     destination: c.destination.clone().filter(|_| c.action == Action::Move),
+                    link: c.link,
                 })
                 .collect(),
         };
@@ -518,7 +549,14 @@ impl State {
         for (change, step) in changes.iter().zip(&record.steps) {
             if let Some(to) = &step.destination {
                 self.make_dirs(&step.dirs)
-                    .and_then(|()| move_file(&self.host(&change.path)?, &self.host(to)?))
+                    .and_then(|()| {
+                        let from = self.host_entry(&change.path, change.link)?;
+                        let target = self.host(to)?;
+                        if !self.matches_before(change) {
+                            return Err(io::Error::other("the entry changed before the move"));
+                        }
+                        move_file(&from, &target)
+                    })
                     .map_err(|e| (change.path.clone(), e))?;
                 continue;
             }
@@ -710,15 +748,36 @@ impl State {
         Err(Reason::NotPermitted)
     }
 
-    /// Why `path` cannot be moved to `to`, if it cannot: the file must be a
-    /// regular file with no link on its path, and `to` a free path with no
-    /// link on the way (`destination-exists` when something sits there).
+    /// Why a regular file cannot be moved to a free destination.
     pub(crate) fn check_move(&self, path: &str, to: &str) -> Result<(), (Reason, String)> {
+        self.check_move_kind(path, to, false)
+    }
+
+    /// Checks that the source is the planned kind of entry and the destination
+    /// is free. Neither path may go through a symbolic link.
+    pub(crate) fn check_planned_move(
+        &self,
+        change: &Change,
+        to: &str,
+    ) -> Result<(), (Reason, String)> {
+        if change.link {
+            self.check_move_kind(&change.path, to, true)
+        } else {
+            self.check_move(&change.path, to)
+        }
+    }
+
+    fn check_move_kind(&self, path: &str, to: &str, link: bool) -> Result<(), (Reason, String)> {
         let source = self
-            .host(path)
+            .host_entry(path, link)
             .map_err(|e| (Reason::ThroughLink, e.to_string()))?;
-        if !is_regular(&source) {
-            return Err((Reason::Manual, format!("{path} is not a regular file")));
+        if !entry_kind(&source, link) {
+            let kind = if link {
+                "symbolic link"
+            } else {
+                "regular file"
+            };
+            return Err((Reason::Manual, format!("{path} is not a {kind}")));
         }
         self.check_create(to).map_err(|(reason, detail)| {
             let there = reason == Reason::Occupied && (self.fs.entry_exists(to).unwrap_or(false));
@@ -744,10 +803,22 @@ impl State {
     /// root, when it is still where `from` says: put back by a roll back or
     /// an undo. Nothing at `to` is replaced.
     fn move_back(&self, from: &str, to: &str, sha256: &str) -> io::Result<()> {
-        let Ok(source) = self.host(from) else {
+        self.move_back_kind(from, to, sha256, false)
+    }
+
+    fn roll_back_move(&self, from: &str, to: &str, step: &Step) -> io::Result<()> {
+        if step.link {
+            self.move_back_kind(from, to, &step.before.sha256, true)
+        } else {
+            self.move_back(from, to, &step.before.sha256)
+        }
+    }
+
+    fn move_back_kind(&self, from: &str, to: &str, sha256: &str, link: bool) -> io::Result<()> {
+        let Ok(source) = self.host_entry(from, link) else {
             return Ok(());
         };
-        let target = self.host(to)?;
+        let target = self.host_entry(to, link)?;
         match fs::symlink_metadata(&target) {
             // Both names lead to the file when a move stopped between
             // making the new name and removing the old one.
@@ -761,7 +832,7 @@ impl State {
             }
             Ok(_) => Ok(()),
             Err(e) if e.kind() == ErrorKind::NotFound => {
-                if is_regular(&source) && digest(&source)?.as_deref() == Some(sha256) {
+                if entry_kind(&source, link) && sha256::hex(&read_entry(&source, link)?) == sha256 {
                     move_file(&source, &target)?;
                 }
                 Ok(())
@@ -775,7 +846,7 @@ impl State {
     fn roll_back_apply(&self, tx_dir: &Path, record: &Record) -> io::Result<()> {
         for (index, step) in record.steps.iter().enumerate().rev() {
             if let Some(to) = &step.destination {
-                self.move_back(to, &step.path, &step.before.sha256)?;
+                self.roll_back_move(to, &step.path, step)?;
                 self.remove_dirs(&step.dirs);
                 continue;
             }
@@ -810,11 +881,11 @@ impl State {
             if let Some(to) = &step.destination {
                 // The undo moved the file back: move it aside again.
                 if self
-                    .host(&step.path)
-                    .is_ok_and(|source| is_regular(&source))
+                    .host_entry(&step.path, step.link)
+                    .is_ok_and(|source| entry_kind(&source, step.link))
                 {
                     self.make_dirs(&step.dirs)?;
-                    self.move_back(&step.path, to, &step.before.sha256)?;
+                    self.roll_back_move(&step.path, to, step)?;
                 }
                 continue;
             }
@@ -1014,12 +1085,15 @@ impl State {
             // A moved file is as the transaction left it when it sits at its
             // destination, unchanged, and nothing took its old name.
             let moved_aside = step.destination.as_deref().is_some_and(|to| {
-                let left = self.host(to).ok();
+                let left = self.host_entry(to, step.link).ok();
                 matches!(current, Some(Ok(None)))
                     && left.as_deref().is_some_and(|left| {
-                        is_regular(left)
-                            && digest(left).ok().flatten() == step.after_sha256
-                            && fs::metadata(left)
+                        entry_kind(left, step.link)
+                            && read_entry(left, step.link)
+                                .ok()
+                                .map(|bytes| sha256::hex(&bytes))
+                                == step.after_sha256
+                            && fs::symlink_metadata(left)
                                 .is_ok_and(|m| m.mode() & 0o7777 == step.before.mode)
                     })
             });
@@ -1113,7 +1187,7 @@ impl State {
                     return Ok(());
                 }
                 if let Some(to) = &step.destination {
-                    move_file(&self.host(to)?, &self.host(&step.path)?)
+                    move_file(&self.host_entry(to, step.link)?, &self.host(&step.path)?)
                         .map_err(|e| io::Error::new(e.kind(), format!("{to}: {e}")))?;
                     self.remove_dirs(&step.dirs);
                     return Ok(());
@@ -1175,9 +1249,10 @@ impl State {
             }
             let saved = (|| {
                 // A moved file is kept from where the transaction put it.
-                let target = self.host(step.destination.as_deref().unwrap_or(&step.path))?;
-                let meta = fs::metadata(&target)?;
-                let bytes = fs::read(&target)?;
+                let target =
+                    self.host_entry(step.destination.as_deref().unwrap_or(&step.path), step.link)?;
+                let meta = fs::symlink_metadata(&target)?;
+                let bytes = read_entry(&target, step.link)?;
                 write_new(&undo_dir.join(index.to_string()), &bytes)?;
                 Ok(Snapshot::of(
                     &bytes,
@@ -1264,6 +1339,26 @@ fn digest(path: &Path) -> io::Result<Option<String>> {
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
         Ok(_) => Ok(Some(sha256::hex(&fs::read(path)?))),
+    }
+}
+
+fn entry_kind(path: &Path, link: bool) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|meta| {
+        if link {
+            meta.is_symlink()
+        } else {
+            meta.is_file()
+        }
+    })
+}
+
+/// For a link, the bytes belong to the link's target name, without reading
+/// from that target.
+pub(super) fn read_entry(path: &Path, link: bool) -> io::Result<Vec<u8>> {
+    if link {
+        Ok(fs::read_link(path)?.as_os_str().as_bytes().to_vec())
+    } else {
+        fs::read(path)
     }
 }
 
@@ -1464,6 +1559,7 @@ mod tests {
         tree.file(path, before);
         let meta = fs::metadata(tree.path(path)).unwrap();
         Change {
+            link: false,
             path: path.to_owned(),
             action: if after.is_some() {
                 Action::Edit
@@ -1548,6 +1644,7 @@ mod tests {
     /// A change that creates `path` with `after`.
     fn creation(path: &str, after: &str) -> Change {
         Change {
+            link: false,
             path: path.to_owned(),
             action: Action::Create,
             ids: Vec::new(),
@@ -1873,6 +1970,107 @@ mod tests {
         change.action = Action::Move;
         change.destination = Some(to.to_owned());
         change
+    }
+
+    fn moving_link(tree: &TempTree, from: &str, to: &str) -> Change {
+        tree.link(from, "/dev/null");
+        let meta = fs::symlink_metadata(tree.path(from)).unwrap();
+        Change {
+            link: true,
+            path: from.into(),
+            action: Action::Move,
+            ids: Vec::new(),
+            before: b"/dev/null".to_vec(),
+            after: Some(b"/dev/null".to_vec()),
+            owner: Owner {
+                mode: meta.mode() & 0o7777,
+                uid: meta.uid(),
+                gid: meta.gid(),
+            },
+            dirs: Vec::new(),
+            destination: Some(to.into()),
+            kind: Some(crate::fix::ChangeKind::Move),
+        }
+    }
+
+    #[test]
+    fn a_link_move_rejects_a_replaced_source() {
+        let tree = TempTree::new();
+        let from = "/home/user/units/unit";
+        let to = "/home/user/units/unit.disabled";
+        let change = moving_link(&tree, from, to);
+        let state = state_of(&tree);
+        assert!(state.matches_before(&change));
+
+        fs::remove_file(tree.path(from)).unwrap();
+        tree.file(from, "/dev/null");
+        assert!(!state.matches_before(&change));
+        assert_eq!(
+            state.check_planned_move(&change, to),
+            Err((Reason::Manual, format!("{from} is not a symbolic link")))
+        );
+
+        fs::remove_dir_all(tree.path("/home/user/units")).unwrap();
+        tree.dir("/home/user/other")
+            .link("/home/user/units", "/home/user/other");
+        assert!(!state.matches_before(&change));
+        assert!(matches!(
+            state.check_planned_move(&change, to),
+            Err((Reason::ThroughLink, _))
+        ));
+    }
+
+    #[test]
+    fn a_changed_link_stops_the_transaction_and_rolls_back_the_first_move() {
+        let tree = TempTree::new();
+        let first = "/etc/first";
+        let second = "/etc/second";
+        let first_aside = "/etc/first.disabled";
+        let second_aside = "/etc/second.disabled";
+        let changes = [
+            moving_link(&tree, first, first_aside),
+            moving_link(&tree, second, second_aside),
+        ];
+        fs::remove_file(tree.path(second)).unwrap();
+        tree.link(second, "/other");
+        let state = state_of(&tree);
+        let error = state.commit("T1", &[], &changes).unwrap_err();
+        assert!(matches!(error, FixError::WriteFailed { .. }), "{error}");
+        assert!(
+            error
+                .to_string()
+                .contains("the entry changed before the move")
+        );
+        assert_eq!(
+            tree.path(first).read_link().unwrap(),
+            Path::new("/dev/null")
+        );
+        assert_eq!(tree.path(second).read_link().unwrap(), Path::new("/other"));
+        assert!(fs::symlink_metadata(tree.path(first_aside)).is_err());
+        assert!(fs::symlink_metadata(tree.path(second_aside)).is_err());
+        assert_eq!(state.history().unwrap().0[0].state, TxState::RolledBack);
+    }
+
+    #[test]
+    fn an_interrupted_link_undo_redoes_the_move_and_can_be_undone_again() {
+        let tree = TempTree::new();
+        let from = "/etc/unit";
+        let to = "/etc/unit.disabled";
+        let change = moving_link(&tree, from, to);
+        let state = state_of(&tree);
+        state.commit("T1", &[], &[change]).unwrap();
+        start_undo(&tree, &state, "T1");
+        fs::rename(tree.path(to), tree.path(from)).unwrap();
+
+        assert_eq!(state.recover().unwrap(), ["T1"]);
+        assert!(fs::symlink_metadata(tree.path(from)).is_err());
+        assert_eq!(tree.path(to).read_link().unwrap(), Path::new("/dev/null"));
+        assert_eq!(state.history().unwrap().0[0].state, TxState::Applied);
+
+        state.undo(None).unwrap();
+        assert!(fs::symlink_metadata(tree.path(to)).is_err());
+        assert_eq!(tree.path(from).read_link().unwrap(), Path::new("/dev/null"));
+        assert_eq!(state.history().unwrap().0[0].state, TxState::Undone);
     }
 
     #[test]

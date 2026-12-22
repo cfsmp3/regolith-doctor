@@ -23,6 +23,7 @@ use super::{
 use crate::bar::scripts::{self, BlockletKeys};
 use crate::data::{self, ProgramType, Rename};
 use crate::offer::{Offer, Offered};
+use crate::session::input_methods::{IBUS_RESOURCE, has_ibus_opt_in};
 use crate::wm::debian;
 
 /// First components of the keys XRES-001 judges.
@@ -254,6 +255,10 @@ pub(super) fn unknown(cx: &Context) -> Result<Vec<Proposal>, CheckError> {
     if !blocklets.sessions.is_empty() {
         known.add(blocklets.keys.iter().cloned());
     }
+    // Inputd contributes this one key to XRES-001 without changing the
+    // spelling suggestions for other keys.
+    let inputd_reads_ibus =
+        defs.iter().any(|d| plain_key(d) == Some(IBUS_RESOURCE)) && has_ibus_opt_in(&cx.fs)?;
     let offer: OnceCell<Offer> = OnceCell::new();
     let mut proposals = Vec::new();
     for def in &defs {
@@ -267,7 +272,8 @@ pub(super) fn unknown(cx: &Context) -> Result<Vec<Proposal>, CheckError> {
         } else {
             continue;
         };
-        if sessions.is_empty() || known.contains(key) {
+        if sessions.is_empty() || known.contains(key) || (inputd_reads_ibus && key == IBUS_RESOURCE)
+        {
             continue;
         }
         // An old name whose new name nothing reads: the closest key to the

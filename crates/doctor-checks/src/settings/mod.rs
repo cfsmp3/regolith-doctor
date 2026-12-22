@@ -14,6 +14,8 @@
 mod disp;
 mod grabs;
 mod kbd;
+pub(crate) use grabs::binding_accel;
+pub(crate) use kbd::accels;
 pub(crate) mod look;
 mod pwr;
 mod ses;

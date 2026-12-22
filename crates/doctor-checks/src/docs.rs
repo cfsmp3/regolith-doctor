@@ -79,6 +79,11 @@ docs![
     "KBD-003",
     "KBD-004",
     "KBD-005",
+    "KBD-006",
+    "KBD-007",
+    "KBD-008",
+    "KBD-009",
+    "KBD-010",
     "LNCH-001",
     "LNCH-002",
     "LNCH-003",
@@ -235,6 +240,6 @@ mod tests {
         sorted.sort_unstable();
         sorted.dedup();
         assert_eq!(ids, sorted);
-        assert_eq!(ids.len(), 133);
+        assert_eq!(ids.len(), 138);
     }
 }

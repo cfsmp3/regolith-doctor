@@ -188,6 +188,7 @@ mod tests {
 
     fn binding(keysym: u32, mods: u8, to_code: bool) -> Binding {
         Binding {
+            order: 0,
             place: Place {
                 path: "/c".into(),
                 line: 1,

@@ -121,6 +121,7 @@ mod tests {
         tree.file(path, before);
         let meta = std::fs::metadata(tree.path(path)).unwrap();
         let change = Change {
+            link: false,
             path: path.to_owned(),
             action: Action::Edit,
             ids: Vec::new(),

@@ -40,7 +40,7 @@ use std::collections::BTreeMap;
 
 use doctor_core::gsettings::Resolved;
 use doctor_core::gvariant::Value;
-use doctor_core::markup::{self, Element};
+use doctor_core::markup;
 use doctor_core::resources::{self, Assignment};
 use doctor_core::xkb::{self, Keymap, Rmlvo, XkbError};
 use doctor_core::{CheckError, Context, FileKind, RootFs, Session};
@@ -192,7 +192,7 @@ pub(crate) fn compile(fs: &RootFs, rmlvo: &Rmlvo) -> Result<Option<Keymap>, Chec
 
 /// The effective value of a key of a non-relocatable schema in a session;
 /// `None` when the schema or key does not exist.
-fn gnome_value(
+pub(crate) fn gnome_value(
     desktop: &mut Desktop<'_>,
     session: Session,
     schema: &str,
@@ -321,11 +321,27 @@ pub(crate) fn map_sources(
     Ok((layouts, variants))
 }
 
-/// The layout of each IBus engine with a description, from the component
-/// files (`*.xml`) in byte order; the first description of an engine
-/// counts.
+/// What the installed IBus component descriptions tell us about engines.
+#[derive(Default)]
+pub(crate) struct IbusComponents {
+    layouts: BTreeMap<String, String>,
+    command_listed: bool,
+}
+
+impl IbusComponents {
+    pub(crate) fn might_provide(&self, engine: &str) -> bool {
+        self.command_listed || self.layouts.contains_key(engine)
+    }
+}
+
 fn ibus_engines(fs: &RootFs) -> Result<BTreeMap<String, String>, CheckError> {
-    let mut engines = BTreeMap::new();
+    Ok(ibus_components(fs)?.layouts)
+}
+
+/// The first static description supplies the layout for each engine.
+/// Command-listed engines have no statically knowable names.
+pub(crate) fn ibus_components(fs: &RootFs) -> Result<IbusComponents, CheckError> {
+    let mut components = IbusComponents::default();
     for name in fs.read_dir(IBUS_COMPONENTS)? {
         let path = format!("{IBUS_COMPONENTS}/{name}");
         if !name.ends_with(".xml") || fs.kind(&path)? != FileKind::File {
@@ -337,27 +353,26 @@ fn ibus_engines(fs: &RootFs) -> Result<BTreeMap<String, String>, CheckError> {
         else {
             continue;
         };
-        let lists = document.elements().filter(|e| e.name == "engines");
-        for engine in lists
-            .flat_map(Element::elements)
-            .filter(|e| e.name == "engine")
-        {
-            let text = |tag: &str| {
-                engine
-                    .elements()
-                    .find(|e| e.name == tag)
-                    .map(|e| e.text().trim().to_owned())
-            };
-            let Some(engine_name) = text("name") else {
-                continue;
-            };
-            let layout = text("layout")
-                .filter(|l| !l.is_empty() && l != "default")
-                .unwrap_or_else(|| "us".to_owned());
-            engines.entry(engine_name).or_insert(layout);
+        for list in document.elements().filter(|e| e.name == "engines") {
+            components.command_listed |= list.attribute("exec").is_some();
+            for engine in list.elements().filter(|e| e.name == "engine") {
+                let text = |tag: &str| {
+                    engine
+                        .elements()
+                        .find(|e| e.name == tag)
+                        .map(|e| e.text().trim().to_owned())
+                };
+                let Some(engine_name) = text("name") else {
+                    continue;
+                };
+                let layout = text("layout")
+                    .filter(|l| !l.is_empty() && l != "default")
+                    .unwrap_or_else(|| "us".to_owned());
+                components.layouts.entry(engine_name).or_insert(layout);
+            }
         }
     }
-    Ok(engines)
+    Ok(components)
 }
 
 /// The layouts a session settles on.
