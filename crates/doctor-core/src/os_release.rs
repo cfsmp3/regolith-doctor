@@ -77,8 +77,9 @@ pub fn parse(text: &str) -> BTreeMap<String, String> {
     fields
 }
 
-/// Parses one line: `Some((key, value))` for a valid assignment.
-fn parse_line(line: &str) -> Option<(&str, String)> {
+/// Parses a single environment-style assignment, with the same syntax as
+/// [`parse`]. Callers can keep the assignment's source line.
+pub fn parse_line(line: &str) -> Option<(&str, String)> {
     let line = line.trim_start();
     if line.is_empty() || line.starts_with('#') {
         return None;

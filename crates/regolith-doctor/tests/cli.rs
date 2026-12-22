@@ -212,6 +212,10 @@ fn clean_system_exits_zero_with_an_empty_report() {
             "PWR-004",
             "PWR-005",
             "PWR-006",
+            "PWR-007",
+            "PWR-008",
+            "PWR-009",
+            "PWR-010",
             "SES-001",
             "SES-002",
             "SES-003",
@@ -316,7 +320,7 @@ fn text_output_names_the_check_and_the_file() {
     assert!(text.contains("ENV-001 error [i3, sway]:"), "{text}");
     assert!(text.contains("at /proc/sys/kernel/arch"), "{text}");
     assert!(
-        text.contains("150 checks run: 1 error, 0 warnings, 0 info"),
+        text.contains("154 checks run: 1 error, 0 warnings, 0 info"),
         "{text}"
     );
 }
@@ -354,14 +358,14 @@ fn apt_checks_can_be_selected_by_id_and_session() {
     assert_eq!(out.status.code(), Some(0));
     let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(json["checks"], serde_json::json!(["APT-001", "APT-010"]));
-    // Sway-only checks: SES-003, SES-017, PWR-001, DISP-001, DISP-007 through
-    // DISP-010, BAR-006, BAR-007, INPUT-002, KBD-008, KBD-010, PORT-005,
-    // XWL-001, XWL-002 and XWL-004.
+    // Sway-only checks: SES-003, SES-017, PWR-001, PWR-007, PWR-010, DISP-001,
+    // DISP-007 through DISP-010, BAR-006, BAR-007, INPUT-002, KBD-008,
+    // KBD-010, PORT-005, XWL-001, XWL-002 and XWL-004.
     // i3-only checks: COMP-001, COMP-003, COMP-004, INPUT-001, INPUT-003,
     // BAR-001, CAP-004, DISP-005, DISP-011, CFG-003 and KBD-007.
     // CAP-001 to CAP-003, DISP-012 and XWL-003 run in both.
     // LOOK-006 concerns GNOME.
-    for (session, count) in [("i3", 132), ("sway", 138)] {
+    for (session, count) in [("i3", 134), ("sway", 142)] {
         let out = doctor(&["--json", "check", "--root", root, "--session", session]);
         let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
         assert_eq!(json["checks"].as_array().unwrap().len(), count, "{session}");
@@ -635,7 +639,7 @@ fn link_loops_fail_only_the_checks_that_need_the_file() {
             "SES-020"
         ]
     );
-    assert_eq!(json["checks"].as_array().unwrap().len(), 150);
+    assert_eq!(json["checks"].as_array().unwrap().len(), 154);
     assert_eq!(json["findings"][0]["id"], "APT-002");
 }
 

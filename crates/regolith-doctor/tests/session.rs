@@ -15,6 +15,9 @@ mod input_methods;
 #[path = "session/notifications.rs"]
 mod notifications;
 
+#[path = "session/power_keys.rs"]
+mod power_keys;
+
 #[path = "session/xwayland.rs"]
 mod xwayland;
 
@@ -416,6 +419,10 @@ fn check_reports_checks_that_need_the_newer_session_layout() {
         "PWR-004",
         "PWR-005",
         "PWR-006",
+        "PWR-007",
+        "PWR-008",
+        "PWR-009",
+        "PWR-010",
         "SES-004",
         "SES-009",
         "SES-013",
