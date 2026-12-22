@@ -540,32 +540,14 @@ pub(super) fn input_method(world: &World) -> Result<Vec<Finding>, CheckError> {
             ),
         ));
     }
-    // im-config's ~/.xinputrc: Fedora's imsettings reads another file in
-    // another format.
-    let xinputrc = match world.inputs.system {
-        PackageSystem::Dpkg => world.inputs.in_home(".xinputrc"),
-        PackageSystem::Rpm => None,
-    };
-    if let Some(path) = xinputrc {
-        let text = world.inputs.fs.read_to_string(&path)?.unwrap_or_default();
-        let mut chosen: Option<(u32, String)> = None;
-        for (i, line) in text.lines().enumerate() {
-            let mut words = line.split_whitespace();
-            if words.next() == Some("run_im") {
-                if let Some(word) = words.next() {
-                    chosen = Some((i as u32 + 1, word.to_owned()));
-                }
-            }
-        }
-        if let Some((line, framework)) = chosen {
-            if let Some(&(_, package)) = FRAMEWORKS
-                .iter()
-                .find(|entry| entry.0 == framework.as_str())
-            {
-                if !world.inputs.is_installed(package) {
-                    let sessions: Vec<Session> =
-                        world.models.iter().map(|m| m.spec.session).collect();
-                    out.push(finding(
+    if let Some((path, line, framework)) = im_config_selection(&world.inputs)? {
+        if let Some(&(_, package)) = FRAMEWORKS
+            .iter()
+            .find(|entry| entry.0 == framework.as_str())
+        {
+            if !world.inputs.is_installed(package) {
+                let sessions: Vec<Session> = world.models.iter().map(|m| m.spec.session).collect();
+                out.push(finding(
                         InputMethod::ID,
                         Severity::Warning,
                         &sessions,
@@ -574,11 +556,37 @@ pub(super) fn input_method(world: &World) -> Result<Vec<Finding>, CheckError> {
                         InputMethod::FIX_CLASS,
                         format!("Install {package} (`sudo apt install {package}`) or pick another framework with im-config."),
                     ));
-                }
             }
         }
     }
     Ok(out)
+}
+
+/// The last im-config selection in the home. Fedora's imsettings uses
+/// different files.
+pub(super) fn im_config_selection(
+    inputs: &doctor_core::session::Inputs,
+) -> Result<Option<(String, u32, String)>, CheckError> {
+    let Some(path) = (inputs.system == PackageSystem::Dpkg)
+        .then(|| inputs.in_home(".xinputrc"))
+        .flatten()
+    else {
+        return Ok(None);
+    };
+    let text = inputs.fs.read_to_string(&path)?.unwrap_or_default();
+    let selected = text
+        .lines()
+        .enumerate()
+        .filter_map(|(i, line)| {
+            let mut words = line.split_whitespace();
+            if words.next() == Some("run_im") {
+                Some((i as u32 + 1, words.next()?.to_owned()))
+            } else {
+                None
+            }
+        })
+        .last();
+    Ok(selected.map(|(line, framework)| (path, line, framework)))
 }
 
 #[cfg(test)]

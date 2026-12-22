@@ -23,7 +23,7 @@ use super::{
 /// The accelerators of a shortcut value: each parsable entry of a list of
 /// strings, or a single string. For `xkb-options`, the group-switch
 /// options.
-fn accels(value: &Value, xkb: bool) -> Vec<(usize, Accel)> {
+pub(crate) fn accels(value: &Value, xkb: bool) -> Vec<(usize, Accel)> {
     let parse = |s: &str| {
         if xkb {
             Accel::of_xkb_option(s)

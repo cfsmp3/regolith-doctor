@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::os::unix::fs::MetadataExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -85,6 +85,7 @@ pub(crate) struct Owner {
 /// A file as the plan read it.
 #[derive(Debug, Clone)]
 struct Original {
+    link: bool,
     bytes: Vec<u8>,
     owner: Owner,
     hardlinked: bool,
@@ -161,6 +162,7 @@ impl Item {
 /// The change of one file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Change {
+    pub(crate) link: bool,
     /// The file, as a path inside the root with every link resolved.
     pub path: String,
     /// What happens to it.
@@ -475,7 +477,7 @@ impl Plan {
         for item in &self.items {
             if let Outcome::Edits(list) = &item.outcome {
                 for (path, edit) in list {
-                    if let Edit::Move { to } = edit {
+                    if let Some(to) = edit.move_destination() {
                         moved.entry(path.clone()).or_insert_with(|| to.clone());
                     }
                 }
@@ -486,18 +488,16 @@ impl Plan {
             let Outcome::Edits(list) = &item.outcome else {
                 continue;
             };
-            let conflict = list
-                .iter()
-                .any(|(path, edit)| match (moved.get(path), edit) {
-                    (Some(to), Edit::Move { to: mine }) => to != mine,
-                    (Some(_), _) => true,
-                    (None, _) => false,
-                });
+            let conflict = list.iter().any(|(path, edit)| {
+                moved
+                    .get(path)
+                    .is_some_and(|to| edit.move_destination() != Some(to))
+            });
             if conflict {
                 item.outcome = Outcome::Manual(Reason::FileMoved);
             } else {
                 for (path, edit) in list {
-                    if matches!(edit, Edit::Move { .. }) {
+                    if edit.move_destination().is_some() {
                         first.insert(path.clone());
                     }
                 }
@@ -568,24 +568,43 @@ impl Plan {
             if protected_path(&lexical(&edit.path)) {
                 return Ok(Outcome::Manual(Reason::Manual));
             }
-            if let Edit::Move { to } = &edit.edit {
+            let link = matches!(edit.edit, Edit::MoveLink { .. });
+            if let Some(to) = edit.edit.move_destination() {
                 if protected_path(&lexical(to)) {
                     return Ok(Outcome::Manual(Reason::Manual));
                 }
-                // A move renames the file itself: no link on its path.
                 let path = lexical(&edit.path);
-                let canonical = cx.fs.canonical(&path).map_err(|e| error(&e))?;
-                if canonical.as_deref() != Some(Path::new(&path)) {
-                    return Ok(Outcome::Manual(if canonical.is_some() {
-                        Reason::ThroughLink
-                    } else {
-                        Reason::Manual
-                    }));
+                if link {
+                    let parent = Path::new(&path).parent();
+                    if parent != Path::new(to).parent()
+                        || cx
+                            .fs
+                            .canonical(parent.unwrap_or(Path::new("/")))
+                            .map_err(|e| error(&e))?
+                            .as_deref()
+                            != parent
+                        || !cx.fs.is_link(&path).map_err(|e| error(&e))?
+                    {
+                        return Ok(Outcome::Manual(Reason::ThroughLink));
+                    }
+                } else {
+                    let canonical = cx.fs.canonical(&path).map_err(|e| error(&e))?;
+                    if canonical.as_deref() != Some(Path::new(&path)) {
+                        return Ok(Outcome::Manual(if canonical.is_some() {
+                            Reason::ThroughLink
+                        } else {
+                            Reason::Manual
+                        }));
+                    }
                 }
                 match Plan::destination(cx, to)? {
                     Ok((destination, dirs)) => {
                         self.moves.insert(path, (destination.clone(), dirs));
-                        edit.edit = Edit::Move { to: destination };
+                        edit.edit = if link {
+                            Edit::MoveLink { to: destination }
+                        } else {
+                            Edit::Move { to: destination }
+                        };
                     }
                     Err(reason) => return Ok(Outcome::Manual(reason)),
                 }
@@ -594,6 +613,7 @@ impl Plan {
             // there, if anything, is looked at when the plan is applied.
             let canonical = match edit.edit {
                 Edit::Create { .. } => None,
+                Edit::MoveLink { .. } => Some(PathBuf::from(lexical(&edit.path))),
                 _ => cx.fs.canonical(&edit.path).map_err(|e| error(&e))?,
             };
             let creates = matches!(edit.edit, Edit::Create { .. } | Edit::Append { .. });
@@ -605,6 +625,7 @@ impl Plan {
                         self.files.insert(
                             path.clone(),
                             Original {
+                                link: false,
                                 bytes: Vec::new(),
                                 owner: Owner {
                                     mode: CREATED_MODE,
@@ -632,14 +653,19 @@ impl Plan {
             if !self.files.contains_key(&path) {
                 let host = cx.fs.host_path(&path).map_err(|e| error(&e))?;
                 let meta = fs::symlink_metadata(&host).map_err(|e| error(&e))?;
-                if !meta.is_file() {
+                if if link {
+                    !meta.is_symlink()
+                } else {
+                    !meta.is_file()
+                } {
                     return Ok(Outcome::Manual(Reason::Manual));
                 }
-                let bytes = fs::read(&host)
+                let bytes = super::state::read_entry(&host, link)
                     .map_err(|e| FixError::Plan(format!("cannot read {path}: {e}")))?;
                 self.files.insert(
                     path.clone(),
                     Original {
+                        link,
                         bytes,
                         owner: Owner {
                             mode: meta.mode() & 0o7777,
@@ -867,6 +893,7 @@ impl Plan {
                     .map(|(_, dirs)| dirs.clone())
                     .unwrap_or_default();
                 changes.push(Change {
+                    link: original.link,
                     path: path.clone(),
                     action: Action::Move,
                     ids,
@@ -883,6 +910,7 @@ impl Plan {
                 continue;
             }
             changes.push(Change {
+                link: false,
                 path: path.clone(),
                 action: match (&after, original.absent) {
                     (Some(_), true) => Action::Create,
@@ -924,10 +952,7 @@ impl Plan {
         let original = &self.files[path];
         let moves: Vec<&String> = edits
             .iter()
-            .filter_map(|edit| match edit {
-                Edit::Move { to } => Some(to),
-                _ => None,
-            })
+            .filter_map(|edit| edit.move_destination())
             .collect();
         if let Some(first) = moves.first() {
             if moves.len() != edits.len() || moves.iter().any(|to| to != first) {
@@ -1165,7 +1190,7 @@ impl Plan {
                 let verdict = verdicts.entry(change.path.clone()).or_insert_with(|| {
                     if let (Action::Move, Some(to)) = (change.action, &change.destination) {
                         state
-                            .check_move(&change.path, to)
+                            .check_planned_move(change, to)
                             .map_err(|(reason, detail)| (reason, Some(detail)))
                             .and_then(|()| {
                                 state
@@ -1223,11 +1248,10 @@ impl Plan {
             .iter()
             .filter(|c| c.action != Action::Create)
             .filter(|c| {
-                state.read(&c.path).ok().flatten().as_deref() != Some(c.before.as_slice())
-                    || state.owner(&c.path).ok().flatten() != Some(c.owner)
+                !state.matches_before(c)
                     || c.destination
                         .as_deref()
-                        .is_some_and(|to| state.check_move(&c.path, to).is_err())
+                        .is_some_and(|to| state.check_planned_move(c, to).is_err())
             })
             .map(|c| c.path.clone())
             .collect();
@@ -1445,7 +1469,7 @@ fn render(bytes: &[u8], absent: bool, edits: &[&Edit]) -> Result<Option<Vec<u8>>
                 }
             }
             Edit::EndWithNewline => {}
-            Edit::Move { .. } => return Err(EditError::MovedAndEdited),
+            Edit::Move { .. } | Edit::MoveLink { .. } => return Err(EditError::MovedAndEdited),
         }
     }
     for (format, line, ops) in &entries {
@@ -2042,6 +2066,128 @@ mod tests {
     }
 
     #[test]
+    fn a_link_move_preserves_the_link_and_can_be_undone() {
+        let tree = TempTree::new();
+        let from = "/etc/unit";
+        let to = "/etc/unit.disabled";
+        tree.link(from, "/dev/null");
+        let plan = build(
+            &tree,
+            vec![check(
+                1,
+                vec![fix(
+                    1,
+                    "unit",
+                    vec![edit(from, Edit::MoveLink { to: to.into() })],
+                )],
+            )],
+        )
+        .unwrap();
+        let stores = Stores::new(RootFs::new(tree.root()).unwrap(), None);
+        let applied = plan.apply(&stores, &plan.all()).unwrap();
+        assert_eq!(applied.changes[0].action, Action::Move);
+        assert!(!tree.path(from).is_symlink());
+        assert_eq!(tree.path(to).read_link().unwrap(), Path::new("/dev/null"));
+        stores
+            .system()
+            .undo(applied.transaction.as_deref())
+            .unwrap();
+        assert!(!tree.path(to).is_symlink());
+        assert_eq!(tree.path(from).read_link().unwrap(), Path::new("/dev/null"));
+    }
+
+    #[test]
+    fn a_link_move_requires_a_plain_parent_and_a_sibling_destination() {
+        let tree = TempTree::new();
+        tree.link("/etc/unit", "/dev/null")
+            .link("/etc/alias", "/etc")
+            .file("/etc/ordinary-unit", "");
+        let move_link =
+            |from: &str, to: &str| fix(1, from, vec![edit(from, Edit::MoveLink { to: to.into() })]);
+        let plan = build(
+            &tree,
+            vec![check(
+                1,
+                vec![
+                    move_link("/etc/alias/unit", "/etc/alias/unit.disabled"),
+                    move_link("/etc/unit", "/var/unit.disabled"),
+                    move_link("/etc/ordinary-unit", "/etc/ordinary-unit.disabled"),
+                ],
+            )],
+        )
+        .unwrap();
+        assert_eq!(reasons(&plan), [Some(Reason::ThroughLink); 3]);
+        assert!(plan.changes(&plan.all()).unwrap().is_empty());
+        assert_eq!(
+            tree.path("/etc/unit").read_link().unwrap(),
+            Path::new("/dev/null")
+        );
+    }
+
+    #[test]
+    fn a_link_move_reports_source_path_errors() {
+        let tree = TempTree::new();
+        tree.link("/home/user/loop", "/home/user/loop");
+        let fs = RootFs::new(tree.root()).unwrap();
+        let long_name = format!("/home/user/{}", "a".repeat(256));
+        let cases = [
+            (
+                "/home/user/loop/unit",
+                fs.canonical("/home/user/loop").unwrap_err(),
+            ),
+            (long_name.as_str(), fs.is_link(&long_name).unwrap_err()),
+        ];
+        for (from, error) in cases {
+            let failure = build(
+                &tree,
+                vec![check(
+                    1,
+                    vec![fix(
+                        1,
+                        from,
+                        vec![edit(
+                            from,
+                            Edit::MoveLink {
+                                to: format!("{from}.disabled"),
+                            },
+                        )],
+                    )],
+                )],
+            )
+            .unwrap_err();
+            assert!(matches!(failure, FixError::Plan(_)), "{failure:?}");
+            assert_eq!(failure.to_string(), error.to_string());
+        }
+    }
+
+    #[test]
+    fn a_link_move_refuses_a_changed_target_after_planning() {
+        let tree = TempTree::new();
+        let from = "/etc/unit";
+        let to = "/etc/unit.disabled";
+        tree.link(from, "/dev/null");
+        let plan = build(
+            &tree,
+            vec![check(
+                1,
+                vec![fix(
+                    1,
+                    from,
+                    vec![edit(from, Edit::MoveLink { to: to.into() })],
+                )],
+            )],
+        )
+        .unwrap();
+        fs::remove_file(tree.path(from)).unwrap();
+        tree.link(from, "/other");
+        let stores = Stores::new(RootFs::new(tree.root()).unwrap(), None);
+        let error = plan.apply(&stores, &plan.all()).err().unwrap();
+        assert!(matches!(error, FixError::Changed { .. }), "{error}");
+        assert_eq!(tree.path(from).read_link().unwrap(), Path::new("/other"));
+        assert!(tree.path(to).symlink_metadata().is_err());
+    }
+
+    #[test]
     fn a_file_moved_by_one_fix_takes_no_other() {
         let tree = TempTree::new();
         tree.file("/home/u/a", "a\n").file("/home/u/b", "b\n");
@@ -2381,6 +2527,7 @@ mod tests {
                     (
                         (*path).to_owned(),
                         Original {
+                            link: false,
                             bytes: bytes.as_bytes().to_vec(),
                             owner: Owner {
                                 mode: 0o644,

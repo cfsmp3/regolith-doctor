@@ -16,6 +16,7 @@ mod env_vars;
 pub(crate) mod fixture;
 mod glx;
 mod input;
+pub(crate) mod input_methods;
 mod launch;
 mod notify;
 mod portals;
@@ -201,6 +202,16 @@ session_checks! {
     /// KBD-005: input method forced for every session. See
     /// `docs/checks/KBD-005.md`.
     InputMethod = Kbd 5, BOTH, ReportOnly, "Input method forced in a way that breaks typing", env_vars::input_method, modern: true;
+    /// KBD-006: an unavailable IBus input source.
+    IbusSource = Kbd 6, BOTH, ReportOnly, "An IBus input source cannot type", input_methods::unavailable, modern: true;
+    /// KBD-007: the GNOME IBus daemon's startup on X11.
+    IbusDaemon = Kbd 7, I3, Guided, "The X11 IBus daemon is missing or starts twice", input_methods::daemon, modern: true, fixes: input_methods::daemon_fixes;
+    /// KBD-008: sway's IBus opt-in is off.
+    IbusOptIn = Kbd 8, SWAY, ReportOnly, "IBus sources only change the sway keyboard layout", input_methods::opt_in, modern: true;
+    /// KBD-009: an explicit launch interferes with the session's input method.
+    InputMethodStart = Kbd 9, BOTH, ReportOnly, "An input method launched by hand interferes with typing", input_methods::manual_starts, modern: true;
+    /// KBD-010: the sessions use different layout switch keys.
+    LayoutSwitchKeys = Kbd 10, SWAY, ReportOnly, "i3 and sway use different layout switch keys", input_methods::layout_switch_keys, modern: true;
     /// INPUT-001: synaptics overrides libinput on touchpads. See
     /// `docs/checks/INPUT-001.md`.
     Synaptics = Input 1, I3, ReportOnly, "Touchpad settings not applied", input::synaptics;
@@ -216,6 +227,7 @@ session_checks! {
 
 /// The model of every session that exists, read once per check run.
 pub(crate) struct World {
+    cx: Context,
     pub inputs: Inputs,
     pub models: Vec<SessionModel>,
 }
@@ -224,7 +236,11 @@ impl World {
     fn read(cx: &Context) -> Result<World, CheckError> {
         let inputs = Inputs::read(cx)?;
         let models = SessionModel::all(&inputs)?;
-        Ok(World { inputs, models })
+        Ok(World {
+            cx: cx.clone(),
+            inputs,
+            models,
+        })
     }
 
     fn require_modern(
@@ -449,6 +465,11 @@ mod tests {
                 "PORT-003",
                 "PORT-004",
                 "KBD-005",
+                "KBD-006",
+                "KBD-007",
+                "KBD-008",
+                "KBD-009",
+                "KBD-010",
                 "INPUT-001",
                 "XWL-001",
                 "XWL-002",

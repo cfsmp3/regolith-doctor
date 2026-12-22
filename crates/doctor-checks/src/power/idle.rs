@@ -28,7 +28,9 @@ const LOCKERS: [&str; 5] = [
 ];
 
 /// Where the fix moves a swayidle file: beside it, under this name.
-const DISABLED: &str = "config.disabled";
+fn disabled_path(dir: &str) -> String {
+    join(dir, &format!("config{}", super::units::DISABLED_SUFFIX))
+}
 
 /// A second idle program a session starts.
 struct Extra {
@@ -217,7 +219,7 @@ fn moves(files: &[String]) -> Vec<FileEdit> {
             FileEdit {
                 path: path.clone(),
                 edit: Edit::Move {
-                    to: join(if dir.is_empty() { "/" } else { dir }, DISABLED),
+                    to: disabled_path(if dir.is_empty() { "/" } else { dir }),
                 },
             }
         })
@@ -234,7 +236,7 @@ fn file_fix(file: &SwayFile) -> (Repair, FixClass, String) {
             .map(|p| {
                 format!(
                     "{p} to {}",
-                    join(p.rsplit_once('/').map_or("/", |(d, _)| d), DISABLED)
+                    disabled_path(p.rsplit_once('/').map_or("/", |(d, _)| d))
                 )
             })
             .collect::<Vec<_>>()

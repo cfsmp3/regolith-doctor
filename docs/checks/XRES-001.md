@@ -30,6 +30,8 @@ A key is known when the installed configuration reads it with `set_from_resource
 
 When exactly one key that something reads is at the smallest edit distance (Levenshtein, in characters) from the unknown key, and that distance is at most 2, the finding suggests it. For an old name with one new name, the distance is also taken from the new name, so the suggestion fixes the prefix and the spelling in one rename. Old names of the rename table are never suggested.
 
+`regolith.experimental.ibus` is also known when the installed inputd binary carries this key as its IBus opt-in marker. This entry is specific to XRES-001 and does not change its suggestions for other keys.
+
 ## Fix
 
 With a suggestion, `regolith-doctor fix` asks whether to rename the key on its line to the suggested one; only the key's bytes change. Guided: applied only after confirmation. The rename is offered only when the file does not set the suggested key already and the line reads `key: value` literally (not through a macro or a continued line); otherwise, and without a suggestion, the finding is left to the user (`manual`).

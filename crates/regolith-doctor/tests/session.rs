@@ -7,6 +7,8 @@ use std::process::{Command, Output};
 
 #[path = "session/input.rs"]
 mod input;
+#[path = "session/input_methods.rs"]
+mod input_methods;
 
 #[path = "session/xwayland.rs"]
 mod xwayland;
@@ -378,6 +380,11 @@ fn check_reports_checks_that_need_the_newer_session_layout() {
         "INPUT-002",
         "INPUT-005",
         "KBD-005",
+        "KBD-006",
+        "KBD-007",
+        "KBD-008",
+        "KBD-009",
+        "KBD-010",
         "LNCH-001",
         "LNCH-002",
         "LNCH-004",

@@ -164,6 +164,11 @@ pub enum Edit {
         /// Where the file goes.
         to: String,
     },
+    /// Moves the symbolic link itself to a sibling, preserving its target.
+    MoveLink {
+        /// Where the link goes.
+        to: String,
+    },
     /// Appends a line to the file, first ending its last line with a
     /// newline when it lacks one; creates the file when it does not
     /// exist. The same line asked for twice is appended once.
@@ -173,6 +178,15 @@ pub enum Edit {
     },
     /// Adds a newline at the end of a file whose last byte is not one.
     EndWithNewline,
+}
+
+impl Edit {
+    fn move_destination(&self) -> Option<&String> {
+        match self {
+            Self::Move { to } | Self::MoveLink { to } => Some(to),
+            _ => None,
+        }
+    }
 }
 
 /// An edit of one file, given as a path inside the root (the path the

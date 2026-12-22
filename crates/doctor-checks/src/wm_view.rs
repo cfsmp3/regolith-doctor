@@ -78,6 +78,8 @@ pub struct Place {
 /// A `bindsym` binding.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Binding {
+    /// Position in the loaded configuration, across binding types.
+    pub(crate) order: usize,
     /// Where it is defined.
     pub place: Place,
     /// Its mode; `None` for the default mode.
@@ -277,7 +279,7 @@ impl WmConfig {
             .bindings
             .iter()
             .filter_map(|b| Some((b, *statements.get(&(b.file, b.line))?)));
-        for (b, statement) in keys {
+        for (order, (b, statement)) in keys.enumerate() {
             if matches!(b.kind, BindKind::Bindsym | BindKind::Bindcode) {
                 view.binding_commands.push(Exec {
                     place: place(b.file, b.line),
@@ -286,7 +288,8 @@ impl WmConfig {
             }
             let mode = (b.mode != "default").then(|| b.mode.clone());
             let written = written_combo(config.raw(b.file, b.line));
-            let found = binding(session, statement, written, place(b.file, b.line), mode);
+            let found = binding(session, statement, written, place(b.file, b.line), mode)
+                .map(|binding| Binding { order, ..binding });
             match b.kind {
                 BindKind::Bindsym => view.bindings.extend(found),
                 BindKind::Bindcode => view.codes.extend(found.and_then(|f| code(session, f))),
@@ -529,6 +532,7 @@ fn binding(
         .map(|sub| (sub.definition, sub.span.end > key))
         .collect();
     Some(Binding {
+        order: 0,
         place,
         mode,
         written,

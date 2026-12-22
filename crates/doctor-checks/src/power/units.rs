@@ -1,10 +1,9 @@
 //! User units as the user manager finds them, from files alone.
 //!
-//! A unit name is looked up in `~/.config/systemd/user`, `/etc/systemd/user`,
-//! `/usr/local/lib/systemd/user` and `/usr/lib/systemd/user`, in that
-//! order; the first entry of that name decides. An empty regular file, or a
-//! link to `/dev/null`, there masks the unit. A unit is usable when the
-//! first entry is a real unit whose `ExecStart=` program is present.
+//! The first matching unit decides whether it is present or masked.
+//! Session units also consult drop-ins and evaluate their conditions.
+
+use std::collections::BTreeMap;
 
 use doctor_core::session::join;
 use doctor_core::session::programs;
@@ -93,13 +92,174 @@ fn entry(fs: &RootFs, path: &str) -> Result<Option<Unit>, FsError> {
 
 /// The first entry of a unit name in the user-unit order.
 pub(crate) fn find(fs: &RootFs, home: Option<&str>, name: &str) -> Result<Unit, FsError> {
-    for dir in dirs(home) {
-        if let Some(unit) = entry(fs, &join(&dir, name))? {
+    find_in(fs, &dirs(home), name)
+}
+
+fn find_in(fs: &RootFs, dirs: &[String], name: &str) -> Result<Unit, FsError> {
+    for dir in dirs {
+        if let Some(unit) = entry(fs, &join(dir, name))? {
             return Ok(unit);
         }
     }
     Ok(Unit::Absent)
 }
+
+/// Directory order for session units. The power checks keep their existing
+/// search path for units and wants links.
+pub(crate) fn session_dirs(home: Option<&str>) -> Vec<String> {
+    let mut dirs = Vec::new();
+    if let Some(home) = home {
+        dirs.push(join(home, ".config/systemd/user"));
+    }
+    dirs.extend(["/etc/systemd/user", "/run/systemd/user"].map(str::to_owned));
+    if let Some(home) = home {
+        dirs.push(join(home, ".local/share/systemd/user"));
+    }
+    dirs.extend(
+        [
+            "/usr/local/share/systemd/user",
+            "/usr/share/systemd/user",
+            "/usr/local/lib/systemd/user",
+            PACKAGE_DIR,
+        ]
+        .map(str::to_owned),
+    );
+    dirs
+}
+
+/// The first failing condition, with its source line.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Condition {
+    pub path: String,
+    pub line: u32,
+    pub value: String,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum SessionUnit {
+    Missing(String),
+    Masked(String),
+    Skipped(Condition),
+    Ready { path: String, steps_aside: bool },
+}
+
+impl SessionUnit {
+    pub(crate) fn starts(&self) -> bool {
+        matches!(
+            self,
+            Self::Ready {
+                steps_aside: false,
+                ..
+            }
+        )
+    }
+}
+
+fn drop_ins(fs: &RootFs, dirs: &[String], name: &str) -> Result<BTreeMap<String, Unit>, FsError> {
+    let mut selected = BTreeMap::new();
+    for dir in dirs {
+        let folder = join(dir, &format!("{name}.d"));
+        for file in fs.read_dir(&folder)? {
+            let unit = if file.ends_with(".conf") && !selected.contains_key(&file) {
+                entry(fs, &join(&folder, &file))?
+            } else {
+                None
+            };
+            if let Some(unit) = unit {
+                selected.insert(file, unit);
+            }
+        }
+    }
+    Ok(selected)
+}
+
+#[derive(Default)]
+struct Conditions {
+    environment: Vec<Condition>,
+    exec: String,
+}
+
+impl Conditions {
+    fn read(&mut self, path: &str, text: &str) {
+        let mut section = "";
+        for (index, raw) in text.lines().enumerate() {
+            let line = raw.trim();
+            if let Some(name) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+                section = name;
+                continue;
+            }
+            let Some((key, value)) = line.split_once('=') else {
+                continue;
+            };
+            let value = value.trim();
+            match (section, key.trim()) {
+                ("Unit", "ConditionEnvironment") if value.is_empty() => self.environment.clear(),
+                ("Unit", "ConditionEnvironment") => self.environment.push(Condition {
+                    path: path.to_owned(),
+                    line: index as u32 + 1,
+                    value: value.to_owned(),
+                }),
+                ("Service", "ExecCondition") => self.exec = value.to_owned(),
+                _ => {}
+            }
+        }
+    }
+}
+
+fn fails_in(value: &str, desktop: &str) -> bool {
+    let (negated, value) = value
+        .strip_prefix('!')
+        .map_or((false, value), |value| (true, value));
+    value
+        .strip_prefix("XDG_SESSION_DESKTOP=")
+        .is_some_and(|name| (name == desktop) == negated)
+}
+
+fn steps_aside(command: &str) -> bool {
+    let words: Vec<_> = command
+        .split(|c: char| c.is_ascii_whitespace() || "'\";&|()<>".contains(c))
+        .filter(|word| !word.is_empty())
+        .collect();
+    words
+        .windows(4)
+        .any(|w| w == ["busctl", "--user", "status", "org.freedesktop.IBus"])
+}
+
+/// Determines whether the selected user unit will run for the desktop.
+pub(crate) fn session_unit(
+    fs: &RootFs,
+    home: Option<&str>,
+    name: &str,
+    desktop: &str,
+) -> Result<SessionUnit, FsError> {
+    let dirs = session_dirs(home);
+    let (path, text) = match find_in(fs, &dirs, name)? {
+        Unit::Absent => return Ok(SessionUnit::Missing(join(&dirs[0], name))),
+        Unit::Masked(path) => return Ok(SessionUnit::Masked(path)),
+        Unit::Real { path, text } => (path, text),
+    };
+    let mut conditions = Conditions::default();
+    conditions.read(&path, &text);
+    for unit in drop_ins(fs, &dirs, name)?.into_values() {
+        if let Unit::Real { path, text } = unit {
+            conditions.read(&path, &text);
+        }
+    }
+    if let Some(condition) = conditions
+        .environment
+        .into_iter()
+        .find(|c| fails_in(&c.value, desktop))
+    {
+        return Ok(SessionUnit::Skipped(condition));
+    }
+    Ok(SessionUnit::Ready {
+        path,
+        steps_aside: steps_aside(&conditions.exec),
+    })
+}
+
+/// The sibling name for a file disabled by a guided fix.
+pub(crate) const DISABLED_SUFFIX: &str = ".disabled";
 
 /// The first entry of a unit name in the user-unit order, as [`find`]
 /// gives it, and whether any entry of that name is real (not masking), in
@@ -353,6 +513,119 @@ pub(super) fn passes_config(words: &[String]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use doctor_core::testutil::TempTree;
+
+    #[test]
+    fn session_unit_search_and_masks() {
+        let home = "/home/user";
+        let dirs = session_dirs(Some(home));
+        assert_eq!(
+            dirs,
+            [
+                join(home, ".config/systemd/user"),
+                "/etc/systemd/user".into(),
+                "/run/systemd/user".into(),
+                join(home, ".local/share/systemd/user"),
+                "/usr/local/share/systemd/user".into(),
+                "/usr/share/systemd/user".into(),
+                "/usr/local/lib/systemd/user".into(),
+                "/usr/lib/systemd/user".into(),
+            ]
+        );
+        let tree = TempTree::new();
+        let fs = RootFs::new(tree.root()).unwrap();
+        let name = "ime.service";
+        let lookup = || session_unit(&fs, Some(home), name, "regolith-x11").unwrap();
+        assert_eq!(lookup(), SessionUnit::Missing(join(&dirs[0], name)));
+        for dir in dirs.iter().rev() {
+            let path = join(dir, name);
+            tree.file(&path, "[Service]\nExecStart=/usr/bin/ime\n");
+            assert_eq!(
+                lookup(),
+                SessionUnit::Ready {
+                    path,
+                    steps_aside: false
+                }
+            );
+        }
+        let path = join(&dirs[0], name);
+        tree.file(&path, "");
+        assert_eq!(lookup(), SessionUnit::Masked(path.clone()));
+        std::fs::remove_file(tree.path(&path)).unwrap();
+        tree.link(&path, "/dev/null");
+        assert_eq!(lookup(), SessionUnit::Masked(path));
+    }
+
+    #[test]
+    fn session_drop_ins_replace_by_priority_then_merge_by_name() {
+        let tree = TempTree::new();
+        let fs = RootFs::new(tree.root()).unwrap();
+        let name = "ime.service";
+        let unit = join(PACKAGE_DIR, name);
+        let vendor = format!("{unit}.d");
+        let admin = format!("/etc/systemd/user/{name}.d");
+        let vendor_drop_in = join(&vendor, "20-block.conf");
+        let admin_mask = join(&admin, "20-block.conf");
+        let admin_reset = join(&admin, "10-reset.conf");
+        let lookup = || session_unit(&fs, None, name, "regolith-x11").unwrap();
+        tree.file(
+            &unit,
+            "[Unit]\nConditionEnvironment=XDG_SESSION_DESKTOP=gnome\n",
+        );
+        tree.file(
+            &admin_reset,
+            "[Unit]\n# Clear the vendor environment condition\nConditionEnvironment=\n",
+        );
+        tree.file(
+            &vendor_drop_in,
+            "[Unit]\nConditionEnvironment=!XDG_SESSION_DESKTOP=regolith-x11\n",
+        );
+        assert_eq!(
+            lookup(),
+            SessionUnit::Skipped(Condition {
+                path: vendor_drop_in,
+                line: 2,
+                value: "!XDG_SESSION_DESKTOP=regolith-x11".into(),
+            })
+        );
+        tree.link(&admin_mask, "/dev/null");
+        let aside = join(&vendor, "30-aside.conf");
+        tree.file(&aside, "[Service]\nExecCondition=/bin/sh -c '! busctl --user status org.freedesktop.IBus >/dev/null'\n");
+        assert_eq!(
+            lookup(),
+            SessionUnit::Ready {
+                path: unit.clone(),
+                steps_aside: true
+            }
+        );
+        let reset = join(&admin, "40-reset.conf");
+        tree.file(&reset, "[Service]\nExecCondition=\n");
+        assert_eq!(
+            lookup(),
+            SessionUnit::Ready {
+                path: unit,
+                steps_aside: false
+            }
+        );
+    }
+
+    #[test]
+    fn session_condition_forms_are_literal() {
+        let desktop = "regolith-x11";
+        for passing in [
+            "XDG_SESSION_DESKTOP=regolith-x11",
+            "!XDG_SESSION_DESKTOP=gnome",
+            "|XDG_SESSION_DESKTOP=gnome",
+            "OTHER=anything",
+        ] {
+            assert!(!fails_in(passing, desktop), "{passing}");
+        }
+        assert!(fails_in("XDG_SESSION_DESKTOP=Regolith-x11", desktop));
+        assert!(fails_in("!XDG_SESSION_DESKTOP=regolith-x11", desktop));
+        assert!(!steps_aside(
+            "busctl --user status org.freedesktop.IBus.Other"
+        ));
+    }
 
     #[test]
     fn exec_start_strips_prefixes_and_honours_resets() {
