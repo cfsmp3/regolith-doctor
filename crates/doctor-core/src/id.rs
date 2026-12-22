@@ -47,11 +47,13 @@ pub enum Area {
     Ses,
     /// Xresources.
     Xres,
+    /// XWayland and X11 applications.
+    Xwl,
 }
 
 impl Area {
     /// Every area, in sort order.
-    pub const ALL: [Area; 17] = [
+    pub const ALL: [Area; 18] = [
         Area::Apt,
         Area::Bar,
         Area::Cfg,
@@ -69,6 +71,7 @@ impl Area {
         Area::Pwr,
         Area::Ses,
         Area::Xres,
+        Area::Xwl,
     ];
 
     /// The upper-case code used in identifiers, such as `"ENV"`.
@@ -91,6 +94,7 @@ impl Area {
             Area::Pwr => "PWR",
             Area::Ses => "SES",
             Area::Xres => "XRES",
+            Area::Xwl => "XWL",
         }
     }
 }

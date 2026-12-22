@@ -26,7 +26,7 @@ On the system it runs on, the doctor also consults the real programs. `validate`
 
 - [docs/architecture.md](docs/architecture.md): how it is meant to work.
 - [docs/cli.md](docs/cli.md): commands, options, exit codes and JSON output.
-- [docs/checks](docs/checks): one page per check.
+- [docs/checks](docs/checks): the catalogue of 133 checks.
 
 ## Build and test
 

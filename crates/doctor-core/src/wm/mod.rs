@@ -40,6 +40,7 @@ pub mod partials;
 pub mod terminal_alt;
 pub mod validate;
 pub mod vars;
+pub mod xwayland;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -505,7 +506,11 @@ pub fn program_words(command: &str) -> Vec<String> {
         .iter()
         .map(|w| strip_quotes(w).to_owned())
         .collect();
-    let mut rest: &[String] = &words;
+    without_exec_prefixes(&words).to_vec()
+}
+
+fn without_exec_prefixes(words: &[String]) -> &[String] {
+    let mut rest = words;
     if rest.first().is_some_and(|w| w == "--no-startup-id") {
         rest = &rest[1..];
     }
@@ -522,7 +527,7 @@ pub fn program_words(command: &str) -> Vec<String> {
     {
         rest = &rest[3..];
     }
-    rest.to_vec()
+    rest
 }
 
 /// The last `/`-separated part of a word: a program's base name.

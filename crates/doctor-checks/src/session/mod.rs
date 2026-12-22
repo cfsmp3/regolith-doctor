@@ -22,6 +22,7 @@ mod portals;
 mod services;
 mod ses;
 mod terminal;
+mod xwayland;
 
 use std::collections::BTreeMap;
 
@@ -41,7 +42,7 @@ const SWAY: &[Session] = &[Session::Sway];
 macro_rules! session_checks {
     (@modern) => { false };
     (@modern true) => { true };
-    ($($(#[$doc:meta])* $name:ident = $area:ident $number:literal, $sessions:ident, $class:ident, $title:literal, $run:path $(, modern: $modern:tt)? $(, fixes: $fixes:path)?;)*) => {
+    ($($(#[$doc:meta])* $name:ident = $area:ident $number:literal, $sessions:ident, $class:ident, $title:literal, $run:path $(, modern: $modern:tt)? $(, gate: $gate:path)? $(, fixes: $fixes:path)?;)*) => {
         $(
             $(#[$doc])*
             #[derive(Debug, Clone, Copy, Default)]
@@ -53,6 +54,16 @@ macro_rules! session_checks {
                 /// The fix class of the check.
                 pub const FIX_CLASS: FixClass = FixClass::$class;
                 const NEEDS_MODERN: bool = session_checks!(@modern $($modern)?);
+
+                fn world(cx: &Context) -> Result<Option<World>, CheckError> {
+                    let world = World::read(cx);
+                    $(
+                        if world.is_err() && !$gate(cx, $sessions) {
+                            return Ok(None);
+                        }
+                    )?
+                    world.map(Some)
+                }
             }
 
             impl Check for $name {
@@ -70,7 +81,9 @@ macro_rules! session_checks {
                 }
 
                 fn judge(&self, cx: &Context) -> Result<Judged, CheckError> {
-                    let mut world = World::read(cx)?;
+                    let Some(mut world) = Self::world(cx)? else {
+                        return Ok(Judged::default());
+                    };
                     let unjudged = world.require_modern(Self::NEEDS_MODERN, $sessions);
                     let findings = if world.models.is_empty() {
                         Vec::new()
@@ -86,7 +99,9 @@ macro_rules! session_checks {
                     }
 
                     fn fixes(&self, cx: &Context) -> Result<Vec<Proposal>, CheckError> {
-                        let mut world = World::read(cx)?;
+                        let Some(mut world) = Self::world(cx)? else {
+                            return Ok(Vec::new());
+                        };
                         world.require_modern(Self::NEEDS_MODERN, $sessions);
                         if world.models.is_empty() {
                             return Ok(Vec::new());
@@ -189,6 +204,14 @@ session_checks! {
     /// INPUT-001: synaptics overrides libinput on touchpads. See
     /// `docs/checks/INPUT-001.md`.
     Synaptics = Input 1, I3, ReportOnly, "Touchpad settings not applied", input::synaptics;
+    /// XWL-001: XWayland startup mode and the GNOME settings service.
+    XwaylandSettings = Xwl 1, SWAY, ReportOnly, "XWayland mode and GNOME settings", xwayland::settings, modern: true, gate: xwayland::has_installed_session;
+    /// XWL-002: X11 applications started without XWayland.
+    XwaylandCommands = Xwl 2, SWAY, ReportOnly, "X11 applications started with XWayland disabled", xwayland::commands, modern: true, gate: xwayland::has_installed_session;
+    /// XWL-003: competing XSETTINGS managers.
+    SecondXsettings = Xwl 3, BOTH, Auto, "A second XSETTINGS manager starts", xwayland::managers, modern: true, gate: xwayland::has_installed_session, fixes: xwayland::manager_fixes;
+    /// XWL-004: application resources unreachable from XWayland.
+    XwaylandResources = Xwl 4, SWAY, ReportOnly, "X11 applications in sway miss application resources", xwayland::resources, gate: xwayland::has_installed_session;
 }
 
 /// The model of every session that exists, read once per check run.
@@ -426,7 +449,11 @@ mod tests {
                 "PORT-003",
                 "PORT-004",
                 "KBD-005",
-                "INPUT-001"
+                "INPUT-001",
+                "XWL-001",
+                "XWL-002",
+                "XWL-003",
+                "XWL-004",
             ]
         );
     }
