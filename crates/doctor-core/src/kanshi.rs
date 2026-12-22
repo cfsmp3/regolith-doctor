@@ -366,6 +366,74 @@ pub struct Kanshi {
     /// The criteria, of files read without problem, whose two readings
     /// differ (before 1.6 only).
     pub differing: Vec<Differing>,
+    /// The profiles of the files that were read without problem, in
+    /// kanshi's reading order (an include's files where the include
+    /// stands, depth first).
+    pub profiles: Vec<Profile>,
+    /// The global outputs (from 1.7) of the files that were read without
+    /// problem, in reading order.
+    pub globals: Vec<GlobalOutput>,
+}
+
+/// An output parameter a profile output sets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Setting {
+    /// `enable`.
+    Enable,
+    /// `disable`.
+    Disable,
+    /// `mode`.
+    Mode,
+    /// `position`.
+    Position,
+    /// `scale`.
+    Scale,
+    /// `transform`.
+    Transform,
+    /// `adaptive_sync`.
+    AdaptiveSync,
+}
+
+/// An `output` or `...output` directive of a profile.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProfileOutput {
+    /// The file.
+    pub path: String,
+    /// The line of the directive.
+    pub line: u32,
+    /// The criterion as written, up to a NUL byte (`$name` unresolved).
+    pub criterion: String,
+    /// Whether it is an `...output` directive.
+    pub flexible: bool,
+    /// The parameters it carries, in the order written (inline, then its
+    /// block).
+    pub settings: Vec<Setting>,
+}
+
+/// A profile, with its outputs in file order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Profile {
+    /// The file.
+    pub path: String,
+    /// The line of its `profile` directive (or of its bare `{`).
+    pub line: u32,
+    /// Its name, or `<anonymous profile N>`.
+    pub name: String,
+    /// Its outputs, in file order.
+    pub outputs: Vec<ProfileOutput>,
+}
+
+/// A global `output` directive.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GlobalOutput {
+    /// The file.
+    pub path: String,
+    /// The line of the directive.
+    pub line: u32,
+    /// Its criterion.
+    pub name: String,
+    /// The alias it defines.
+    pub alias: Option<String>,
 }
 
 /// A global output: its criterion and alias.
@@ -389,6 +457,9 @@ struct Additions {
     criteria: Vec<Criterion>,
     aliases: Vec<AliasUse>,
     differing: Vec<Differing>,
+    /// Profiles and global outputs, each with its place in reading order.
+    profiles: Vec<(usize, Profile)>,
+    globals: Vec<(usize, GlobalOutput)>,
 }
 
 /// The release a file is judged by, and the version messages name.
@@ -426,6 +497,11 @@ struct Reader<'a> {
     defaults: Vec<Default>,
     aliases: Vec<AliasUse>,
     anonymous: usize,
+    /// The profiles and global outputs met so far, numbered in the order
+    /// they are read, which differs from the order files are accepted in.
+    sequence: usize,
+    profiles: Vec<(usize, Profile)>,
+    globals: Vec<(usize, GlobalOutput)>,
 }
 
 impl Kanshi {
@@ -468,8 +544,21 @@ impl Kanshi {
             defaults: Vec::new(),
             aliases: Vec::new(),
             anonymous: 0,
+            sequence: 0,
+            profiles: Vec::new(),
+            globals: Vec::new(),
         };
         reader.file(config, 0)?;
+        reader.profiles.sort_by_key(|(at, _)| *at);
+        reader.globals.sort_by_key(|(at, _)| *at);
+        reader.out.profiles = std::mem::take(&mut reader.profiles)
+            .into_iter()
+            .map(|(_, p)| p)
+            .collect();
+        reader.out.globals = std::mem::take(&mut reader.globals)
+            .into_iter()
+            .map(|(_, g)| g)
+            .collect();
         for usage in std::mem::take(&mut reader.aliases) {
             if !reader
                 .defaults
@@ -591,7 +680,15 @@ impl Reader<'_> {
         self.out.criteria.extend(additions.criteria);
         self.out.differing.extend(additions.differing);
         self.aliases.extend(additions.aliases);
+        self.profiles.extend(additions.profiles);
+        self.globals.extend(additions.globals);
         Ok(())
+    }
+
+    /// The next place in reading order.
+    fn next_place(&mut self) -> usize {
+        self.sequence += 1;
+        self.sequence
     }
 
     /// Reads a file in the scfg syntax.
@@ -651,8 +748,10 @@ impl Reader<'_> {
             return Err("a profile takes one name at most".into());
         }
         let name = self.profile_name(dir.params.first().map(Vec::as_slice));
+        let place = self.next_place();
         let aliases = gate.level >= KanshiVersion::V1_7;
         let mut seen: Vec<&[u8]> = Vec::new();
+        let mut outputs = Vec::new();
         for child in &dir.children {
             match c_str(&child.name) {
                 b"...output" if gate.level < KanshiVersion::V1_9 => {
@@ -694,6 +793,13 @@ impl Reader<'_> {
                         name: lossy(criterion),
                         profile: Some(name.clone()),
                     });
+                    outputs.push(ProfileOutput {
+                        path: path.to_owned(),
+                        line: child.line,
+                        criterion: lossy(criterion),
+                        flexible: c_str(&child.name) == b"...output",
+                        settings: output.settings,
+                    });
                 }
                 b"exec" => {
                     if child.params.is_empty() {
@@ -708,6 +814,15 @@ impl Reader<'_> {
                 }
             }
         }
+        add.profiles.push((
+            place,
+            Profile {
+                path: path.to_owned(),
+                line: dir.line,
+                name,
+                outputs,
+            },
+        ));
         Ok(())
     }
 
@@ -730,6 +845,16 @@ impl Reader<'_> {
         if self.defaults.iter().any(taken) || add.defaults.iter().any(taken) {
             return Err(format!("the global output '{}' is defined twice", lossy(name)).into());
         }
+        let place = self.next_place();
+        add.globals.push((
+            place,
+            GlobalOutput {
+                path: path.to_owned(),
+                line: dir.line,
+                name: lossy(name),
+                alias: output.alias.as_deref().map(lossy),
+            },
+        ));
         add.defaults.push(Default {
             name: name.to_vec(),
             alias: output.alias,
@@ -849,6 +974,8 @@ impl From<&str> for Problem {
 /// The parameters of an output directive that matter here.
 struct Output {
     alias: Option<Vec<u8>>,
+    /// The parameters set, in the order written.
+    settings: Vec<Setting>,
 }
 
 /// Reads an output directive's parameters, inline and in its block.
@@ -856,7 +983,10 @@ fn output(dir: &Directive, gate: Gate<'_>) -> Result<Output, Problem> {
     if dir.params.is_empty() {
         return Err("output needs a criterion".into());
     }
-    let mut out = Output { alias: None };
+    let mut out = Output {
+        alias: None,
+        settings: Vec::new(),
+    };
     let mut i = 1;
     while i < dir.params.len() {
         let taken = parameter(&mut out, &dir.params[i], &dir.params[i + 1..], gate)?;
@@ -883,8 +1013,16 @@ fn parameter(
     gate: Gate<'_>,
 ) -> Result<usize, String> {
     let name = c_str(name);
-    if matches!(name, b"enable" | b"disable") {
-        return Ok(0);
+    match name {
+        b"enable" => {
+            out.settings.push(Setting::Enable);
+            return Ok(0);
+        }
+        b"disable" => {
+            out.settings.push(Setting::Disable);
+            return Ok(0);
+        }
+        _ => {}
     }
     if name == b"alias" && gate.level < KanshiVersion::V1_7 {
         return Err(gate.parameter("alias", KanshiVersion::V1_7));
@@ -893,12 +1031,13 @@ fn parameter(
     let Some(value) = rest.first().map(|v| c_str(v)) else {
         return Err(format!("the output parameter '{shown}' needs a value"));
     };
-    let valid = match name {
+    let (valid, setting) = match name {
         b"mode" => {
             if value == b"preferred" {
                 if gate.level < KanshiVersion::V1_9 {
                     return Err(gate.parameter("mode preferred", KanshiVersion::V1_9));
                 }
+                out.settings.push(Setting::Mode);
                 return Ok(1);
             }
             if value == b"--custom" {
@@ -906,17 +1045,18 @@ fn parameter(
                     return Err("mode --custom needs a mode".into());
                 };
                 return if is_mode(mode) {
+                    out.settings.push(Setting::Mode);
                     Ok(2)
                 } else {
                     Err(format!("invalid mode '{}'", lossy(mode)))
                 };
             }
-            is_mode(value)
+            (is_mode(value), Setting::Mode)
         }
-        b"position" => is_position(value),
-        b"scale" => is_float(value),
-        b"transform" => is_transform(value),
-        b"adaptive_sync" => is_switch(value),
+        b"position" => (is_position(value), Setting::Position),
+        b"scale" => (is_float(value), Setting::Scale),
+        b"transform" => (is_transform(value), Setting::Transform),
+        b"adaptive_sync" => (is_switch(value), Setting::AdaptiveSync),
         b"alias" => {
             if value.first() != Some(&b'$') {
                 return Err(format!(
@@ -931,6 +1071,7 @@ fn parameter(
         _ => return Ok(0),
     };
     if valid {
+        out.settings.push(setting);
         Ok(1)
     } else {
         Err(format!("invalid {shown} '{}'", lossy(value)))

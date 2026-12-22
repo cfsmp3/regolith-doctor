@@ -30,6 +30,17 @@
 //! login. A configuration that is exactly the line regolith-displayd's
 //! init script writes for the home is read the way it was written for, and
 //! nothing is reported against it: the script rewrites it at login.
+//!
+//! The layout sources that compete with the session's own are judged in
+//! submodules: DISP-008 to DISP-010 ([`layouts`]: a second kanshi, kanshi's
+//! own file, shadowed profiles, sway `output` lines kanshi overrides),
+//! DISP-011 ([`monitors`]: a `monitors.xml` GNOME Flashback refuses) and
+//! DISP-012 ([`commands`]: xrandr layout commands). All five are
+//! report-only.
+
+mod commands;
+mod layouts;
+mod monitors;
 
 use doctor_core::dpkg::filter::has_wildcard;
 use doctor_core::fix::{Edit, FileEdit, Proposal, Repair};
@@ -46,6 +57,8 @@ pub const CONFIG: &str = ".config/regolith3/kanshi/config";
 const PROFILE_FOLDER: &str = ".config/regolith3/kanshi";
 
 const SWAY: &[Session] = &[Session::Sway];
+const I3: &[Session] = &[Session::I3];
+const BOTH: &[Session] = &[Session::I3, Session::Sway];
 
 desktop_checks! {
     /// DISP-001: kanshi profiles kanshi refuses or cannot match. See
@@ -54,6 +67,21 @@ desktop_checks! {
     /// DISP-007: kanshi output criteria that are wildcard patterns. See
     /// `docs/checks/DISP-007.md`.
     KanshiWildcards = Disp 7, ReportOnly, SWAY, files: false, commands: false, "kanshi output criteria that are wildcard patterns", wildcards;
+    /// DISP-008: a second kanshi, or kanshi's own configuration file that
+    /// Regolith's kanshi never reads. See `docs/checks/DISP-008.md`.
+    KanshiLaunches = Disp 8, ReportOnly, SWAY, files: false, commands: false, "A second kanshi next to Regolith's, or a kanshi configuration it never reads", layouts::launches;
+    /// DISP-009: kanshi profiles an earlier profile shadows. See
+    /// `docs/checks/DISP-009.md`.
+    KanshiShadowed = Disp 9, ReportOnly, SWAY, files: false, commands: false, "kanshi profiles that an earlier profile shadows", layouts::shadowed;
+    /// DISP-010: user sway output lines a kanshi profile overrides. See
+    /// `docs/checks/DISP-010.md`.
+    SwayOutputOverridden = Disp 10, ReportOnly, SWAY, files: false, commands: false, "sway output lines that a kanshi profile overrides", layouts::overridden;
+    /// DISP-011: a monitors.xml GNOME Flashback refuses as a whole. See
+    /// `docs/checks/DISP-011.md`.
+    MonitorsRefused = Disp 11, ReportOnly, I3, files: false, commands: false, "A monitors.xml that GNOME Flashback refuses as a whole", monitors::refused;
+    /// DISP-012: xrandr layout commands the session undoes or ignores. See
+    /// `docs/checks/DISP-012.md`.
+    XrandrLayouts = Disp 12, ReportOnly, BOTH, files: false, commands: false, "xrandr layout commands that the session undoes or ignores", commands::xrandr;
 }
 
 /// The installed kanshi, as the package database records it.
