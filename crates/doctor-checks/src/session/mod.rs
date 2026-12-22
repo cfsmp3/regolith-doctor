@@ -8,6 +8,8 @@
 //! finding. A finding names every session it affects, one finding per
 //! cause, and points at the line responsible.
 
+mod capture;
+mod capture_folders;
 mod compositor;
 mod cotenants;
 mod dm;
@@ -21,6 +23,7 @@ mod launch;
 mod notification_queue;
 mod notify;
 mod portals;
+mod screencast;
 mod services;
 mod ses;
 mod terminal;
@@ -122,6 +125,14 @@ macro_rules! session_checks {
 }
 
 session_checks! {
+    /// CAP-001: protocol mismatch in a user capture command.
+    CaptureProtocol = Cap 1, BOTH, ReportOnly, "Capture tool cannot capture the session's native output", capture::protocol;
+    /// CAP-002: missing capture helpers or unsupported invocations.
+    CaptureHelpers = Cap 2, BOTH, ReportOnly, "Screenshot binding cannot complete the requested capture", capture::helpers;
+    /// CAP-003: screenshot destination errors and differences.
+    CaptureFolders = Cap 3, BOTH, ReportOnly, "Screenshot destinations are unusable or differ between sessions", capture_folders::run;
+    /// CAP-004: the GNOME Flashback screenshot switch.
+    CaptureService = Cap 4, I3, ReportOnly, "GNOME Flashback's screenshot module is disabled", capture::service;
     /// SES-001: session files or programs missing. See `docs/checks/SES-001.md`.
     SessionFiles = Ses 1, BOTH, Guided, "Session cannot start: missing session files or programs", ses::files;
     /// SES-002: environment overrides of session identity or toolkit
@@ -206,6 +217,8 @@ session_checks! {
     /// PORT-004: xdg-desktop-portal older than 1.17 ignores the portal
     /// configuration. See `docs/checks/PORT-004.md`.
     LegacyFrontend = Port 4, BOTH, Guided, "xdg-desktop-portal older than 1.17 ignores the portal configuration", portals::legacy, modern: true;
+    /// PORT-005: the wlr backend's screen-share chooser.
+    ScreencastPicker = Port 5, SWAY, ReportOnly, "Screen-share picker is unavailable or bypassed", screencast::run;
     /// KBD-005: input method forced for every session. See
     /// `docs/checks/KBD-005.md`.
     InputMethod = Kbd 5, BOTH, ReportOnly, "Input method forced in a way that breaks typing", env_vars::input_method, modern: true;
@@ -443,6 +456,10 @@ mod tests {
         assert_eq!(
             ids,
             [
+                "CAP-001",
+                "CAP-002",
+                "CAP-003",
+                "CAP-004",
                 "SES-001",
                 "SES-002",
                 "SES-003",
@@ -474,6 +491,7 @@ mod tests {
                 "PORT-001",
                 "PORT-003",
                 "PORT-004",
+                "PORT-005",
                 "KBD-005",
                 "KBD-006",
                 "KBD-007",

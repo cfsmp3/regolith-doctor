@@ -111,6 +111,10 @@ fn clean_system_exits_zero_with_an_empty_report() {
             "BAR-005",
             "BAR-006",
             "BAR-007",
+            "CAP-001",
+            "CAP-002",
+            "CAP-003",
+            "CAP-004",
             "CFG-001",
             "CFG-002",
             "CFG-003",
@@ -201,6 +205,7 @@ fn clean_system_exits_zero_with_an_empty_report() {
             "PORT-002",
             "PORT-003",
             "PORT-004",
+            "PORT-005",
             "PWR-001",
             "PWR-002",
             "PWR-003",
@@ -311,7 +316,7 @@ fn text_output_names_the_check_and_the_file() {
     assert!(text.contains("ENV-001 error [i3, sway]:"), "{text}");
     assert!(text.contains("at /proc/sys/kernel/arch"), "{text}");
     assert!(
-        text.contains("145 checks run: 1 error, 0 warnings, 0 info"),
+        text.contains("150 checks run: 1 error, 0 warnings, 0 info"),
         "{text}"
     );
 }
@@ -350,12 +355,13 @@ fn apt_checks_can_be_selected_by_id_and_session() {
     let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(json["checks"], serde_json::json!(["APT-001", "APT-010"]));
     // Sway-only checks: SES-003, SES-017, PWR-001, DISP-001, DISP-007 through
-    // DISP-010, BAR-006, BAR-007, INPUT-002, KBD-008, KBD-010, XWL-001,
-    // XWL-002 and XWL-004.
+    // DISP-010, BAR-006, BAR-007, INPUT-002, KBD-008, KBD-010, PORT-005,
+    // XWL-001, XWL-002 and XWL-004.
     // i3-only checks: COMP-001, COMP-003, COMP-004, INPUT-001, INPUT-003,
-    // BAR-001, DISP-005, DISP-011, CFG-003 and KBD-007. XWL-003 runs in both.
+    // BAR-001, CAP-004, DISP-005, DISP-011, CFG-003 and KBD-007.
+    // CAP-001 to CAP-003, DISP-012 and XWL-003 run in both.
     // LOOK-006 concerns GNOME.
-    for (session, count) in [("i3", 128), ("sway", 134)] {
+    for (session, count) in [("i3", 132), ("sway", 138)] {
         let out = doctor(&["--json", "check", "--root", root, "--session", session]);
         let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
         assert_eq!(json["checks"].as_array().unwrap().len(), count, "{session}");
@@ -574,6 +580,10 @@ fn link_loops_fail_only_the_checks_that_need_the_file() {
             "APT-005",
             "APT-009",
             "APT-011",
+            "CAP-001",
+            "CAP-002",
+            "CAP-003",
+            "CAP-004",
             "COMP-001",
             "COMP-002",
             "COMP-003",
@@ -606,6 +616,7 @@ fn link_loops_fail_only_the_checks_that_need_the_file() {
             "PORT-001",
             "PORT-003",
             "PORT-004",
+            "PORT-005",
             "SES-001",
             "SES-002",
             "SES-003",
@@ -624,7 +635,7 @@ fn link_loops_fail_only_the_checks_that_need_the_file() {
             "SES-020"
         ]
     );
-    assert_eq!(json["checks"].as_array().unwrap().len(), 145);
+    assert_eq!(json["checks"].as_array().unwrap().len(), 150);
     assert_eq!(json["findings"][0]["id"], "APT-002");
 }
 
