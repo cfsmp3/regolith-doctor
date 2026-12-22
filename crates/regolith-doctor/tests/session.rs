@@ -10,6 +10,9 @@ mod input;
 #[path = "session/input_methods.rs"]
 mod input_methods;
 
+#[path = "session/notifications.rs"]
+mod notifications;
+
 #[path = "session/xwayland.rs"]
 mod xwayland;
 
@@ -65,8 +68,18 @@ impl Tree {
             )
             .file("/usr/share/gnome-session/sessions/regolith-x11.session", "")
             .file("/usr/share/gnome-session/sessions/regolith-wayland.session", "")
-            .file("/etc/regolith/i3/config", "")
-            .file("/etc/regolith/sway/config", "")
+            .file(
+                "/etc/regolith/common.conf",
+                "bar {\n}\nbindsym Mod4+d exec ilia -p apps\nbindsym Mod4+Return exec xterm\n",
+            )
+            .file(
+                "/etc/regolith/i3/config",
+                "include ../common.conf\ninclude /usr/share/regolith/common/config.d/82_rofication*\ninclude /usr/share/regolith/i3/config.d/82_rofication*\nexec picom --backend xrender\n",
+            )
+            .file(
+                "/etc/regolith/sway/config",
+                "include ../common.conf\ninclude /usr/share/regolith/common/config.d/82_rofication*\n",
+            )
             .file("/usr/share/regolith/sway/config.d/85_polkit", "exec mate-polkit\n")
             .file(
                 "/usr/share/regolith/common/config.d/82_rofication-ilia",
@@ -120,6 +133,8 @@ impl Tree {
             "/usr/bin/picom",
             "/usr/bin/mate-polkit",
             "/usr/bin/rofication-daemon",
+            "/usr/bin/ilia",
+            "/usr/bin/xterm",
             "/usr/libexec/gnome-flashback-polkit",
         ] {
             tree.program(program);
@@ -390,6 +405,9 @@ fn check_reports_checks_that_need_the_newer_session_layout() {
         "LNCH-004",
         "LNCH-005",
         "NOTIF-001",
+        "NOTIF-003",
+        "NOTIF-004",
+        "NOTIF-005",
         "PORT-001",
         "PORT-003",
         "PORT-004",
@@ -2300,7 +2318,7 @@ fn a_users_portals_conf_ahead_of_regoliths_replaces_its_choices() {
 fn another_notification_daemon_from_a_service_file_or_autostart() {
     let tree = Tree::new("notif-others");
     let service = "/usr/share/dbus-1/services/org.knopwob.dunst.service";
-    tree.file(
+    tree.program("/usr/bin/dunst").file(
         service,
         "[D-BUS Service]\nName=org.freedesktop.Notifications\nExec=/usr/bin/dunst\n",
     );

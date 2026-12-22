@@ -18,6 +18,7 @@ mod glx;
 mod input;
 pub(crate) mod input_methods;
 mod launch;
+mod notification_queue;
 mod notify;
 mod portals;
 mod services;
@@ -190,6 +191,12 @@ session_checks! {
     /// NOTIF-001: another notification daemon, or none. See
     /// `docs/checks/NOTIF-001.md`.
     NotificationDaemon = Notif 1, BOTH, Guided, "Another notification daemon takes the notifications", notify::daemon, modern: true, fixes: notify::daemon_fixes;
+    /// NOTIF-003: candidate daemons incompatible with the session.
+    NotificationCompatibility = Notif 3, BOTH, ReportOnly, "No notification daemon can run in the session", notify::compatibility, modern: true;
+    /// NOTIF-004: saved Rofication entries that cannot be loaded.
+    NotificationQueue = Notif 4, BOTH, Auto, "Rofication cannot load its saved notifications", notification_queue::run, modern: true, fixes: notification_queue::fixes;
+    /// NOTIF-005: consumers read Rofication while another daemon owns the name.
+    NotificationConsumers = Notif 5, BOTH, ReportOnly, "Notification consumers point at the wrong daemon", notify::consumers, modern: true;
     /// PORT-001: portal configuration picks an absent backend. See
     /// `docs/checks/PORT-001.md`.
     PortalBackend = Port 1, BOTH, Guided, "Portal configuration picks a backend that is not installed", portals::backends, modern: true;
@@ -461,6 +468,9 @@ mod tests {
                 "COMP-002",
                 "COMP-003",
                 "NOTIF-001",
+                "NOTIF-003",
+                "NOTIF-004",
+                "NOTIF-005",
                 "PORT-001",
                 "PORT-003",
                 "PORT-004",

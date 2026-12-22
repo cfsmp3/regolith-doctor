@@ -63,20 +63,36 @@ pub fn service(fs: &RootFs, path: &str) -> Result<Option<Service>, FsError> {
 /// `/usr/local/share/dbus-1/services` and `/usr/share/dbus-1/services`;
 /// for each file name the first directory wins. Sorted by path.
 pub fn services(inputs: &Inputs) -> Result<Vec<Service>, FsError> {
-    let mut by_name: BTreeMap<String, String> = BTreeMap::new();
-    for dir in &dirs(inputs) {
-        for name in inputs.fs.read_dir(dir)? {
-            if name.ends_with(".service") && !by_name.contains_key(&name) {
-                by_name.insert(name.clone(), super::join(dir, &name));
-            }
-        }
-    }
     let mut out = Vec::new();
-    for path in by_name.into_values() {
+    for (_, path) in service_paths(inputs)?.into_values() {
         out.extend(service(&inputs.fs, &path)?);
     }
     out.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(out)
+}
+
+/// The selected services in directory priority and then in file-name order.
+pub(super) fn services_in_priority_order(inputs: &Inputs) -> Result<Vec<Service>, FsError> {
+    let mut paths: Vec<_> = service_paths(inputs)?.into_values().collect();
+    paths.sort_unstable();
+    let mut out = Vec::new();
+    for (_, path) in paths {
+        out.extend(service(&inputs.fs, &path)?);
+    }
+    Ok(out)
+}
+
+fn service_paths(inputs: &Inputs) -> Result<BTreeMap<String, (usize, String)>, FsError> {
+    let mut by_name = BTreeMap::new();
+    for (priority, dir) in dirs(inputs).iter().enumerate() {
+        for name in inputs.fs.read_dir(dir)? {
+            if name.ends_with(".service") && !by_name.contains_key(&name) {
+                let path = super::join(dir, &name);
+                by_name.insert(name, (priority, path));
+            }
+        }
+    }
+    Ok(by_name)
 }
 
 /// The well-known name of the notification service.
@@ -87,6 +103,30 @@ mod tests {
     use super::*;
 
     use super::super::tests::{read_inputs, sway_tree};
+
+    #[test]
+    fn selected_services_keep_path_order_for_callers_outside_activation() {
+        let tree = sway_tree();
+        let user = "/var/home/u/.local/share/dbus-1/services/n.service";
+        let local = "/usr/local/share/dbus-1/services/local.service";
+        let shipped = "/usr/share/dbus-1/services/n.service";
+        let entry = "[D-BUS Service]\nName=org.freedesktop.Notifications\nExec=dunst\n";
+        tree.file(user, entry)
+            .file(local, entry)
+            .file(shipped, entry);
+        let inputs = read_inputs(&tree, Some("/var/home/u"), None);
+        let paths = |services: Vec<Service>| {
+            services
+                .into_iter()
+                .map(|service| service.path)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(paths(services(&inputs).unwrap()), [local, user]);
+        assert_eq!(
+            paths(services_in_priority_order(&inputs).unwrap()),
+            [user, local]
+        );
+    }
 
     #[test]
     fn services_by_file_name_the_first_directory_winning() {

@@ -50,6 +50,8 @@ pub enum ChangeKind {
     /// The archive keyring's bytes are replaced by the keyring the doctor
     /// carries ([`Edit::Replace`]).
     KeyringReplaced,
+    /// The invalid entries of a saved notification queue are dropped.
+    NotificationQueueReplaced,
 }
 
 impl ChangeKind {
@@ -58,6 +60,7 @@ impl ChangeKind {
         match self {
             ChangeKind::Move => "move",
             ChangeKind::KeyringReplaced => "keyring-replaced",
+            ChangeKind::NotificationQueueReplaced => "notification-queue-replaced",
         }
     }
 }

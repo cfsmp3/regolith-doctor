@@ -29,6 +29,7 @@ pub mod program;
 mod programs;
 pub(crate) mod scripts;
 
+pub(crate) use programs::guard_allows;
 pub(crate) use programs::substitute;
 #[cfg(test)]
 mod tests;

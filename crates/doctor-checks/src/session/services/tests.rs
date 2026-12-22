@@ -89,6 +89,21 @@ fn night_light_checks_the_setting_and_displayd_version() {
 }
 
 #[test]
+fn night_light_does_not_infer_a_path_for_a_relocatable_schema() {
+    let tree = regolith(&package("regolith-displayd", "0.6.0~rc1"));
+    tree.file("/usr/share/glib-2.0/schemas/gschemas.compiled", "")
+        .file(
+            "/usr/share/glib-2.0/schemas/color.gschema.xml",
+            r#"<schemalist>
+  <schema id="org.gnome.settings-daemon.plugins.color">
+    <key name="night-light-enabled" type="b"><default>true</default></key>
+  </schema>
+</schemalist>"#,
+        );
+    assert!(run(&NightLight, &tree).is_empty());
+}
+
+#[test]
 fn night_light_can_start_the_color_target_with_a_dropin() {
     let tree = regolith(&package("regolith-displayd", "0.6.0"));
     color(&tree, true);
@@ -493,6 +508,24 @@ fn network_agent_accepts_autostart_and_explains_an_inactive_replacement() {
 }
 
 #[test]
+fn network_agent_accepts_sways_deferred_startup_command() {
+    let tree = regolith("");
+    tree.link(
+        "/etc/systemd/system/multi-user.target.wants/NetworkManager.service",
+        NM,
+    )
+    .file(
+        "/etc/regolith/sway/config",
+        "exec $applet\nset $applet /usr/bin/nm-applet\n",
+    );
+    let findings = run(&NetworkAgent, &tree);
+    let [finding] = findings.as_slice() else {
+        panic!("expected only i3 to lack an agent: {findings:?}");
+    };
+    assert_eq!(finding.sessions, [Session::I3]);
+}
+
+#[test]
 fn ssh_agent_checks_the_socket_provider_named_by_the_user() {
     let tree = regolith("");
     let keyring = "/etc/xdg/autostart/gnome-keyring-ssh.desktop";
@@ -555,6 +588,19 @@ fn ssh_agent_compares_debian_wrapping_with_sway_and_flags_direct_exec() {
         .find(|finding| finding.message.contains("starts ssh-agent directly"))
         .unwrap();
     assert_file(direct, config, Some(1));
+    tree.file(GCR_UNIT, "[Socket]\nListenStream=%t/gcr/ssh\n");
+    let findings = run(&SshAgent, &tree);
+    let mismatch = findings
+        .iter()
+        .find(|finding| finding.sessions == [Session::I3, Session::Sway])
+        .unwrap();
+    assert!(mismatch.message.contains("sway has no agent"));
+    assert_file(mismatch, options, Some(2));
+    assert_file(
+        mismatch,
+        "/usr/lib/systemd/user/gnome-session@regolith-wayland.target.d",
+        None,
+    );
     tree.file(GCR_UNIT, "[Socket]\nListenStream=%t/gcr/ssh\n")
         .link(
             "/etc/systemd/user/gnome-session@regolith-wayland.target.wants/gcr-ssh-agent.socket",
@@ -652,6 +698,17 @@ fn session_service_checks_fail_when_their_input_files_cannot_be_read() {
 }
 
 #[test]
+fn ssh_agent_reports_an_unreadable_x11_wrapper() {
+    let tree = regolith("");
+    let wrapper = "/etc/X11/Xsession.d/90x11-common_ssh-agent";
+    program(&tree, "/usr/bin/ssh-agent");
+    tree.link(wrapper, wrapper);
+    let error = SshAgent.run(&context(&tree)).unwrap_err();
+    assert!(matches!(error, CheckError::Fs(_)));
+    assert!(error.to_string().contains(wrapper), "{error}");
+}
+
+#[test]
 fn ssh_agent_without_a_home_explains_where_to_add_a_dropin() {
     let tree = regolith("");
     tree.file(GCR_UNIT, "[Socket]\nListenStream=%t/gcr/ssh\n")
@@ -685,5 +742,20 @@ fn ssh_agent_uses_session_target_dropins_to_distinguish_an_absent_agent() {
     };
     assert_eq!(finding.sessions, [Session::Sway]);
     assert!(finding.message.contains("has no SSH agent"));
+    assert_file(finding, GCR_UNIT, None);
+}
+
+#[test]
+fn ssh_agent_uses_a_session_target_to_distinguish_an_absent_agent() {
+    let tree = regolith("");
+    tree.file(
+        "/etc/systemd/user/gnome-session@regolith-wayland.target",
+        "[Unit]\nDescription=Regolith sway session\n",
+    );
+    let findings = run(&SshAgent, &tree);
+    let [finding] = findings.as_slice() else {
+        panic!("expected only sway to have a missing socket: {findings:?}");
+    };
+    assert_eq!(finding.sessions, [Session::Sway]);
     assert_file(finding, GCR_UNIT, None);
 }
