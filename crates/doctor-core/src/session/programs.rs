@@ -98,6 +98,15 @@ pub struct PartialExec {
     /// The program, variables replaced (a `set_from_resource` variable by
     /// its default).
     pub program: String,
+    /// The expanded command with its arguments.
+    pub command: String,
+}
+
+/// Whether an installed partial's name identifies a polkit agent.
+pub fn polkit_partial(path: &str) -> bool {
+    path.rsplit('/')
+        .next()
+        .is_some_and(|name| name.contains("polkit"))
 }
 
 /// The programs the installed partials of a window manager start: the
@@ -144,6 +153,7 @@ pub fn partial_execs(fs: &RootFs, wm: &str) -> Result<Vec<PartialExec>, FsError>
                                 path: path.clone(),
                                 line: index as u32 + 1,
                                 program: program.to_owned(),
+                                command: part.trim().to_owned(),
                             });
                         }
                     }

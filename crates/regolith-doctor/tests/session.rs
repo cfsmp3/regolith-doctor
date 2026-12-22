@@ -8,6 +8,9 @@ use std::process::{Command, Output};
 #[path = "session/input.rs"]
 mod input;
 
+#[path = "session/xwayland.rs"]
+mod xwayland;
+
 /// A system tree with both Regolith sessions installed, removed on drop.
 struct Tree(PathBuf);
 
@@ -390,6 +393,9 @@ fn check_reports_checks_that_need_the_newer_session_layout() {
         "SES-009",
         "SES-013",
         "SES-016",
+        "XWL-001",
+        "XWL-002",
+        "XWL-003",
     ];
     assert_eq!(skipped, expected);
     assert!(

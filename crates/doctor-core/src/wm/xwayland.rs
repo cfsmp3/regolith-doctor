@@ -1,0 +1,363 @@
+//! sway's startup mode and the deferred command that activates XSETTINGS.
+
+use super::lines::{first_word, split_args, strip_quotes};
+use super::{Config, Origin, base_name, without_exec_prefixes};
+
+/// The resource read by the shipped sway integration.
+pub const MODE_RESOURCE: &str = "wm.xwayland.mode";
+/// The default value of that resource in the integration.
+pub const DEFAULT_RESOURCE_MODE: &str = "force";
+
+const READY_TARGET: &str = "gnome-session-x11-services-ready.target";
+const X11_PROGRAMS: &[&str] = &[
+    "xdotool",
+    "wmctrl",
+    "xclip",
+    "xsel",
+    "xbindkeys",
+    "sxhkd",
+    "dmenu",
+    "stalonetray",
+    "trayer",
+];
+
+/// How sway starts XWayland.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    /// Start XWayland with sway.
+    Immediate,
+    /// Start XWayland when an X11 application connects.
+    Lazy,
+    /// X11 applications cannot start.
+    Disabled,
+}
+
+impl Mode {
+    fn from_argument(argument: Option<&str>) -> Self {
+        match argument.map(str::to_ascii_lowercase).as_deref() {
+            None | Some("1" | "yes" | "on" | "true" | "enable" | "enabled" | "active") => {
+                Self::Lazy
+            }
+            _ if argument == Some("force") => Self::Immediate,
+            _ => Self::Disabled,
+        }
+    }
+}
+
+/// The settings activation command and whether it can start gsd-xsettings.
+#[derive(Debug)]
+pub struct Guard {
+    /// The startup line.
+    pub origin: Origin,
+    /// Whether the command's test matches and XWayland supplies DISPLAY.
+    pub passes: bool,
+}
+
+/// XWayland in a sway configuration as it will be at the next login.
+#[derive(Debug)]
+pub struct Xwayland {
+    /// The mode decided while sway reads its configuration.
+    pub mode: Mode,
+    /// The expanded argument of the deciding statement, if any.
+    pub argument: Option<String>,
+    /// The resource or statement that decided the mode.
+    pub origin: Option<Origin>,
+    /// The activation command, preferring one that can run.
+    pub guard: Option<Guard>,
+}
+
+impl Xwayland {
+    /// Reads the already expanded sway configuration.
+    pub fn read(config: &Config) -> Self {
+        let statement = config
+            .statements
+            .iter()
+            .rfind(|s| s.keyword == "xwayland" && !s.in_block && !s.opens);
+        let argument = statement.map(|s| strip_quotes(first_word(&s.text).1.trim()).to_owned());
+        let mode = Mode::from_argument(argument.as_deref());
+        let origin = statement.map(|s| {
+            let rest = first_word(&s.text).1;
+            let start = s.text.len() - rest.len();
+            s.substitutions
+                .iter()
+                .filter(|sub| sub.span.end > start)
+                .filter_map(|sub| config.variables[sub.definition].resource.as_ref())
+                .filter(|resource| resource.key == MODE_RESOURCE)
+                .find_map(|resource| resource.source.clone())
+                .unwrap_or_else(|| config.origin(s.file, s.line))
+        });
+        let mut guards = config.startup.iter().filter_map(|startup| {
+            guard_test(&startup.command).map(|matches| Guard {
+                origin: config.origin(startup.file, startup.line),
+                passes: matches && mode != Mode::Disabled,
+            })
+        });
+        let guard = guards
+            .clone()
+            .find(|guard| guard.passes)
+            .or_else(|| guards.next_back());
+        Xwayland {
+            mode,
+            argument,
+            origin,
+            guard,
+        }
+    }
+
+    /// Whether the startup configuration activates gsd-xsettings.
+    pub fn serves_settings(&self) -> bool {
+        self.guard.as_ref().is_some_and(|guard| guard.passes)
+    }
+}
+
+fn guard_test(command: &str) -> Option<bool> {
+    let words = shell_words(command);
+    if !words.iter().any(|word| strip_quotes(word) == READY_TARGET) {
+        return None;
+    }
+    let words = words.strip_prefix(&["--no-startup-id"]).unwrap_or(&words);
+    Some(match words {
+        ["[", word, "=", "force", "]", ..] => strip_quotes(word) == "force",
+        _ => true,
+    })
+}
+
+// Shell control operators separate words even without surrounding spaces.
+fn shell_words(command: &str) -> Vec<&str> {
+    let mut words = Vec::new();
+    let mut start = None;
+    let mut quote = None;
+    let mut chars = command.char_indices();
+    while let Some((index, c)) = chars.next() {
+        match (quote, c) {
+            (None, ' ' | '\t' | '\n' | ';' | '&' | '|' | '(' | ')' | '<' | '>') => {
+                if let Some(start) = start.take() {
+                    words.push(&command[start..index]);
+                }
+            }
+            (None, '\'' | '"') => {
+                start.get_or_insert(index);
+                quote = Some(c);
+            }
+            (Some(q), c) if q == c => quote = None,
+            (quote, '\\') if quote != Some('\'') => {
+                start.get_or_insert(index);
+                chars.next();
+            }
+            _ => {
+                start.get_or_insert(index);
+            }
+        }
+    }
+    if let Some(start) = start {
+        words.push(&command[start..]);
+    }
+    words
+}
+
+fn assignment(word: &str) -> bool {
+    let Some((name, _)) = word.split_once('=') else {
+        return false;
+    };
+    let mut bytes = name.bytes();
+    bytes
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == b'_')
+        && bytes.all(|c| c.is_ascii_alphanumeric() || c == b'_')
+}
+
+fn x11_assignment(word: &str) -> bool {
+    let Some((name, value)) = word.split_once('=') else {
+        return false;
+    };
+    matches!(
+        (name, strip_quotes(value)),
+        ("GDK_BACKEND" | "SDL_VIDEODRIVER", "x11") | ("QT_QPA_PLATFORM", "xcb")
+    )
+}
+
+fn env_assignments_force<'a>(mut words: impl Iterator<Item = &'a str>) -> bool {
+    words.next().is_some_and(|word| base_name(word) == "env")
+        && words
+            .take_while(|word| assignment(word))
+            .any(x11_assignment)
+}
+
+/// Whether the assignments in the leading `env` force an X11 backend.
+pub fn env_forces_x11(command: &str) -> bool {
+    let words = split_args(command);
+    env_assignments_force(words.iter().map(|word| strip_quotes(word)))
+}
+
+/// The normalized program and whether this command needs X11.
+pub fn command_needing_x11(command: &str) -> Option<String> {
+    let words: Vec<_> = split_args(command)
+        .iter()
+        .map(|word| strip_quotes(word).to_owned())
+        .collect();
+    let rest = if words.first().is_some_and(|word| word == "--no-startup-id") {
+        &words[1..]
+    } else {
+        &words
+    };
+    let prefix = rest.iter().take_while(|word| assignment(word)).count();
+    let forced = rest[..prefix].iter().any(|word| x11_assignment(word))
+        || env_assignments_force(rest[prefix..].iter().map(String::as_str));
+    let [program, arguments @ ..] = without_exec_prefixes(&rest[prefix..]) else {
+        return None;
+    };
+    let ozone = arguments.iter().any(|word| word == "--ozone-platform=x11")
+        || arguments
+            .windows(2)
+            .any(|pair| pair[0] == "--ozone-platform" && pair[1] == "x11");
+    (forced || ozone || X11_PROGRAMS.contains(&base_name(program))).then(|| program.clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testutil::TempTree;
+    use crate::{RootFs, Session, wm::World};
+
+    #[test]
+    fn parses_mode_words() {
+        assert_eq!(Mode::from_argument(None), Mode::Lazy);
+        assert_eq!(Mode::from_argument(Some("force")), Mode::Immediate);
+        for word in ["1", "yes", "on", "true", "enable", "enabled", "active"] {
+            assert_eq!(Mode::from_argument(Some(word)), Mode::Lazy, "{word}");
+            assert_eq!(
+                Mode::from_argument(Some(&word.to_ascii_uppercase())),
+                Mode::Lazy,
+                "{word}"
+            );
+        }
+        for word in ["disable", "toggle", "Force", "lazy", "typo", ""] {
+            assert_eq!(Mode::from_argument(Some(word)), Mode::Disabled, "{word}");
+        }
+    }
+
+    #[test]
+    fn tests_only_the_opening_force_comparison_and_exact_target() {
+        for (test, passes) in [
+            ("", true),
+            ("[ \"force\" = force ] && ", true),
+            ("[ \"Force\" = force ] && ", false),
+            ("[ \"\" = force ] && ", false),
+        ] {
+            let command = format!("{test}systemctl --user start {READY_TARGET}");
+            assert_eq!(guard_test(&command), Some(passes), "{command}");
+        }
+        assert_eq!(
+            guard_test(&format!("systemctl start {READY_TARGET}.extra")),
+            None
+        );
+        assert_eq!(
+            guard_test(&format!("echo \"contains {READY_TARGET} in one word\"")),
+            None
+        );
+        assert_eq!(
+            guard_test(&format!(
+                "--no-startup-id [ \"enable\" = force ]&&systemctl start {READY_TARGET};true"
+            )),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn shell_words_keep_escaped_spaces_and_drop_trailing_operators() {
+        assert_eq!(
+            shell_words(r#"printf a\ b "c\ d";"#),
+            ["printf", r"a\ b", r#""c\ d""#]
+        );
+    }
+
+    #[test]
+    fn keeps_the_modes_early_origin_and_expands_the_guard_late() {
+        let t = TempTree::new();
+        let root = "/etc/regolith/sway/config";
+        let resource = "/home/user/.Xresources";
+        let fs = RootFs::new(t.root()).unwrap();
+        let world = World::read(&fs, Some("/home/user"));
+        let read = || Xwayland::read(&world.config_from(&fs, Session::Sway, root));
+        t.file(resource, "wm.xwayland.mode: force\n");
+        let config = format!(
+            "set_from_resource $mode wm.xwayland.mode force\nxwayland $mode\n\
+            exec_always [ \"$mode\" = force ] && systemctl start {READY_TARGET}\nset $mode enable\n"
+        );
+        t.file(root, &config);
+        let state = read();
+        assert_eq!(state.mode, Mode::Immediate);
+        assert_eq!(
+            state.origin,
+            Some(Origin {
+                path: resource.into(),
+                line: 1
+            })
+        );
+        assert_eq!(state.guard.as_ref().unwrap().origin.line, 3);
+        assert!(!state.serves_settings());
+
+        t.file(root, format!("{config}xwayland disable\n"));
+        let state = read();
+        assert_eq!(state.mode, Mode::Disabled);
+        assert_eq!(
+            state.origin,
+            Some(Origin {
+                path: root.into(),
+                line: 5
+            })
+        );
+
+        t.file(root, format!("exec systemctl start {READY_TARGET}\n"));
+        let state = read();
+        assert_eq!(state.mode, Mode::Lazy);
+        assert_eq!(state.origin, None);
+        assert!(state.serves_settings());
+
+        t.file(
+            root,
+            format!("xwayland\nexec systemctl start {READY_TARGET}\n"),
+        );
+        let state = read();
+        assert_eq!(state.mode, Mode::Disabled);
+        assert_eq!(state.argument.as_deref(), Some(""));
+        assert!(!state.serves_settings());
+    }
+
+    #[test]
+    fn matches_backend_words_and_normalized_x11_programs() {
+        for (command, name) in [
+            ("--no-startup-id env GDK_BACKEND=x11 app", "app"),
+            ("QT_QPA_PLATFORM=\"xcb\" app", "app"),
+            ("env X=1 SDL_VIDEODRIVER=x11 app", "app"),
+            ("app --ozone-platform=x11", "app"),
+            ("app --ozone-platform x11", "app"),
+            (
+                "env X=1 systemd-run --user --scope /usr/bin/xdotool",
+                "/usr/bin/xdotool",
+            ),
+            ("env GDK_BACKEND=x11 xclip", "xclip"),
+        ] {
+            assert_eq!(
+                command_needing_x11(command).as_deref(),
+                Some(name),
+                "{command}"
+            );
+        }
+        for command in [
+            "dmenu_run",
+            "xinput",
+            "xrandr",
+            "app GDK_BACKEND=x11",
+            "app --ozone-platform=wayland",
+            "sh -c 'app --ozone-platform=x11'",
+            "env GDK_BACKEND=x11",
+        ] {
+            assert_eq!(command_needing_x11(command), None, "{command}");
+        }
+        assert!(env_forces_x11("env QT_QPA_PLATFORM=xcb agent"));
+        assert!(!env_forces_x11("QT_QPA_PLATFORM=xcb agent"));
+        assert!(!env_forces_x11("env agent --ozone-platform=x11"));
+        assert!(!x11_assignment("GDK_BACKEND"));
+    }
+}

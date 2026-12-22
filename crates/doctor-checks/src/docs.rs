@@ -143,6 +143,10 @@ docs![
     "XRES-007",
     "XRES-008",
     "XRES-009",
+    "XWL-001",
+    "XWL-002",
+    "XWL-003",
+    "XWL-004",
 ];
 
 /// The markdown documentation of a check, if it is catalogued.
@@ -231,6 +235,6 @@ mod tests {
         sorted.sort_unstable();
         sorted.dedup();
         assert_eq!(ids, sorted);
-        assert_eq!(ids.len(), 129);
+        assert_eq!(ids.len(), 133);
     }
 }

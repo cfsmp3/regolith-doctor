@@ -369,21 +369,26 @@ pub(super) fn polkit(world: &World) -> Result<Vec<Finding>, CheckError> {
             }
             SessionType::Wayland => {
                 let path = model.wm_path();
+                let xwayland = super::xwayland::effective(world);
                 let mut partial_evidence = None;
+                let mut disabled_agents = Vec::new();
                 let mut ok = false;
                 for exec in programs::partial_execs(fs, model.spec.wm)? {
-                    if !exec
-                        .path
-                        .rsplit('/')
-                        .next()
-                        .unwrap_or_default()
-                        .contains("polkit")
-                    {
+                    if !programs::polkit_partial(&exec.path) {
                         continue;
                     }
                     partial_evidence.get_or_insert_with(|| at(&exec.path, Some(exec.line)));
                     if programs::resolve(fs, &exec.program, path.as_deref())?.may_exist() {
-                        ok = true;
+                        if xwayland.mode == doctor_core::wm::xwayland::Mode::Disabled
+                            && doctor_core::wm::xwayland::env_forces_x11(&exec.command)
+                        {
+                            let evidence = at(&exec.path, Some(exec.line));
+                            if !disabled_agents.contains(&evidence) {
+                                disabled_agents.push(evidence);
+                            }
+                        } else {
+                            ok = true;
+                        }
                     }
                 }
                 let started_agent = autostart
@@ -394,15 +399,32 @@ pub(super) fn polkit(world: &World) -> Result<Vec<Finding>, CheckError> {
                     .filter_map(|item| item.winner.as_ref()?.program())
                     .any(|p| POLKIT_AGENTS.contains(&p.rsplit('/').next().unwrap_or_default()));
                 if !ok && !started_agent {
-                    let evidence = partial_evidence.unwrap_or_else(|| {
-                        Evidence::file("/usr/share/regolith/sway/config.d/85_polkit")
-                    });
+                    let (message, evidence) = if disabled_agents.is_empty() {
+                        let evidence = partial_evidence.unwrap_or_else(|| {
+                            Evidence::file("/usr/share/regolith/sway/config.d/85_polkit")
+                        });
+                        (
+                            "The sway session has no polkit agent: no installed polkit partial starts a program that exists, and no autostart entry starts one, so administrative actions never ask for a password",
+                            vec![evidence],
+                        )
+                    } else {
+                        let evidence = xwayland
+                            .origin
+                            .iter()
+                            .map(|origin| at(&origin.path, Some(origin.line)))
+                            .chain(disabled_agents)
+                            .collect();
+                        (
+                            "The sway session has no polkit agent: its polkit partial forces an X11 backend while XWayland is disabled, so administrative actions never ask for a password",
+                            evidence,
+                        )
+                    };
                     out.push(finding(
                         PolkitAgent::ID,
                         Severity::Error,
                         &[session],
-                        "The sway session has no polkit agent: no installed polkit partial starts a program that exists, and no autostart entry starts one, so administrative actions never ask for a password".to_owned(),
-                        vec![evidence],
+                        message.to_owned(),
+                        evidence,
                         PolkitAgent::FIX_CLASS,
                         format!(
                             "Install regolith-sway-polkit and the agent it starts: `{}`.",
