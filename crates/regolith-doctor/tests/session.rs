@@ -5,6 +5,8 @@ use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::PathBuf;
 use std::process::{Command, Output};
 
+#[path = "session/audio.rs"]
+mod audio;
 #[path = "session/capture.rs"]
 mod capture;
 #[path = "session/input.rs"]

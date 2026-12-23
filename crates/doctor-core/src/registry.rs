@@ -93,18 +93,20 @@ pub struct CheckRun {
 }
 
 impl CheckRun {
-    /// Loads the model once for this run and returns the saved value thereafter.
+    /// Loads the model once for this run and returns the saved value
+    /// thereafter. The value is mutable, so that a model can fill in parts
+    /// that only some checks need the first time one asks for them.
     pub fn model<T: 'static>(
         &mut self,
         load: impl FnOnce() -> Result<T, CheckError>,
-    ) -> Result<&T, CheckError> {
+    ) -> Result<&mut T, CheckError> {
         use std::collections::hash_map::Entry;
 
         let model = match self.models.entry(TypeId::of::<T>()) {
             Entry::Occupied(entry) => entry.into_mut(),
             Entry::Vacant(entry) => entry.insert(Box::new(load()?)),
         };
-        Ok(model.downcast_ref().expect("model stored by its type"))
+        Ok(model.downcast_mut().expect("model stored by its type"))
     }
 }
 

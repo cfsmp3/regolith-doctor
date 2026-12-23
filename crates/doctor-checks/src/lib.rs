@@ -11,6 +11,7 @@
 //! and `keyboard` commands what they show.
 
 pub mod apt;
+mod audio;
 pub mod bar;
 mod compositor_exec;
 pub mod data;
@@ -45,6 +46,7 @@ pub fn registry() -> Registry {
     registry.register(Box::new(env::UnsupportedPlatform));
     for check in apt::checks()
         .into_iter()
+        .chain(audio::checks())
         .chain(dnf::checks())
         .chain(pkg::checks())
         .chain(settings::checks())

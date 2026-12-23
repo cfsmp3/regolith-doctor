@@ -15,6 +15,8 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 pub enum Area {
     /// Apt sources and keys.
     Apt,
+    /// Audio servers and clients.
+    Aud,
     /// Status bars and their blocks.
     Bar,
     /// Screenshot capture and its settings.
@@ -55,8 +57,9 @@ pub enum Area {
 
 impl Area {
     /// Every area, in sort order.
-    pub const ALL: [Area; 19] = [
+    pub const ALL: [Area; 20] = [
         Area::Apt,
+        Area::Aud,
         Area::Bar,
         Area::Cap,
         Area::Cfg,
@@ -81,6 +84,7 @@ impl Area {
     pub const fn code(self) -> &'static str {
         match self {
             Area::Apt => "APT",
+            Area::Aud => "AUD",
             Area::Bar => "BAR",
             Area::Cap => "CAP",
             Area::Cfg => "CFG",

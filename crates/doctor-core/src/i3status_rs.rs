@@ -211,6 +211,26 @@ pub struct StatusConfig {
 }
 
 impl StatusConfig {
+    /// Reads the block declarations in the selected file. Other diagnostics
+    /// can use these settings independently of theme and icon availability.
+    pub fn declared_blocks(
+        fs: &RootFs,
+        name: &str,
+        home: Option<&str>,
+    ) -> Result<Vec<Block>, FsError> {
+        let Some(path) = find(fs, name, None, home)? else {
+            return Ok(Vec::new());
+        };
+        let Some(text) = read_text(fs, &path)? else {
+            return Ok(Vec::new());
+        };
+        let judge = Judge {
+            path: &path,
+            text: text.trim_end(),
+        };
+        Ok(parse_blocks(&judge, false).unwrap_or_default())
+    }
+
     /// Locates and judges the configuration `name`.
     pub fn load(fs: &RootFs, name: &str, home: Option<&str>) -> Result<StatusConfig, FsError> {
         let mut config = StatusConfig {
@@ -336,10 +356,11 @@ fn judge(
             _ => {}
         }
     }
-    let entries = match judge.parse::<Blocks>() {
-        Ok(blocks) => blocks.block,
-        Err(refusal) => return Ok(Err(refusal)),
-    };
+    Ok(parse_blocks(&judge, true))
+}
+
+fn parse_blocks(judge: &Judge<'_>, known_only: bool) -> Result<Vec<Block>, Refusal> {
+    let entries = judge.parse::<Blocks>()?.block;
     let mut blocks = Vec::new();
     for (index, entry) in entries.into_iter().enumerate() {
         let header = entry.span().start;
@@ -355,30 +376,24 @@ fn judge(
             }
         }
         let Some(name) = name else {
-            return Ok(Err(
-                judge.refuse(Some(header), "missing field `block`".into())
-            ));
+            return Err(judge.refuse(Some(header), "missing field `block`".into()));
         };
         let start = name.span().start;
         let Some(block) = name.get_ref().as_str() else {
-            return Ok(Err(
-                judge.refuse(Some(start), "block must be a string".into())
-            ));
+            return Err(judge.refuse(Some(start), "block must be a string".into()));
         };
-        if !is_block_name(block) {
-            return Ok(Err(
-                judge.refuse(Some(start), format!("unknown block '{block}'"))
-            ));
+        if known_only && !is_block_name(block) {
+            return Err(judge.refuse(Some(start), format!("unknown block '{block}'")));
         }
         blocks.push(Block {
             block: block.to_owned(),
             index,
-            line: line_of(text, header.min(start)),
+            line: line_of(judge.text, header.min(start)),
             settings,
             spans,
         });
     }
-    Ok(Ok(blocks))
+    Ok(blocks)
 }
 
 /// Checks the `theme` or `icons` table (`what`) and finds the file it
@@ -449,6 +464,32 @@ fn look_up(
 mod tests {
     use super::*;
     use crate::testutil::TempTree;
+
+    #[test]
+    fn block_declarations_do_not_need_the_theme_or_icons() {
+        let tree = TempTree::new();
+        let fs = RootFs::new(tree.root()).unwrap();
+        let path = "/etc/i3status/config.toml";
+        assert!(
+            StatusConfig::declared_blocks(&fs, path, None)
+                .unwrap()
+                .is_empty()
+        );
+        tree.file(path, [0xff]);
+        assert!(
+            StatusConfig::declared_blocks(&fs, path, None)
+                .unwrap()
+                .is_empty()
+        );
+        tree.file(
+            path,
+            "[theme]\ntheme = 'missing'\n[icons]\nicons = 'missing'\n[[block]]\nblock = 'sound'\ndriver = 'pulseaudio'\n",
+        );
+        let blocks = StatusConfig::declared_blocks(&fs, path, None).unwrap();
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0].block, "sound");
+        assert_eq!(blocks[0].string("driver"), Some("pulseaudio"));
+    }
 
     #[test]
     fn names_are_searched_like_i3status_rs() {
