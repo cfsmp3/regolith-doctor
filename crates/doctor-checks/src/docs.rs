@@ -25,6 +25,11 @@ docs![
     "APT-009",
     "APT-010",
     "APT-011",
+    "AUD-001",
+    "AUD-002",
+    "AUD-003",
+    "AUD-004",
+    "AUD-005",
     "BAR-001",
     "BAR-002",
     "BAR-003",
@@ -257,6 +262,6 @@ mod tests {
         sorted.sort_unstable();
         sorted.dedup();
         assert_eq!(ids, sorted);
-        assert_eq!(ids.len(), 155);
+        assert_eq!(ids.len(), 160);
     }
 }

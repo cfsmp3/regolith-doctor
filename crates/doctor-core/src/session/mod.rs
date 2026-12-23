@@ -288,6 +288,8 @@ pub struct Inputs {
     /// The user's passwd entry: the one named by `--user`, else the first
     /// whose home directory is the home.
     pub user: Option<User>,
+    /// The UID from the named account, or from the account with this home.
+    pub user_uid: Option<u32>,
     /// The package database ([`installed::read_database`]).
     pub packages: Vec<dpkg::Package>,
     /// Installed packages and their versions.
@@ -313,6 +315,15 @@ impl Inputs {
             }
         });
         let users = read_passwd(&cx.fs)?;
+        let user_uid = cx
+            .user
+            .as_ref()
+            .and_then(|name| users.iter().find(|u| &u.name == name))
+            .and_then(|u| u.uid)
+            .or_else(|| {
+                let home = home.as_deref()?;
+                users.iter().find(|u| u.home == home).and_then(|u| u.uid)
+            });
         let user = match &cx.user {
             Some(name) => users.iter().find(|u| &u.name == name).cloned(),
             None => home.as_ref().and_then(|home| {
@@ -337,6 +348,7 @@ impl Inputs {
             fs: cx.fs.clone(),
             home,
             user,
+            user_uid,
             packages,
             installed,
             system,

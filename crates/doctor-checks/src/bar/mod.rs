@@ -35,7 +35,7 @@ pub(crate) use programs::substitute;
 mod tests;
 mod version;
 
-use doctor_core::i3status_rs::StatusConfig;
+use doctor_core::i3status_rs::{Block, StatusConfig};
 use doctor_core::i3xrocks::{self, Bar};
 use doctor_core::resources::Resources;
 use doctor_core::{Check, CheckError, Evidence, FsError, RootFs, Session};
@@ -92,12 +92,15 @@ pub fn sway_bar(
     resources: &Resources,
     home: Option<&str>,
 ) -> Result<StatusConfig, FsError> {
+    StatusConfig::load(fs, &sway_bar_name(resources, home), home)
+}
+
+fn sway_bar_name(resources: &Resources, home: Option<&str>) -> String {
     let name = resources.value_or("wm.bar.status_config", STATUS_CONFIG);
-    let name = match (name.strip_prefix("~/"), home) {
+    match (name.strip_prefix("~/"), home) {
         (Some(rest), Some(home)) => format!("{}/{rest}", home.trim_end_matches('/')),
         _ => name.to_owned(),
-    };
-    StatusConfig::load(fs, &name, home)
+    }
 }
 
 /// Whether a bar's status command starts i3status-rs: its first word
@@ -115,7 +118,7 @@ impl Desktop<'_> {
     /// shipped bar partial and starts another bar, never runs these
     /// blocks, so they are not judged. Without a root configuration
     /// nothing tells, and the bar is judged.
-    fn i3_bar(&mut self) -> Result<Option<I3Bar>, CheckError> {
+    pub(crate) fn i3_bar(&mut self) -> Result<Option<I3Bar>, CheckError> {
         let Some(model) = i3_bar(&self.cx.fs, self.resources(Session::I3), self.home())? else {
             return Ok(None);
         };
@@ -136,6 +139,12 @@ impl Desktop<'_> {
             self.resources(Session::Sway),
             self.home(),
         )?)
+    }
+
+    pub(crate) fn sway_bar_declarations(&self) -> Result<Vec<Block>, CheckError> {
+        let home = self.home();
+        let name = sway_bar_name(self.resources(Session::Sway), home);
+        Ok(StatusConfig::declared_blocks(&self.cx.fs, &name, home)?)
     }
 
     /// Whether a `bar {}` block of the sway configuration starts

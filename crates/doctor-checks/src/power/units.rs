@@ -10,7 +10,7 @@ use doctor_core::session::programs;
 use doctor_core::{Evidence, FileKind, FsError, RootFs};
 
 /// The system directories of user units, highest priority first.
-pub(super) const SYSTEM_DIRS: [&str; 3] = [
+pub(crate) const SYSTEM_DIRS: [&str; 3] = [
     "/etc/systemd/user",
     "/usr/local/lib/systemd/user",
     "/usr/lib/systemd/user",
@@ -264,7 +264,7 @@ pub(crate) const DISABLED_SUFFIX: &str = ".disabled";
 /// The first entry of a unit name in the user-unit order, as [`find`]
 /// gives it, and whether any entry of that name is real (not masking), in
 /// one scan.
-pub(super) fn find_with_real(
+pub(crate) fn find_with_real(
     fs: &RootFs,
     home: Option<&str>,
     name: &str,
@@ -452,7 +452,7 @@ pub(crate) fn usable(
 /// Whether a `<target>.wants/<unit>` entry makes the target want the unit:
 /// the first such entry in the user-unit order must lead, inside the root,
 /// to a unit file of that name. `Err` holds the evidence when it does not.
-pub(super) fn wanted(
+pub(crate) fn wanted(
     fs: &RootFs,
     home: Option<&str>,
     target: &str,
