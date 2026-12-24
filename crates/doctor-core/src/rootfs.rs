@@ -321,6 +321,15 @@ impl RootFs {
     /// as absent.
     pub fn read_configured(&self, path: &str) -> Result<Option<Vec<u8>>, FsError> {
         let logical = Path::new(path);
+        read_resolved(logical, self.resolve_configured(logical)?)
+    }
+
+    /// Tests a configured path for existence, following links inside the root.
+    pub fn exists_configured(&self, path: &str) -> Result<bool, FsError> {
+        Ok(self.resolve_configured(Path::new(path))?.is_some())
+    }
+
+    fn resolve_configured(&self, logical: &Path) -> Result<Option<Resolved>, FsError> {
         if !logical.has_root() {
             return Ok(None);
         }
@@ -332,8 +341,7 @@ impl RootFs {
                 Component::RootDir | Component::CurDir | Component::Prefix(_) => None,
             })
             .collect();
-        let resolved = self.resolve(logical, parts)?;
-        read_resolved(logical, resolved)
+        self.resolve(logical, parts)
     }
 
     /// Names of the entries of a directory, sorted bytewise so that output

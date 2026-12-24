@@ -17,6 +17,8 @@ pub enum Area {
     Apt,
     /// Audio servers and clients.
     Aud,
+    /// Programs that start with the session.
+    Auto,
     /// Status bars and their blocks.
     Bar,
     /// Screenshot capture and its settings.
@@ -61,9 +63,10 @@ pub enum Area {
 
 impl Area {
     /// Every area, in sort order.
-    pub const ALL: [Area; 22] = [
+    pub const ALL: [Area; 23] = [
         Area::Apt,
         Area::Aud,
+        Area::Auto,
         Area::Bar,
         Area::Cap,
         Area::Cfg,
@@ -91,6 +94,7 @@ impl Area {
         match self {
             Area::Apt => "APT",
             Area::Aud => "AUD",
+            Area::Auto => "AUTO",
             Area::Bar => "BAR",
             Area::Cap => "CAP",
             Area::Cfg => "CFG",

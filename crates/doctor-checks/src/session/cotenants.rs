@@ -14,14 +14,14 @@ use super::{Cotenants, Grouped, World, finding, the_sessions};
 
 /// X11 window managers of other desktops: with one running, i3 exits with
 /// "Another window manager seems to be running".
-const WINDOW_MANAGERS: [&str; 10] = [
+pub(super) const WINDOW_MANAGERS: [&str; 10] = [
     "marco", "metacity", "xfwm4", "openbox", "kwin_x11", "kwin", "muffin", "mutter", "fluxbox",
     "icewm",
 ];
 
 /// Docks, panels and desktop-icon windows of other desktops: they reserve
 /// screen space or lie over the tiled windows.
-const DOCKS: [&str; 10] = [
+pub(super) const DOCKS: [&str; 10] = [
     "plank",
     "cairo-dock",
     "latte-dock",
@@ -35,7 +35,7 @@ const DOCKS: [&str; 10] = [
 ];
 
 /// Night-light programs that set the gamma ramp themselves.
-const NIGHT_LIGHTS: [&str; 4] = [
+pub(super) const NIGHT_LIGHTS: [&str; 4] = [
     "redshift",
     "redshift-gtk",
     "gammastep",

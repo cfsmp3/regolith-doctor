@@ -8,11 +8,13 @@
 //! finding. A finding names every session it affects, one finding per
 //! cause, and points at the line responsible.
 
+mod autostart;
 mod capture;
 mod capture_folders;
 mod compositor;
 mod cotenants;
 mod dm;
+mod duplicate_autostart;
 mod env_vars;
 #[cfg(test)]
 pub(crate) mod fixture;
@@ -35,7 +37,7 @@ use std::collections::BTreeMap;
 
 use doctor_core::fix::Proposal;
 use doctor_core::report::Skipped;
-use doctor_core::session::autostart;
+use doctor_core::session::autostart as model_autostart;
 use doctor_core::session::{Inputs, SessionModel};
 use doctor_core::{
     Area, Check, CheckError, CheckId, CheckInfo, Context, Evidence, Finding, FixClass, Judged,
@@ -119,15 +121,16 @@ macro_rules! session_checks {
             }
         )*
 
-        /// Every session check, boxed for the registry. The location
-        /// checks, which share one model per run, follow the launcher
-        /// checks.
+        /// Every session check, boxed for the registry. The autostart
+        /// checks, which share one session model per run, come first; the
+        /// location checks, which do too, follow the launcher checks.
         pub fn checks() -> Vec<Box<dyn Check>> {
             let mut checks: Vec<Box<dyn Check>> = vec![$(Box::new($name)),*];
             let launcher_end = checks.iter().position(|check| check.info().id == TerminalPaths::ID)
                 .expect("terminal launcher check") + 1;
             checks.splice(launcher_end..launcher_end, location::checks());
             checks.splice(launcher_end..launcher_end, launcher_pages::checks());
+            checks.splice(0..0, autostart::checks());
             checks
         }
     };
@@ -301,10 +304,10 @@ impl World {
     }
 
     /// Each session's autostart entries.
-    pub fn autostart(&self) -> Result<Vec<(Session, Vec<autostart::Item>)>, CheckError> {
+    pub fn autostart(&self) -> Result<Vec<(Session, Vec<model_autostart::Item>)>, CheckError> {
         self.models
             .iter()
-            .map(|m| Ok((m.spec.session, autostart::evaluate(&self.inputs, m)?)))
+            .map(|m| Ok((m.spec.session, model_autostart::evaluate(&self.inputs, m)?)))
             .collect()
     }
 }
@@ -465,6 +468,9 @@ mod tests {
         assert_eq!(
             ids,
             [
+                "AUTO-001",
+                "AUTO-002",
+                "AUTO-003",
                 "CAP-001",
                 "CAP-002",
                 "CAP-003",

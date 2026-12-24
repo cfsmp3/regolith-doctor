@@ -33,6 +33,8 @@ pub struct Entry {
 pub struct KeyFile {
     /// The first group's name.
     pub first_group: Option<String>,
+    /// The first header of the requested group, if present.
+    pub group_line: Option<u32>,
     /// The keys of `[Desktop Entry]`, or of the group `parse_group` was
     /// asked for.
     pub keys: BTreeMap<String, Entry>,
@@ -68,6 +70,9 @@ impl KeyFile {
                 };
                 if file.first_group.is_none() {
                     file.first_group = Some(name.to_owned());
+                }
+                if name == wanted && file.group_line.is_none() {
+                    file.group_line = Some(index as u32 + 1);
                 }
                 group = Some(name);
                 continue;
@@ -201,10 +206,23 @@ impl DesktopEntry {
     /// Whether GLib loads the entry; `resolves` says whether a `TryExec`
     /// program resolves.
     pub fn load(&self, resolves: &dyn Fn(&str) -> bool) -> Result<(), Refusal> {
+        self.load_types(&["Application"], resolves)
+    }
+
+    /// Checks the group, a caller's accepted types and its `TryExec` rule.
+    pub(super) fn load_types(
+        &self,
+        types: &[&str],
+        resolves: &dyn Fn(&str) -> bool,
+    ) -> Result<(), Refusal> {
         if !self.keys.valid || self.keys.first_group.as_deref() != Some("Desktop Entry") {
             return Err(Refusal::NoGroup);
         }
-        if self.keys.string("Type").as_deref() != Some("Application") {
+        if !self
+            .keys
+            .string("Type")
+            .is_some_and(|kind| types.contains(&kind.as_str()))
+        {
             return Err(Refusal::NotApplication);
         }
         if let Some(try_exec) = self.keys.string("TryExec").filter(|t| !t.is_empty()) {

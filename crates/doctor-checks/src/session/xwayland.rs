@@ -23,7 +23,7 @@ use super::{
 
 const GSD_PARTIAL: &str = "/usr/share/regolith/sway/config.d/81_gsd_integrations";
 const LOADER: &str = "/usr/lib/regolith/regolith-load-xwayland-resources";
-const MANAGERS: &[&str] = &[
+pub(super) const MANAGERS: &[&str] = &[
     "xsettingsd",
     "xfsettingsd",
     "lxsession",

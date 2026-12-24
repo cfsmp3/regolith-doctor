@@ -30,6 +30,9 @@ docs![
     "AUD-003",
     "AUD-004",
     "AUD-005",
+    "AUTO-001",
+    "AUTO-002",
+    "AUTO-003",
     "BAR-001",
     "BAR-002",
     "BAR-003",
@@ -278,6 +281,6 @@ mod tests {
         sorted.sort_unstable();
         sorted.dedup();
         assert_eq!(ids, sorted);
-        assert_eq!(ids.len(), 176);
+        assert_eq!(ids.len(), 179);
     }
 }
