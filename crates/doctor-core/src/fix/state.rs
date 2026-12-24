@@ -112,7 +112,7 @@ struct Step {
     /// For a moved file: where the transaction moved it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     destination: Option<String>,
-    /// A move or removal of the directory entry of a symbolic link.
+    /// An edit of the directory entry of a symbolic link.
     #[serde(default, skip_serializing_if = "is_false")]
     link: bool,
 }
@@ -569,6 +569,18 @@ impl State {
                 Action::Create => self.make_dirs(&step.dirs),
                 _ => Ok(()),
             };
+            if change.link && change.action == Action::Create {
+                let result =
+                    made.and_then(|()| self.host_entry(&change.path, true))
+                        .and_then(|target| {
+                            let after = change.after.as_deref().ok_or_else(|| {
+                                io::Error::other("a link creation needs a target")
+                            })?;
+                            create_link(&target, after)
+                        });
+                result.map_err(|e| (change.path.clone(), e))?;
+                continue;
+            }
             if change.link {
                 let result = self.host_entry(&change.path, true).and_then(|target| {
                     if !self.matches_before(change) {
@@ -865,6 +877,16 @@ impl State {
                 self.remove_dirs(&step.dirs);
                 continue;
             }
+            if step.link && step.action == Action::Create {
+                let target = self.host_entry(&step.path, true)?;
+                let current = link_digest(&target)?;
+                if current.is_some() && current == step.after_sha256 {
+                    fs::remove_file(&target)?;
+                    sync_parent(&target);
+                }
+                self.remove_dirs(&step.dirs);
+                continue;
+            }
             let target = self.host_entry(&step.path, step.link)?;
             let temp = temp_path(&target, &record.txid, "new");
             remove_if_exists(&temp)?;
@@ -917,6 +939,17 @@ impl State {
                 // file it removed: the file's path resolves only once they
                 // are there again. Directories that are there are kept.
                 self.make_dirs(&step.dirs)?;
+            }
+            if step.link && step.action == Action::Create {
+                let target = self.host_entry(&step.path, true)?;
+                if let Some(left) = &step.undo {
+                    if entry_absent(&target)? {
+                        let bytes =
+                            read_verified(&tx_dir.join(UNDO).join(index.to_string()), left)?;
+                        create_link(&target, &bytes)?;
+                    }
+                }
+                continue;
             }
             let target = self.host_entry(&step.path, step.link)?;
             let temp = temp_path(&target, &record.txid, "old");
@@ -1117,10 +1150,15 @@ impl State {
         for (index, step) in record.steps.iter().enumerate() {
             let backup = read_verified(&tx_dir.join(BACKUP).join(index.to_string()), &step.before);
             let removes_link = step.link && step.action == Action::Remove;
-            let target = self.host_entry(&step.path, removes_link).ok();
+            let creates_link = step.link && step.action == Action::Create;
+            let target = self
+                .host_entry(&step.path, removes_link || creates_link)
+                .ok();
             let current = target.as_deref().map(|path| {
                 if removes_link {
                     entry_absent(path).map(|absent| (!absent).then(String::new))
+                } else if creates_link {
+                    link_digest(path)
                 } else {
                     digest(path)
                 }
@@ -1144,6 +1182,9 @@ impl State {
                 (Action::Move, _) => moved_aside,
                 (Action::Edit, Some(Ok(digest))) => digest == step.after_sha256,
                 (Action::Remove, Some(Ok(digest))) => digest.is_none(),
+                (Action::Create, Some(Ok(digest))) if creates_link => {
+                    digest.is_some() && digest == step.after_sha256
+                }
                 (Action::Create, Some(Ok(digest))) => {
                     digest == step.after_sha256
                         && target.as_deref().is_some_and(|t| {
@@ -1394,6 +1435,23 @@ fn entry_absent(path: &Path) -> io::Result<bool> {
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(true),
         Err(error) => Err(error),
         Ok(_) => Ok(false),
+    }
+}
+
+/// Creates a link at a free path and flushes its directory entry.
+fn create_link(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    symlink(OsStr::from_bytes(bytes), path)?;
+    sync_parent(path);
+    Ok(())
+}
+
+/// Hashes the target of a link, distinguishing an occupied path from a free one.
+fn link_digest(path: &Path) -> io::Result<Option<String>> {
+    match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+        Ok(meta) if !meta.is_symlink() => Ok(Some(String::new())),
+        Ok(_) => Ok(Some(sha256::hex(&read_entry(path, true)?))),
     }
 }
 
@@ -2301,6 +2359,99 @@ mod tests {
         assert!(fs::symlink_metadata(tree.path(to)).is_err());
         assert_eq!(tree.path(from).read_link().unwrap(), Path::new("/dev/null"));
         assert_eq!(state.history().unwrap().0[0].state, TxState::Undone);
+    }
+
+    #[test]
+    fn an_occupied_link_destination_rolls_back_creation_and_removal() {
+        let tree = TempTree::new();
+        let mask = "/etc/mask";
+        let wants = "/etc/session.target.wants/agent.service";
+        let occupied = "/etc/occupied";
+        tree.link(mask, "/dev/null");
+        let removal = removing_link(&tree, mask);
+        let mut enabling = creation(wants, "/etc/agent.service");
+        enabling.link = true;
+        let mut conflicting = creation(occupied, "/etc/agent.service");
+        conflicting.link = true;
+        tree.file(occupied, "keep me");
+        let state = state_of(&tree);
+        let error = state
+            .commit("T1", &[], &[removal, enabling, conflicting])
+            .unwrap_err();
+        assert!(matches!(error, FixError::WriteFailed { .. }), "{error}");
+        assert_eq!(tree.path(mask).read_link().unwrap(), Path::new("/dev/null"));
+        assert!(!tree.path("/etc/session.target.wants").exists());
+        assert_eq!(fs::read_to_string(tree.path(occupied)).unwrap(), "keep me");
+        assert_eq!(state.history().unwrap().0[0].state, TxState::RolledBack);
+    }
+
+    #[test]
+    fn an_interrupted_link_undo_reinstates_the_applied_links() {
+        let tree = TempTree::new();
+        let mask = "/etc/mask";
+        let wants = "/etc/session.target.wants/agent.service";
+        tree.link(mask, "/dev/null");
+        let removal = removing_link(&tree, mask);
+        let mut enabling = creation(wants, "/etc/agent.service");
+        enabling.link = true;
+        let state = state_of(&tree);
+        state.commit("T1", &[], &[removal, enabling]).unwrap();
+        fs::remove_file(tree.path(wants)).unwrap();
+        tree.link(wants, "/etc/other.service");
+        assert!(matches!(state.undo(None), Err(FixError::Changed { .. })));
+        assert!(fs::symlink_metadata(tree.path(mask)).is_err());
+        assert_eq!(
+            tree.path(wants).read_link().unwrap(),
+            Path::new("/etc/other.service")
+        );
+        fs::remove_file(tree.path(wants)).unwrap();
+        tree.link(wants, "/etc/agent.service");
+
+        start_undo(&tree, &state, "T1");
+        fs::remove_file(tree.path(wants)).unwrap();
+        fs::remove_dir(tree.path("/etc/session.target.wants")).unwrap();
+        tree.link(mask, "/dev/null");
+
+        assert_eq!(state.recover().unwrap(), ["T1"]);
+        assert!(fs::symlink_metadata(tree.path(mask)).is_err());
+        assert_eq!(
+            tree.path(wants).read_link().unwrap(),
+            Path::new("/etc/agent.service")
+        );
+        assert_eq!(state.history().unwrap().0[0].state, TxState::Applied);
+
+        state.undo(None).unwrap();
+        assert_eq!(tree.path(mask).read_link().unwrap(), Path::new("/dev/null"));
+        assert!(!tree.path("/etc/session.target.wants").exists());
+        assert_eq!(state.history().unwrap().0[0].state, TxState::Undone);
+    }
+
+    #[test]
+    fn an_interrupted_link_undo_can_be_retried_after_access_is_restored() {
+        let tree = TempTree::new();
+        let unit_dir = "/restricted";
+        let wants = "/restricted/agent.service";
+        tree.dir(unit_dir);
+        let mut enabling = creation(wants, "/etc/agent.service");
+        enabling.link = true;
+        let state = state_of(&tree);
+        state.commit("T1", &[], &[enabling]).unwrap();
+        start_undo(&tree, &state, "T1");
+        chmod(&tree.path(unit_dir), 0o000);
+        let result = state.recover();
+        chmod(&tree.path(unit_dir), 0o755);
+        let error = result.unwrap_err();
+        assert_eq!(error.reason(), Some(Reason::RollbackFailed));
+        assert!(error.to_string().contains("Permission denied"), "{error}");
+        assert_eq!(state.history().unwrap().0[0].state, TxState::Undoing);
+        assert_eq!(state.recover().unwrap(), ["T1"]);
+        assert_eq!(
+            tree.path(wants).read_link().unwrap(),
+            Path::new("/etc/agent.service")
+        );
+        assert_eq!(state.history().unwrap().0[0].state, TxState::Applied);
+        state.undo(None).unwrap();
+        assert!(tree.path(wants).symlink_metadata().is_err());
     }
 
     #[test]

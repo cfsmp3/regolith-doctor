@@ -15,6 +15,8 @@ mod input;
 mod input_methods;
 #[path = "session/launcher_pages.rs"]
 mod launcher_pages;
+#[path = "session/location.rs"]
+mod location;
 
 #[path = "session/notifications.rs"]
 mod notifications;
@@ -417,6 +419,10 @@ fn check_reports_checks_that_need_the_newer_session_layout() {
         "LNCH-007",
         "LNCH-008",
         "LNCH-009",
+        "LOC-001",
+        "LOC-002",
+        "LOC-003",
+        "LOC-004",
         "NOTIF-001",
         "NOTIF-003",
         "NOTIF-004",

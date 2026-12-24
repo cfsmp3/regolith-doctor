@@ -37,6 +37,8 @@ pub enum Area {
     Kbd,
     /// Launchers and desktop entries.
     Lnch,
+    /// Location services.
+    Loc,
     /// Looks, themes, fonts and wallpaper.
     Look,
     /// Notifications.
@@ -57,7 +59,7 @@ pub enum Area {
 
 impl Area {
     /// Every area, in sort order.
-    pub const ALL: [Area; 20] = [
+    pub const ALL: [Area; 21] = [
         Area::Apt,
         Area::Aud,
         Area::Bar,
@@ -70,6 +72,7 @@ impl Area {
         Area::Input,
         Area::Kbd,
         Area::Lnch,
+        Area::Loc,
         Area::Look,
         Area::Notif,
         Area::Pkg,
@@ -95,6 +98,7 @@ impl Area {
             Area::Input => "INPUT",
             Area::Kbd => "KBD",
             Area::Lnch => "LNCH",
+            Area::Loc => "LOC",
             Area::Look => "LOOK",
             Area::Notif => "NOTIF",
             Area::Pkg => "PKG",

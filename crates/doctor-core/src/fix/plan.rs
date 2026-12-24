@@ -207,6 +207,12 @@ impl Change {
             (Action::Move, _, Some(to)) => {
                 diff::renamed(relative.as_bytes(), to.trim_start_matches('/').as_bytes())
             }
+            (Action::Create, Some(after), _) if self.link => {
+                let mut patch = diff::git_header(relative.as_bytes());
+                patch.extend(b"new file mode 120000\n");
+                patch.extend(diff::created(relative.as_bytes(), after));
+                patch
+            }
             (Action::Create, Some(after), _) => diff::created(relative.as_bytes(), after),
             (Action::Remove, None, _) if self.link => {
                 let mut patch = diff::git_header(relative.as_bytes());
@@ -579,6 +585,14 @@ impl Plan {
                 return Ok(Outcome::Manual(Reason::Manual));
             }
             let link = matches!(edit.edit, Edit::MoveLink { .. } | Edit::RemoveLink { .. });
+            if matches!(edit.edit, Edit::CreateLink { .. }) {
+                let path = lexical(&edit.path);
+                let parent = Path::new(&path).parent().unwrap_or(Path::new("/"));
+                let resolved = cx.fs.canonical(parent).map_err(|e| error(&e))?;
+                if resolved.is_some() && resolved.as_deref() != Some(parent) {
+                    return Ok(Outcome::Manual(Reason::ThroughLink));
+                }
+            }
             if link {
                 let path = lexical(&edit.path);
                 let parent = Path::new(&path).parent();
@@ -628,13 +642,16 @@ impl Plan {
             // A file to create is named by its path as given: what sits
             // there, if anything, is looked at when the plan is applied.
             let canonical = match edit.edit {
-                Edit::Create { .. } => None,
+                Edit::Create { .. } | Edit::CreateLink { .. } => None,
                 Edit::MoveLink { .. } | Edit::RemoveLink { .. } => {
                     Some(PathBuf::from(lexical(&edit.path)))
                 }
                 _ => cx.fs.canonical(&edit.path).map_err(|e| error(&e))?,
             };
-            let creates = matches!(edit.edit, Edit::Create { .. } | Edit::Append { .. });
+            let creates = matches!(
+                edit.edit,
+                Edit::Create { .. } | Edit::Append { .. } | Edit::CreateLink { .. }
+            );
             let Some(path) = canonical.and_then(|p| p.to_str().map(str::to_owned)) else {
                 if creates {
                     let path = lexical(&edit.path);
@@ -643,7 +660,7 @@ impl Plan {
                         self.files.insert(
                             path.clone(),
                             Original {
-                                link: false,
+                                link: matches!(edit.edit, Edit::CreateLink { .. }),
                                 bytes: Vec::new(),
                                 owner: Owner {
                                     mode: CREATED_MODE,
@@ -999,6 +1016,23 @@ impl Plan {
                 after: Some(original.bytes.clone()),
                 ids,
                 destination: Some((*first).clone()),
+                kind: None,
+            }));
+        }
+        if edits
+            .iter()
+            .any(|edit| matches!(edit, Edit::CreateLink { .. }))
+        {
+            let Edit::CreateLink { target } = edits[0] else {
+                return Err(EditError::Overlap);
+            };
+            if !original.link || !original.absent || edits.iter().any(|edit| *edit != edits[0]) {
+                return Err(EditError::Overlap);
+            }
+            return Ok(Some(Rendered {
+                after: Some(target.as_bytes().to_vec()),
+                ids,
+                destination: None,
                 kind: None,
             }));
         }
@@ -1513,6 +1547,7 @@ fn render(bytes: &[u8], absent: bool, edits: &[&Edit]) -> Result<Option<Vec<u8>>
             Edit::Move { .. } | Edit::MoveLink { .. } | Edit::RemoveLink { .. } => {
                 return Err(EditError::MovedAndEdited);
             }
+            Edit::CreateLink { .. } => return Err(EditError::Overlap),
         }
     }
     for (format, line, ops) in &entries {
@@ -2137,6 +2172,132 @@ mod tests {
             .unwrap();
         assert!(!tree.path(to).is_symlink());
         assert_eq!(tree.path(from).read_link().unwrap(), Path::new("/dev/null"));
+    }
+
+    #[test]
+    fn a_link_is_removed_and_made_and_both_are_undone() {
+        let tree = TempTree::new();
+        let mask = "/etc/user/agent.service";
+        let wants = "/etc/user/session.target.wants/agent.service";
+        let unit = "/usr/lib/user/agent.service";
+        tree.file(unit, "[Service]\n").link(mask, "/dev/null");
+        let plan = build(
+            &tree,
+            vec![check(
+                1,
+                vec![fix(
+                    1,
+                    "agent",
+                    vec![
+                        edit(
+                            mask,
+                            Edit::RemoveLink {
+                                target: PathBuf::from("/dev/null"),
+                            },
+                        ),
+                        edit(
+                            wants,
+                            Edit::CreateLink {
+                                target: unit.into(),
+                            },
+                        ),
+                    ],
+                )],
+            )],
+        )
+        .unwrap();
+        let changes = plan.changes(&plan.all()).unwrap();
+        let actions: Vec<Action> = changes.iter().map(|c| c.action).collect();
+        assert_eq!(actions, [Action::Remove, Action::Create]);
+        assert_eq!(changes[1].dirs, ["/etc/user/session.target.wants"]);
+        let diff = String::from_utf8(Plan::diff(&changes)).unwrap();
+        assert!(diff.contains("deleted file mode 120000\n"), "{diff}");
+        assert!(diff.contains("new file mode 120000\n"), "{diff}");
+        assert!(
+            diff.contains("+/usr/lib/user/agent.service\n\\ No newline"),
+            "{diff}"
+        );
+        let stores = Stores::new(RootFs::new(tree.root()).unwrap(), None);
+        let applied = plan.apply(&stores, &plan.all()).unwrap();
+        assert!(applied.skipped.is_empty());
+        assert!(!tree.path(mask).exists() && !tree.path(mask).is_symlink());
+        assert_eq!(tree.path(wants).read_link().unwrap(), Path::new(unit));
+        assert_eq!(
+            fs::read_to_string(tree.path(unit)).unwrap(),
+            "[Service]\n",
+            "the target is untouched"
+        );
+        stores
+            .system()
+            .undo(applied.transaction.as_deref())
+            .unwrap();
+        assert_eq!(tree.path(mask).read_link().unwrap(), Path::new("/dev/null"));
+        assert!(!tree.path(wants).is_symlink());
+        assert!(!tree.path("/etc/user/session.target.wants").exists());
+    }
+
+    #[test]
+    fn a_link_creation_needs_a_plain_parent_and_a_free_path() {
+        let tree = TempTree::new();
+        tree.link("/etc/taken", "/dev/null")
+            .link("/etc/alias", "/etc");
+        let link = || Edit::CreateLink {
+            target: "/x".into(),
+        };
+        let plan = build(
+            &tree,
+            vec![check(
+                1,
+                vec![
+                    fix(1, "aliased", vec![edit("/etc/alias/new", link())]),
+                    fix(1, "occupied", vec![edit("/etc/taken", link())]),
+                ],
+            )],
+        )
+        .unwrap();
+        assert_eq!(reasons(&plan), [Some(Reason::ThroughLink), None]);
+        let stores = Stores::new(RootFs::new(tree.root()).unwrap(), None);
+        let applied = plan.apply(&stores, &plan.all()).unwrap();
+        assert!(applied.changes.is_empty());
+        assert_eq!(applied.skipped.len(), 1);
+        assert_eq!(applied.skipped[0].reason, Reason::Occupied);
+        assert!(!tree.path("/etc/new").exists());
+        assert_eq!(
+            tree.path("/etc/taken").read_link().unwrap(),
+            Path::new("/dev/null")
+        );
+    }
+
+    #[test]
+    fn conflicting_link_creations_are_left_to_the_user() {
+        let tree = TempTree::new();
+        let path = "/etc/agent.service";
+        let link = |target: &str| {
+            vec![edit(
+                path,
+                Edit::CreateLink {
+                    target: target.into(),
+                },
+            )]
+        };
+        let plan = build(
+            &tree,
+            vec![
+                check(
+                    1,
+                    vec![fix(1, "first agent", link("/usr/lib/first.service"))],
+                ),
+                check(
+                    2,
+                    vec![fix(2, "second agent", link("/usr/lib/second.service"))],
+                ),
+            ],
+        )
+        .unwrap();
+        assert_eq!(reasons(&plan), [Some(Reason::Manual), Some(Reason::Manual)]);
+        assert!(plan.changes(&plan.all()).unwrap().is_empty());
+        assert_eq!(plan.warnings().len(), 2);
+        assert!(tree.path(path).symlink_metadata().is_err());
     }
 
     #[test]
