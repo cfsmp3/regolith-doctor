@@ -20,6 +20,7 @@ mod glx;
 mod input;
 pub(crate) mod input_methods;
 mod launch;
+mod launcher_pages;
 mod notification_queue;
 mod notify;
 mod portals;
@@ -119,7 +120,11 @@ macro_rules! session_checks {
 
         /// Every session check, boxed for the registry.
         pub fn checks() -> Vec<Box<dyn Check>> {
-            vec![$(Box::new($name)),*]
+            let mut checks: Vec<Box<dyn Check>> = vec![$(Box::new($name)),*];
+            let launcher_end = checks.iter().position(|check| check.info().id == TerminalPaths::ID)
+                .expect("terminal launcher check") + 1;
+            checks.splice(launcher_end..launcher_end, launcher_pages::checks());
+            checks
         }
     };
 }
@@ -481,6 +486,10 @@ mod tests {
                 "LNCH-003",
                 "LNCH-004",
                 "LNCH-005",
+                "LNCH-006",
+                "LNCH-007",
+                "LNCH-008",
+                "LNCH-009",
                 "COMP-001",
                 "COMP-002",
                 "COMP-003",

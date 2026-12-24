@@ -8,6 +8,30 @@ use doctor_core::{Evidence, FileKind, FsError, RootFs};
 
 use crate::power::units::{self, PACKAGE_DIR, Unit, Unusable};
 
+pub(in crate::session) const SYSTEM_DIR: &str = "/etc/systemd/system";
+
+pub(in crate::session) fn system_enablement(
+    fs: &RootFs,
+    unit: &str,
+    alias: Option<&str>,
+) -> Result<Option<String>, FsError> {
+    if let Some(alias) = alias {
+        let path = join(SYSTEM_DIR, alias);
+        if fs.is_link(&path)? {
+            return Ok(Some(path));
+        }
+    }
+    for name in fs.read_dir(SYSTEM_DIR)? {
+        if name.ends_with(".wants") {
+            let path = join(&join(SYSTEM_DIR, &name), unit);
+            if fs.is_link(&path)? {
+                return Ok(Some(path));
+            }
+        }
+    }
+    Ok(None)
+}
+
 pub(super) fn session_target(spec: &Spec) -> String {
     format!("gnome-session@{}.target", spec.name)
 }
@@ -135,16 +159,7 @@ impl<'a> Resolver<'a> {
     }
 
     pub(super) fn system_enabled(&self, unit: &str, alias: &str) -> Result<bool, FsError> {
-        const DIR: &str = "/etc/systemd/system";
-        if self.fs.is_link(join(DIR, alias))? {
-            return Ok(true);
-        }
-        for name in self.fs.read_dir(DIR)? {
-            if name.ends_with(".wants") && self.fs.is_link(join(&join(DIR, &name), unit))? {
-                return Ok(true);
-            }
-        }
-        Ok(false)
+        Ok(system_enablement(self.fs, unit, Some(alias))?.is_some())
     }
 
     pub(super) fn find(&self, unit: &str) -> Result<Unit, FsError> {

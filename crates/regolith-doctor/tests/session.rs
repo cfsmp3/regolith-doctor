@@ -13,6 +13,8 @@ mod capture;
 mod input;
 #[path = "session/input_methods.rs"]
 mod input_methods;
+#[path = "session/launcher_pages.rs"]
+mod launcher_pages;
 
 #[path = "session/notifications.rs"]
 mod notifications;
@@ -411,6 +413,10 @@ fn check_reports_checks_that_need_the_newer_session_layout() {
         "LNCH-002",
         "LNCH-004",
         "LNCH-005",
+        "LNCH-006",
+        "LNCH-007",
+        "LNCH-008",
+        "LNCH-009",
         "NOTIF-001",
         "NOTIF-003",
         "NOTIF-004",

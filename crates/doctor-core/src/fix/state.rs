@@ -10,10 +10,13 @@
 //! a file whose digest is the one the transaction would leave was changed,
 //! and gets its backup back.
 
+use std::ffi::OsStr;
 use std::fs::{self, DirBuilder, File, OpenOptions, Permissions};
 use std::io::{self, ErrorKind, Write};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt, fchown};
+use std::os::unix::fs::{
+    DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt, fchown, lchown, symlink,
+};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -109,7 +112,7 @@ struct Step {
     /// For a moved file: where the transaction moved it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     destination: Option<String>,
-    /// A move of the directory entry of a symbolic link.
+    /// A move or removal of the directory entry of a symbolic link.
     #[serde(default, skip_serializing_if = "is_false")]
     link: bool,
 }
@@ -566,6 +569,18 @@ impl State {
                 Action::Create => self.make_dirs(&step.dirs),
                 _ => Ok(()),
             };
+            if change.link {
+                let result = self.host_entry(&change.path, true).and_then(|target| {
+                    if !self.matches_before(change) {
+                        return Err(io::Error::other("the link changed before removal"));
+                    }
+                    fs::remove_file(&target)?;
+                    sync_parent(&target);
+                    Ok(())
+                });
+                result.map_err(|e| (change.path.clone(), e))?;
+                continue;
+            }
             let result =
                 made.and_then(|()| self.host(&change.path))
                     .and_then(|target| match &change.after {
@@ -850,9 +865,17 @@ impl State {
                 self.remove_dirs(&step.dirs);
                 continue;
             }
-            let target = self.host(&step.path)?;
+            let target = self.host_entry(&step.path, step.link)?;
             let temp = temp_path(&target, &record.txid, "new");
             remove_if_exists(&temp)?;
+            if step.link {
+                if entry_absent(&target)? {
+                    let backup =
+                        read_verified(&tx_dir.join(BACKUP).join(index.to_string()), &step.before)?;
+                    restore_link(&target, &temp, &backup, step.before.owner())?;
+                }
+                continue;
+            }
             if step.action == Action::Create {
                 if is_regular(&target) && digest(&target)? == step.after_sha256 {
                     fs::remove_file(&target)?;
@@ -895,9 +918,22 @@ impl State {
                 // are there again. Directories that are there are kept.
                 self.make_dirs(&step.dirs)?;
             }
-            let target = self.host(&step.path)?;
+            let target = self.host_entry(&step.path, step.link)?;
             let temp = temp_path(&target, &record.txid, "old");
             remove_if_exists(&temp)?;
+            if step.link {
+                if fs::symlink_metadata(&target).is_ok_and(|meta| {
+                    meta.is_symlink()
+                        && meta.uid() == step.before.uid
+                        && meta.gid() == step.before.gid
+                }) && read_entry(&target, true)
+                    .is_ok_and(|bytes| sha256::hex(&bytes) == step.before.sha256)
+                {
+                    fs::remove_file(&target)?;
+                    sync_parent(&target);
+                }
+                continue;
+            }
             if step.action == Action::Create {
                 // The undo removed the file it created: make it again.
                 if let (Some(left), Ok(false)) = (&step.undo, target.try_exists()) {
@@ -1080,8 +1116,15 @@ impl State {
         let mut moved = Vec::new();
         for (index, step) in record.steps.iter().enumerate() {
             let backup = read_verified(&tx_dir.join(BACKUP).join(index.to_string()), &step.before);
-            let target = self.host(&step.path).ok();
-            let current = target.as_deref().map(digest);
+            let removes_link = step.link && step.action == Action::Remove;
+            let target = self.host_entry(&step.path, removes_link).ok();
+            let current = target.as_deref().map(|path| {
+                if removes_link {
+                    entry_absent(path).map(|absent| (!absent).then(String::new))
+                } else {
+                    digest(path)
+                }
+            });
             // A moved file is as the transaction left it when it sits at its
             // destination, unchanged, and nothing took its old name.
             let moved_aside = step.destination.as_deref().is_some_and(|to| {
@@ -1143,7 +1186,7 @@ impl State {
         for step in &record.steps {
             let probed = if let Some(to) = &step.destination {
                 self.probe_move(to, &step.path, &record.txid)
-            } else if step.action == Action::Create {
+            } else if step.action == Action::Create || step.link {
                 self.probe_create(&step.path, &record.txid)
             } else {
                 self.probe(&step.path, step.before.owner(), &record.txid)
@@ -1192,7 +1235,7 @@ impl State {
                     self.remove_dirs(&step.dirs);
                     return Ok(());
                 }
-                let target = self.host(&step.path)?;
+                let target = self.host_entry(&step.path, step.link)?;
                 if step.action == Action::Create {
                     fs::remove_file(&target)
                         .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", step.path)))?;
@@ -1201,8 +1244,12 @@ impl State {
                     return Ok(());
                 }
                 let temp = temp_path(&target, &record.txid, "old");
-                replace_file(&target, &temp, backup, step.before.owner())
-                    .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", step.path)))
+                let restored = if step.link {
+                    restore_link(&target, &temp, backup, step.before.owner())
+                } else {
+                    replace_file(&target, &temp, backup, step.before.owner())
+                };
+                restored.map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", step.path)))
             });
         if let Err(error) = restored {
             self.roll_back_undo(&tx_dir, &record)
@@ -1340,6 +1387,29 @@ fn digest(path: &Path) -> io::Result<Option<String>> {
         Err(e) => Err(e),
         Ok(_) => Ok(Some(sha256::hex(&fs::read(path)?))),
     }
+}
+
+fn entry_absent(path: &Path) -> io::Result<bool> {
+    match fs::symlink_metadata(path) {
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(true),
+        Err(error) => Err(error),
+        Ok(_) => Ok(false),
+    }
+}
+
+/// Restores a link without replacing an entry that appeared in its place.
+fn restore_link(path: &Path, temporary: &Path, bytes: &[u8], owner: Owner) -> io::Result<()> {
+    symlink(OsStr::from_bytes(bytes), temporary)?;
+    let restored = (|| {
+        let meta = fs::symlink_metadata(temporary)?;
+        if meta.uid() != owner.uid || meta.gid() != owner.gid {
+            lchown(temporary, Some(owner.uid), Some(owner.gid))?;
+        }
+        fs::hard_link(temporary, path)
+    })();
+    let _ = fs::remove_file(temporary);
+    sync_parent(path);
+    restored
 }
 
 fn entry_kind(path: &Path, link: bool) -> bool {
@@ -1582,6 +1652,166 @@ mod tests {
 
     fn state_of(tree: &TempTree) -> State {
         State::new(RootFs::new(tree.root()).unwrap())
+    }
+
+    #[test]
+    fn a_removed_link_can_be_undone_without_overwriting_a_new_entry() {
+        let tree = TempTree::new();
+        let path = "/test/u/.config/systemd/user/service";
+        tree.link(path, "/dev/null");
+        let host = tree.path(path);
+        let meta = fs::symlink_metadata(&host).unwrap();
+        let change = Change {
+            link: true,
+            path: path.into(),
+            action: Action::Remove,
+            ids: Vec::new(),
+            before: b"/dev/null".to_vec(),
+            after: None,
+            dirs: Vec::new(),
+            destination: None,
+            kind: None,
+            owner: Owner {
+                mode: meta.mode() & 0o7777,
+                uid: meta.uid(),
+                gid: meta.gid(),
+            },
+        };
+        let state = state_of(&tree);
+        state.commit("T1", &[], &[change]).unwrap();
+        assert!(entry_absent(&host).unwrap());
+        tree.link(path, "other.service");
+        assert!(matches!(state.undo(None), Err(FixError::Changed { .. })));
+        assert_eq!(fs::read_link(&host).unwrap(), Path::new("other.service"));
+        fs::remove_file(&host).unwrap();
+        state.undo(None).unwrap();
+        assert_eq!(fs::read_link(&host).unwrap(), Path::new("/dev/null"));
+    }
+
+    /// A change that removes the link at `path`.
+    fn removing_link(tree: &TempTree, path: &str) -> Change {
+        let host = tree.path(path);
+        let meta = fs::symlink_metadata(&host).unwrap();
+        Change {
+            link: true,
+            path: path.into(),
+            action: Action::Remove,
+            ids: Vec::new(),
+            before: fs::read_link(&host)
+                .unwrap()
+                .as_os_str()
+                .as_encoded_bytes()
+                .to_vec(),
+            after: None,
+            dirs: Vec::new(),
+            destination: None,
+            kind: None,
+            owner: Owner {
+                mode: meta.mode() & 0o7777,
+                uid: meta.uid(),
+                gid: meta.gid(),
+            },
+        }
+    }
+
+    #[test]
+    fn a_link_removal_refuses_a_changed_target_before_commit() {
+        let tree = TempTree::new();
+        let path = "/test/u/.config/systemd/user/service";
+        tree.link(path, "/dev/null");
+        let change = removing_link(&tree, path);
+        let host = tree.path(path);
+        fs::remove_file(&host).unwrap();
+        tree.link(path, "/other");
+        let state = state_of(&tree);
+        let error = state.commit("T1", &[], &[change]).unwrap_err();
+        assert!(matches!(error, FixError::WriteFailed { .. }));
+        assert!(
+            format!("{error:?}").contains("the link changed before removal"),
+            "{error:?}"
+        );
+        assert_eq!(fs::read_link(&host).unwrap(), Path::new("/other"));
+    }
+
+    #[test]
+    fn an_interrupted_link_removal_is_rolled_back() {
+        let tree = TempTree::new();
+        let path = "/test/u/.config/systemd/user/service";
+        tree.link(path, "/dev/null");
+        let change = removing_link(&tree, path);
+        let state = state_of(&tree);
+        state.commit("T1", &[], &[change]).unwrap();
+        assert!(entry_absent(&tree.path(path)).unwrap());
+        // As if the process had died before the journal said `applied`.
+        let tx_dir = tree.path("/var/lib/regolith-doctor/T1");
+        let mut record = read_record(&tx_dir).unwrap();
+        record.state = TxState::Applying;
+        write_record(&tx_dir, &record).unwrap();
+        assert_eq!(state.recover().unwrap(), ["T1"]);
+        assert_eq!(
+            fs::read_link(tree.path(path)).unwrap(),
+            Path::new("/dev/null")
+        );
+        let (history, damaged) = state.history().unwrap();
+        assert_eq!(history[0].state, TxState::RolledBack);
+        assert!(damaged.is_empty());
+    }
+
+    #[test]
+    fn an_interrupted_link_removal_undo_restores_and_can_be_undone_again() {
+        let tree = TempTree::new();
+        let path = "/test/u/.config/systemd/user/service";
+        tree.link(path, "/dev/null");
+        let change = removing_link(&tree, path);
+        let (uid, gid) = (change.owner.uid, change.owner.gid);
+        let state = state_of(&tree);
+        state.commit("T1", &[], &[change]).unwrap();
+        start_undo(&tree, &state, "T1");
+        // The undo restored the link before it died.
+        tree.link(path, "/dev/null");
+        assert_eq!(state.recover().unwrap(), ["T1"]);
+        assert!(entry_absent(&tree.path(path)).unwrap());
+        assert_eq!(state.history().unwrap().0[0].state, TxState::Applied);
+        // And it can be undone for real, keeping the link's owner.
+        let undone = state.undo(None).unwrap();
+        assert_eq!(undone.state, TxState::Undone);
+        let host = tree.path(path);
+        assert_eq!(fs::read_link(&host).unwrap(), Path::new("/dev/null"));
+        let meta = fs::symlink_metadata(&host).unwrap();
+        assert_eq!(meta.uid(), uid);
+        assert_eq!(meta.gid(), gid);
+        // A link that no longer matches is left alone by recovery, and
+        // then blocks undo.
+        state
+            .commit("T2", &[], &[removing_link(&tree, path)])
+            .unwrap();
+        start_undo(&tree, &state, "T2");
+        tree.link(path, "/other");
+        assert_eq!(state.recover().unwrap(), ["T2"]);
+        assert_eq!(fs::read_link(&host).unwrap(), Path::new("/other"));
+        assert!(matches!(state.undo(None), Err(FixError::Changed { .. })));
+    }
+
+    #[test]
+    fn restoring_a_link_chowns_it_to_the_recorded_owner() {
+        let tree = TempTree::new();
+        let path = "/test/u/.config/systemd/user/service";
+        tree.link(path, "/dev/null");
+        let state = state_of(&tree);
+        state
+            .commit("T1", &[], &[removing_link(&tree, path)])
+            .unwrap();
+        // As if the link had belonged to root: undo tries to chown the
+        // restored link, which an unprivileged user may not do.
+        let tx_dir = tree.path("/var/lib/regolith-doctor/T1");
+        let mut record = read_record(&tx_dir).unwrap();
+        record.steps[0].before.uid = 0;
+        record.steps[0].before.gid = 0;
+        write_record(&tx_dir, &record).unwrap();
+        let error = state.undo(None).unwrap_err();
+        assert!(matches!(error, FixError::WriteFailed { .. }), "{error:?}");
+        assert!(entry_absent(&tree.path(path)).unwrap());
+        assert_eq!(state.history().unwrap().0[0].state, TxState::Applied);
     }
 
     #[test]

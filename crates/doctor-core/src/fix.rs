@@ -169,6 +169,11 @@ pub enum Edit {
         /// Where the link goes.
         to: String,
     },
+    /// Removes a symbolic link, keeping its target for undo.
+    RemoveLink {
+        /// The exact target the link must still have.
+        target: std::path::PathBuf,
+    },
     /// Appends a line to the file, first ending its last line with a
     /// newline when it lacks one; creates the file when it does not
     /// exist. The same line asked for twice is appended once.

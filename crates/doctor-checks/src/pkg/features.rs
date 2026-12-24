@@ -675,10 +675,7 @@ fn is_program(word: &str, name: &str) -> bool {
 /// Whether a run opens the application launcher.
 fn is_launcher(run: &Run) -> bool {
     match run.program.as_str() {
-        "ilia" => matches!(
-            last_option(&run.args, &["-p", "--page"], &["--page="], Some("-p")),
-            None | Some("apps")
-        ),
+        "ilia" => matches!(ilia_page_option(&run.args), None | Some("apps")),
         "rofi" => matches!(
             last_option(&run.args, &["-show"], &[], None),
             Some("drun" | "run" | "combi")
@@ -689,6 +686,67 @@ fn is_launcher(run: &Run) -> bool {
         ),
         program => LAUNCHERS.contains(&program),
     }
+}
+
+fn ilia_page_option(args: &[String]) -> Option<&str> {
+    last_option(args, &["-p", "--page"], &["--page="], Some("-p"))
+}
+
+#[cfg(test)]
+mod ilia_option_tests {
+    use super::ilia_page_option;
+
+    #[test]
+    fn ilia_uses_the_last_page_option() {
+        for (args, expected) in [
+            ("", None),
+            ("-a", None),
+            ("-p audio", Some("audio")),
+            ("--page audio", Some("audio")),
+            ("--page=audio", Some("audio")),
+            ("-paudio", Some("audio")),
+            ("--page=audio -ppower --page Bluetooth", Some("Bluetooth")),
+            ("-paudio -p", Some("")),
+        ] {
+            let args = args
+                .split_whitespace()
+                .map(str::to_owned)
+                .collect::<Vec<_>>();
+            assert_eq!(ilia_page_option(&args), expected);
+        }
+    }
+}
+
+/// Named ilia pages opened by a binding in force and the binding/resource
+/// lines that give it that command.
+pub(crate) fn bound_ilia_pages(config: &Config) -> Vec<(String, Vec<Evidence>)> {
+    let mut pages = Vec::new();
+    for binding in in_force(config) {
+        let mut evidence = vec![Evidence::file(&binding.origin.path).at_line(binding.origin.line)];
+        for variable in binding.uses.iter().map(|&index| &config.variables[index]) {
+            if let Some(resource) = &variable.resource {
+                let source = resource.source.as_ref().unwrap_or(&variable.origin);
+                evidence.push(
+                    Evidence::file(&source.path)
+                        .at_line(source.line)
+                        .with_note(format!("Effective {} resource", resource.key)),
+                );
+            }
+        }
+        for run in binding_runs(&binding.command) {
+            if run.program == "ilia"
+                && !run
+                    .args
+                    .iter()
+                    .any(|arg| matches!(arg.as_str(), "-a" | "--apps"))
+            {
+                if let Some(page) = ilia_page_option(&run.args).filter(|page| !page.is_empty()) {
+                    pages.push((page.to_ascii_lowercase(), evidence.clone()));
+                }
+            }
+        }
+    }
+    pages
 }
 
 /// The value of the last of an option's spellings: `separate` take the next

@@ -208,6 +208,12 @@ impl Change {
                 diff::renamed(relative.as_bytes(), to.trim_start_matches('/').as_bytes())
             }
             (Action::Create, Some(after), _) => diff::created(relative.as_bytes(), after),
+            (Action::Remove, None, _) if self.link => {
+                let mut patch = diff::git_header(relative.as_bytes());
+                patch.extend(b"deleted file mode 120000\n");
+                patch.extend(diff::unified(relative.as_bytes(), &self.before, None));
+                patch
+            }
             _ => diff::unified(relative.as_bytes(), &self.before, self.after.as_deref()),
         }
     }
@@ -572,7 +578,21 @@ impl Plan {
             if protected_path(&lexical(&edit.path)) {
                 return Ok(Outcome::Manual(Reason::Manual));
             }
-            let link = matches!(edit.edit, Edit::MoveLink { .. });
+            let link = matches!(edit.edit, Edit::MoveLink { .. } | Edit::RemoveLink { .. });
+            if link {
+                let path = lexical(&edit.path);
+                let parent = Path::new(&path).parent();
+                if cx
+                    .fs
+                    .canonical(parent.unwrap_or(Path::new("/")))
+                    .map_err(|e| error(&e))?
+                    .as_deref()
+                    != parent
+                    || !cx.fs.is_link(&path).map_err(|e| error(&e))?
+                {
+                    return Ok(Outcome::Manual(Reason::ThroughLink));
+                }
+            }
             if let Some(to) = edit.edit.move_destination() {
                 if protected_path(&lexical(to)) {
                     return Ok(Outcome::Manual(Reason::Manual));
@@ -580,15 +600,7 @@ impl Plan {
                 let path = lexical(&edit.path);
                 if link {
                     let parent = Path::new(&path).parent();
-                    if parent != Path::new(to).parent()
-                        || cx
-                            .fs
-                            .canonical(parent.unwrap_or(Path::new("/")))
-                            .map_err(|e| error(&e))?
-                            .as_deref()
-                            != parent
-                        || !cx.fs.is_link(&path).map_err(|e| error(&e))?
-                    {
+                    if parent != Path::new(to).parent() {
                         return Ok(Outcome::Manual(Reason::ThroughLink));
                     }
                 } else {
@@ -617,7 +629,9 @@ impl Plan {
             // there, if anything, is looked at when the plan is applied.
             let canonical = match edit.edit {
                 Edit::Create { .. } => None,
-                Edit::MoveLink { .. } => Some(PathBuf::from(lexical(&edit.path))),
+                Edit::MoveLink { .. } | Edit::RemoveLink { .. } => {
+                    Some(PathBuf::from(lexical(&edit.path)))
+                }
                 _ => cx.fs.canonical(&edit.path).map_err(|e| error(&e))?,
             };
             let creates = matches!(edit.edit, Edit::Create { .. } | Edit::Append { .. });
@@ -914,7 +928,7 @@ impl Plan {
                 continue;
             }
             changes.push(Change {
-                link: false,
+                link: original.link,
                 path: path.clone(),
                 action: match (&after, original.absent) {
                     (Some(_), true) => Action::Create,
@@ -954,6 +968,25 @@ impl Plan {
         ids.sort_unstable();
         ids.dedup();
         let original = &self.files[path];
+        if edits
+            .iter()
+            .any(|edit| matches!(edit, Edit::RemoveLink { .. }))
+        {
+            if !original.link
+                || !edits.iter().all(|edit| {
+                    matches!(edit, Edit::RemoveLink { target }
+                if target.as_os_str().as_encoded_bytes() == original.bytes)
+                })
+            {
+                return Err(EditError::MovedAndEdited);
+            }
+            return Ok(Some(Rendered {
+                after: None,
+                ids,
+                destination: None,
+                kind: None,
+            }));
+        }
         let moves: Vec<&String> = edits
             .iter()
             .filter_map(|edit| edit.move_destination())
@@ -993,12 +1026,12 @@ impl Plan {
     /// [`Plan::diff`] prints for that file, from its header lines to the
     /// next file's.
     pub fn file_diffs(changes: &[Change]) -> Vec<Vec<u8>> {
-        let git = changes.iter().any(|c| c.action == Action::Move);
+        let git = changes.iter().any(|c| c.action == Action::Move || c.link);
         changes
             .iter()
             .map(|change| {
                 let mut out = Vec::new();
-                if git && change.action != Action::Move {
+                if git && change.action != Action::Move && !change.link {
                     out.extend(diff::git_header(
                         change.path.trim_start_matches('/').as_bytes(),
                     ));
@@ -1210,6 +1243,10 @@ impl Plan {
                                     .probe_create(&change.path, &txid)
                                     .map_err(|reason| (reason, None))
                             })
+                    } else if change.link {
+                        state
+                            .probe_create(&change.path, &txid)
+                            .map_err(|reason| (reason, None))
                     } else {
                         state
                             .probe(&change.path, change.owner, &txid)
@@ -1473,7 +1510,9 @@ fn render(bytes: &[u8], absent: bool, edits: &[&Edit]) -> Result<Option<Vec<u8>>
                 }
             }
             Edit::EndWithNewline => {}
-            Edit::Move { .. } | Edit::MoveLink { .. } => return Err(EditError::MovedAndEdited),
+            Edit::Move { .. } | Edit::MoveLink { .. } | Edit::RemoveLink { .. } => {
+                return Err(EditError::MovedAndEdited);
+            }
         }
     }
     for (format, line, ops) in &entries {
@@ -2189,6 +2228,291 @@ mod tests {
         assert!(matches!(error, FixError::Changed { .. }), "{error}");
         assert_eq!(tree.path(from).read_link().unwrap(), Path::new("/other"));
         assert!(tree.path(to).symlink_metadata().is_err());
+    }
+
+    #[test]
+    fn a_link_removal_plans_a_git_link_deletion() {
+        let tree = TempTree::new();
+        let path = "/home/u/mask.service";
+        tree.link(path, "/dev/null");
+        let remove = || Edit::RemoveLink {
+            target: PathBuf::from("/dev/null"),
+        };
+        let plan = build(
+            &tree,
+            vec![check(1, vec![fix(1, path, vec![edit(path, remove())])])],
+        )
+        .unwrap();
+        assert_eq!(reasons(&plan), [None]);
+        let changes = plan.changes(&plan.all()).unwrap();
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].action, Action::Remove);
+        assert!(changes[0].link);
+        let mut expected = crate::diff::git_header(b"home/u/mask.service");
+        expected.extend(b"deleted file mode 120000\n");
+        expected.extend(crate::diff::unified(
+            b"home/u/mask.service",
+            b"/dev/null",
+            None,
+        ));
+        assert_eq!(changes[0].diff(), expected);
+    }
+
+    #[test]
+    fn a_link_removal_needs_a_plain_parent_and_a_link() {
+        let tree = TempTree::new();
+        tree.link("/etc/unit", "/dev/null")
+            .link("/etc/alias", "/etc")
+            .file("/etc/ordinary-unit", "");
+        let remove = |path: &str| {
+            fix(
+                1,
+                path,
+                vec![edit(
+                    path,
+                    Edit::RemoveLink {
+                        target: PathBuf::from("/dev/null"),
+                    },
+                )],
+            )
+        };
+        let plan = build(
+            &tree,
+            vec![check(
+                1,
+                vec![
+                    remove("/etc/alias/unit"),
+                    remove("/etc/ordinary-unit"),
+                    remove("/etc/gone"),
+                ],
+            )],
+        )
+        .unwrap();
+        assert_eq!(reasons(&plan), [Some(Reason::ThroughLink); 3]);
+        assert!(plan.changes(&plan.all()).unwrap().is_empty());
+        assert_eq!(
+            tree.path("/etc/unit").read_link().unwrap(),
+            Path::new("/dev/null")
+        );
+    }
+
+    #[test]
+    fn a_removed_link_takes_no_other_edit() {
+        let tree = TempTree::new();
+        tree.link("/etc/unit", "/dev/null");
+        // A removal mixed with another edit stays manual.
+        let plan = build(
+            &tree,
+            vec![check(
+                1,
+                vec![fix(
+                    1,
+                    "mixed",
+                    vec![
+                        edit(
+                            "/etc/unit",
+                            Edit::RemoveLink {
+                                target: PathBuf::from("/dev/null"),
+                            },
+                        ),
+                        edit("/etc/unit", splice(0..0, "", "x")),
+                    ],
+                )],
+            )],
+        )
+        .unwrap();
+        assert_eq!(reasons(&plan), [Some(Reason::Manual)]);
+        assert!(plan.changes(&plan.all()).unwrap().is_empty());
+        // Two removals that disagree on the target stay manual too.
+        let plan = build(
+            &tree,
+            vec![check(
+                1,
+                vec![
+                    fix(
+                        1,
+                        "first",
+                        vec![edit(
+                            "/etc/unit",
+                            Edit::RemoveLink {
+                                target: PathBuf::from("/dev/null"),
+                            },
+                        )],
+                    ),
+                    fix(
+                        1,
+                        "second",
+                        vec![edit(
+                            "/etc/unit",
+                            Edit::RemoveLink {
+                                target: PathBuf::from("/other"),
+                            },
+                        )],
+                    ),
+                ],
+            )],
+        )
+        .unwrap();
+        assert_eq!(reasons(&plan), [Some(Reason::Manual); 2]);
+        assert!(
+            plan.warnings()
+                .iter()
+                .any(|w| w.contains("cannot also be edited")),
+            "{:?}",
+            plan.warnings()
+        );
+        assert!(plan.changes(&plan.all()).unwrap().is_empty());
+        // The same removal asked for twice is planned once.
+        let plan = build(
+            &tree,
+            vec![check(
+                1,
+                vec![
+                    fix(
+                        1,
+                        "first",
+                        vec![edit(
+                            "/etc/unit",
+                            Edit::RemoveLink {
+                                target: PathBuf::from("/dev/null"),
+                            },
+                        )],
+                    ),
+                    fix(
+                        1,
+                        "second",
+                        vec![edit(
+                            "/etc/unit",
+                            Edit::RemoveLink {
+                                target: PathBuf::from("/dev/null"),
+                            },
+                        )],
+                    ),
+                ],
+            )],
+        )
+        .unwrap();
+        assert_eq!(reasons(&plan), [None, None]);
+        assert_eq!(plan.changes(&plan.all()).unwrap().len(), 1);
+        assert!(matches!(
+            render(
+                b"/dev/null",
+                false,
+                &[&Edit::RemoveLink {
+                    target: PathBuf::from("/dev/null")
+                }]
+            ),
+            Err(EditError::MovedAndEdited)
+        ));
+    }
+
+    #[test]
+    fn a_patch_with_a_link_removal_opens_every_file_with_a_git_header() {
+        let tree = TempTree::new();
+        tree.link("/home/u/mask.service", "/dev/null")
+            .file("/home/u/b", "b\n");
+        let plan = build(
+            &tree,
+            vec![check(
+                1,
+                vec![
+                    fix(
+                        1,
+                        "1",
+                        vec![edit(
+                            "/home/u/mask.service",
+                            Edit::RemoveLink {
+                                target: PathBuf::from("/dev/null"),
+                            },
+                        )],
+                    ),
+                    fix(1, "2", vec![edit("/home/u/b", splice(0..1, "b", "B"))]),
+                ],
+            )],
+        )
+        .unwrap();
+        let changes = plan.changes(&plan.all()).unwrap();
+        assert_eq!(changes.len(), 2);
+        let parts = Plan::file_diffs(&changes);
+        assert_eq!(parts.len(), 2);
+        let link = parts
+            .iter()
+            .find(|part| {
+                part.windows(b"deleted file mode 120000".len())
+                    .any(|w| w == b"deleted file mode 120000")
+            })
+            .unwrap();
+        assert!(link.starts_with(&crate::diff::git_header(b"home/u/mask.service")));
+        for part in &parts {
+            assert!(part.starts_with(b"diff --git "));
+        }
+        assert_eq!(Plan::diff(&changes), parts.concat());
+    }
+
+    #[test]
+    fn a_link_removal_applies_and_undoes() {
+        let tree = TempTree::new();
+        let path = "/etc/unit";
+        tree.link(path, "/dev/null");
+        let plan = build(
+            &tree,
+            vec![check(
+                1,
+                vec![fix(
+                    1,
+                    path,
+                    vec![edit(
+                        path,
+                        Edit::RemoveLink {
+                            target: PathBuf::from("/dev/null"),
+                        },
+                    )],
+                )],
+            )],
+        )
+        .unwrap();
+        let stores = Stores::new(RootFs::new(tree.root()).unwrap(), None);
+        let applied = plan.apply(&stores, &plan.all()).unwrap();
+        assert_eq!(applied.changes[0].action, Action::Remove);
+        assert!(!tree.path(path).symlink_metadata().is_ok());
+        stores
+            .system()
+            .undo(applied.transaction.as_deref())
+            .unwrap();
+        assert_eq!(tree.path(path).read_link().unwrap(), Path::new("/dev/null"));
+    }
+
+    #[test]
+    fn a_link_removal_in_a_read_only_directory_is_skipped() {
+        let tree = TempTree::new();
+        tree.link("/ro/unit", "/dev/null");
+        let plan = build(
+            &tree,
+            vec![check(
+                1,
+                vec![fix(
+                    1,
+                    "unmask",
+                    vec![edit(
+                        "/ro/unit",
+                        Edit::RemoveLink {
+                            target: PathBuf::from("/dev/null"),
+                        },
+                    )],
+                )],
+            )],
+        )
+        .unwrap();
+        fs::set_permissions(tree.path("/ro"), fs::Permissions::from_mode(0o555)).unwrap();
+        let applied = plan.apply(&stores(&tree, None), &plan.all()).unwrap();
+        fs::set_permissions(tree.path("/ro"), fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(applied.skipped.len(), 1);
+        assert_eq!(applied.skipped[0].reason, Reason::NotPermitted);
+        assert_eq!(applied.changes.len(), 0);
+        assert_eq!(
+            tree.path("/ro/unit").read_link().unwrap(),
+            Path::new("/dev/null")
+        );
     }
 
     #[test]

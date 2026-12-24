@@ -579,6 +579,11 @@ impl World {
             .ok()
             .flatten()
             .unwrap_or_default();
+        Self::from_packages(fs, home, &status)
+    }
+
+    /// Builds the configuration model using an already read package database.
+    pub fn from_packages(fs: &RootFs, home: Option<&str>, status: &[dpkg::Package]) -> World {
         let installed_named =
             |name: &str| status.iter().any(|p| p.name == name && p.is_installed());
         let mut installed = Vec::new();
@@ -588,7 +593,7 @@ impl World {
         if installed_named(SWAY_SESSION_PACKAGE) {
             installed.push(Session::Sway);
         }
-        let set = InstalledSet::new(&status);
+        let set = InstalledSet::new(status);
         let filters = dpkg::filter::read_path_filters(fs).unwrap_or_default();
         let mut owners = HashMap::new();
         if let Ok(files) = set.files(fs, |_| true) {
