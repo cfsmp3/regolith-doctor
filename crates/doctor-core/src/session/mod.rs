@@ -32,6 +32,7 @@ pub mod autostart;
 pub mod coredump;
 pub mod dbus;
 pub mod desktop;
+pub mod dex;
 pub mod dm;
 pub mod env;
 pub mod envd;
@@ -311,6 +312,10 @@ pub struct Inputs {
     pub x11_family: Option<X11Startup>,
     /// Every path an installed package's file list holds, and the package.
     owners: OnceLock<BTreeMap<String, String>>,
+    /// The installed gnome-session's autostart generation, read once.
+    autostart_generation: OnceLock<autostart::Generation>,
+    /// The GSettings model autostart conditions read, loaded once.
+    autostart_settings: OnceLock<crate::gsettings::Settings>,
 }
 
 impl Inputs {
@@ -366,6 +371,8 @@ impl Inputs {
             x11_startup,
             x11_family,
             owners: OnceLock::new(),
+            autostart_generation: OnceLock::new(),
+            autostart_settings: OnceLock::new(),
         })
     }
 
@@ -551,6 +558,15 @@ impl SessionModel {
     /// known.
     pub fn session_path(&self) -> Option<Vec<String>> {
         self.env.path(env::Scope::Session)
+    }
+
+    /// The session's config home, or the user's default when unset.
+    pub fn config_home(&self, inputs: &Inputs) -> Option<String> {
+        self.env
+            .session_value("XDG_CONFIG_HOME")
+            .filter(|path| path.starts_with('/'))
+            .map(str::to_owned)
+            .or_else(|| inputs.in_home(".config"))
     }
 
     /// The window manager scope's `PATH` entries; `None` when its value

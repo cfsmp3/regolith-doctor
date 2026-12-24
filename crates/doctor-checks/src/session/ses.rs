@@ -314,7 +314,7 @@ pub(super) fn nvidia(world: &World) -> Result<Vec<Finding>, CheckError> {
 }
 
 /// Programs known to be polkit authentication agents.
-const POLKIT_AGENTS: [&str; 8] = [
+pub(super) const POLKIT_AGENTS: [&str; 8] = [
     "mate-polkit",
     "polkit-mate-authentication-agent-1",
     "polkit-gnome-authentication-agent-1",

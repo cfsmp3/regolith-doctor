@@ -101,6 +101,28 @@ fn a_second_kanshi_is_found_in_sway_files_and_started_autostart_entries() {
 }
 
 #[test]
+fn classic_autostart_reports_an_early_kanshi_when_its_condition_matches() {
+    let t = system("1.9.0-1");
+    let path = "/srv/u/.config/autostart/screens.desktop";
+    let entry = "[Desktop Entry]\nType=Application\nName=Screens\nExec=kanshi\nX-GNOME-Autostart-Phase=Initialization\n";
+    t.file(path, entry);
+    assert!(run(&KanshiLaunches, &t).is_empty());
+    t.file("/usr/libexec/gnome-session-binary", "AutostartCondition")
+        .file(
+            path,
+            format!("{entry}AutostartCondition=GNOME3 if-session regolith-x11\n"),
+        );
+    assert!(run(&KanshiLaunches, &t).is_empty());
+    t.file(
+        path,
+        format!("{entry}AutostartCondition=GNOME3 if-session regolith-wayland\n"),
+    );
+    let shown = run(&KanshiLaunches, &t);
+    assert_eq!(shown.len(), 1, "{shown:#?}");
+    assert!(shown[0].contains(&format!("at {path}:4 Exec=kanshi")));
+}
+
+#[test]
 fn kanshi_own_file_is_reported_unless_regolith_kanshi_reads_it() {
     let t = system("1.9.0-1");
     t.file(DEFAULT, "profile d {\n output DP-1 enable\n}\n");

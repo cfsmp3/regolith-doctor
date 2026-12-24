@@ -146,6 +146,26 @@ fn the_x11_demo_agent_can_be_shadowed_and_restored() {
 }
 
 #[test]
+fn classic_session_location_uses_the_autostart_phase_and_condition() {
+    let tree = Tree::new("location-classic-autostart");
+    configured(&tree, false);
+    let path = "/etc/xdg/autostart/geoclue-demo-agent.desktop";
+    tree.program(DEMO).file(
+        path,
+        &format!("[Desktop Entry]\nType=Application\nExec={DEMO}\nX-GNOME-Autostart-Phase=Initialization\nAutostartCondition=GNOME3 if-session regolith-x11\n"),
+    );
+    let (_, report) = tree.json(&["check", "--id", "LOC-003"]);
+    assert_eq!(report["findings"], json!([]));
+
+    tree.file("/usr/libexec/gnome-session-binary", "AutostartCondition");
+    let (_, report) = tree.json(&["check", "--id", "LOC-003"]);
+    let findings = report["findings"].as_array().unwrap();
+    assert_eq!(findings.len(), 1, "{report}");
+    assert_eq!(findings[0]["sessions"], json!(["i3"]));
+    assert_eq!(findings[0]["evidence"][1]["path"], path);
+}
+
+#[test]
 fn fedora_uses_rpm_package_names_for_geoclue_and_clients() {
     use doctor_core::testutil::{Rpm, rpm_database};
 

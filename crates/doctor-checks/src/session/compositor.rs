@@ -8,7 +8,7 @@ use doctor_core::{CheckError, Evidence, FileKind, Finding, FixClass, Session, Se
 use super::{CompositorConfig, Grouped, SecondCompositor, World, at, finding, the_sessions};
 
 /// Programs that are compositors.
-const COMPOSITORS: [&str; 4] = ["picom", "compiz", "compton", "xcompmgr"];
+pub(super) const COMPOSITORS: [&str; 4] = ["picom", "compiz", "compton", "xcompmgr"];
 
 /// Whether Regolith's compositor is installed: a `regolith-compositor-*`
 /// package other than `regolith-compositor-none`.

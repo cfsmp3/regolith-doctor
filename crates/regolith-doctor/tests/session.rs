@@ -7,6 +7,8 @@ use std::process::{Command, Output};
 
 #[path = "session/audio.rs"]
 mod audio;
+#[path = "session/autostart.rs"]
+mod autostart;
 #[path = "session/capture.rs"]
 mod capture;
 #[path = "session/input.rs"]
@@ -406,6 +408,9 @@ fn check_reports_checks_that_need_the_newer_session_layout() {
         .map(|entry| entry["id"].as_str().unwrap())
         .collect();
     let expected = [
+        "AUTO-001",
+        "AUTO-002",
+        "AUTO-003",
         "COMP-001",
         "COMP-002",
         "INPUT-002",

@@ -219,8 +219,16 @@ fn pipewire_only_and_dual_server_report_the_exact_extra_startups() {
         );
     socket(&tree, "pulseaudio.socket", None);
     tree.link(wants, "/usr/lib/systemd/user/pulseaudio.socket");
-    let findings = check(&tree, "AUD-002");
+    let (_, report) = tree.json(&["check", "--id", "AUD-002", "--id", "AUTO-002"]);
+    let (findings, duplicates): (Vec<_>, Vec<_>) = report["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .partition(|finding| finding["id"] == "AUD-002");
     assert_eq!(findings.len(), 4, "{findings:#?}");
+    assert_eq!(duplicates.len(), 1, "{duplicates:#?}");
+    assert_eq!(duplicates[0]["id"], "AUTO-002");
+    assert!(text(duplicates[0]).starts_with("pactl "));
     for (path, sessions, class) in [
         (wm, json!(["i3"]), "guided"),
         (shared, json!(["sway"]), "report-only"),
@@ -291,6 +299,30 @@ fn pipewire_only_and_dual_server_report_the_exact_extra_startups() {
     tree.remove(pulse_link)
         .link(wants, "/usr/lib/systemd/user/pulseaudio.socket");
     assert!(check(&tree, "AUD-002").is_empty());
+}
+
+#[test]
+fn classic_session_audio_uses_the_autostart_phase_and_condition() {
+    let tree = Tree::new("audio-classic-autostart");
+    socket(&tree, "pipewire-pulse.socket", Some("sockets.target"));
+    let path = "/etc/xdg/autostart/pulseaudio.desktop";
+    tree.file(
+        path,
+        "[Desktop Entry]\nType=Application\nExec=pulseaudio\nX-GNOME-Autostart-Phase=Initialization\nAutostartCondition=GNOME3 if-session regolith-wayland\n",
+    );
+    assert!(check(&tree, "AUD-002").is_empty());
+
+    tree.file("/usr/libexec/gnome-session-binary", "AutostartCondition");
+    let findings = check(&tree, "AUD-002");
+    assert_eq!(findings.len(), 1, "{findings:#?}");
+    assert_eq!(findings[0]["sessions"], json!(["sway"]));
+    assert!(
+        findings[0]["evidence"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["path"] == path)
+    );
 }
 
 #[test]
