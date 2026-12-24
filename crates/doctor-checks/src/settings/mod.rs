@@ -299,7 +299,11 @@ pub(crate) fn restore_command(
 /// Whether the user cannot change a key: a database locks it, or the
 /// profile has no writable database in its first place.
 pub(crate) fn is_locked(resolved: &Resolved, world: &World<'_>) -> bool {
-    resolved.locked || !world.settings.profile.first_writable()
+    key_is_locked(Some(resolved), &world.settings)
+}
+
+pub(crate) fn key_is_locked(resolved: Option<&Resolved>, settings: &Settings) -> bool {
+    resolved.is_some_and(|value| value.locked) || !settings.profile.first_writable()
 }
 
 /// The repair for a guided fix that is a command: refused as `locked`

@@ -63,6 +63,7 @@ pub fn registry() -> Registry {
         .chain(bar::program_checks())
         .chain(display::checks())
         .chain(keyboard::checks())
+        .chain(keyboard::remap_checks())
         .chain(programs::checks())
         .chain(start::checks())
     {

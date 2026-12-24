@@ -24,6 +24,7 @@
 mod keycodes;
 pub mod keysym;
 mod parse;
+pub mod registry;
 pub mod rules;
 mod symbols;
 
@@ -35,6 +36,26 @@ use crate::rootfs::{FileKind, FsError, RootFs};
 
 /// The XKB data folder, as a path inside the root.
 pub const XKB_DIR: &str = "/usr/share/X11/xkb";
+
+fn file_tokens(fs: &RootFs, path: &str) -> Result<Option<Vec<parse::Token>>, FsError> {
+    if fs.kind(path)? != FileKind::File {
+        return Ok(None);
+    }
+    Ok(fs
+        .read(path)?
+        .map(|bytes| parse::tokens(&String::from_utf8_lossy(&bytes))))
+}
+
+/// The `xkb_symbols` section names in a file in any XKB tree.
+/// Links are resolved inside the inspected root.
+pub fn symbols_sections(fs: &RootFs, path: &str) -> Result<Option<Vec<String>>, FsError> {
+    Ok(file_tokens(fs, path)?.map(|tokens| {
+        parse::sections(&tokens, "xkb_symbols")
+            .into_iter()
+            .map(|section| section.name)
+            .collect()
+    }))
+}
 
 /// How deep includes may nest.
 const MAX_INCLUDE_DEPTH: usize = 15;
@@ -82,13 +103,7 @@ impl<'a> Data<'a> {
         }
         let path = format!("{XKB_DIR}/{folder}/{file}");
         if !self.files.contains_key(&path) {
-            let tokens = match self.fs.kind(&path)? {
-                FileKind::File => self
-                    .fs
-                    .read(&path)?
-                    .map(|bytes| parse::tokens(&String::from_utf8_lossy(&bytes))),
-                _ => None,
-            };
+            let tokens = file_tokens(self.fs, &path)?;
             self.files.insert(path.clone(), tokens);
         }
         let Some(tokens) = &self.files[&path] else {

@@ -17,6 +17,8 @@ mod input;
 mod input_devices;
 #[path = "session/input_methods.rs"]
 mod input_methods;
+#[path = "session/key_remaps.rs"]
+mod key_remaps;
 #[path = "session/launcher_pages.rs"]
 mod launcher_pages;
 #[path = "session/location.rs"]
@@ -425,6 +427,7 @@ fn check_reports_checks_that_need_the_newer_session_layout() {
         "KBD-008",
         "KBD-009",
         "KBD-010",
+        "KBD-011",
         "LNCH-001",
         "LNCH-002",
         "LNCH-004",
