@@ -341,6 +341,18 @@ impl RootFs {
     /// or one that is not a directory gives an empty list. Names that are
     /// not valid UTF-8 are left out.
     pub fn read_dir(&self, path: impl AsRef<Path>) -> Result<Vec<String>, FsError> {
+        Ok(self
+            .read_dir_names(path)?
+            .into_iter()
+            .filter_map(|name| name.into_string().ok())
+            .collect())
+    }
+
+    /// Directory names in byte order, including names that are not UTF-8.
+    pub fn read_dir_names(
+        &self,
+        path: impl AsRef<Path>,
+    ) -> Result<Vec<std::ffi::OsString>, FsError> {
         let path = path.as_ref();
         let parts = caller_parts(path)?;
         let Some(resolved) = self.resolve(path, parts)? else {
@@ -355,9 +367,7 @@ impl RootFs {
         };
         let mut names = Vec::new();
         for entry in fs::read_dir(&resolved.host).map_err(io_error)? {
-            if let Ok(name) = entry.map_err(io_error)?.file_name().into_string() {
-                names.push(name);
-            }
+            names.push(entry.map_err(io_error)?.file_name());
         }
         names.sort_unstable();
         Ok(names)
@@ -786,6 +796,24 @@ mod tests {
         assert_eq!(fs.read_dir("/d").unwrap(), ["C", "a", "a.list", "b"]);
         assert!(fs.read_dir("/missing").unwrap().is_empty());
         assert!(fs.read_dir("/d/a").unwrap().is_empty());
+    }
+
+    #[test]
+    fn directory_names_keep_names_that_are_not_utf8() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        let tree = TempTree::new();
+        tree.file("root/d/ok", "");
+        std::fs::write(tree.path("root/d").join(OsStr::from_bytes(b"bad\xff")), b"").unwrap();
+        let fs = RootFs::new(tree.path("root")).unwrap();
+        assert_eq!(
+            fs.read_dir_names("/d").unwrap(),
+            [
+                OsStr::from_bytes(b"bad\xff").to_os_string(),
+                OsStr::new("ok").to_os_string(),
+            ]
+        );
+        assert_eq!(fs.read_dir("/d").unwrap(), ["ok"]);
     }
 
     #[test]

@@ -85,7 +85,12 @@ const SOFTWARE_GLX: &str = "GLX: Initialized DRISWRAST GL provider for screen 0"
 const HARDWARE_GLX: &str = "GLX: Initialized DRI2 GL provider for screen 0";
 
 /// The kernel's DRM devices.
-const DRM: &str = "/sys/class/drm";
+pub(super) const DRM: &str = "/sys/class/drm";
+
+pub(super) fn numbered_drm_entry(name: &str, prefix: &str) -> bool {
+    name.strip_prefix(prefix)
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
 
 /// The DMI files systemd reads, in its order.
 const DMI_FILES: [&str; 5] = [
@@ -369,12 +374,10 @@ impl Machine<'_> {
             return Ok(Renderer::Nvidia(evidence));
         }
         if let Some(entries) = fs.entries(DRM).ok().flatten() {
-            let numbered = |name: &str, prefix: &str| {
-                name.strip_prefix(prefix)
-                    .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
-            };
-            let cards = entries.iter().any(|e| numbered(&e.name, "card"));
-            let render = entries.iter().any(|e| numbered(&e.name, "renderD"));
+            let cards = entries.iter().any(|e| numbered_drm_entry(&e.name, "card"));
+            let render = entries
+                .iter()
+                .any(|e| numbered_drm_entry(&e.name, "renderD"));
             if cards && !render {
                 return Ok(Renderer::Software(Evidence::file(DRM)));
             }

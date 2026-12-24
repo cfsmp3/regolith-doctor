@@ -72,7 +72,7 @@ pub fn services(inputs: &Inputs) -> Result<Vec<Service>, FsError> {
 }
 
 /// The selected services in directory priority and then in file-name order.
-pub(super) fn services_in_priority_order(inputs: &Inputs) -> Result<Vec<Service>, FsError> {
+pub fn services_in_priority_order(inputs: &Inputs) -> Result<Vec<Service>, FsError> {
     let mut paths: Vec<_> = service_paths(inputs)?.into_values().collect();
     paths.sort_unstable();
     let mut out = Vec::new();
