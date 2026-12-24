@@ -21,6 +21,7 @@ mod input;
 pub(crate) mod input_methods;
 mod launch;
 mod launcher_pages;
+mod location;
 mod notification_queue;
 mod notify;
 mod portals;
@@ -118,11 +119,14 @@ macro_rules! session_checks {
             }
         )*
 
-        /// Every session check, boxed for the registry.
+        /// Every session check, boxed for the registry. The location
+        /// checks, which share one model per run, follow the launcher
+        /// checks.
         pub fn checks() -> Vec<Box<dyn Check>> {
             let mut checks: Vec<Box<dyn Check>> = vec![$(Box::new($name)),*];
             let launcher_end = checks.iter().position(|check| check.info().id == TerminalPaths::ID)
                 .expect("terminal launcher check") + 1;
+            checks.splice(launcher_end..launcher_end, location::checks());
             checks.splice(launcher_end..launcher_end, launcher_pages::checks());
             checks
         }
@@ -490,6 +494,10 @@ mod tests {
                 "LNCH-007",
                 "LNCH-008",
                 "LNCH-009",
+                "LOC-001",
+                "LOC-002",
+                "LOC-003",
+                "LOC-004",
                 "COMP-001",
                 "COMP-002",
                 "COMP-003",

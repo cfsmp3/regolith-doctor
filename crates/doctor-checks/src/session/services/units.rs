@@ -36,14 +36,14 @@ pub(super) fn session_target(spec: &Spec) -> String {
     format!("gnome-session@{}.target", spec.name)
 }
 
-pub(super) struct Resolver<'a> {
+pub(in crate::session) struct Resolver<'a> {
     fs: &'a RootFs,
     home: Option<&'a str>,
     dirs: Vec<String>,
 }
 
 impl<'a> Resolver<'a> {
-    pub(super) fn new(fs: &'a RootFs, home: Option<&'a str>) -> Self {
+    pub(in crate::session) fn new(fs: &'a RootFs, home: Option<&'a str>) -> Self {
         Self {
             fs,
             home,
@@ -104,7 +104,7 @@ impl<'a> Resolver<'a> {
         Ok(false)
     }
 
-    pub(super) fn starts(&self, spec: &Spec, unit: &str) -> Result<bool, FsError> {
+    pub(in crate::session) fn starts(&self, spec: &Spec, unit: &str) -> Result<bool, FsError> {
         let target = session_target(spec);
         let mut wants = BTreeSet::new();
         self.unit_wants("gnome-session@.target", &mut wants)?;

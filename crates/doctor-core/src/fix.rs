@@ -174,6 +174,11 @@ pub enum Edit {
         /// The exact target the link must still have.
         target: std::path::PathBuf,
     },
+    /// Creates a symbolic link at a free path, making missing directories.
+    CreateLink {
+        /// What the link points at, written as given.
+        target: String,
+    },
     /// Appends a line to the file, first ending its last line with a
     /// newline when it lacks one; creates the file when it does not
     /// exist. The same line asked for twice is appended once.
