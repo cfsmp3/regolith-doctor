@@ -24,6 +24,9 @@ mod notifications;
 #[path = "session/power_keys.rs"]
 mod power_keys;
 
+#[path = "session/start_paths.rs"]
+mod start_paths;
+
 #[path = "session/xwayland.rs"]
 mod xwayland;
 

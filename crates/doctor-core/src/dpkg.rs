@@ -566,6 +566,20 @@ pub fn read_alternatives(fs: &RootFs, name: &str) -> Result<Option<Alternatives>
         .and_then(Alternatives::parse))
 }
 
+/// The selected alternative, when its link resolves and its registry,
+/// when present, agrees with the link.
+pub fn alternative_target(fs: &RootFs, name: &str) -> Result<Option<std::path::PathBuf>, FsError> {
+    let Some(target) = fs.canonical(format!("/etc/alternatives/{name}"))? else {
+        return Ok(None);
+    };
+    if let Some(admin) = read_alternatives(fs, name)? {
+        if !admin.registers(fs, &target)? {
+            return Ok(None);
+        }
+    }
+    Ok(Some(target))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

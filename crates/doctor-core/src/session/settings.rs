@@ -37,7 +37,8 @@ pub struct Layers {
     pub user: Option<String>,
 }
 
-fn settings_dir(base: &str) -> String {
+/// The Regolith administrator or user layer beneath an XDG directory.
+pub fn settings_dir(base: &str) -> String {
     format!("{}/regolith3", base.strip_suffix('/').unwrap_or(base))
 }
 

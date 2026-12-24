@@ -169,6 +169,10 @@ docs![
     "SES-018",
     "SES-019",
     "SES-020",
+    "START-001",
+    "START-002",
+    "START-003",
+    "START-005",
     "XRES-001",
     "XRES-002",
     "XRES-003",
@@ -270,6 +274,6 @@ mod tests {
         sorted.sort_unstable();
         sorted.dedup();
         assert_eq!(ids, sorted);
-        assert_eq!(ids.len(), 168);
+        assert_eq!(ids.len(), 172);
     }
 }

@@ -1108,18 +1108,12 @@ impl<'a> Resolver<'a> {
         if !through {
             return Ok(Alternative::NotThrough);
         }
-        let Some(target) = self.fs().canonical(ALTERNATIVE)? else {
+        let Some(target) = dpkg::alternative_target(self.fs(), ALTERNATIVE_NAME)? else {
             return Ok(Alternative::Broken);
         };
         // The program was found executable through the link, so the target
         // is a program; only its registration is left to judge.
-        let target_text = target.to_string_lossy().into_owned();
-        if let Some(admin) = dpkg::read_alternatives(self.fs(), ALTERNATIVE_NAME)? {
-            if !admin.registers(self.fs(), &target)? {
-                return Ok(Alternative::Broken);
-            }
-        }
-        Ok(Alternative::Target(target_text))
+        Ok(Alternative::Target(target.to_string_lossy().into_owned()))
     }
 
     /// The terminal of an alternative target.

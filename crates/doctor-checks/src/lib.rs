@@ -33,6 +33,7 @@ pub mod session;
 pub mod settings;
 #[cfg(test)]
 mod shown;
+mod start;
 pub mod upgrade;
 pub mod wm;
 mod wm_view;
@@ -62,6 +63,7 @@ pub fn registry() -> Registry {
         .chain(display::checks())
         .chain(keyboard::checks())
         .chain(programs::checks())
+        .chain(start::checks())
     {
         registry.register(check);
     }
