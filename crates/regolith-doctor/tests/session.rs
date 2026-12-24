@@ -11,6 +11,8 @@ mod audio;
 mod capture;
 #[path = "session/input.rs"]
 mod input;
+#[path = "session/input_devices.rs"]
+mod input_devices;
 #[path = "session/input_methods.rs"]
 mod input_methods;
 #[path = "session/launcher_pages.rs"]
@@ -408,6 +410,10 @@ fn check_reports_checks_that_need_the_newer_session_layout() {
         "COMP-002",
         "INPUT-002",
         "INPUT-005",
+        "INPUT-006",
+        "INPUT-007",
+        "INPUT-008",
+        "INPUT-009",
         "KBD-005",
         "KBD-006",
         "KBD-007",

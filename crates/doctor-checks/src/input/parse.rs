@@ -4,7 +4,7 @@ use doctor_core::wm::base_name;
 use doctor_core::{CheckError, FileKind, RootFs};
 
 use crate::compositor_exec::{Word, exec_words};
-use crate::wm_view::{InputSetting, Place, WmConfig, split_words};
+use crate::wm_view::{Exec, InputSetting, Place, WmConfig, split_words};
 
 use super::mirror::{Device, Property, SettingValue};
 
@@ -291,6 +291,11 @@ pub(super) fn xorg(fs: &RootFs) -> Result<Vec<Request>, CheckError> {
 }
 
 fn xinput_args(args: &[Word]) -> Option<(&Word, &Word, &[Word])> {
+    let (device, name, values) = xinput_property_words(args)?;
+    (device.quoted() && name.quoted()).then_some((device, name, values))
+}
+
+pub(super) fn xinput_property_words(args: &[Word]) -> Option<(&Word, &Word, &[Word])> {
     let (command, mut args) = args.split_first()?;
     match command.text.as_str() {
         "set-prop" | "--set-prop" => loop {
@@ -310,9 +315,6 @@ fn xinput_args(args: &[Word]) -> Option<(&Word, &Word, &[Word])> {
     let [device, name, values @ ..] = args else {
         return None;
     };
-    if !device.quoted() || !name.quoted() {
-        return None;
-    }
     let values = if command.text == "set-int-prop" {
         let (format, rest) = values.split_first()?;
         if !matches!(format.text.as_str(), "8" | "32") {
@@ -392,8 +394,18 @@ pub(super) fn xinput(place: &Place, args: &[Word]) -> Option<Request> {
     })
 }
 
+pub(super) type Invocation = (Place, String, Vec<Word>);
+
 /// Simple commands run by user exec directives and by exec bindings.
-pub(super) fn user_commands(config: &WmConfig) -> Vec<(Place, String, Vec<Word>)> {
+pub(super) fn user_commands(config: &WmConfig) -> Vec<Invocation> {
+    commands_with_bindings(config, &[])
+}
+
+pub(super) fn user_device_commands(config: &WmConfig) -> Vec<Invocation> {
+    commands_with_bindings(config, &config.switch_commands)
+}
+
+fn commands_with_bindings(config: &WmConfig, extra_bindings: &[Exec]) -> Vec<Invocation> {
     let mut commands = Vec::new();
     for line in config.execs.iter().filter(|line| line.place.user) {
         commands.extend(
@@ -405,6 +417,7 @@ pub(super) fn user_commands(config: &WmConfig) -> Vec<(Place, String, Vec<Word>)
     for line in config
         .binding_commands
         .iter()
+        .chain(extra_bindings)
         .filter(|line| line.place.user)
     {
         for part in crate::pkg::features::split_commands(&line.command) {
@@ -440,6 +453,20 @@ pub(super) fn xinput_requests(
                 .flatten()
         })
         .collect();
+    requests.extend(
+        login_commands(fs, home)?
+            .into_iter()
+            .filter(|(_, program, _)| base_name(program) == "xinput")
+            .filter_map(|(place, _, args)| xinput(&place, &args)),
+    );
+    Ok(requests)
+}
+
+pub(super) fn login_commands(
+    fs: &RootFs,
+    home: Option<&str>,
+) -> Result<Vec<Invocation>, CheckError> {
+    let mut commands = Vec::new();
     if let Some(home) = home {
         for name in [".xprofile", ".xsessionrc"] {
             let path = format!("{home}/{name}");
@@ -456,19 +483,15 @@ pub(super) fn xinput_requests(
                     line: index as u32 + 1,
                     user: true,
                 };
-                requests.extend(
+                commands.extend(
                     exec_words(without_comment(line, true))
                         .into_iter()
-                        .filter_map(|(program, args)| {
-                            (base_name(&program) == "xinput")
-                                .then(|| xinput(&place, &args))
-                                .flatten()
-                        }),
+                        .map(|(program, args)| (place.clone(), program, args)),
                 );
             }
         }
     }
-    Ok(requests)
+    Ok(commands)
 }
 
 pub(super) fn parity_advice(program: &str, args: &[Word]) -> Option<(&'static str, &'static str)> {

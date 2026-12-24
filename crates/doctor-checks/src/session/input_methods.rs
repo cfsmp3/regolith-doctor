@@ -31,12 +31,20 @@ const INPUTD_KEYS: &[u8] = b"nop regolith-inputd";
 const IBUS_UNIT: &str = "org.freedesktop.IBus.session.GNOME.service";
 
 fn marker(fs: &RootFs, path: &str, marker: &[u8]) -> Result<Option<bool>, CheckError> {
+    Ok(markers(fs, path, [marker])?.map(|[present]| present))
+}
+
+pub(crate) fn markers<const N: usize>(
+    fs: &RootFs,
+    path: &str,
+    markers: [&[u8]; N],
+) -> Result<Option<[bool; N]>, CheckError> {
     if fs.kind(path)? != FileKind::File {
         return Ok(None);
     }
     Ok(fs
         .read(path)?
-        .map(|bytes| bytes.windows(marker.len()).any(|w| w == marker)))
+        .map(|bytes| markers.map(|marker| bytes.windows(marker.len()).any(|w| w == marker))))
 }
 
 /// The installed input daemon knows how to read the opt-in resource.

@@ -1,6 +1,7 @@
 //! Pointer and repeat settings overridden by the GNOME mirrors (INPUT-002
 //! and INPUT-003), differences between sessions (INPUT-004), and inactive
-//! mirrors (INPUT-005).
+//! mirrors (INPUT-005). The device checks (INPUT-006 through INPUT-009)
+//! cover tablets, styli, pads, touchscreens, trackballs and mapping commands.
 //!
 //! Before 3.2 the sway configuration started regolith-inputd itself; the
 //! user unit and the session target the sway mirror is judged by came
@@ -9,6 +10,7 @@
 //! sway mirror runs (INPUT-002, and INPUT-005 for sway). The i3 mirror is
 //! GNOME Flashback in every release, so i3 is judged by the same rules.
 
+pub(crate) mod devices;
 mod gate;
 mod mirror;
 mod parse;
@@ -105,10 +107,7 @@ fn x11_overrides(desktop: &mut Desktop<'_>) -> Result<Vec<Proposal>, CheckError>
         return Ok(Vec::new());
     };
     let fs = &desktop.cx.fs;
-    if !session.requires("gnome-flashback")
-        || !gate::flashback_setting(desktop.settings()?, &session)
-            .is_some_and(|r| r.value == Value::Bool(true))
-    {
+    if !flashback_runs(desktop, &session)? {
         return Ok(Vec::new());
     }
     let mut requests = parse::xorg(fs)?;
@@ -123,6 +122,12 @@ fn x11_overrides(desktop: &mut Desktop<'_>) -> Result<Vec<Proposal>, CheckError>
         session: &session,
     };
     Ok(overrides(&mirror, requests))
+}
+
+fn flashback_runs(desktop: &mut Desktop<'_>, session: &SessionInfo) -> Result<bool, CheckError> {
+    Ok(session.requires("gnome-flashback")
+        && gate::flashback_setting(desktop.settings()?, session)
+            .is_some_and(|setting| setting.value == Value::Bool(true)))
 }
 
 fn overrides(mirror: &Mirror<'_>, requests: Vec<Request>) -> Vec<Proposal> {

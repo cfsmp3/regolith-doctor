@@ -88,6 +88,10 @@ docs![
     "INPUT-003",
     "INPUT-004",
     "INPUT-005",
+    "INPUT-006",
+    "INPUT-007",
+    "INPUT-008",
+    "INPUT-009",
     "KBD-001",
     "KBD-002",
     "KBD-003",
@@ -274,6 +278,6 @@ mod tests {
         sorted.sort_unstable();
         sorted.dedup();
         assert_eq!(ids, sorted);
-        assert_eq!(ids.len(), 172);
+        assert_eq!(ids.len(), 176);
     }
 }

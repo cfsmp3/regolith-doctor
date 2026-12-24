@@ -247,7 +247,7 @@ pub(crate) fn shell_word(word: &str) -> String {
 
 /// The schema argument of a command: `SCHEMA`, or `SCHEMA:PATH` for a
 /// relocatable schema.
-fn schema_arg(schema: &Schema, path: &str) -> String {
+pub(crate) fn schema_arg(schema: &Schema, path: &str) -> String {
     match &schema.path {
         Some(_) => schema.id.clone(),
         None => format!("{}:{path}", schema.id),
