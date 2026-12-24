@@ -12,7 +12,7 @@
 
 mod fonts;
 mod glyphs;
-mod login;
+pub(crate) mod login;
 mod wm;
 
 pub use glyphs::MissingGlyph;

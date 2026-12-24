@@ -192,6 +192,9 @@ const BUILTIN_SPECS: [Spec; 2] = [
 ];
 
 impl Spec {
+    /// The X11 init script from the builtin-session layout.
+    pub const BUILTIN_X11_INIT: &str = BUILTIN_SPECS[0].session_script;
+
     /// The spec of a session.
     pub fn of(session: Session) -> Option<&'static Spec> {
         SPECS.iter().find(|s| s.session == session)
@@ -267,13 +270,18 @@ impl X11Startup {
     /// Fedora's when there is no `/etc/X11/Xsession.d` directory and
     /// `/etc/X11/xinit/xinitrc-common` exists; Debian's otherwise.
     pub fn of(fs: &RootFs) -> Result<X11Startup, FsError> {
-        Ok(
-            if fs.kind("/etc/X11/Xsession.d")? != FileKind::Dir && fs.exists(env::XINITRC_COMMON)? {
-                X11Startup::Xinit
-            } else {
-                X11Startup::Xsession
-            },
-        )
+        Ok(Self::detect(fs)?.unwrap_or(Self::Xsession))
+    }
+
+    /// The startup family identified by its files, if either is present.
+    pub fn detect(fs: &RootFs) -> Result<Option<Self>, FsError> {
+        Ok(if fs.kind("/etc/X11/Xsession.d")? == FileKind::Dir {
+            Some(Self::Xsession)
+        } else if fs.exists(env::XINITRC_COMMON)? {
+            Some(Self::Xinit)
+        } else {
+            None
+        })
     }
 }
 
@@ -299,6 +307,8 @@ pub struct Inputs {
     pub system: installed::PackageSystem,
     /// How the X11 session starts.
     pub x11_startup: X11Startup,
+    /// The startup family proved by files on disk.
+    pub x11_family: Option<X11Startup>,
     /// Every path an installed package's file list holds, and the package.
     owners: OnceLock<BTreeMap<String, String>>,
 }
@@ -338,7 +348,8 @@ impl Inputs {
         };
         let packages = installed::read_database(&cx.fs)?.unwrap_or_default();
         let system = installed::PackageSystem::of(&cx.fs)?;
-        let x11_startup = X11Startup::of(&cx.fs)?;
+        let x11_family = X11Startup::detect(&cx.fs)?;
+        let x11_startup = x11_family.unwrap_or(X11Startup::Xsession);
         let installed = packages
             .iter()
             .filter(|p| p.is_installed())
@@ -353,6 +364,7 @@ impl Inputs {
             installed,
             system,
             x11_startup,
+            x11_family,
             owners: OnceLock::new(),
         })
     }
@@ -824,5 +836,23 @@ pub(crate) mod tests {
         );
         let x11 = SessionModel::build(&inputs, &SPECS[0]).unwrap();
         assert_eq!(x11.desktops_from, None);
+    }
+}
+
+#[cfg(test)]
+mod startup_family_tests {
+    use super::*;
+    use crate::testutil::TempTree;
+
+    #[test]
+    fn startup_markers_identify_the_family_in_order() {
+        let tree = TempTree::new();
+        let fs = RootFs::new(tree.root()).unwrap();
+        assert_eq!(X11Startup::detect(&fs).unwrap(), None);
+        assert_eq!(X11Startup::of(&fs).unwrap(), X11Startup::Xsession);
+        tree.file(env::XINITRC_COMMON, "");
+        assert_eq!(X11Startup::detect(&fs).unwrap(), Some(X11Startup::Xinit));
+        tree.dir("/etc/X11/Xsession.d");
+        assert_eq!(X11Startup::detect(&fs).unwrap(), Some(X11Startup::Xsession));
     }
 }

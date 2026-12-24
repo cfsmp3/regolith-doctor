@@ -488,8 +488,41 @@ enum Frame {
 /// The top-level `exit`, `exec <program>` and `set -e` commands of a
 /// shell file, in order.
 fn scan(text: &str) -> Vec<Hit> {
-    let tokens = tokens(text);
     let mut hits = Vec::new();
+    walk(text, |word, rest, line| {
+        if let Some(problem) = problem(word, rest) {
+            hits.push(Hit { problem, line });
+        }
+    });
+    hits
+}
+
+/// A top-level command's literal words and source line.
+pub(crate) struct Command<'a> {
+    pub words: Vec<&'a str>,
+    pub line: u32,
+}
+
+pub(crate) fn commands(text: &str, mut visit: impl FnMut(Command<'_>)) {
+    walk(text, |word, rest, line| {
+        if !matches!(rest, [(Token::Open, _), (Token::Close, _), ..]) {
+            let mut words = vec![word];
+            words.extend(
+                rest.iter()
+                    .map_while(|(token, _)| match token {
+                        Token::Word(word) => Some(Some(word.as_str())),
+                        Token::Target => Some(None),
+                        _ => None,
+                    })
+                    .flatten(),
+            );
+            visit(Command { words, line });
+        }
+    });
+}
+
+fn walk(text: &str, mut visit: impl FnMut(&str, &[(Token, u32)], u32)) {
+    let tokens = tokens(text);
     let mut stack: Vec<Frame> = Vec::new();
     let mut command_start = true;
     // A function header was read; its body comes next.
@@ -603,12 +636,7 @@ fn scan(text: &str) -> Vec<Hit> {
                     }
                     _ => {
                         if !nested {
-                            if let Some(problem) = problem(word, &tokens[at + 1..]) {
-                                hits.push(Hit {
-                                    problem,
-                                    line: *line,
-                                });
-                            }
+                            visit(word, &tokens[at + 1..], *line);
                         }
                         command_start = false;
                     }
@@ -617,7 +645,6 @@ fn scan(text: &str) -> Vec<Hit> {
         }
         at += 1;
     }
-    hits
 }
 
 /// Whether a command whose first word is `word`, followed by `rest`, is a

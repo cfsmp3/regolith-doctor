@@ -51,6 +51,8 @@ pub enum Area {
     Pwr,
     /// Session startup and environment.
     Ses,
+    /// Start paths outside the display manager.
+    Start,
     /// Xresources.
     Xres,
     /// XWayland and X11 applications.
@@ -59,7 +61,7 @@ pub enum Area {
 
 impl Area {
     /// Every area, in sort order.
-    pub const ALL: [Area; 21] = [
+    pub const ALL: [Area; 22] = [
         Area::Apt,
         Area::Aud,
         Area::Bar,
@@ -79,6 +81,7 @@ impl Area {
         Area::Port,
         Area::Pwr,
         Area::Ses,
+        Area::Start,
         Area::Xres,
         Area::Xwl,
     ];
@@ -105,6 +108,7 @@ impl Area {
             Area::Port => "PORT",
             Area::Pwr => "PWR",
             Area::Ses => "SES",
+            Area::Start => "START",
             Area::Xres => "XRES",
             Area::Xwl => "XWL",
         }
