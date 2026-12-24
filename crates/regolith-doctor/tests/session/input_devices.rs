@@ -164,6 +164,11 @@ fn tablet_warnings_follow_the_mirrors_and_the_effective_device_settings() {
     let rows = findings(&tree, "INPUT-006");
     assert_eq!(by_session(&rows, "i3").len(), 4, "{rows:?}");
     assert_eq!(by_session(&rows, "sway").len(), 4, "{rows:?}");
+    tree.file(
+        SWAY,
+        "input type:keyboard xkb_file /etc/xkb/tablet-station.xkb\n",
+    );
+    assert_eq!(findings(&tree, "INPUT-006"), rows);
     assert!(rows.iter().all(|row| row["severity"] == "warning"));
     assert!(
         by_session(&rows, "i3")
@@ -496,6 +501,14 @@ fn touch_mapping_and_trackball_emulation_use_their_own_directives() {
     assert_eq!(trackball.len(), 1, "{trackball:?}");
     assert_eq!(trackball[0]["evidence"][0]["line"], 2);
     assert!(evidence(&trackball[0], SCHEMAS, "middle-click-emulation"));
+
+    let sway = tree.read(SWAY).unwrap();
+    tree.file(
+        SWAY,
+        &format!("{sway}input type:keyboard xkb_file /etc/xkb/panel-keymap.xkb\n"),
+    );
+    assert_eq!(findings(&tree, "INPUT-007"), touch);
+    assert_eq!(findings(&tree, "INPUT-008"), trackball);
 }
 
 #[test]
@@ -517,6 +530,8 @@ fn pen_command_findings_skip_system_autostart_and_read_only_invocations() {
     assert_eq!(rows.len(), 1, "{rows:?}");
     assert!(evidence(&rows[0], I3, "xinput map-to-output 43 DVI-D-7"));
     assert_eq!(rows[0]["evidence"][0]["line"], 3);
+    tree.file(SWAY, "input * xkb_file /etc/xkb/stylus-station.xkb\n");
+    assert_eq!(findings(&tree, "INPUT-009"), rows);
 }
 
 #[test]

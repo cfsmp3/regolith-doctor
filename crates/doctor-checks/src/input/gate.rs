@@ -76,13 +76,13 @@ fn package(desktop: &Desktop<'_>) -> Result<Inputd, CheckError> {
     Ok(if old { Inputd::Old } else { Inputd::Current })
 }
 
-pub(super) enum SwayMirror {
+pub(crate) enum SwayMirror {
     Unavailable(Proposal),
     Old,
     Active,
 }
 
-pub(super) fn sway(desktop: &Desktop<'_>) -> Result<SwayMirror, CheckError> {
+pub(crate) fn sway(desktop: &Desktop<'_>) -> Result<SwayMirror, CheckError> {
     let inputd = package(desktop)?;
     if let Inputd::Absent(database) = inputd {
         return Ok(SwayMirror::Unavailable(missing(

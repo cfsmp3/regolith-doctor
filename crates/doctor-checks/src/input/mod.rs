@@ -11,7 +11,7 @@
 //! GNOME Flashback in every release, so i3 is judged by the same rules.
 
 pub(crate) mod devices;
-mod gate;
+pub(crate) mod gate;
 mod mirror;
 mod parse;
 
@@ -74,7 +74,7 @@ fn judged_sway<'a>(desktop: &'a Desktop<'_>) -> Option<&'a SessionInfo> {
 
 /// An installed builtin sway session, which INPUT-002 and INPUT-005 leave
 /// unjudged.
-fn builtin_sway(desktop: &Desktop<'_>) -> Vec<(Session, &'static str)> {
+pub(crate) fn builtin_sway(desktop: &Desktop<'_>) -> Vec<(Session, &'static str)> {
     installed_session(desktop, Session::Sway)
         .filter(|info| is_builtin(info))
         .map(|_| vec![(Session::Sway, Skipped::NEEDS_32_SESSION)])

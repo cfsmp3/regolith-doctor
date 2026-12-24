@@ -178,6 +178,11 @@ fn clean_system_exits_zero_with_an_empty_report() {
             "KBD-008",
             "KBD-009",
             "KBD-010",
+            "KBD-011",
+            "KBD-012",
+            "KBD-013",
+            "KBD-014",
+            "KBD-015",
             "LNCH-001",
             "LNCH-002",
             "LNCH-003",
@@ -339,7 +344,7 @@ fn text_output_names_the_check_and_the_file() {
     assert!(text.contains("ENV-001 error [i3, sway]:"), "{text}");
     assert!(text.contains("at /proc/sys/kernel/arch"), "{text}");
     assert!(
-        text.contains("178 checks run: 1 error, 0 warnings, 0 info"),
+        text.contains("183 checks run: 1 error, 0 warnings, 0 info"),
         "{text}"
     );
 }
@@ -385,7 +390,7 @@ fn apt_checks_can_be_selected_by_id_and_session() {
     // CAP-001 to CAP-003, DISP-012 and XWL-003 run in both.
     // LOOK-006 concerns GNOME.
     // All five AUD checks concern both sessions.
-    for (session, count) in [("i3", 157), ("sway", 165)] {
+    for (session, count) in [("i3", 160), ("sway", 170)] {
         let out = doctor(&["--json", "check", "--root", root, "--session", session]);
         let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
         assert_eq!(json["checks"].as_array().unwrap().len(), count, "{session}");
@@ -451,6 +456,24 @@ fn explain_covers_every_autostart_check() {
         let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
         assert_eq!(json["id"], id);
         assert_eq!(json["implemented"], true, "{id}");
+    }
+}
+
+#[test]
+fn explain_covers_every_key_remapping_check() {
+    for id in ["KBD-011", "KBD-012", "KBD-013", "KBD-014", "KBD-015"] {
+        let out = doctor(&["--json", "explain", id]);
+        assert_eq!(out.status.code(), Some(0), "{id}");
+        let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(json["id"], id);
+        assert_eq!(json["implemented"], true, "{id}");
+
+        let out = doctor(&["explain", id]);
+        assert_eq!(out.status.code(), Some(0), "{id}");
+        let text = String::from_utf8(out.stdout).unwrap();
+        let title = json["title"].as_str().unwrap();
+        assert!(text.starts_with(&format!("# {id}: {title}\n")), "{id}");
+        assert!(text.contains("| Status | implemented |"), "{id}");
     }
 }
 
@@ -691,7 +714,7 @@ fn link_loops_fail_only_the_checks_that_need_the_file() {
             "START-005"
         ]
     );
-    assert_eq!(json["checks"].as_array().unwrap().len(), 178);
+    assert_eq!(json["checks"].as_array().unwrap().len(), 183);
     assert_eq!(json["findings"][0]["id"], "APT-002");
 }
 

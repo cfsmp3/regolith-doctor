@@ -19,6 +19,7 @@
 //! the fix is the `gsettings` command storing it in the GNOME list.
 
 use doctor_core::fix::{Command, Proposal, Reason, Repair};
+use doctor_core::gsettings::{Resolved, Settings};
 use doctor_core::gvariant::{Type, Value};
 use doctor_core::resources;
 use doctor_core::{CheckError, Evidence, FixClass, Session, Severity};
@@ -32,7 +33,12 @@ use crate::settings::{fix_summary, restore_command, set_command};
 use crate::wm_view::split_words;
 
 /// The X session start files that may run `setxkbmap`, inside the home.
-const X_START_FILES: [&str; 2] = [".xprofile", ".xsessionrc"];
+pub(super) const X_START_FILES: [&str; 2] = [".xprofile", ".xsessionrc"];
+
+pub(super) fn first_column(line: &str) -> Option<&str> {
+    let line = line.trim_end_matches('\r');
+    (!line.starts_with([' ', '\t', '#'])).then_some(line)
+}
 
 /// A setting that fights the GNOME list, and the layouts it wants.
 struct Conflict {
@@ -132,10 +138,9 @@ fn i3_conflicts(desktop: &mut Desktop<'_>) -> Result<Vec<Conflict>, CheckError> 
             continue;
         };
         for (index, line) in String::from_utf8_lossy(&bytes).split('\n').enumerate() {
-            let line = line.trim_end_matches('\r');
-            if line.starts_with([' ', '\t']) {
+            let Some(line) = first_column(line) else {
                 continue;
-            }
+            };
             if let Some(wants) = setxkbmap(line) {
                 conflicts.push(Conflict {
                     evidence: at(&path, Some(index as u32 + 1), line),
@@ -208,6 +213,28 @@ fn sources_value(layouts: &[String], variants: &[String]) -> Value {
     Value::Array(Type::parse("a(ss)").expect("a valid type"), items)
 }
 
+/// Store an effective keyboard setting in dconf and preserve the undo.
+pub(super) fn guided_setting(
+    settings: &Settings,
+    resolved: Option<&Resolved>,
+    name: &str,
+    value: &Value,
+) -> Repair {
+    let Some((schema, key)) = settings.key(INPUT_SOURCES, name) else {
+        return Repair::None;
+    };
+    let Some(path) = schema.path.as_deref() else {
+        return Repair::None;
+    };
+    if crate::settings::key_is_locked(resolved, settings) {
+        return Repair::Refused(Reason::Locked);
+    }
+    Repair::Command(Command {
+        command: set_command(schema, path, &key.name, value),
+        undo: Some(restore_command(settings, schema, path, key)),
+    })
+}
+
 /// One finding per conflict, with the command storing the wanted layouts
 /// in the GNOME list when they all want the same.
 fn propose(
@@ -230,27 +257,14 @@ fn propose(
     };
     let gnome = gnome_sources(desktop, session)?.map(|(resolved, _)| resolved);
     let settings = desktop.settings()?;
-    let repair = match (&single, settings.key(INPUT_SOURCES, "sources")) {
-        (Some((layouts, variants)), Some((schema, key))) if schema.path.is_some() => {
-            let path = schema.path.as_deref().unwrap_or("/");
-            let locked =
-                gnome.as_ref().is_some_and(|r| r.locked) || !settings.profile.first_writable();
-            if locked {
-                Repair::Refused(Reason::Locked)
-            } else {
-                Repair::Command(Command {
-                    command: set_command(
-                        schema,
-                        path,
-                        &key.name,
-                        &sources_value(layouts, variants),
-                    ),
-                    undo: Some(restore_command(settings, schema, path, key)),
-                })
-            }
-        }
-        _ => Repair::None,
-    };
+    let repair = single.as_ref().map_or(Repair::None, |(layouts, variants)| {
+        guided_setting(
+            settings,
+            gnome.as_ref(),
+            "sources",
+            &sources_value(layouts, variants),
+        )
+    });
     let fix = fix_summary(
         &repair,
         "Keep the layouts in one place: set them in the GNOME input sources and delete the other settings.",

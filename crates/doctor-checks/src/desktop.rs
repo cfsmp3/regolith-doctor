@@ -10,7 +10,7 @@ use doctor_core::gsettings::{SessionInfo, Settings, sessions};
 use doctor_core::installed::InstalledSet;
 use doctor_core::relation;
 use doctor_core::resources::Resources;
-use doctor_core::wm::World;
+use doctor_core::wm::{Config, World};
 use doctor_core::{CheckError, Context, Evidence, Finding, FixClass, Session, Severity};
 
 use crate::wm_view::WmConfig;
@@ -217,13 +217,17 @@ impl<'a> Desktop<'a> {
     pub(crate) fn wm(&mut self, session: Session) -> Result<&WmConfig, CheckError> {
         let key = crate::wm_view::wm_name(session);
         if !self.wm.contains_key(key) {
-            let world = self
-                .world
-                .get_or_init(|| World::read(&self.cx.fs, self.home.as_deref()));
-            let config = WmConfig::new(&world.config(&self.cx.fs, session));
+            let config = WmConfig::new(&self.wm_config(session));
             self.wm.insert(key, config);
         }
         Ok(&self.wm[key])
+    }
+
+    /// The underlying WM configuration, including directives outside the keyboard view.
+    pub(crate) fn wm_config(&self, session: Session) -> Config {
+        self.world
+            .get_or_init(|| World::read(&self.cx.fs, self.home.as_deref()))
+            .config(&self.cx.fs, session)
     }
 
     /// The installed package owning a file, by the path on disk (after

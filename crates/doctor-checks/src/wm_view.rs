@@ -179,7 +179,7 @@ pub struct InputSetting {
     /// The input identifier: `type:keyboard`, `*` or a device identifier.
     pub identifier: String,
     /// The setting: `xkb_layout`, `xkb_variant`, `xkb_options` or
-    /// `xkb_model`.
+    /// `xkb_model` or `xkb_file`.
     pub key: String,
     /// Its value, quotes removed.
     pub value: String,
@@ -364,7 +364,7 @@ impl WmConfig {
                 if let Some(input) = input(&line, origin) {
                     if matches!(
                         input.key.as_str(),
-                        "xkb_layout" | "xkb_variant" | "xkb_options" | "xkb_model"
+                        "xkb_layout" | "xkb_variant" | "xkb_options" | "xkb_model" | "xkb_file"
                     ) {
                         view.inputs.push(input);
                     } else {
@@ -805,6 +805,20 @@ mod tests {
             view.provenance(&view.bindings[1], &resources, Some(&home)),
             Provenance::default()
         );
+    }
+
+    #[test]
+    fn the_view_groups_explicit_keymaps_with_keyboard_settings() {
+        let tree = TempTree::new();
+        tree.file(
+            "/etc/regolith/sway/config",
+            "input type:keyboard {\n  xkb_file /keymap\n}\ninput * accel_profile flat\n",
+        );
+        let fs = RootFs::new(tree.root()).unwrap();
+        let view = WmConfig::new(&World::read(&fs, None).config(&fs, Session::Sway));
+        assert_eq!(view.inputs[0].key, "xkb_file");
+        assert_eq!(view.inputs[0].place.line, 2);
+        assert_eq!(view.pointer_inputs[0].key, "accel_profile");
     }
 
     #[test]

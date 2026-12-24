@@ -229,6 +229,13 @@ fn sway_pointer_evidence_and_repairs_follow_the_dconf_profile() {
         SYSTEM
     );
     assert_eq!(plan(&tree, "INPUT-002")[0]["reason"], "locked");
+
+    let found = findings(&tree, "INPUT-002");
+    tree.file(
+        SWAY,
+        "input type:touchpad tap disabled\ninput * xkb_file /etc/xkb/pointer-keymap.xkb\n",
+    );
+    assert_eq!(findings(&tree, "INPUT-002"), found);
 }
 
 #[test]

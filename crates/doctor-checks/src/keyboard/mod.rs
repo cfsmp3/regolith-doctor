@@ -32,6 +32,7 @@
 mod bindings;
 mod lock;
 mod press;
+mod remap;
 mod sources;
 
 pub(crate) use bindings::evidence as binding_evidence;
@@ -47,6 +48,8 @@ use doctor_core::{CheckError, Context, FileKind, RootFs, Session};
 
 use crate::desktop::{Desktop, desktop_checks};
 use crate::wm_view::{InputSetting, WmConfig};
+
+pub(crate) use remap::checks as remap_checks;
 
 const SESSIONS: &[Session] = &[Session::I3, Session::Sway];
 

@@ -122,9 +122,15 @@ fn guard_test(command: &str) -> Option<bool> {
     })
 }
 
+#[derive(Clone, Copy)]
+enum ShellToken<'a> {
+    Word(&'a str),
+    Operator(char),
+}
+
 // Shell control operators separate words even without surrounding spaces.
-fn shell_words(command: &str) -> Vec<&str> {
-    let mut words = Vec::new();
+fn shell_tokens(command: &str) -> Vec<ShellToken<'_>> {
+    let mut tokens = Vec::new();
     let mut start = None;
     let mut quote = None;
     let mut chars = command.char_indices();
@@ -132,7 +138,10 @@ fn shell_words(command: &str) -> Vec<&str> {
         match (quote, c) {
             (None, ' ' | '\t' | '\n' | ';' | '&' | '|' | '(' | ')' | '<' | '>') => {
                 if let Some(start) = start.take() {
-                    words.push(&command[start..index]);
+                    tokens.push(ShellToken::Word(&command[start..index]));
+                }
+                if !c.is_ascii_whitespace() || c == '\n' {
+                    tokens.push(ShellToken::Operator(c));
                 }
             }
             (None, '\'' | '"') => {
@@ -150,9 +159,62 @@ fn shell_words(command: &str) -> Vec<&str> {
         }
     }
     if let Some(start) = start {
-        words.push(&command[start..]);
+        tokens.push(ShellToken::Word(&command[start..]));
     }
-    words
+    tokens
+}
+
+fn shell_words(command: &str) -> Vec<&str> {
+    shell_tokens(command)
+        .into_iter()
+        .filter_map(|token| match token {
+            ShellToken::Word(word) => Some(word),
+            ShellToken::Operator(_) => None,
+        })
+        .collect()
+}
+
+/// The program and arguments of each simple command, with shell launch
+/// prefixes and assignments removed. Quoted operators stay in their word.
+pub fn simple_commands(command: &str) -> Vec<Vec<&str>> {
+    fn finish<'a>(words: &mut Vec<&'a str>, commands: &mut Vec<Vec<&'a str>>) {
+        let prefix = words
+            .iter()
+            .take_while(|word| {
+                matches!(base_name(word), "--no-startup-id" | "exec" | "env") || assignment(word)
+            })
+            .count();
+        if prefix < words.len() {
+            commands.push(words[prefix..].to_vec());
+        }
+        words.clear();
+    }
+
+    let mut commands = Vec::new();
+    let mut words = Vec::new();
+    let mut redirect = false;
+    let mut comment = false;
+    for token in shell_tokens(command) {
+        match token {
+            ShellToken::Operator('\n') => {
+                finish(&mut words, &mut commands);
+                comment = false;
+                redirect = false;
+            }
+            _ if comment => {}
+            ShellToken::Word(word) if word.starts_with('#') => comment = true,
+            ShellToken::Word(_) if redirect => redirect = false,
+            ShellToken::Word(word) => words.push(strip_quotes(word)),
+            ShellToken::Operator('<' | '>') => redirect = true,
+            ShellToken::Operator('&') if redirect => {}
+            ShellToken::Operator(_) => {
+                finish(&mut words, &mut commands);
+                redirect = false;
+            }
+        }
+    }
+    finish(&mut words, &mut commands);
+    commands
 }
 
 fn assignment(word: &str) -> bool {
