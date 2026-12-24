@@ -10,6 +10,8 @@
 //! signature is byte-swapped holds values written with the other byte
 //! order.
 
+use std::collections::BTreeSet;
+
 use crate::gvariant::{self, Value};
 
 const SIGNATURE: [u32; 2] = [1_918_981_703, 1_953_390_953];
@@ -227,6 +229,46 @@ impl<'a> Table<'a> {
         let item = self.lookup(key, b'H')?;
         Some(Table::setup(self.data, self.swapped, item.start, item.end))
     }
+
+    /// Immediate names in a directory, with a trailing slash for subdirectories.
+    ///
+    /// Names may be stored whole or split across a chain of parent items.
+    pub fn children(&self, directory: &str) -> BTreeSet<String> {
+        (0..self.n_items)
+            .filter_map(|index| self.name(index))
+            .filter_map(|name| {
+                let suffix = name.strip_prefix(directory)?;
+                let length = suffix.find('/').map_or(suffix.len(), |slash| slash + 1);
+                (length != 0).then(|| suffix[..length].to_owned())
+            })
+            .collect()
+    }
+
+    fn name(&self, mut index: u32) -> Option<String> {
+        let mut parts = Vec::new();
+        let mut length = 0usize;
+        for _ in 0..self.n_items {
+            let item = self.item(index);
+            let start = item.key_start as usize;
+            let end = start.checked_add(usize::from(item.key_size))?;
+            let part = std::str::from_utf8(self.data.get(start..end)?).ok()?;
+            length = length.checked_add(part.len())?;
+            if length > self.data.len() {
+                return None;
+            }
+            parts.push(part);
+            if item.parent == u32::MAX {
+                let mut name = String::with_capacity(length);
+                name.extend(parts.into_iter().rev());
+                return Some(name);
+            }
+            if item.parent >= self.n_items || part.is_empty() {
+                return None;
+            }
+            index = item.parent;
+        }
+        None
+    }
 }
 
 /// Checks a pointer: inside the file and aligned. Gives its start and size.
@@ -264,6 +306,49 @@ mod tests {
     fn other_files_are_not_tables() {
         assert!(Table::open(b"garbage that is not gvdb\n").is_none());
         assert!(Table::open(b"").is_none());
+    }
+
+    #[test]
+    fn children_include_flat_and_parented_names_once() {
+        let items = [
+            raw("/a/", u32::MAX, "/a/", b'L', Vec::new()),
+            raw("/a/device/", 0, "device/", b'L', Vec::new()),
+            raw("/a/device/value", 1, "value", b'v', Vec::new()),
+            raw(
+                "/a/other/value",
+                u32::MAX,
+                "/a/other/value",
+                b'v',
+                Vec::new(),
+            ),
+            raw("/a/key", 0, "key", b'v', Vec::new()),
+            raw("/a/invalid", 5, "cycle", b'L', Vec::new()),
+        ];
+        let data = file((0, &[]), &[0], &items, false, None);
+        let table = Table::open(&data).unwrap();
+        assert_eq!(
+            table.children("/a/").into_iter().collect::<Vec<_>>(),
+            ["device/", "key", "other/"]
+        );
+        assert_eq!(
+            table.children("/a/device/").into_iter().collect::<Vec<_>>(),
+            ["value"]
+        );
+        assert!(table.children("/elsewhere/").is_empty());
+    }
+
+    #[test]
+    fn children_skip_names_with_malformed_parents() {
+        let items = [
+            raw("/panels/", u32::MAX, "/panels/", b'L', Vec::new()),
+            raw("/panels/orphan", 17, "/panels/orphan", b'v', Vec::new()),
+            raw("/panels/", 0, "", b'L', Vec::new()),
+            raw("/panels/ghost", 2, "ghost", b'v', Vec::new()),
+            raw("/panels/ready", 0, "ready", b'v', Vec::new()),
+        ];
+        let data = file((0, &[]), &[0], &items, false, None);
+        let table = Table::open(&data).unwrap();
+        assert_eq!(table.children("/panels/"), BTreeSet::from(["ready".into()]));
     }
 
     fn hash(key: &str) -> u32 {

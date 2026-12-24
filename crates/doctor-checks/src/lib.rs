@@ -55,6 +55,7 @@ pub fn registry() -> Registry {
         .chain(look::checks())
         .chain(session::checks())
         .chain(input::checks())
+        .chain(input::devices::checks())
         .chain(live::checks())
         .chain(xres::checks())
         .chain(wm::checks())

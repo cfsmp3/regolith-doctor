@@ -33,6 +33,7 @@ use std::collections::{BTreeSet, HashMap};
 use doctor_core::Session;
 use doctor_core::session::settings::Layer;
 use doctor_core::wm::bind::BindKind;
+use doctor_core::wm::lines::{split_args, strip_quotes};
 use doctor_core::wm::{Config, Role, Statement};
 use doctor_core::xkb::keysym;
 use doctor_core::xres::session::{HomeFiles, Resolved as Resources};
@@ -184,6 +185,42 @@ pub struct InputSetting {
     pub value: String,
 }
 
+/// A sway mapping directive with all its arguments and its source location.
+#[derive(Debug, Clone)]
+pub(crate) struct InputMapping {
+    pub(crate) place: Place,
+    pub(crate) identifier: String,
+    pub(crate) directive: String,
+    pub(crate) args: Vec<String>,
+    pub(crate) text: String,
+}
+
+impl InputMapping {
+    fn read(text: &str, place: Place) -> Option<Self> {
+        if !first_word(text).0.eq_ignore_ascii_case("input") {
+            return None;
+        }
+        let words = split_args(text);
+        let [_, identifier, directive, args @ ..] = words.as_slice() else {
+            return None;
+        };
+        let directive = directive.to_ascii_lowercase();
+        if !matches!(directive.as_str(), "map_to_output" | "map_to_region") {
+            return None;
+        }
+        Some(Self {
+            place,
+            identifier: strip_quotes(identifier).to_owned(),
+            directive,
+            args: args
+                .iter()
+                .map(|arg| strip_quotes(arg).to_owned())
+                .collect(),
+            text: text.to_owned(),
+        })
+    }
+}
+
 /// An `exec` or `exec_always` line.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Exec {
@@ -234,10 +271,14 @@ pub struct WmConfig {
     pub inputs: Vec<InputSetting>,
     /// Other `input` directives in the sway configuration.
     pub(crate) pointer_inputs: Vec<InputSetting>,
+    /// Sway mapping directives in effective configuration read order.
+    pub(crate) input_mappings: Vec<InputMapping>,
     /// The `exec` and `exec_always` lines, in reading order.
     pub execs: Vec<Exec>,
     /// Commands of key and mouse bindings, before filtering for key inspection.
     pub(crate) binding_commands: Vec<Exec>,
+    /// Commands of the sway switch bindings retained by the core model.
+    pub(crate) switch_commands: Vec<Exec>,
     /// The `bar` blocks, in reading order.
     pub bars: Vec<Bar>,
     /// Whether the root configuration was read: without it the session
@@ -280,12 +321,14 @@ impl WmConfig {
             .iter()
             .filter_map(|b| Some((b, *statements.get(&(b.file, b.line))?)));
         for (order, (b, statement)) in keys.enumerate() {
-            if matches!(b.kind, BindKind::Bindsym | BindKind::Bindcode) {
-                view.binding_commands.push(Exec {
-                    place: place(b.file, b.line),
-                    command: b.command.clone(),
-                });
-            }
+            let commands = match b.kind {
+                BindKind::Bindsym | BindKind::Bindcode => &mut view.binding_commands,
+                BindKind::Bindswitch => &mut view.switch_commands,
+            };
+            commands.push(Exec {
+                place: place(b.file, b.line),
+                command: b.command.clone(),
+            });
             let mode = (b.mode != "default").then(|| b.mode.clone());
             let written = written_combo(config.raw(b.file, b.line));
             let found = binding(session, statement, written, place(b.file, b.line), mode)
@@ -314,7 +357,11 @@ impl WmConfig {
                         _ => None,
                     }
                 };
-                if let Some(input) = line.and_then(|l| input(&l, place(s.file, s.line))) {
+                let Some(line) = line else { continue };
+                let origin = place(s.file, s.line);
+                view.input_mappings
+                    .extend(InputMapping::read(&line, origin.clone()));
+                if let Some(input) = input(&line, origin) {
                     if matches!(
                         input.key.as_str(),
                         "xkb_layout" | "xkb_variant" | "xkb_options" | "xkb_model"

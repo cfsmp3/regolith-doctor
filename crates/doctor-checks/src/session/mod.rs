@@ -262,7 +262,7 @@ pub(crate) struct World {
 }
 
 impl World {
-    fn read(cx: &Context) -> Result<World, CheckError> {
+    pub(crate) fn read(cx: &Context) -> Result<World, CheckError> {
         let inputs = Inputs::read(cx)?;
         let models = SessionModel::all(&inputs)?;
         Ok(World {

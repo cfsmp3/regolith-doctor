@@ -9,6 +9,8 @@
 //! file is missing or is not a database, because only the first place
 //! is writable and locks in the first place never count.
 
+use std::collections::HashSet;
+
 use crate::gvariant::Value;
 use crate::gvdb::Table;
 use crate::rootfs::{FsError, RootFs};
@@ -124,6 +126,17 @@ impl Profile {
             .filter(|db| db.kind == DatabaseKind::User && db.path.is_some())
     }
 
+    /// Immediate names under a directory across the database stack.
+    pub fn children(&self, directory: &str) -> Vec<String> {
+        let mut seen = HashSet::new();
+        self.databases
+            .iter()
+            .filter_map(Database::table)
+            .flat_map(|table| table.children(directory))
+            .filter(|name| seen.insert(name.clone()))
+            .collect()
+    }
+
     /// The place of the furthest database (other than the first) that
     /// locks `key`; 0 when none does.
     pub fn lock_level(&self, key: &str) -> usize {
@@ -138,5 +151,36 @@ impl Profile {
         self.databases
             .first()
             .is_some_and(|db| db.kind == DatabaseKind::User)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testutil::{TempTree, gvdb, variant};
+
+    #[test]
+    fn enumerates_only_the_profile_databases_loaded_by_resolution() {
+        let tree = TempTree::new();
+        tree.file(
+            PROFILE_PATHS[0],
+            "user-db:settings\nservice-db:ignored\nsystem-db:local\nfile-db:relative\ninvalid\nfile-db:/db/custom\n",
+        );
+        for (file, key) in [
+            (
+                "/fixture/user/.config/dconf/settings",
+                "/devices/user/value",
+            ),
+            ("/etc/dconf/db/local", "/devices/system/value"),
+            ("/db/custom", "/devices/file/value"),
+            ("/relative", "/devices/ignored/value"),
+        ] {
+            tree.file(file, gvdb(&[(key, variant(&Value::Bool(true)))], &[]));
+        }
+        let fs = RootFs::new(tree.root()).unwrap();
+        let profile = Profile::load(&fs, Some("/fixture/user")).unwrap();
+        assert_eq!(profile.children("/devices/"), ["user/", "system/", "file/"]);
+        let profile = Profile::load(&fs, None).unwrap();
+        assert_eq!(profile.children("/devices/"), ["system/", "file/"]);
     }
 }

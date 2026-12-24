@@ -165,6 +165,11 @@ impl<'a> Desktop<'a> {
         self.home.as_deref()
     }
 
+    pub(crate) fn take_settings(&mut self) -> Result<Settings, CheckError> {
+        self.settings()?;
+        Ok(self.settings.take().expect("just loaded"))
+    }
+
     pub(crate) fn resources(&self, session: Session) -> &Resources {
         &self.resources[usize::from(session == Session::Sway)]
     }
