@@ -4,19 +4,23 @@
 //! and SES-006 (the display manager starts another session by default).
 //!
 //! Each finding's first evidence note is its kind word. The model is read
-//! on dpkg systems only; on rpm systems, and when the display manager that
-//! starts cannot be told, SES-006 keeps its AccountsService rule
-//! ([`ses::accounts`]) and the other two report nothing.
+//! on dpkg and rpm systems alike. Fedora's GDM is judged on roots whose
+//! os-release `ID` is `fedora`; GDM on another rpm system cannot be told.
+//! When the display manager that starts cannot be told (and on rpm systems
+//! when it is another display manager), SES-006 keeps its AccountsService
+//! rule ([`ses::accounts`]) and SES-014 reports nothing.
 
 use doctor_core::installed::PackageSystem;
-use doctor_core::session::SessionType;
 use doctor_core::session::dm::{
-    self, Accounts, CHOSEN, Disabled, Gdm, Kind, LINK, LightDm, PACKAGES, Remembered, SessionFile,
-    SessionKind, SlickChoice, Starter,
+    self, Accounts, CHOSEN, Disabled, DisplayServer, Gdm, Kind, LINK, LightDm, PACKAGES,
+    RPM_PACKAGES, Remembered, SDDM_SERVER_PATH, SYSTEMD_PATH, Sddm, SddmState, SessionFile,
+    SessionKind, SlickChoice, Starter, Types,
 };
+use doctor_core::session::programs;
+use doctor_core::session::{SessionType, Spec, read_passwd};
 use doctor_core::{CheckError, Evidence, Finding, Session, Severity};
 
-use super::ses::{self, dm_path, missing_launchers};
+use super::ses::{self, dm_path, environment_path, missing_launchers};
 use super::{AccountsSession, DisplayManagerStart, LoginOffer, World, at, finding, the_sessions};
 
 /// The display manager as far as the doctor can tell.
@@ -25,6 +29,8 @@ enum Determined {
     Gdm(Gdm),
     /// LightDM, with its layered configuration.
     LightDm(LightDm),
+    /// SDDM, with its layered configuration.
+    Sddm(Sddm),
     /// Another display manager.
     Other,
     /// Nothing starts, or the doctor cannot tell what does.
@@ -33,17 +39,20 @@ enum Determined {
 
 fn determine(world: &World) -> Result<Determined, CheckError> {
     let inputs = &world.inputs;
-    if inputs.system != PackageSystem::Dpkg {
-        return Ok(Determined::Unknown);
-    }
-    Ok(match Starter::read(&inputs.fs)?.kind() {
-        Some(Kind::Gdm) => match Gdm::read(&inputs.fs, &inputs.installed)? {
+    let fs = &inputs.fs;
+    Ok(match Starter::read(fs)?.kind() {
+        Some(Kind::Gdm) => match Gdm::read_for(fs, &inputs.installed, inputs.system)? {
             Some(gdm) => Determined::Gdm(gdm),
             None => Determined::Unknown,
         },
-        Some(Kind::LightDm) => Determined::LightDm(LightDm::read(&inputs.fs)?),
-        Some(Kind::Other) => Determined::Other,
-        None => Determined::Unknown,
+        Some(Kind::LightDm) => Determined::LightDm(LightDm::read_for(fs, inputs.system)?),
+        Some(Kind::Sddm) => Determined::Sddm(Sddm::read(
+            fs,
+            inputs.system,
+            inputs.installed.get("sddm").map(String::as_str),
+        )?),
+        Some(Kind::Other) if inputs.system == PackageSystem::Dpkg => Determined::Other,
+        Some(Kind::Other) | None => Determined::Unknown,
     })
 }
 
@@ -60,8 +69,8 @@ fn note(text: impl Into<String>) -> Evidence {
 /// SES-015.
 pub(super) fn start(world: &World) -> Result<Vec<Finding>, CheckError> {
     let inputs = &world.inputs;
-    if inputs.system != PackageSystem::Dpkg {
-        return Ok(Vec::new());
+    if inputs.system == PackageSystem::Rpm {
+        return rpm_start(world);
     }
     let fs = &inputs.fs;
     let sessions = installed(world);
@@ -153,6 +162,96 @@ pub(super) fn start(world: &World) -> Result<Vec<Finding>, CheckError> {
     Ok(out)
 }
 
+/// SES-015 on rpm systems. Each display manager package presets its unit on
+/// first install and Fedora's preset enables them all, so the first one
+/// installed owns the link; presetting or enabling another unit fails while
+/// the link exists, and `systemctl enable --force` is what moves it.
+/// Removing the linked package deletes the link. With no
+/// `/etc/X11/default-display-manager`, there is nothing to disagree with.
+fn rpm_start(world: &World) -> Result<Vec<Finding>, CheckError> {
+    let inputs = &world.inputs;
+    let sessions = installed(world);
+    let present: Vec<(&str, &str)> = RPM_PACKAGES
+        .iter()
+        .copied()
+        .filter(|(package, _)| inputs.is_installed(package))
+        .collect();
+    let packages = present
+        .iter()
+        .map(|(package, _)| *package)
+        .collect::<Vec<_>>()
+        .join(", ");
+    // The unit of the first installed display manager package, else the
+    // unit the link names.
+    let fix = |named: &str| {
+        let unit = present.first().map_or(named, |(_, unit)| unit);
+        format!(
+            "Point display-manager.service at the display manager to start: `sudo systemctl enable --force {unit}`. A plain `systemctl enable` or `systemctl preset` leaves an existing link alone."
+        )
+    };
+    let made = |severity: Severity, message: String, evidence: Vec<Evidence>, fix: String| {
+        finding(
+            DisplayManagerStart::ID,
+            severity,
+            &sessions,
+            message,
+            evidence,
+            DisplayManagerStart::FIX_CLASS,
+            fix,
+        )
+    };
+    let base = |target: &str| target.rsplit('/').next().unwrap_or_default().to_owned();
+    let out = match Starter::read(&inputs.fs)? {
+        Starter::NoLink if !present.is_empty() => vec![made(
+            Severity::Warning,
+            format!(
+                "No display manager starts: {LINK} does not exist, although {packages} is installed, so the machine boots to a text console; Fedora's preset links only the first display manager installed, and erasing the linked one leaves the others unlinked"
+            ),
+            vec![at(LINK, None).with_note("none")],
+            fix(""),
+        )],
+        Starter::Masked { target } if !present.is_empty() => vec![made(
+            Severity::Warning,
+            format!(
+                "No display manager starts: {LINK} is masked (it links to /dev/null), although {packages} is installed, so the machine boots to a text console"
+            ),
+            vec![at(LINK, None).with_note("none"), note(target)],
+            fix(""),
+        )],
+        Starter::Dangling { target } => {
+            let fix = fix(&base(&target));
+            vec![made(
+                Severity::Error,
+                format!(
+                    "{LINK} leads to {target}, which is missing, so no display manager starts and the machine boots to a black screen or a text console"
+                ),
+                vec![at(LINK, None).with_note("missing"), note(target)],
+                fix,
+            )]
+        }
+        Starter::Unit {
+            target,
+            name,
+            program: Some((program, _)),
+            present: false,
+            ..
+        } => {
+            let mut evidence = vec![at(LINK, None).with_note("missing")];
+            evidence.extend(target.map(note));
+            vec![made(
+                Severity::Error,
+                format!(
+                    "{LINK} selects {name}, whose program {program} is missing, so no display manager starts and the machine boots to a black screen or a text console"
+                ),
+                evidence,
+                fix(&name),
+            )]
+        }
+        _ => Vec::new(),
+    };
+    Ok(out)
+}
+
 /// The kind of session file a session type uses, in GDM's terms.
 fn gdm_kind(kind: SessionType) -> SessionKind {
     match kind {
@@ -166,7 +265,16 @@ pub(super) fn offer(world: &World) -> Result<Vec<Finding>, CheckError> {
     match determine(world)? {
         Determined::Gdm(gdm) => gdm_offer(world, &gdm),
         Determined::LightDm(lightdm) => lightdm_offer(world, &lightdm),
+        Determined::Sddm(sddm) => sddm_offer(world, &sddm),
         Determined::Other | Determined::Unknown => Ok(Vec::new()),
+    }
+}
+
+/// The name of a session type.
+fn type_name(kind: SessionKind) -> &'static str {
+    match kind {
+        SessionKind::Wayland => "Wayland",
+        SessionKind::X11 => "X11",
     }
 }
 
@@ -223,6 +331,10 @@ fn gdm_offer(world: &World, gdm: &Gdm) -> Result<Vec<Finding>, CheckError> {
     let mut out = Vec::new();
     for model in &world.models {
         let spec = model.spec;
+        if gdm.has_menu() {
+            out.extend(gdm_menu_offer(world, gdm, &types, spec)?);
+            continue;
+        }
         let found = Gdm::find(fs, &dirs, spec.name)?;
         if let Some(file) = &found {
             if Gdm::is_session(fs, file)? {
@@ -230,33 +342,8 @@ fn gdm_offer(world: &World, gdm: &Gdm) -> Result<Vec<Finding>, CheckError> {
             }
         }
         let kind = gdm_kind(spec.kind);
-        let type_name = match kind {
-            SessionKind::Wayland => "Wayland",
-            SessionKind::X11 => "X11",
-        };
         if let Some(reason) = types.disabled.get(&kind) {
-            let (why, evidence) = match reason {
-                Disabled::Key(key, a) => (
-                    format!(
-                        "GDM {} has no {type_name} sessions because {}:{} sets {key}={}",
-                        gdm.major, a.path, a.line, a.value
-                    ),
-                    at(&a.path, Some(a.line)),
-                ),
-                Disabled::Program(program) => (
-                    format!(
-                        "GDM {} has no {type_name} sessions because {program} is not installed",
-                        gdm.major
-                    ),
-                    at(program, None),
-                ),
-            };
-            out.push(not_offered(
-                spec.session,
-                spec.name,
-                why,
-                vec![evidence.with_note("type-disabled")],
-            ));
+            out.push(gdm_type_disabled(gdm, kind, reason, spec));
             continue;
         }
         let Some(file) = found else {
@@ -293,6 +380,182 @@ fn gdm_offer(world: &World, gdm: &Gdm) -> Result<Vec<Finding>, CheckError> {
                 LoginOffer::FIX_CLASS,
                 format!("Remove the line from {}; use XorgEnable to turn X11 sessions off.", a.path),
             ));
+        }
+    }
+    Ok(out)
+}
+
+/// A `type-disabled` finding: GDM does not offer the session's type.
+fn gdm_type_disabled(gdm: &Gdm, kind: SessionKind, reason: &Disabled, spec: &Spec) -> Finding {
+    let type_name = type_name(kind);
+    let (why, evidence) = match reason {
+        Disabled::Key(key, a) => (
+            format!(
+                "GDM {} has no {type_name} sessions because {}:{} sets {key}={}",
+                gdm.major, a.path, a.line, a.value
+            ),
+            at(&a.path, Some(a.line)),
+        ),
+        Disabled::Program(program) => (
+            format!(
+                "GDM {} has no {type_name} sessions because {program} is not installed",
+                gdm.major
+            ),
+            at(program, None),
+        ),
+    };
+    not_offered(
+        spec.session,
+        spec.name,
+        why,
+        vec![evidence.with_note("type-disabled")],
+    )
+}
+
+/// SES-014 for one session on GDM 46 and later, whose login screen shows
+/// libgdm's session menu: the session's type must be offered, and the
+/// earliest copy of its name in the menu's directories must neither set
+/// `NoDisplay` or `Hidden` to a GLib true nor name a `TryExec` GDM cannot
+/// find. A dropped earliest copy hides the session even when a later
+/// directory holds a good one. The daemon's own lookup (SES-006) does not
+/// consult `NoDisplay`.
+fn gdm_menu_offer(
+    world: &World,
+    gdm: &Gdm,
+    types: &Types,
+    spec: &Spec,
+) -> Result<Option<Finding>, CheckError> {
+    let fs = &world.inputs.fs;
+    let kind = gdm_kind(spec.kind);
+    if let Some(reason) = types.disabled.get(&kind) {
+        return Ok(Some(gdm_type_disabled(gdm, kind, reason, spec)));
+    }
+    let dirs = gdm.menu_dirs(kind, &types.offered);
+    let Some(file) = Gdm::menu_copy(fs, &dirs, spec.name)? else {
+        // No copy at all: SES-001's.
+        return Ok(None);
+    };
+    if let Some((key, value, line)) = file.menu_dropped() {
+        return Ok(Some(not_offered(
+            spec.session,
+            spec.name,
+            format!(
+                "GDM {}'s session menu takes {} first, and it sets {key}={value}, so the menu drops the session",
+                gdm.major, file.path
+            ),
+            vec![at(&file.path, Some(line)).with_note("hidden")],
+        )));
+    }
+    let search: Vec<String> = SYSTEMD_PATH.iter().map(|d| (*d).to_owned()).collect();
+    if file.try_exec_resolves(fs, &search)? {
+        return Ok(None);
+    }
+    try_exec_finding(world, spec.session, spec.name, &file, "GDM's PATH")
+}
+
+/// The SDDM greeter's `PATH`: the one `/etc/environment` sets, else the
+/// effective `[Users] DefaultPath`.
+fn sddm_path(world: &World, sddm: &Sddm) -> Result<Vec<String>, CheckError> {
+    Ok(environment_path(world)?.unwrap_or_else(|| sddm.default_path()))
+}
+
+/// SES-014 under SDDM. For each session the first rule that applies
+/// decides: `type-disabled` (the X server SDDM would run is not
+/// executable, and the session or the login screen itself needs it),
+/// `not-in-directories` (no effective `SessionDir` entry of its type holds
+/// it, while a built-in one does), `hidden` (`Hidden` or `NoDisplay` is the
+/// word `true`), then `tryexec` (left to SES-001 when it reports the
+/// launcher).
+fn sddm_offer(world: &World, sddm: &Sddm) -> Result<Vec<Finding>, CheckError> {
+    let fs = &world.inputs.fs;
+    let path = sddm_path(world, sddm)?;
+    let (server_kind, server_kind_at) = sddm.display_server();
+    let (server, server_at) = sddm.server_path();
+    let systemd: Vec<String> = SYSTEMD_PATH.iter().map(|d| (*d).to_owned()).collect();
+    let server_runs = programs::resolve(fs, &server, Some(&systemd))?.may_exist();
+    let mut out = Vec::new();
+    for model in &world.models {
+        let spec = model.spec;
+        let kind = gdm_kind(spec.kind);
+        let type_name = type_name(kind);
+        let login_screen_needs_x = server_kind != DisplayServer::Wayland;
+        if !server_runs && (login_screen_needs_x || kind == SessionKind::X11) {
+            let (server_text, evidence) = match server_at {
+                Some(a) => (
+                    format!("ServerPath={} ({}:{})", a.value, a.path, a.line),
+                    at(&a.path, Some(a.line)),
+                ),
+                None => (
+                    format!("its built-in X server {SDDM_SERVER_PATH}"),
+                    at(SDDM_SERVER_PATH, None),
+                ),
+            };
+            let why = if login_screen_needs_x {
+                let setting = match server_kind_at {
+                    Some(a) => format!("DisplayServer={} ({}:{})", a.value, a.path, a.line),
+                    None => "its built-in DisplayServer".to_owned(),
+                };
+                format!(
+                    "SDDM's login screen runs on X11 ({setting}) and needs {server_text}, which is not an executable file"
+                )
+            } else {
+                format!(
+                    "every {type_name} session SDDM starts runs {server_text}, which is not an executable file"
+                )
+            };
+            out.push(not_offered(
+                spec.session,
+                spec.name,
+                why,
+                vec![evidence.with_note("type-disabled")],
+            ));
+            continue;
+        }
+        let Some(file) = sddm.session_file(fs, kind, spec.name)? else {
+            let (_, dirs_at) = sddm.session_dirs(kind);
+            let file_name = format!("{}.desktop", spec.name);
+            let mut builtin = None;
+            for dir in Sddm::builtin_dirs(kind) {
+                let candidate = doctor_core::session::join(dir, &file_name);
+                if SessionFile::read_readable(fs, &candidate)?.is_some() {
+                    builtin = Some(candidate);
+                    break;
+                }
+            }
+            // A file in no directory at all is SES-001's.
+            if let (Some(file), Some(a)) = (builtin, dirs_at) {
+                out.push(not_offered(
+                    spec.session,
+                    spec.name,
+                    format!(
+                        "SDDM's {type_name} SessionDir={} ({}:{}) holds no {file_name}, so {file} is not read",
+                        a.value, a.path, a.line
+                    ),
+                    vec![at(&a.path, Some(a.line)).with_note("not-in-directories")],
+                ));
+            }
+            continue;
+        };
+        if let Some((key, value, line)) = file.sddm_hidden() {
+            out.push(not_offered(
+                spec.session,
+                spec.name,
+                format!(
+                    "SDDM takes {} for the session, and it sets {key}={value}, so the greeter leaves it out",
+                    file.path
+                ),
+                vec![at(&file.path, Some(line)).with_note("hidden")],
+            ));
+            continue;
+        }
+        if !file.try_exec_resolves(fs, &path)? {
+            out.extend(try_exec_finding(
+                world,
+                spec.session,
+                spec.name,
+                &file,
+                "SDDM's greeter PATH",
+            )?);
         }
     }
     Ok(out)
@@ -366,9 +629,96 @@ pub(super) fn choice(world: &World) -> Result<Vec<Finding>, CheckError> {
     match determine(world)? {
         Determined::Gdm(gdm) => gdm_choice(world, &gdm),
         Determined::LightDm(lightdm) => lightdm_choice(world, &lightdm),
+        Determined::Sddm(sddm) => sddm_choice(world, &sddm),
         Determined::Other => Ok(Vec::new()),
         Determined::Unknown => ses::accounts(world),
     }
+}
+
+/// SES-006 under SDDM. Autologin for the checked user decides first: the
+/// `[Autologin] Session` (else `[Last] Session`) file, which must exist and
+/// set `Exec`. The daemon starts it before any greeter, so the greeter's
+/// list (`Hidden`, `TryExec`, even an empty list) does not matter there.
+/// Otherwise the greeter preselects the listed session whose path is the
+/// state file's `[Last] Session`, else the first listed one. An empty list
+/// leaves the reasons to SES-014.
+fn sddm_choice(world: &World, sddm: &Sddm) -> Result<Vec<Finding>, CheckError> {
+    let fs = &world.inputs.fs;
+    let Some(user) = &world.inputs.user else {
+        return Ok(Vec::new());
+    };
+    let Some(state) = SddmState::read(fs, &read_passwd(fs)?)? else {
+        return Ok(Vec::new());
+    };
+    let last = state.last.as_ref();
+    if sddm.autologin_user().is_some_and(|a| a.value == user.name) {
+        let named = sddm
+            .autologin_session()
+            .filter(|a| !a.value.is_empty())
+            .or(last);
+        if let Some(a) = named {
+            if let Some(file) = sddm.autologin_file(fs, &a.value)?.filter(|f| f.exec) {
+                let name = session_name(&file.path);
+                if world.accepts_session_name(&name) {
+                    return Ok(Vec::new());
+                }
+                return Ok(vec![starts_another(
+                    world,
+                    format!(
+                        "SDDM logs {} in automatically to {name} ({}), the session {}:{} names",
+                        user.name, file.path, a.path, a.line
+                    ),
+                    vec![at(&a.path, Some(a.line)).with_note("default")],
+                )]);
+            }
+        }
+    }
+    let listed = sddm.list(fs, &sddm_path(world, sddm)?)?;
+    let Some(first) = listed.first() else {
+        return Ok(Vec::new());
+    };
+    if let Some(a) = last {
+        if let Some(chosen) = listed.iter().find(|l| l.file.path == a.value) {
+            if world.accepts_session_name(&chosen.name) {
+                return Ok(Vec::new());
+            }
+            return Ok(vec![starts_another(
+                world,
+                format!(
+                    "SDDM preselects {} for {}: the last login used it ({}:{})",
+                    chosen.name, user.name, a.path, a.line
+                ),
+                vec![at(&a.path, Some(a.line)).with_note("remembered")],
+            )]);
+        }
+    }
+    if world.accepts_session_name(&first.name) {
+        return Ok(Vec::new());
+    }
+    let (why, evidence) = match last {
+        Some(a) => (
+            format!(
+                "[Last] Session={} ({}:{}) is no listed session's path",
+                a.value, a.path, a.line
+            ),
+            vec![
+                at(&a.path, Some(a.line)).with_note("fallback"),
+                at(&first.file.path, None),
+            ],
+        ),
+        None => (
+            format!("{} remembers no last session", state.path),
+            vec![at(&first.file.path, None).with_note("fallback")],
+        ),
+    };
+    Ok(vec![starts_another(
+        world,
+        format!(
+            "SDDM preselects {} ({}) for {}: {why}, so the greeter takes the first session of its list",
+            first.name, first.file.path, user.name
+        ),
+        evidence,
+    )])
 }
 
 /// The name a session file's path gives.
@@ -540,9 +890,19 @@ fn lightdm_choice(world: &World, lightdm: &LightDm) -> Result<Vec<Finding>, Chec
     };
     let greeter = lightdm.greeter().map(|a| a.value.clone());
     let slick_version = inputs.installed.get("slick-greeter").cloned();
-    if let Some(version) =
-        slick_version.filter(|_| is_slick_greeter(world, greeter.as_deref()).unwrap_or(false))
-    {
+    let named_slick = is_slick_greeter(world, greeter.as_deref()).unwrap_or(false);
+    let slick = if inputs.system == PackageSystem::Rpm {
+        // Fedora's slick-greeter package names itself in its own
+        // `90-slick-greeter.conf`; the greeter is slick-greeter when the
+        // configuration names it, or names no greeter while the package is
+        // installed.
+        let unnamed = greeter.as_deref().unwrap_or_default().is_empty();
+        (named_slick || (unnamed && slick_version.is_some()))
+            .then(|| slick_version.clone().unwrap_or_default())
+    } else {
+        slick_version.filter(|_| named_slick)
+    };
+    if let Some(version) = slick {
         return Ok(match dm::slick_greeter_choice(fs, &version, &name)? {
             SlickChoice::Given(chosen) => {
                 if world.accepts_session_name(&chosen) {
@@ -837,7 +1197,7 @@ mod tests {
     }
 
     #[test]
-    fn sddm_with_a_matching_unit_leaves_all_three_checks_quiet() {
+    fn sddm_with_a_matching_unit_and_no_x_server_reports_disabled_session_types() {
         let tree = system(&[("sddm", "0.21.0")]);
         manager(
             &tree,
@@ -846,7 +1206,17 @@ mod tests {
         );
         tree.file(ACCOUNTS, "[User]\nXSession=plasma\n");
         assert!(run(&DisplayManagerStart, &tree).is_empty());
-        assert!(run(&LoginOffer, &tree).is_empty());
+        let rows = run(&LoginOffer, &tree);
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        for row in &rows {
+            finding_is(
+                row,
+                "SES-014",
+                Severity::Warning,
+                &["/usr/bin/X", "not an executable file"],
+                &[at("/usr/bin/X", None).with_note("type-disabled")],
+            );
+        }
         assert!(run(&AccountsSession, &tree).is_empty());
     }
 
@@ -929,7 +1299,13 @@ mod tests {
             &[at(shadow, Some(3)).with_note("hidden")],
         );
         desktop(&tree, shadow, "NoDisplay=true\n");
-        assert!(run(&LoginOffer, &tree).is_empty());
+        finding_is(
+            only(&run(&LoginOffer, &tree)),
+            "SES-014",
+            Severity::Warning,
+            &[shadow, "first", "NoDisplay=true"],
+            &[at(shadow, Some(3)).with_note("hidden")],
+        );
         desktop(&tree, shadow, "TryExec=missing-launcher\n");
         finding_is(
             only(&run(&LoginOffer, &tree)),
@@ -1323,5 +1699,817 @@ mod tests {
         tree.link(ACCOUNTS, "lee");
         let err = AccountsSession.run(&context(&tree)).unwrap_err();
         assert!(err.to_string().contains(ACCOUNTS), "{err}");
+    }
+
+    const FEDORA_GDM_UNIT: &str = "/usr/lib/systemd/system/gdm.service";
+    const SDDM_UNIT: &str = "/usr/lib/systemd/system/sddm.service";
+    const SDDM_CONF: &str = "/etc/sddm.conf";
+    const STATE: &str = "/var/lib/sddm/state.conf";
+    const TAMARACK: &str = "/usr/share/wayland-sessions/tamarack.desktop";
+    const FIRST_WAYLAND: &str = "/usr/share/wayland-sessions/alder-wayland.desktop";
+    const FIRST_X11: &str = "/usr/share/xsessions/alder-x11.desktop";
+
+    /// A Fedora root with the two Regolith session rpms, their launchers,
+    /// and `packages` (name and version).
+    fn fedora(packages: &[(&str, &str)]) -> TempTree {
+        use doctor_core::testutil::{Rpm, rpm_database};
+        let tree = TempTree::new();
+        let rpms: Vec<Rpm> = [
+            ("regolith-session-flashback", "1.3.1"),
+            ("regolith-session-sway", "1.3.1"),
+        ]
+        .into_iter()
+        .chain(packages.iter().copied())
+        .map(|(name, version)| Rpm {
+            version: version.into(),
+            release: "1.fc44".into(),
+            ..Rpm::new(name)
+        })
+        .collect();
+        tree.file("/etc/os-release", "ID=fedora\nVERSION_ID=44\n")
+            .file(doctor_core::rpmdb::PATHS[0], rpm_database(&rpms))
+            .file("/etc/passwd", "lee:x:1000:1000:Lee:/home/lee:/bin/bash\n")
+            .dir("/home/lee");
+        for (path, launcher) in [
+            (X11, "/usr/bin/regolith-session-x11-launch"),
+            (WAYLAND, "/usr/bin/regolith-session-wayland-launch"),
+        ] {
+            desktop(&tree, path, &format!("TryExec={launcher}\n"));
+            program(&tree, launcher);
+        }
+        tree
+    }
+
+    /// A unit linked as `display-manager.service`, and its program.
+    fn linked(tree: &TempTree, unit: &str, executable: &str) {
+        tree.file(unit, format!("[Service]\nExecStart={executable}\n"))
+            .link(LINK, unit);
+        program(tree, executable);
+    }
+
+    /// An SDDM root of either family, the X server present.
+    fn sddm(rpm: bool, version: Option<&str>) -> TempTree {
+        let packages: Vec<(&str, &str)> = version.map(|v| ("sddm", v)).into_iter().collect();
+        let tree = if rpm {
+            fedora(&packages)
+        } else {
+            system(&packages)
+        };
+        linked(&tree, SDDM_UNIT, "/usr/bin/sddm");
+        if !rpm {
+            tree.file(CHOSEN, "/usr/bin/sddm\n");
+        }
+        program(&tree, "/usr/bin/X");
+        tree
+    }
+
+    fn advice(row: &Finding) -> &str {
+        &row.fixes[0].summary
+    }
+
+    #[test]
+    fn rpm_start_reports_none_and_names_the_unit_by_package_order() {
+        let mut packages = vec![("plasma-login-manager", "6.6.2")];
+        for (added, unit) in [
+            (None, "plasmalogin.service"),
+            (Some(("sddm", "0.21.0")), "sddm.service"),
+            (Some(("lightdm", "1.32.0")), "lightdm.service"),
+            (Some(("gdm", "50.3")), "gdm.service"),
+        ] {
+            packages.extend(added);
+            let tree = fedora(&packages);
+            let rows = run(&DisplayManagerStart, &tree);
+            finding_is(
+                only(&rows),
+                "SES-015",
+                Severity::Warning,
+                &["does not exist"],
+                &[at(LINK, None).with_note("none")],
+            );
+            assert!(
+                advice(&rows[0]).contains(&format!("`sudo systemctl enable --force {unit}`")),
+                "{rows:?}"
+            );
+            tree.link(LINK, "/dev/null");
+            let rows = run(&DisplayManagerStart, &tree);
+            finding_is(
+                only(&rows),
+                "SES-015",
+                Severity::Warning,
+                &["masked"],
+                &[at(LINK, None).with_note("none"), note("/dev/null")],
+            );
+            assert!(advice(&rows[0]).contains(unit), "{rows:?}");
+        }
+        assert!(run(&DisplayManagerStart, &fedora(&[])).is_empty());
+    }
+
+    #[test]
+    fn rpm_start_reports_missing_units_and_programs_but_no_mismatch() {
+        let tree = fedora(&[]);
+        tree.link(LINK, SDDM_UNIT);
+        let rows = run(&DisplayManagerStart, &tree);
+        finding_is(
+            only(&rows),
+            "SES-015",
+            Severity::Error,
+            &[SDDM_UNIT, "which is missing"],
+            &[at(LINK, None).with_note("missing"), note(SDDM_UNIT)],
+        );
+        assert!(
+            advice(&rows[0]).contains("enable --force sddm.service"),
+            "expected a repair for the linked SDDM unit: {rows:?}"
+        );
+        tree.file(SDDM_UNIT, "[Service]\nExecStart=/usr/bin/sddm\n");
+        let rows = run(&DisplayManagerStart, &tree);
+        finding_is(
+            only(&rows),
+            "SES-015",
+            Severity::Error,
+            &["whose program /usr/bin/sddm is missing"],
+            &[at(LINK, None).with_note("missing"), note(SDDM_UNIT)],
+        );
+        // A present program is quiet, whatever another file says.
+        program(&tree, "/usr/bin/sddm");
+        tree.file(CHOSEN, "/usr/sbin/gdm\n");
+        assert!(run(&DisplayManagerStart, &tree).is_empty());
+        // Another display manager is quiet, and another one installed does not
+        // matter while one is linked.
+        let tree = fedora(&[("plasma-login-manager", "6.6.2"), ("sddm", "0.21.0")]);
+        linked(
+            &tree,
+            "/usr/lib/systemd/system/plasmalogin.service",
+            "/usr/bin/plasmalogin",
+        );
+        assert!(run(&DisplayManagerStart, &tree).is_empty());
+        assert!(run(&LoginOffer, &tree).is_empty());
+    }
+
+    #[test]
+    fn rpm_start_requires_a_link_for_each_packaged_display_manager() {
+        for (package, unit, executable) in [
+            ("gdm", FEDORA_GDM_UNIT, "/usr/sbin/gdm"),
+            ("lightdm", LIGHTDM_UNIT, "/usr/sbin/lightdm"),
+            ("sddm", SDDM_UNIT, "/usr/bin/sddm"),
+            (
+                "plasma-login-manager",
+                "/usr/lib/systemd/system/plasmalogin.service",
+                "/usr/bin/plasmalogin",
+            ),
+        ] {
+            let tree = fedora(&[(package, "50.3")]);
+            for message in ["does not exist", "is masked"] {
+                let rows = run(&DisplayManagerStart, &tree);
+                let row = only(&rows);
+                assert_eq!(row.severity, Severity::Warning);
+                assert_eq!(row.evidence[0], at(LINK, None).with_note("none"));
+                assert!(row.message.contains(message), "{row:?}");
+                assert!(advice(row).contains(unit.rsplit('/').next().unwrap()));
+                if message == "does not exist" {
+                    tree.link(LINK, "/dev/null");
+                }
+            }
+            std::fs::remove_file(tree.path(LINK)).unwrap();
+            linked(&tree, unit, executable);
+            assert!(run(&DisplayManagerStart, &tree).is_empty(), "{package}");
+        }
+    }
+
+    #[test]
+    fn dpkg_start_keeps_its_package_and_mismatch_rules_with_sddm() {
+        let tree = system(&[("sddm", "0.21.0")]);
+        let rows = run(&DisplayManagerStart, &tree);
+        finding_is(
+            only(&rows),
+            "SES-015",
+            Severity::Warning,
+            &["although sddm is installed"],
+            &[at(LINK, None).with_note("none")],
+        );
+        assert!(advice(&rows[0]).contains("dpkg-reconfigure"));
+        linked(&tree, SDDM_UNIT, "/usr/bin/sddm");
+        tree.file(CHOSEN, "/usr/bin/sddm\n");
+        assert!(run(&DisplayManagerStart, &tree).is_empty());
+        tree.file(CHOSEN, "/usr/sbin/lightdm\n");
+        program(&tree, "/usr/sbin/lightdm");
+        let rows = run(&DisplayManagerStart, &tree);
+        finding_is(
+            only(&rows),
+            "SES-015",
+            Severity::Warning,
+            &["chooses lightdm.service"],
+            &[
+                at(LINK, None).with_note("mismatch"),
+                note(SDDM_UNIT),
+                at(CHOSEN, Some(1)),
+            ],
+        );
+        assert!(advice(&rows[0]).contains("dpkg-reconfigure"));
+    }
+
+    #[test]
+    fn fedora_gdm_offers_by_its_own_configuration() {
+        let tree = fedora(&[("gdm", "50.3")]);
+        linked(&tree, FEDORA_GDM_UNIT, "/usr/sbin/gdm");
+        program(&tree, "/usr/bin/Xorg");
+        assert!(run(&LoginOffer, &tree).is_empty());
+        let config = "/etc/gdm/custom.conf";
+        tree.file(config, "[daemon]\nXorgEnable=false\n");
+        let rows = run(&LoginOffer, &tree);
+        finding_is(
+            only(&rows),
+            "SES-014",
+            Severity::Warning,
+            &["GDM 50", "XorgEnable=false"],
+            &[at(config, Some(2)).with_note("type-disabled")],
+        );
+        assert_eq!(rows[0].sessions, [Session::I3]);
+        tree.file("/run/gdm/custom.conf", "[daemon]\nXorgEnable=1\n");
+        assert!(
+            run(&LoginOffer, &tree).is_empty(),
+            "the runtime override restores the session"
+        );
+        std::fs::remove_file(tree.path("/usr/bin/Xorg")).unwrap();
+        finding_is(
+            only(&run(&LoginOffer, &tree)),
+            "SES-014",
+            Severity::Warning,
+            &["Xorg is not installed"],
+            &[at("/usr/bin/Xorg", None).with_note("type-disabled")],
+        );
+        // Without a remembered session Fedora's GDM falls back to gnome; there
+        // is no ubuntu step.
+        let first = "/usr/share/xsessions/Quartz.desktop";
+        desktop(&tree, first, "");
+        desktop(&tree, "/usr/share/xsessions/amber-seat.desktop", "");
+        desktop(&tree, UBUNTU, "");
+        desktop(&tree, GNOME, "");
+        finding_is(
+            only(&run(&AccountsSession, &tree)),
+            "SES-006",
+            Severity::Info,
+            &["GDM starts gnome", "gnome, then the first session name"],
+            &[at(GNOME, None).with_note("fallback")],
+        );
+        std::fs::remove_file(tree.path(GNOME)).unwrap();
+        program(&tree, "/usr/bin/Xorg");
+        finding_is(
+            only(&run(&AccountsSession, &tree)),
+            "SES-006",
+            Severity::Info,
+            &["GDM starts Quartz"],
+            &[at(first, None).with_note("fallback")],
+        );
+        // An rpm system that is not Fedora keeps the AccountsService rule.
+        tree.file("/etc/os-release", "ID=rocky\nID_LIKE=\"rhel fedora\"\n")
+            .file(config, "[daemon]\nXorgEnable=false\n")
+            .file(ACCOUNTS, "[User]\nXSession=gnome\n");
+        assert!(run(&LoginOffer, &tree).is_empty());
+        finding_is(
+            only(&run(&AccountsSession, &tree)),
+            "SES-006",
+            Severity::Info,
+            &["XSession=gnome", "by default"],
+            &[at(ACCOUNTS, Some(2))],
+        );
+    }
+
+    #[test]
+    fn gdm_menu_order_depends_on_the_generation() {
+        let local = "/usr/local/share/xsessions/regolith-x11.desktop";
+        for (version, hidden) in [
+            ("46.2-1ubuntu1", false),
+            ("48.0-1", false),
+            ("49.2-1", true),
+            ("50.0-1ubuntu1", true),
+        ] {
+            let tree = gdm(version);
+            desktop(&tree, local, "NoDisplay=1\n");
+            let rows = run(&LoginOffer, &tree);
+            if hidden {
+                finding_is(
+                    only(&rows),
+                    "SES-014",
+                    Severity::Warning,
+                    &[local, "first", "NoDisplay=1"],
+                    &[at(local, Some(3)).with_note("hidden")],
+                );
+            } else {
+                assert!(rows.is_empty(), "{version}: {rows:?}");
+            }
+        }
+        // 49 and later read the system directories before the data
+        // directories, for both types.
+        let tree = gdm("50.0-1ubuntu1");
+        let builtin = "/usr/share/gdm/BuiltInSessions/regolith-wayland.desktop";
+        desktop(&tree, builtin, "Hidden=TRUE\n");
+        assert!(run(&LoginOffer, &tree).is_empty());
+        desktop(&tree, builtin, "NoDisplay=True\n");
+        assert!(run(&LoginOffer, &tree).is_empty());
+        desktop(&tree, builtin, "Hidden=true\n");
+        finding_is(
+            only(&run(&LoginOffer, &tree)),
+            "SES-014",
+            Severity::Warning,
+            &[builtin, "Hidden=true"],
+            &[at(builtin, Some(3)).with_note("hidden")],
+        );
+        // Before 46 the daemon's lookup stands, and it ignores NoDisplay.
+        let tree = gdm("45.1-1");
+        desktop(
+            &tree,
+            "/usr/local/share/wayland-sessions/regolith-wayland.desktop",
+            "NoDisplay=true\n",
+        );
+        assert!(run(&LoginOffer, &tree).is_empty());
+    }
+
+    #[test]
+    fn gdm_before_the_session_menu_uses_the_daemon_lookup() {
+        let tree = gdm("43.8-2");
+        let local = "/usr/local/share/wayland-sessions/regolith-wayland.desktop";
+        desktop(&tree, local, "Hidden=true\n");
+        finding_is(
+            only(&run(&LoginOffer, &tree)),
+            "SES-014",
+            Severity::Warning,
+            &[local, "sets Hidden=true"],
+            &[at(local, Some(3)).with_note("hidden")],
+        );
+        desktop(&tree, local, "TryExec=/opt/legacy/bin/login-launch\n");
+        finding_is(
+            only(&run(&LoginOffer, &tree)),
+            "SES-014",
+            Severity::Warning,
+            &["TryExec=/opt/legacy/bin/login-launch", "GDM's PATH"],
+            &[at(local, Some(3)).with_note("tryexec")],
+        );
+        std::fs::remove_file(tree.path(local)).unwrap();
+        std::fs::remove_file(tree.path(WAYLAND)).unwrap();
+        assert!(run(&LoginOffer, &tree).is_empty());
+
+        let config = "/etc/gdm3/daemon.conf";
+        tree.file(config, "[daemon]\nWaylandEnable=false\n");
+        finding_is(
+            only(&run(&LoginOffer, &tree)),
+            "SES-014",
+            Severity::Warning,
+            &["WaylandEnable=false"],
+            &[at(config, Some(2)).with_note("type-disabled")],
+        );
+    }
+
+    #[test]
+    fn a_menu_hidden_session_keeps_the_daemon_choice() {
+        let tree = gdm("50.0-1ubuntu1");
+        let shadow = "/usr/share/gdm/greeter/wayland-sessions/regolith-wayland.desktop";
+        desktop(&tree, shadow, "NoDisplay=true\n");
+        desktop(&tree, GNOME, "");
+        tree.file(ACCOUNTS, "[User]\nSession=regolith-wayland\n");
+        assert_eq!(only(&run(&LoginOffer, &tree)).sessions, [Session::Sway]);
+        assert!(run(&AccountsSession, &tree).is_empty());
+    }
+
+    #[test]
+    fn fedora_gdm_menu_and_runtime_keys_report_their_own_evidence() {
+        let early = "/etc/X11/sessions/regolith-x11.desktop";
+        let runtime = "/run/gdm/custom.conf";
+        for (version, reports) in [("48.0", false), ("49.1", true)] {
+            let tree = fedora(&[("gdm", version)]);
+            linked(&tree, FEDORA_GDM_UNIT, "/usr/sbin/gdm");
+            program(&tree, "/usr/bin/Xorg");
+            program(&tree, "/usr/bin/Xwayland");
+            desktop(&tree, early, "NoDisplay=1\n");
+            let rows = run(&LoginOffer, &tree);
+            if reports {
+                finding_is(
+                    only(&rows),
+                    "SES-014",
+                    Severity::Warning,
+                    &[early, "NoDisplay=1"],
+                    &[at(early, Some(3)).with_note("hidden")],
+                );
+                tree.file(early, "[Desktop Entry]\nNoDisplay=true\n");
+                assert!(run(&LoginOffer, &tree).is_empty());
+                tree.file(early, "[Desktop Entry]\nName=Session\ninvalid key file\n");
+                assert!(run(&LoginOffer, &tree).is_empty());
+            } else {
+                assert!(rows.is_empty(), "{rows:?}");
+            }
+        }
+
+        let tree = fedora(&[("gdm", "50.3")]);
+        linked(&tree, FEDORA_GDM_UNIT, "/usr/sbin/gdm");
+        program(&tree, "/usr/bin/Xorg");
+        tree.file(
+            runtime,
+            "[daemon]\nWaylandEnable=false\nPreferredDisplayServer=xorg\n",
+        );
+        let rows = run(&LoginOffer, &tree);
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        for (row, (key, line)) in rows
+            .iter()
+            .zip([("WaylandEnable", 2), ("PreferredDisplayServer", 3)])
+        {
+            finding_is(
+                row,
+                "SES-014",
+                Severity::Info,
+                &[key, "has no effect"],
+                &[at(runtime, Some(line)).with_note("no-effect")],
+            );
+        }
+    }
+
+    #[test]
+    fn sddm_type_gates_follow_the_display_server() {
+        let tree = sddm(false, Some("0.21.0"));
+        assert!(run(&LoginOffer, &tree).is_empty());
+        std::fs::remove_file(tree.path("/usr/bin/X")).unwrap();
+        let rows = run(&LoginOffer, &tree);
+        assert_eq!(rows.len(), 2, "both session types depend on the X server");
+        for row in &rows {
+            assert_eq!(
+                row.evidence,
+                [at("/usr/bin/X", None).with_note("type-disabled")]
+            );
+        }
+        let tree = sddm(true, Some("0.21.0"));
+        std::fs::remove_file(tree.path("/usr/bin/X")).unwrap();
+        let rows = run(&LoginOffer, &tree);
+        assert_eq!(
+            only(&rows).sessions,
+            [Session::I3],
+            "the Fedora default still offers Wayland"
+        );
+        tree.file(
+            SDDM_CONF,
+            "[XDisplay]\nServerPath = /opt/display/bin/X-seat # alternate\n",
+        );
+        program(&tree, "/opt/display/bin/X-seat");
+        assert!(run(&LoginOffer, &tree).is_empty());
+        tree.file(
+            SDDM_CONF,
+            "DisplayServer=X11-User\n[X11]\nServerPath=/opt/display/bin/unavailable\n",
+        );
+        let rows = run(&LoginOffer, &tree);
+        assert_eq!(rows.len(), 2);
+        for row in &rows {
+            assert_eq!(
+                row.evidence,
+                [at(SDDM_CONF, Some(3)).with_note("type-disabled")]
+            );
+        }
+    }
+
+    #[test]
+    fn sddm_directories_and_visibility() {
+        let tree = sddm(false, Some("0.21.0"));
+        let drop_in = "/etc/sddm.conf.d/17-desktop-path.conf";
+        tree.file(
+            drop_in,
+            "[WaylandDisplay]\nSessionDir=/usr/local/share/wayland-sessions\n",
+        );
+        let rows = run(&LoginOffer, &tree);
+        finding_is(
+            only(&rows),
+            "SES-014",
+            Severity::Warning,
+            &["SessionDir=/usr/local/share/wayland-sessions"],
+            &[at(drop_in, Some(2)).with_note("not-in-directories")],
+        );
+        tree.file(
+            SDDM_CONF,
+            "[Wayland]\nSessionDir=/usr/share/wayland-sessions\n",
+        );
+        assert!(
+            run(&LoginOffer, &tree).is_empty(),
+            "the main config restores the default directory"
+        );
+        desktop(&tree, X11, "Hidden=TRUE\n");
+        finding_is(
+            only(&run(&LoginOffer, &tree)),
+            "SES-014",
+            Severity::Warning,
+            &["Hidden=TRUE", "leaves it out"],
+            &[at(X11, Some(3)).with_note("hidden")],
+        );
+        desktop(&tree, X11, "Hidden=1\nNoDisplay=1\n");
+        assert!(
+            run(&LoginOffer, &tree).is_empty(),
+            "numeric booleans leave the session visible"
+        );
+        desktop(&tree, X11, "Hidden=true\n");
+        tree.file(
+            SDDM_CONF,
+            "[Wayland]\nSessionDir=/usr/share/wayland-sessions\n[X11]\nSessionDir=\n",
+        );
+        finding_is(
+            only(&run(&LoginOffer, &tree)),
+            "SES-014",
+            Severity::Warning,
+            &["holds no regolith-x11.desktop"],
+            &[at(SDDM_CONF, Some(4)).with_note("not-in-directories")],
+        );
+    }
+
+    #[test]
+    fn sddm_tryexec_uses_the_greeter_path() {
+        let tree = sddm(true, Some("0.21.0"));
+        let local = "/usr/local/share/wayland-sessions/regolith-wayland.desktop";
+        desktop(&tree, local, "TryExec=seat-available\n");
+        program(&tree, "/opt/login-tools/bin/seat-available");
+        let rows = run(&LoginOffer, &tree);
+        finding_is(
+            only(&rows),
+            "SES-014",
+            Severity::Warning,
+            &["TryExec=seat-available", "SDDM's greeter PATH"],
+            &[at(local, Some(3)).with_note("tryexec")],
+        );
+        tree.file(SDDM_CONF, "[Users]\nDefaultPath=/opt/login-tools/bin\n");
+        assert!(run(&LoginOffer, &tree).is_empty());
+        tree.file("/etc/environment", "PATH=/usr/bin\n");
+        assert_eq!(
+            run(&LoginOffer, &tree).len(),
+            1,
+            "the environment PATH takes precedence"
+        );
+        // SES-001 reports a missing launcher on the session file itself.
+        std::fs::remove_file(tree.path(local)).unwrap();
+        desktop(&tree, X11, "TryExec=/usr/bin/unavailable-session\n");
+        assert!(run(&LoginOffer, &tree).is_empty());
+    }
+
+    #[test]
+    fn sddm_greeter_path_defaults_and_the_first_session_copy() {
+        let early = "/usr/local/share/wayland-sessions/regolith-wayland.desktop";
+        for rpm in [false, true] {
+            let tree = sddm(rpm, Some("0.21.0"));
+            desktop(&tree, early, "TryExec=show-session\n");
+            program(&tree, "/usr/local/bin/show-session");
+            let rows = run(&LoginOffer, &tree);
+            if rpm {
+                assert!(rows.is_empty(), "{rows:?}");
+            } else {
+                finding_is(
+                    only(&rows),
+                    "SES-014",
+                    Severity::Warning,
+                    &[early, "TryExec=show-session"],
+                    &[at(early, Some(3)).with_note("tryexec")],
+                );
+            }
+            tree.file("/etc/environment", "PATH=/usr/local/bin:/usr/bin\n");
+            assert!(run(&LoginOffer, &tree).is_empty());
+            desktop(&tree, early, "TryExec=/opt/seat/show-session\n");
+            finding_is(
+                only(&run(&LoginOffer, &tree)),
+                "SES-014",
+                Severity::Warning,
+                &[early, "TryExec=/opt/seat/show-session"],
+                &[at(early, Some(3)).with_note("tryexec")],
+            );
+            program(&tree, "/opt/seat/show-session");
+            assert!(run(&LoginOffer, &tree).is_empty());
+        }
+    }
+
+    #[test]
+    fn sddm_list_order_depends_on_the_build() {
+        for (rpm, version, first) in [
+            (false, Some("0.20.0-3"), FIRST_X11),
+            (false, Some("0.21.0"), FIRST_WAYLAND),
+            (false, None, FIRST_WAYLAND),
+            (true, Some("0.21.0"), FIRST_WAYLAND),
+        ] {
+            let tree = sddm(rpm, version);
+            desktop(&tree, FIRST_X11, "");
+            desktop(&tree, FIRST_WAYLAND, "");
+            finding_is(
+                only(&run(&AccountsSession, &tree)),
+                "SES-006",
+                Severity::Info,
+                &["SDDM preselects", "first session of its list"],
+                &[at(first, None).with_note("fallback")],
+            );
+        }
+    }
+
+    #[test]
+    fn sddm_preselects_the_last_session_path() {
+        let tree = sddm(false, Some("0.21.0"));
+        desktop(&tree, TAMARACK, "");
+        desktop(&tree, FIRST_WAYLAND, "");
+        tree.file(STATE, format!("[Last]\nSession={TAMARACK}\n"));
+        finding_is(
+            only(&run(&AccountsSession, &tree)),
+            "SES-006",
+            Severity::Info,
+            &["SDDM preselects tamarack", "last login"],
+            &[at(STATE, Some(2)).with_note("remembered")],
+        );
+        for value in [
+            "tamarack",
+            "/usr/local/share/wayland-sessions/tamarack.desktop",
+        ] {
+            tree.file(STATE, format!("[Last]\nSession={value}\n"));
+            finding_is(
+                only(&run(&AccountsSession, &tree)),
+                "SES-006",
+                Severity::Info,
+                &["SDDM preselects alder-wayland"],
+                &[
+                    at(STATE, Some(2)).with_note("fallback"),
+                    at(FIRST_WAYLAND, None),
+                ],
+            );
+        }
+        // The state file sits in the sddm user's home.
+        let state = "/var/lib/seat-greeter/state.conf";
+        tree.file(
+            "/etc/passwd",
+            "lee:x:1000:1000:Lee:/home/lee:/bin/sh\nsddm:x:972:972::/var/lib/seat-greeter:/bin/false\n",
+        )
+        .file(state, format!("[Last]\nSession={WAYLAND}\n"));
+        assert!(run(&AccountsSession, &tree).is_empty());
+        // Every session left out: nothing to preselect.
+        let tree = sddm(true, Some("0.21.0"));
+        desktop(&tree, X11, "Hidden=true\n");
+        desktop(&tree, WAYLAND, "NoDisplay=TRUE\n");
+        assert!(run(&AccountsSession, &tree).is_empty());
+        assert_eq!(run(&LoginOffer, &tree).len(), 2);
+    }
+
+    #[test]
+    fn sddm_autologin_applies_to_the_checked_user() {
+        let tree = sddm(true, Some("0.21.0"));
+        desktop(
+            &tree,
+            TAMARACK,
+            "Exec=tamarack\nHidden=true\nTryExec=/usr/bin/unavailable-session\n",
+        );
+        for value in ["tamarack", "tamarack.desktop", TAMARACK] {
+            tree.file(
+                SDDM_CONF,
+                format!("[Autologin]\nUser=lee\nSession={value}\n"),
+            );
+            finding_is(
+                only(&run(&AccountsSession, &tree)),
+                "SES-006",
+                Severity::Info,
+                &["logs lee in automatically to tamarack"],
+                &[at(SDDM_CONF, Some(3)).with_note("default")],
+            );
+        }
+        tree.file(SDDM_CONF, "[Autologin]\nUser=someone\nSession=tamarack\n");
+        assert!(
+            run(&AccountsSession, &tree).is_empty(),
+            "regolith-wayland is listed first"
+        );
+        // An empty Session takes [Last] Session; a session without Exec is no
+        // autologin.
+        tree.file(SDDM_CONF, "[Autologin]\nUser=lee\nSession=\n")
+            .file(STATE, format!("[Last]\nSession={TAMARACK}\n"));
+        finding_is(
+            only(&run(&AccountsSession, &tree)),
+            "SES-006",
+            Severity::Info,
+            &["automatically to tamarack"],
+            &[at(STATE, Some(2)).with_note("default")],
+        );
+        // Without Exec there is no autologin, and the listed [Last] Session is
+        // preselected.
+        tree.file(TAMARACK, "[Desktop Entry]\nName=Tamarack\n");
+        finding_is(
+            only(&run(&AccountsSession, &tree)),
+            "SES-006",
+            Severity::Info,
+            &["SDDM preselects tamarack"],
+            &[at(STATE, Some(2)).with_note("remembered")],
+        );
+    }
+
+    #[test]
+    fn sddm_uses_the_first_session_when_autologin_names_only_a_user() {
+        let tree = sddm(true, Some("0.21.0"));
+        desktop(&tree, FIRST_WAYLAND, "Exec=alder\n");
+        tree.file(SDDM_CONF, "[Autologin]\nUser=lee\n");
+        finding_is(
+            only(&run(&AccountsSession, &tree)),
+            "SES-006",
+            Severity::Info,
+            &["preselects alder-wayland"],
+            &[at(FIRST_WAYLAND, None).with_note("fallback")],
+        );
+        std::fs::remove_file(tree.path("/etc/passwd")).unwrap();
+        assert!(run(&AccountsSession, &tree).is_empty());
+    }
+
+    #[test]
+    fn rpm_lightdm_uses_fedoras_default_and_slick_greeter() {
+        let default = "/usr/share/xsessions/default.desktop";
+        let listed = "/usr/share/xsessions/cinnamon.desktop";
+        let slick_conf = "/usr/share/lightdm/lightdm.conf.d/90-slick-greeter.conf";
+        let tree = fedora(&[
+            ("lightdm", "1.32.0"),
+            ("slick-greeter", "2.2.7"),
+            ("regolith-lightdm-config", "1.0"),
+        ]);
+        linked(&tree, LIGHTDM_UNIT, "/usr/sbin/lightdm");
+        tree.file(slick_conf, "[Seat:*]\ngreeter-session=slick-greeter\n");
+        desktop(&tree, listed, "");
+        finding_is(
+            only(&run(&AccountsSession, &tree)),
+            "SES-006",
+            Severity::Info,
+            &["slick-greeter preselects cinnamon", "built-in list"],
+            &[at(listed, None).with_note("fallback")],
+        );
+        desktop(&tree, default, "");
+        finding_is(
+            only(&run(&AccountsSession, &tree)),
+            "SES-006",
+            Severity::Info,
+            &["preselects default"],
+            &[at(default, None).with_note("default")],
+        );
+        tree.file(
+            "/etc/lightdm/lightdm.conf.d/65-regolith-session.conf",
+            "[Seat:*]\nuser-session=regolith-x11\ngreeter-session=slick-greeter\n",
+        );
+        assert!(run(&AccountsSession, &tree).is_empty());
+        // lightdm-gtk: the daemon's lookup.
+        let tree = fedora(&[("lightdm", "1.32.0"), ("lightdm-gtk", "2.0.9")]);
+        linked(&tree, LIGHTDM_UNIT, "/usr/sbin/lightdm");
+        desktop(&tree, TAMARACK, "");
+        assert!(
+            run(&AccountsSession, &tree).is_empty(),
+            "the daemon has no configured default to start"
+        );
+        desktop(&tree, default, "");
+        finding_is(
+            only(&run(&AccountsSession, &tree)),
+            "SES-006",
+            Severity::Info,
+            &["LightDM starts default", "built-in default"],
+            &[at(default, None).with_note("default")],
+        );
+        let shared = "/usr/share/lightdm/sessions/default.desktop";
+        desktop(&tree, shared, "");
+        finding_is(
+            only(&run(&AccountsSession, &tree)),
+            "SES-006",
+            Severity::Info,
+            &["LightDM starts default"],
+            &[at(shared, None).with_note("default")],
+        );
+    }
+
+    #[test]
+    fn sddm_autologin_uses_only_configuration_and_can_start_with_an_empty_list() {
+        let tree = sddm(true, Some("0.21.0"));
+        desktop(
+            &tree,
+            X11,
+            "Hidden=true\nExec=regolith-session-x11-launch\n",
+        );
+        desktop(
+            &tree,
+            WAYLAND,
+            "NoDisplay=true\nExec=regolith-session-wayland-launch\n",
+        );
+        let river = "/usr/share/wayland-sessions/river-seat.desktop";
+        desktop(&tree, river, "Hidden=true\nExec=river\n");
+        tree.file(STATE, "[Autologin]\nUser=lee\nSession=river-seat\n");
+        assert!(run(&AccountsSession, &tree).is_empty());
+        assert_eq!(run(&LoginOffer, &tree).len(), 2);
+
+        let vendor = "/usr/lib/sddm/sddm.conf.d/20-login.conf";
+        tree.file(vendor, "[Autologin]\nUser=lee\nSession=river-seat\n");
+        finding_is(
+            only(&run(&AccountsSession, &tree)),
+            "SES-006",
+            Severity::Info,
+            &["automatically to river-seat"],
+            &[at(vendor, Some(3)).with_note("default")],
+        );
+        tree.file(SDDM_CONF, "[Autologin]\nSession=regolith-wayland\n");
+        assert!(run(&AccountsSession, &tree).is_empty());
+        tree.file(SDDM_CONF, "[Autologin]\nUser=\n");
+        assert!(run(&AccountsSession, &tree).is_empty());
+
+        desktop(&tree, river, "Exec=river\n");
+        tree.file(
+            SDDM_CONF,
+            format!("[Autologin]\nUser=\n[Last]\nSession={WAYLAND}\n"),
+        );
+        finding_is(
+            only(&run(&AccountsSession, &tree)),
+            "SES-006",
+            Severity::Info,
+            &["preselects river-seat", "remembers no last session"],
+            &[at(river, None).with_note("fallback")],
+        );
     }
 }

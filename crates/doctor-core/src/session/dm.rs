@@ -1,28 +1,50 @@
-//! The display manager on Debian and Ubuntu, from files alone: which one
-//! systemd starts, which sessions its login screen offers, and which
-//! session it starts for a user.
+//! The display manager on Debian, Ubuntu and Fedora, from files alone:
+//! which one systemd starts, which sessions its login screen offers, and
+//! which session it starts for a user.
 //!
-//! - **Which one starts.** systemd starts `display-manager.service`, which
-//!   on Debian and Ubuntu is the link [`LINK`]. The link is followed inside
-//!   the root (a relative target from the link's directory; `/lib` as the
-//!   root's own alias of `/usr/lib`), and the base name of the program on
-//!   the unit's first `ExecStart=` line tells the display manager: `gdm3`
-//!   or `gdm` is GDM, `lightdm` is LightDM, anything else another one.
+//! - **Which one starts.** systemd starts `display-manager.service`, the
+//!   link [`LINK`]. The link is followed inside the root (a relative target
+//!   from the link's directory; `/lib` as the root's own alias of
+//!   `/usr/lib`), and the base name of the program on the unit's first
+//!   `ExecStart=` line tells the display manager: `gdm3` or `gdm` is GDM,
+//!   `lightdm` is LightDM, `sddm` is SDDM, anything else (Plasma Login
+//!   Manager's `plasmalogin`, say) another one. On Debian and Ubuntu,
 //!   gdm3's and lightdm's maintainer scripts point the link at the unit
-//!   [`CHOSEN`] names at every `configure`.
-//! - **GDM** ([`Gdm`]): the installed `gdm3` package's version tells the
-//!   build (a version holding `ubuntu` is Ubuntu's: `/etc/gdm3/custom.conf`
-//!   and the `ubuntu` fallback; any other is Debian's:
-//!   `/etc/gdm3/daemon.conf`) and the generation (46/48, or 49 and later).
-//!   A setting comes from `/run/gdm3/custom.conf`, then the configuration
-//!   file, then the built-in default. 46/48 offer the enabled session
-//!   types, the preferred one first; 49 and later always offer Wayland, and
-//!   X11 when `XorgEnable` is true and an X server is installed. Session
-//!   files are looked up by name through the directories of the offered
-//!   types; one with `Hidden=true` or a `TryExec` not found on GDM's `PATH`
-//!   is no session. Without a remembered session GDM falls back to
-//!   `ubuntu` (Ubuntu's build), then `gnome`, then the first session name
-//!   in byte order.
+//!   [`CHOSEN`] names at every `configure`. Fedora has no such file: each
+//!   package presets its unit on first install, so the first display manager
+//!   installed owns the link until `systemctl enable --force` moves it or its
+//!   package is removed ([`RPM_PACKAGES`]).
+//! - **GDM** ([`Gdm`]): on Debian and Ubuntu the installed `gdm3` package's
+//!   version tells the build (a version holding `ubuntu` is Ubuntu's:
+//!   `/etc/gdm3/custom.conf` and the `ubuntu` fallback; any other is
+//!   Debian's: `/etc/gdm3/daemon.conf`) and the generation (46/48, or 49
+//!   and later). On Fedora the package is `gdm`, the file
+//!   `/etc/gdm/custom.conf` and the runtime file `/run/gdm/custom.conf`.
+//!   A setting comes from the runtime file, then the configuration file,
+//!   then the built-in default. 46/48 offer the enabled session types, the
+//!   preferred one first; 49 and later always offer Wayland, and X11 when
+//!   `XorgEnable` is true and an X server is installed. The daemon looks a
+//!   session file up by name through the directories of the offered types;
+//!   one with `Hidden=true` or a `TryExec` not found on GDM's `PATH` is no
+//!   session. Without a remembered session GDM falls back to `ubuntu`
+//!   (Ubuntu's build), then `gnome`, then the first session name in byte
+//!   order.
+//! - **GDM's session menu** ([`Gdm::menu_dirs`], 46 and later): the list
+//!   libgdm builds for the greeter takes the earliest copy of a name that
+//!   loads and has a `Name`, in its own directory order, and drops it when
+//!   that copy sets `NoDisplay` or `Hidden` to a GLib true (`true` or `1`,
+//!   in that letter case) or its `TryExec` is not found. The daemon's lookup
+//!   does not consult `NoDisplay`.
+//! - **SDDM** ([`Sddm`]): every file of `/usr/lib/sddm/sddm.conf.d` and
+//!   `/etc/sddm.conf.d` in name order, then `/etc/sddm.conf`, a later
+//!   assignment replacing an earlier one. The greeter lists each type's
+//!   `SessionDir` entries in order (Wayland first, X11 first for a
+//!   Debian/Ubuntu build older than 0.21), names in case-insensitive order,
+//!   each name's file from the earliest entry holding it; a file whose
+//!   `Hidden` or `NoDisplay` is the word `true`, or whose `TryExec` fails,
+//!   is left out. It preselects the session whose path is `[Last] Session`
+//!   of its state file ([`SddmState`]), else the first listed one;
+//!   `[Autologin]` names the session started without a login.
 //! - **LightDM** ([`LightDm`]): `lightdm.conf.d/*.conf` of
 //!   `/usr/share/lightdm`, `/usr/local/share/lightdm`, `/etc/xdg/lightdm`
 //!   and `/etc/lightdm`, each directory in name order, then
@@ -44,8 +66,10 @@ use std::io::ErrorKind;
 
 use super::desktop::{KeyFile, unescape};
 use super::programs::{self, Resolution};
-use super::{join, tidy};
+use super::{User, join, tidy};
 use crate::gsettings::keyfile;
+use crate::installed::PackageSystem;
+use crate::os_release;
 use crate::rootfs::{FileKind, FsError, RootFs};
 use crate::version::Version;
 
@@ -57,6 +81,16 @@ pub const CHOSEN: &str = "/etc/X11/default-display-manager";
 
 /// The display manager packages whose presence makes a missing link matter.
 pub const PACKAGES: [&str; 3] = ["gdm3", "lightdm", "sddm"];
+
+/// The rpm display manager packages whose presence makes a missing or
+/// masked link matter, each with the unit it installs, in the order the
+/// unit to enable is picked from.
+pub const RPM_PACKAGES: [(&str, &str); 4] = [
+    ("gdm", "gdm.service"),
+    ("lightdm", "lightdm.service"),
+    ("sddm", "sddm.service"),
+    ("plasma-login-manager", "plasmalogin.service"),
+];
 
 /// Where systemd, and so GDM, looks for a program: the systemd manager's
 /// own `PATH`.
@@ -77,7 +111,9 @@ pub enum Kind {
     Gdm,
     /// LightDM (`lightdm`).
     LightDm,
-    /// Any other program (SDDM, say).
+    /// SDDM (`sddm`).
+    Sddm,
+    /// Any other program (Plasma Login Manager's `plasmalogin`, say).
     Other,
 }
 
@@ -177,6 +213,7 @@ impl Starter {
                 let kind = match base {
                     "gdm3" | "gdm" => Kind::Gdm,
                     "lightdm" => Kind::LightDm,
+                    "sddm" => Kind::Sddm,
                     _ => Kind::Other,
                 };
                 (present, kind)
@@ -274,6 +311,14 @@ pub fn gdm_boolean(value: &str) -> bool {
     value.eq_ignore_ascii_case("true") || value == "1"
 }
 
+/// A GLib key file boolean, as libgdm reads a session file's keys: `true`
+/// or `1` exactly, trailing blanks allowed; `True` and anything else are
+/// false.
+pub fn glib_boolean(value: &str) -> bool {
+    let value = value.trim();
+    value == "true" || value == "1"
+}
+
 /// Session types as GDM names them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum SessionKind {
@@ -308,6 +353,29 @@ pub const GDM_RUNTIME: &str = "/run/gdm3/custom.conf";
 pub const GDM_UBUNTU_CONFIG: &str = "/etc/gdm3/custom.conf";
 /// Debian's GDM configuration file.
 pub const GDM_DEBIAN_CONFIG: &str = "/etc/gdm3/daemon.conf";
+/// Fedora's GDM configuration file.
+pub const GDM_FEDORA_CONFIG: &str = "/etc/gdm/custom.conf";
+/// Fedora's GDM runtime file; no boot-time step writes it, but GDM reads it
+/// when it exists.
+pub const GDM_FEDORA_RUNTIME: &str = "/run/gdm/custom.conf";
+
+/// The session directories GDM's menu reads before the data directories,
+/// when it offers X11 sessions.
+pub const GDM_MENU_SYSTEM_DIRS: [&str; 3] = [
+    "/etc/X11/sessions",
+    "/etc/dm/Sessions",
+    "/usr/share/gdm/BuiltInSessions",
+];
+
+/// The greeter's `XDG_DATA_DIRS` on GDM 49 and later: its own directory,
+/// then the system data directories.
+pub const GDM_GREETER_DATA_DIRS: [&str; 3] =
+    ["/usr/share/gdm/greeter", "/usr/local/share", "/usr/share"];
+
+/// The greeter's `XDG_DATA_DIRS` on GDM 46 to 48: its own directory,
+/// `/usr/share`, then the system data directories.
+pub const GDM_LEGACY_GREETER_DATA_DIRS: [&str; 3] =
+    ["/usr/share/gdm/greeter", "/usr/share", "/usr/local/share"];
 
 /// The X11 session directories GDM searches, in order.
 pub const GDM_X11_DIRS: [&str; 6] = [
@@ -345,6 +413,12 @@ pub struct SessionFile {
     pub no_display: Option<u32>,
     /// Its `TryExec` program and line, if set.
     pub try_exec: Option<(String, u32)>,
+    /// `Hidden` as written, and its line.
+    pub hidden_value: Option<(String, u32)>,
+    /// `NoDisplay` as written, and its line.
+    pub no_display_value: Option<(String, u32)>,
+    /// Whether it sets a non-empty `Exec`.
+    pub exec: bool,
 }
 
 impl SessionFile {
@@ -363,6 +437,7 @@ impl SessionFile {
             let value = unescape(&e.value).trim().to_owned();
             (!value.is_empty()).then_some((value, e.line))
         });
+        let written = |key: &str| keys.get(key).map(|e| (e.value.trim().to_owned(), e.line));
         Ok(Some(SessionFile {
             path: path.to_owned(),
             valid: keys.valid && keys.first_group.is_some(),
@@ -370,7 +445,52 @@ impl SessionFile {
             hidden: line_if_true("Hidden"),
             no_display: line_if_true("NoDisplay"),
             try_exec,
+            hidden_value: written("Hidden"),
+            no_display_value: written("NoDisplay"),
+            exec: keys.get("Exec").is_some_and(|e| !e.value.trim().is_empty()),
         }))
+    }
+
+    /// Reads a session file the doctor can load; `None` when it is not a
+    /// regular file or cannot be read: access to it or to a directory on
+    /// its way is denied, its links loop, it is too large, or reading it
+    /// fails otherwise. A display manager walking its directories passes
+    /// such a copy over and takes the next one, so the callers do too.
+    pub fn read_readable(fs: &RootFs, path: &str) -> Result<Option<SessionFile>, FsError> {
+        match Self::read(fs, path) {
+            Err(FsError::Io { .. } | FsError::TooManyLinks(_) | FsError::TooLarge(_)) => Ok(None),
+            other => other,
+        }
+    }
+
+    /// The key and line that drop it from GDM's session menu: `NoDisplay`,
+    /// then `Hidden`, set to a GLib true ([`glib_boolean`]).
+    pub fn menu_dropped(&self) -> Option<(&'static str, &str, u32)> {
+        [
+            ("NoDisplay", &self.no_display_value),
+            ("Hidden", &self.hidden_value),
+        ]
+        .into_iter()
+        .find_map(|(key, value)| {
+            let (value, line) = value.as_ref()?;
+            glib_boolean(value).then_some((key, value.as_str(), *line))
+        })
+    }
+
+    /// The key and line that leave it out of SDDM's list: `Hidden`, then
+    /// `NoDisplay`, set to the word `true` in any case (`1` does not count).
+    pub fn sddm_hidden(&self) -> Option<(&'static str, &str, u32)> {
+        [
+            ("Hidden", &self.hidden_value),
+            ("NoDisplay", &self.no_display_value),
+        ]
+        .into_iter()
+        .find_map(|(key, value)| {
+            let (value, line) = value.as_ref()?;
+            value
+                .eq_ignore_ascii_case("true")
+                .then_some((key, value.as_str(), *line))
+        })
     }
 
     /// Whether its `TryExec`, if any, resolves on `path`.
@@ -387,7 +507,7 @@ impl SessionFile {
 /// GDM as one installed build configures it.
 #[derive(Debug, Clone)]
 pub struct Gdm {
-    /// The installed `gdm3` version.
+    /// The installed `gdm3` (or Fedora's `gdm`) version.
     pub version: String,
     /// Whether it is Ubuntu's build.
     pub ubuntu: bool,
@@ -395,10 +515,20 @@ pub struct Gdm {
     pub major: u32,
     /// The configuration file the build reads.
     pub config: &'static str,
+    /// The runtime file the build reads first.
+    pub runtime_path: &'static str,
     /// The runtime file's groups, if it is a key file.
     runtime: Option<keyfile::Groups>,
     /// The configuration file's groups, if it is a key file.
     file: Option<keyfile::Groups>,
+}
+
+/// The upstream major of a package version: the leading digits once the
+/// epoch is dropped.
+fn upstream_major(version: &str) -> Option<u32> {
+    let upstream = version.split_once(':').map_or(version, |(_, r)| r);
+    let digits: String = upstream.chars().take_while(char::is_ascii_digit).collect();
+    digits.parse::<u32>().ok()
 }
 
 impl Gdm {
@@ -408,9 +538,7 @@ impl Gdm {
         let Some(version) = installed.get("gdm3") else {
             return Ok(None);
         };
-        let upstream = version.split_once(':').map_or(version.as_str(), |(_, r)| r);
-        let digits: String = upstream.chars().take_while(char::is_ascii_digit).collect();
-        let Ok(major) = digits.parse::<u32>() else {
+        let Some(major) = upstream_major(version) else {
             return Ok(None);
         };
         let ubuntu = version.contains("ubuntu");
@@ -424,8 +552,41 @@ impl Gdm {
             ubuntu,
             major,
             config,
+            runtime_path: GDM_RUNTIME,
             runtime: key_file(fs, GDM_RUNTIME)?,
             file: key_file(fs, config)?,
+        }))
+    }
+
+    /// GDM as the root's package family builds it: Debian's and Ubuntu's
+    /// `gdm3` on a dpkg root ([`Gdm::read`]), Fedora's `gdm` on an rpm root
+    /// whose os-release `ID` is `fedora`. `None` otherwise: other rpm
+    /// systems build GDM without X11 and are not modelled.
+    pub fn read_for(
+        fs: &RootFs,
+        installed: &BTreeMap<String, String>,
+        system: PackageSystem,
+    ) -> Result<Option<Gdm>, FsError> {
+        if system == PackageSystem::Dpkg {
+            return Self::read(fs, installed);
+        }
+        if !os_release::read(fs)?.is_some_and(|osr| osr.id() == "fedora") {
+            return Ok(None);
+        }
+        let Some(version) = installed.get("gdm") else {
+            return Ok(None);
+        };
+        let Some(major) = upstream_major(version) else {
+            return Ok(None);
+        };
+        Ok(Some(Gdm {
+            version: version.clone(),
+            ubuntu: false,
+            major,
+            config: GDM_FEDORA_CONFIG,
+            runtime_path: GDM_FEDORA_RUNTIME,
+            runtime: key_file(fs, GDM_FEDORA_RUNTIME)?,
+            file: key_file(fs, GDM_FEDORA_CONFIG)?,
         }))
     }
 
@@ -434,19 +595,91 @@ impl Gdm {
         self.major >= 49
     }
 
+    /// Whether the login screen's session menu is libgdm's list with its
+    /// earliest-copy rule: GDM 46 and later.
+    pub fn has_menu(&self) -> bool {
+        self.major >= 46
+    }
+
+    /// The directories the greeter's session menu takes copies of a session
+    /// name from, earliest first, for a session of `kind`. On 49 and later
+    /// one list serves both types: the system directories and each
+    /// `<xdg>/xsessions` when X11 sessions are offered, then each
+    /// `<xdg>/wayland-sessions`. On 46 to 48 each type has its own list.
+    pub fn menu_dirs(&self, kind: SessionKind, offered: &[SessionKind]) -> Vec<String> {
+        let mut dirs: Vec<String> = Vec::new();
+        if self.modern() {
+            if offered.contains(&SessionKind::X11) {
+                dirs.extend(GDM_MENU_SYSTEM_DIRS.iter().map(|d| (*d).to_owned()));
+                dirs.extend(GDM_GREETER_DATA_DIRS.iter().map(|d| join(d, "xsessions")));
+            }
+            if offered.contains(&SessionKind::Wayland) {
+                dirs.extend(
+                    GDM_GREETER_DATA_DIRS
+                        .iter()
+                        .map(|d| join(d, "wayland-sessions")),
+                );
+            }
+            return dirs;
+        }
+        match kind {
+            SessionKind::X11 => {
+                dirs.extend(
+                    GDM_LEGACY_GREETER_DATA_DIRS
+                        .iter()
+                        .map(|d| join(d, "xsessions")),
+                );
+                dirs.extend(GDM_MENU_SYSTEM_DIRS.iter().map(|d| (*d).to_owned()));
+                dirs.push("/usr/share/xsessions".to_owned());
+            }
+            SessionKind::Wayland => {
+                dirs.extend(
+                    GDM_LEGACY_GREETER_DATA_DIRS
+                        .iter()
+                        .map(|d| join(d, "wayland-sessions")),
+                );
+                dirs.push("/usr/share/wayland-sessions".to_owned());
+            }
+        }
+        dirs
+    }
+
+    /// The copy of a session name the menu takes: the first file in `dirs`
+    /// that loads as a key file and has a `Name`. A copy that cannot be
+    /// read is no copy, as one without a `Name` is not: libgdm's loader
+    /// returns on the load error and keeps a later directory's copy.
+    pub fn menu_copy(
+        fs: &RootFs,
+        dirs: &[String],
+        name: &str,
+    ) -> Result<Option<SessionFile>, FsError> {
+        for dir in dirs {
+            let path = join(dir, &format!("{name}.desktop"));
+            if let Some(file) = SessionFile::read_readable(fs, &path)? {
+                if file.valid && file.name.is_some() {
+                    return Ok(Some(file));
+                }
+            }
+        }
+        Ok(None)
+    }
+
     /// The assignment in force of a `[daemon]` key: the runtime file's, else
     /// the configuration file's; `None` when neither sets it.
     pub fn assignment(&self, key: &str) -> Option<Assignment> {
-        [(GDM_RUNTIME, &self.runtime), (self.config, &self.file)]
-            .into_iter()
-            .find_map(|(path, groups)| {
-                let entry = groups.as_ref()?.get("daemon")?.get(key)?;
-                Some(Assignment {
-                    value: entry.value.trim().to_owned(),
-                    path: path.to_owned(),
-                    line: entry.line,
-                })
+        [
+            (self.runtime_path, &self.runtime),
+            (self.config, &self.file),
+        ]
+        .into_iter()
+        .find_map(|(path, groups)| {
+            let entry = groups.as_ref()?.get("daemon")?.get(key)?;
+            Some(Assignment {
+                value: entry.value.trim().to_owned(),
+                path: path.to_owned(),
+                line: entry.line,
             })
+        })
     }
 
     /// A boolean `[daemon]` key (default true) and the assignment that sets
@@ -630,25 +863,38 @@ pub const LIGHTDM_DIRS: [&str; 4] = [
 /// LightDM's main configuration file, read last.
 pub const LIGHTDM_CONF: &str = "/etc/lightdm/lightdm.conf";
 
-/// LightDM's built-in `user-session`.
+/// LightDM's built-in `user-session` on Debian and Ubuntu.
 pub const LIGHTDM_DEFAULT_SESSION: &str = "lightdm-xsession";
+
+/// LightDM's built-in `user-session` on Fedora, whose build keeps
+/// upstream's default; Fedora ships no session file of that name.
+pub const LIGHTDM_FEDORA_DEFAULT_SESSION: &str = "default";
 
 /// LightDM's built-in `sessions-directory`.
 pub const LIGHTDM_DEFAULT_SESSIONS_DIRECTORY: &str =
     "/usr/share/lightdm/sessions:/usr/share/xsessions:/usr/share/wayland-sessions";
 
 /// LightDM's configuration, layered.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct LightDm {
     /// Every group with its keys' last assignments.
     groups: BTreeMap<String, BTreeMap<String, Assignment>>,
     /// The groups in the order they first appear.
     order: Vec<String>,
+    /// The build's `user-session` when no file sets one.
+    builtin_session: &'static str,
 }
 
 impl LightDm {
-    /// Reads and layers every configuration file.
+    /// Reads and layers every configuration file, with Debian's and
+    /// Ubuntu's built-in `user-session`.
     pub fn read(fs: &RootFs) -> Result<LightDm, FsError> {
+        Self::read_for(fs, PackageSystem::Dpkg)
+    }
+
+    /// Reads and layers every configuration file, with the built-in
+    /// `user-session` of the root's package family.
+    pub fn read_for(fs: &RootFs, system: PackageSystem) -> Result<LightDm, FsError> {
         let mut files: Vec<String> = Vec::new();
         for dir in LIGHTDM_DIRS {
             for name in fs.read_dir(dir)? {
@@ -658,7 +904,14 @@ impl LightDm {
             }
         }
         files.push(LIGHTDM_CONF.to_owned());
-        let mut config = LightDm::default();
+        let mut config = LightDm {
+            groups: BTreeMap::new(),
+            order: Vec::new(),
+            builtin_session: match system {
+                PackageSystem::Dpkg => LIGHTDM_DEFAULT_SESSION,
+                PackageSystem::Rpm => LIGHTDM_FEDORA_DEFAULT_SESSION,
+            },
+        };
         for path in files {
             let Some(bytes) = fs.read(&path)? else {
                 continue;
@@ -730,7 +983,7 @@ impl LightDm {
     pub fn user_session(&self) -> (String, Option<&Assignment>) {
         match self.seat("user-session").filter(|a| !a.value.is_empty()) {
             Some(a) => (a.value.clone(), Some(a)),
-            None => (LIGHTDM_DEFAULT_SESSION.to_owned(), None),
+            None => (self.builtin_session.to_owned(), None),
         }
     }
 
@@ -913,6 +1166,404 @@ pub fn slick_greeter_choice(
         }
     }
     Ok(SlickChoice::Nothing)
+}
+
+/// SDDM's vendor configuration directory, read first.
+pub const SDDM_VENDOR_DIR: &str = "/usr/lib/sddm/sddm.conf.d";
+
+/// SDDM's administrator configuration directory, read second.
+pub const SDDM_ADMIN_DIR: &str = "/etc/sddm.conf.d";
+
+/// SDDM's main configuration file, read last.
+pub const SDDM_CONF: &str = "/etc/sddm.conf";
+
+/// SDDM's state file when the passwd file has no `sddm` user; every
+/// supported family gives that user this directory as its home.
+pub const SDDM_STATE: &str = "/var/lib/sddm/state.conf";
+
+/// SDDM's built-in `[X11] SessionDir`.
+pub const SDDM_X11_DIRS: [&str; 2] = ["/usr/local/share/xsessions", "/usr/share/xsessions"];
+
+/// SDDM's built-in `[Wayland] SessionDir`.
+pub const SDDM_WAYLAND_DIRS: [&str; 2] = [
+    "/usr/local/share/wayland-sessions",
+    "/usr/share/wayland-sessions",
+];
+
+/// SDDM's built-in `[X11] ServerPath`.
+pub const SDDM_SERVER_PATH: &str = "/usr/bin/X";
+
+/// SDDM's built-in `[Users] DefaultPath` on Debian and Ubuntu.
+pub const SDDM_DEBIAN_PATH: &str = "/bin:/usr/bin";
+
+/// SDDM's built-in `[Users] DefaultPath` on Fedora.
+pub const SDDM_FEDORA_PATH: &str = "/usr/local/bin:/usr/bin:/usr/local/sbin:/usr/sbin";
+
+/// What SDDM's login screen runs on (`[General] DisplayServer`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DisplayServer {
+    /// `x11`, and any value SDDM does not know: an X server run as root.
+    X11,
+    /// `x11-user`: an X server run as the `sddm` user.
+    X11User,
+    /// `wayland`: a Wayland compositor; X11 sessions still start an X
+    /// server.
+    Wayland,
+}
+
+/// Adds one SDDM settings file to `into`. Text after a `#` is dropped
+/// wherever it appears; a `[Section]` line opens a section (lines before
+/// the first one set `[General]`; `[XDisplay]` is `[X11]` and
+/// `[WaylandDisplay]` is `[Wayland]`); a `name=value` line, both sides
+/// trimmed, overrides what `into` holds for that key.
+fn sddm_settings(text: &str, path: &str, into: &mut BTreeMap<(String, String), Assignment>) {
+    let mut section = "General".to_owned();
+    for (index, raw) in text.lines().enumerate() {
+        let line = raw.split('#').next().unwrap_or_default().trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix('[') {
+            if let Some(close) = rest.find(']') {
+                section = match &rest[..close] {
+                    "XDisplay" => "X11",
+                    "WaylandDisplay" => "Wayland",
+                    other => other,
+                }
+                .to_owned();
+                continue;
+            }
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        into.insert(
+            (section.clone(), key.trim().to_owned()),
+            Assignment {
+                value: value.trim().to_owned(),
+                path: path.to_owned(),
+                line: index as u32 + 1,
+            },
+        );
+    }
+}
+
+/// Reads one SDDM settings file into `into`; a file that is missing, no
+/// regular file or not readable adds nothing.
+fn sddm_file(
+    fs: &RootFs,
+    path: &str,
+    into: &mut BTreeMap<(String, String), Assignment>,
+) -> Result<(), FsError> {
+    if let Some(bytes) = readable_file(fs, path)?.flatten() {
+        sddm_settings(&String::from_utf8_lossy(&bytes), path, into);
+    }
+    Ok(())
+}
+
+/// A regular file's bytes: `Some(None)` when it is missing or no regular
+/// file, `None` when looking at it is denied.
+fn readable_file(fs: &RootFs, path: &str) -> Result<Option<Option<Vec<u8>>>, FsError> {
+    let denied = |e: &FsError| matches!(e, FsError::Io { source, .. } if source.kind() == ErrorKind::PermissionDenied);
+    match fs.kind(path) {
+        Ok(FileKind::File) => {}
+        Ok(_) => return Ok(Some(None)),
+        Err(e) if denied(&e) => return Ok(None),
+        Err(e) => return Err(e),
+    }
+    match fs.read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(e) if denied(&e) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// A session on SDDM's greeter list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Listed {
+    /// The session's name.
+    pub name: String,
+    /// Its type.
+    pub kind: SessionKind,
+    /// The file it resolves to; its path is `<SessionDir entry>/<name>.desktop`.
+    pub file: SessionFile,
+}
+
+/// SDDM's configuration, layered, with the facts of the installed build.
+#[derive(Debug, Clone)]
+pub struct Sddm {
+    /// Each `(section, key)`'s assignment in force.
+    settings: BTreeMap<(String, String), Assignment>,
+    /// Whether the built-in values are Fedora's.
+    fedora: bool,
+    /// Whether the greeter lists X11 sessions first (and autologin looks in
+    /// the X11 directories first).
+    x11_first: bool,
+}
+
+impl Sddm {
+    /// Reads every configuration file: each file of [`SDDM_VENDOR_DIR`],
+    /// then of [`SDDM_ADMIN_DIR`] (name order, dot files and directories
+    /// left out), then [`SDDM_CONF`]. `system` selects the family's
+    /// built-in values; `version` is the installed `sddm` package's, `None`
+    /// for an install without one, which behaves as 0.21 and later.
+    pub fn read(
+        fs: &RootFs,
+        system: PackageSystem,
+        version: Option<&str>,
+    ) -> Result<Sddm, FsError> {
+        let mut settings = BTreeMap::new();
+        for dir in [SDDM_VENDOR_DIR, SDDM_ADMIN_DIR] {
+            for name in fs.read_dir(dir)? {
+                if !name.starts_with('.') {
+                    sddm_file(fs, &join(dir, &name), &mut settings)?;
+                }
+            }
+        }
+        sddm_file(fs, SDDM_CONF, &mut settings)?;
+        let older_than_021 = version.is_some_and(|v| {
+            matches!(
+                (Version::parse(v), Version::parse("0.21")),
+                (Ok(v), Ok(first)) if v < first
+            )
+        });
+        Ok(Sddm {
+            settings,
+            fedora: system == PackageSystem::Rpm,
+            x11_first: system == PackageSystem::Dpkg && older_than_021,
+        })
+    }
+
+    /// A key's assignment in force.
+    pub fn get(&self, section: &str, key: &str) -> Option<&Assignment> {
+        self.settings.get(&(section.to_owned(), key.to_owned()))
+    }
+
+    /// What the login screen runs on, and the assignment that says so
+    /// (`None` for the built-in value: `x11` on Debian and Ubuntu, `wayland`
+    /// on Fedora).
+    pub fn display_server(&self) -> (DisplayServer, Option<&Assignment>) {
+        let at = self.get("General", "DisplayServer");
+        let builtin = if self.fedora { "wayland" } else { "x11" };
+        let value = at.map_or(builtin, |a| a.value.as_str());
+        let server = if value.eq_ignore_ascii_case("wayland") {
+            DisplayServer::Wayland
+        } else if value.eq_ignore_ascii_case("x11-user") {
+            DisplayServer::X11User
+        } else {
+            DisplayServer::X11
+        };
+        (server, at)
+    }
+
+    /// The X server SDDM runs (`[X11] ServerPath`), and its assignment
+    /// (`None` for the built-in [`SDDM_SERVER_PATH`]).
+    pub fn server_path(&self) -> (String, Option<&Assignment>) {
+        match self.get("X11", "ServerPath") {
+            Some(a) => (a.value.clone(), Some(a)),
+            None => (SDDM_SERVER_PATH.to_owned(), None),
+        }
+    }
+
+    /// The built-in `SessionDir` of a type.
+    pub fn builtin_dirs(kind: SessionKind) -> &'static [&'static str] {
+        match kind {
+            SessionKind::X11 => &SDDM_X11_DIRS,
+            SessionKind::Wayland => &SDDM_WAYLAND_DIRS,
+        }
+    }
+
+    /// A type's effective `SessionDir` entries and the assignment in force
+    /// (`None` for the built-in list): comma-separated, each trimmed, empty
+    /// ones left out.
+    pub fn session_dirs(&self, kind: SessionKind) -> (Vec<String>, Option<&Assignment>) {
+        let section = match kind {
+            SessionKind::X11 => "X11",
+            SessionKind::Wayland => "Wayland",
+        };
+        match self.get(section, "SessionDir") {
+            Some(a) => (
+                a.value
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|d| !d.is_empty())
+                    .map(str::to_owned)
+                    .collect(),
+                Some(a),
+            ),
+            None => (
+                Self::builtin_dirs(kind)
+                    .iter()
+                    .map(|d| (*d).to_owned())
+                    .collect(),
+                None,
+            ),
+        }
+    }
+
+    /// The effective `[Users] DefaultPath`, the greeter's `PATH` when
+    /// `/etc/environment` sets none.
+    pub fn default_path(&self) -> Vec<String> {
+        let builtin = if self.fedora {
+            SDDM_FEDORA_PATH
+        } else {
+            SDDM_DEBIAN_PATH
+        };
+        self.get("Users", "DefaultPath")
+            .map_or(builtin, |a| a.value.as_str())
+            .split(':')
+            .filter(|e| e.starts_with('/'))
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// The session types in the order the greeter lists them, which is
+    /// also the order autologin looks them up in.
+    pub fn type_order(&self) -> [SessionKind; 2] {
+        if self.x11_first {
+            [SessionKind::X11, SessionKind::Wayland]
+        } else {
+            [SessionKind::Wayland, SessionKind::X11]
+        }
+    }
+
+    /// The file SDDM takes for a session name of a type: the earliest
+    /// `SessionDir` entry holding a readable `<name>.desktop`.
+    pub fn session_file(
+        &self,
+        fs: &RootFs,
+        kind: SessionKind,
+        name: &str,
+    ) -> Result<Option<SessionFile>, FsError> {
+        for dir in self.session_dirs(kind).0 {
+            let path = join(&dir, &format!("{name}.desktop"));
+            if let Some(file) = SessionFile::read_readable(fs, &path)? {
+                return Ok(Some(file));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Whether the greeter lists a session's file: neither `Hidden` nor
+    /// `NoDisplay` is `true`, and its `TryExec`, if any, resolves on `path`
+    /// (an absolute one must be an executable file).
+    pub fn lists(fs: &RootFs, file: &SessionFile, path: &[String]) -> Result<bool, FsError> {
+        Ok(file.sddm_hidden().is_none() && file.try_exec_resolves(fs, path)?)
+    }
+
+    /// The greeter's session list, in order: for each type, the
+    /// `SessionDir` entries in order and each entry's `*.desktop` names in
+    /// case-insensitive order, a name already seen skipped. Wayland
+    /// sessions are listed as if `/dev/dri` exists.
+    pub fn list(&self, fs: &RootFs, path: &[String]) -> Result<Vec<Listed>, FsError> {
+        let mut out = Vec::new();
+        for kind in self.type_order() {
+            let mut names: Vec<String> = Vec::new();
+            for dir in self.session_dirs(kind).0 {
+                let mut here: Vec<String> = Vec::new();
+                for entry in fs.read_dir(&dir)? {
+                    let Some(name) = entry.strip_suffix(".desktop") else {
+                        continue;
+                    };
+                    if !name.is_empty() && fs.kind(join(&dir, &entry))? == FileKind::File {
+                        here.push(name.to_owned());
+                    }
+                }
+                here.sort_by_key(|n| n.to_lowercase());
+                for name in here {
+                    if !names.contains(&name) {
+                        names.push(name);
+                    }
+                }
+            }
+            for name in names {
+                let Some(file) = self.session_file(fs, kind, &name)? else {
+                    continue;
+                };
+                if Self::lists(fs, &file, path)? {
+                    out.push(Listed { name, kind, file });
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// `[Autologin] User`.
+    pub fn autologin_user(&self) -> Option<&Assignment> {
+        self.get("Autologin", "User")
+    }
+
+    /// `[Autologin] Session`.
+    pub fn autologin_session(&self) -> Option<&Assignment> {
+        self.get("Autologin", "Session")
+    }
+
+    /// The session file autologin starts for a value: a session name with
+    /// or without `.desktop`, or a full path sitting directly in one of the
+    /// `SessionDir` entries, looked up through the types in
+    /// [`Sddm::type_order`]. `Hidden` and `TryExec` are not consulted.
+    pub fn autologin_file(&self, fs: &RootFs, value: &str) -> Result<Option<SessionFile>, FsError> {
+        let value = value.trim();
+        if value.is_empty() {
+            return Ok(None);
+        }
+        for kind in self.type_order() {
+            for dir in self.session_dirs(kind).0 {
+                let path = if value.starts_with('/') {
+                    let parent = value.rsplit_once('/').map_or("/", |(p, _)| p);
+                    if tidy(parent) != tidy(&dir) {
+                        continue;
+                    }
+                    value.to_owned()
+                } else {
+                    let name = value.strip_suffix(".desktop").unwrap_or(value);
+                    join(&dir, &format!("{name}.desktop"))
+                };
+                if let Some(file) = SessionFile::read_readable(fs, &path)? {
+                    return Ok(Some(file));
+                }
+            }
+        }
+        Ok(None)
+    }
+}
+
+/// SDDM's state file: one file for the whole machine, no `conf.d`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SddmState {
+    /// The file, a path inside the root.
+    pub path: String,
+    /// `[Last] Session`: the full path of the session file behind the last
+    /// successful login.
+    pub last: Option<Assignment>,
+}
+
+impl SddmState {
+    /// The state file's path: `state.conf` in the home of the passwd user
+    /// `sddm`, else [`SDDM_STATE`].
+    pub fn path(users: &[User]) -> String {
+        users
+            .iter()
+            .find(|u| u.name == "sddm")
+            .map_or_else(|| SDDM_STATE.to_owned(), |u| join(&u.home, "state.conf"))
+    }
+
+    /// Reads the state file; `None` when reading it is denied (the `sddm`
+    /// user's home is often closed to others), so the preselection cannot
+    /// be told.
+    pub fn read(fs: &RootFs, users: &[User]) -> Result<Option<SddmState>, FsError> {
+        let path = Self::path(users);
+        let mut settings = BTreeMap::new();
+        match readable_file(fs, &path)? {
+            None => return Ok(None),
+            Some(Some(bytes)) => {
+                sddm_settings(&String::from_utf8_lossy(&bytes), &path, &mut settings);
+            }
+            Some(None) => {}
+        }
+        let last = settings.remove(&("Last".to_owned(), "Session".to_owned()));
+        Ok(Some(SddmState { path, last }))
+    }
 }
 
 /// A remembered session value and where it is written.
@@ -1525,6 +2176,511 @@ mod tests {
                 .unwrap()
                 .line,
             2
+        );
+    }
+
+    #[test]
+    fn sddm_and_plasma_login_manager_links_classify() {
+        let t = tree();
+        let fs = t.fs();
+        t.file(
+            "/usr/lib/systemd/system/sddm.service",
+            "[Service]\nExecStart=/usr/bin/sddm\n",
+        )
+        .exe("/usr/bin/sddm")
+        .link(LINK, "/usr/lib/systemd/system/sddm.service");
+        assert_eq!(Starter::read(&fs).unwrap().kind(), Some(Kind::Sddm));
+        t.remove(LINK)
+            .file(
+                "/usr/lib/systemd/system/plasmalogin.service",
+                "[Service]\nExecStartPre=-/usr/bin/udevadm settle\nExecStart=/usr/bin/plasmalogin\n",
+            )
+            .exe("/usr/bin/plasmalogin")
+            .link(LINK, "/usr/lib/systemd/system/plasmalogin.service");
+        assert_eq!(Starter::read(&fs).unwrap().kind(), Some(Kind::Other));
+    }
+
+    #[test]
+    fn fedora_gdm_reads_its_own_files() {
+        let t = tree();
+        let gdm = BTreeMap::from([("gdm".to_owned(), "2:50.4-3.fc44".to_owned())]);
+        let read = |t: &TempTree| Gdm::read_for(&t.fs(), &gdm, PackageSystem::Rpm).unwrap();
+        t.file("/etc/os-release", "ID=fedora\nVERSION_ID=44\n");
+        let fedora = read(&t).unwrap();
+        assert_eq!(
+            (
+                fedora.major,
+                fedora.ubuntu,
+                fedora.config,
+                fedora.runtime_path
+            ),
+            (50, false, GDM_FEDORA_CONFIG, GDM_FEDORA_RUNTIME)
+        );
+        assert!(fedora.modern() && fedora.has_menu());
+        t.file(GDM_FEDORA_CONFIG, "[daemon]\nXorgEnable=false\n")
+            .file(GDM_FEDORA_RUNTIME, "[daemon]\nXorgEnable=TRUE\n")
+            .file(GDM_RUNTIME, "[daemon]\nXorgEnable=false\n")
+            .exe("/usr/bin/X");
+        let fedora = read(&t).unwrap();
+        let a = fedora.assignment("XorgEnable").unwrap();
+        assert_eq!(
+            (a.path.as_str(), a.value.as_str()),
+            (GDM_FEDORA_RUNTIME, "TRUE")
+        );
+        assert_eq!(
+            fedora.types(&t.fs()).unwrap().unwrap().offered,
+            [SessionKind::Wayland, SessionKind::X11]
+        );
+        // Debian's package name is not Fedora's.
+        let gdm3 = BTreeMap::from([("gdm3".to_owned(), "50.4-2".to_owned())]);
+        assert!(
+            Gdm::read_for(&t.fs(), &gdm3, PackageSystem::Rpm)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            Gdm::read_for(&t.fs(), &gdm3, PackageSystem::Dpkg)
+                .unwrap()
+                .unwrap()
+                .config,
+            GDM_DEBIAN_CONFIG
+        );
+        // Other rpm systems build GDM without X11 and are not modelled.
+        t.file("/etc/os-release", "ID=rocky\nID_LIKE=\"rhel fedora\"\n");
+        assert!(read(&t).is_none());
+    }
+
+    #[test]
+    fn gdm_menu_directory_orders() {
+        let t = tree();
+        let both = [SessionKind::Wayland, SessionKind::X11];
+        let gdm = |version: &str| Gdm::read(&t.fs(), &installed(version)).unwrap().unwrap();
+        let modern = gdm("50.3-0ubuntu0.2").menu_dirs(SessionKind::Wayland, &both);
+        assert_eq!(
+            modern,
+            [
+                "/etc/X11/sessions",
+                "/etc/dm/Sessions",
+                "/usr/share/gdm/BuiltInSessions",
+                "/usr/share/gdm/greeter/xsessions",
+                "/usr/local/share/xsessions",
+                "/usr/share/xsessions",
+                "/usr/share/gdm/greeter/wayland-sessions",
+                "/usr/local/share/wayland-sessions",
+                "/usr/share/wayland-sessions",
+            ]
+        );
+        assert_eq!(
+            gdm("50.3-0ubuntu0.2").menu_dirs(SessionKind::X11, &both),
+            modern
+        );
+        assert_eq!(
+            gdm("50.3-0ubuntu0.2").menu_dirs(SessionKind::Wayland, &[SessionKind::Wayland]),
+            modern[6..].to_vec()
+        );
+        let legacy = gdm("48.0-2");
+        assert_eq!(
+            legacy.menu_dirs(SessionKind::X11, &both),
+            [
+                "/usr/share/gdm/greeter/xsessions",
+                "/usr/share/xsessions",
+                "/usr/local/share/xsessions",
+                "/etc/X11/sessions",
+                "/etc/dm/Sessions",
+                "/usr/share/gdm/BuiltInSessions",
+                "/usr/share/xsessions",
+            ]
+        );
+        assert_eq!(
+            legacy.menu_dirs(SessionKind::Wayland, &both),
+            [
+                "/usr/share/gdm/greeter/wayland-sessions",
+                "/usr/share/wayland-sessions",
+                "/usr/local/share/wayland-sessions",
+                "/usr/share/wayland-sessions",
+            ]
+        );
+        // 47 is read like 46 and 48; before 46 there is no menu rule.
+        assert_eq!(
+            gdm("47.2-1").menu_dirs(SessionKind::X11, &both),
+            legacy.menu_dirs(SessionKind::X11, &both)
+        );
+        assert!(gdm("46.2-1ubuntu1").has_menu() && !gdm("45.1-1").has_menu());
+    }
+
+    #[test]
+    fn gdm_menu_takes_the_earliest_named_copy_and_glib_booleans() {
+        let t = tree();
+        let fs = t.fs();
+        let dirs = [
+            "/etc/X11/sessions".to_owned(),
+            "/usr/share/xsessions".to_owned(),
+        ];
+        let early = "/etc/X11/sessions/prism.desktop";
+        t.file(
+            "/usr/share/xsessions/prism.desktop",
+            "[Desktop Entry]\nName=Prism\n",
+        )
+        .file(early, "[Desktop Entry]\nNoDisplay=true\n");
+        let copy = Gdm::menu_copy(&fs, &dirs, "prism").unwrap().unwrap();
+        assert_eq!(
+            copy.path, "/usr/share/xsessions/prism.desktop",
+            "the unnamed copy is skipped"
+        );
+        assert_eq!(copy.menu_dropped(), None);
+        t.file(early, "[Desktop Entry]\nName=Prism\ninvalid assignment\n");
+        assert_eq!(
+            Gdm::menu_copy(&fs, &dirs, "prism").unwrap().unwrap().path,
+            "/usr/share/xsessions/prism.desktop",
+            "does not load"
+        );
+        for (value, dropped) in [
+            ("true", true),
+            ("TRUE", false),
+            ("True", false),
+            (" true ", true),
+            ("0", false),
+            ("", false),
+            ("1", true),
+            ("yes", false),
+            ("false", false),
+        ] {
+            t.file(
+                early,
+                &format!("[Desktop Entry]\nName=Prism\nHidden={value}\n"),
+            );
+            let copy = Gdm::menu_copy(&fs, &dirs, "prism").unwrap().unwrap();
+            assert_eq!(copy.path, early);
+            assert_eq!(copy.menu_dropped().is_some(), dropped, "{value}");
+        }
+        t.file(
+            early,
+            "[Desktop Entry]\nName=Prism\nHidden=1\nNoDisplay=True\n",
+        );
+        assert_eq!(
+            Gdm::menu_copy(&fs, &dirs, "prism")
+                .unwrap()
+                .unwrap()
+                .menu_dropped(),
+            Some(("Hidden", "1", 3))
+        );
+    }
+
+    #[test]
+    fn sddm_layers_its_configuration() {
+        let t = tree();
+        t.file(
+            "/usr/lib/sddm/sddm.conf.d/12-server.conf",
+            "DisplayServer=x11-user\n[XDisplay]\nServerPath=/opt/seat/X-initial\n",
+        )
+        .file(
+            "/usr/lib/sddm/sddm.conf.d/24-wayland-paths",
+            "[WaylandDisplay]\nSessionDir = /sessions/primary , , /sessions/secondary # a comment\n",
+        )
+        .file(
+            "/usr/lib/sddm/sddm.conf.d/.ignored-dirs.conf",
+            "[Wayland]\nSessionDir=/sessions/ignored\n",
+        )
+        .file(
+            "/etc/sddm.conf.d/31-server-override.conf",
+            "[X11]\nServerPath=/opt/seat/X-final ; kept literally\nSessionDir=\n[unfinished\n",
+        )
+        .file(
+            SDDM_CONF,
+            "[General]\nDisplayServer=WAYLAND\n[Users]\nDefaultPath=/opt/seat/bin:relative:/usr/bin\n",
+        );
+        std::fs::create_dir_all(t.0.path("/etc/sddm.conf.d/43-is-directory.conf")).unwrap();
+        let sddm = Sddm::read(&t.fs(), PackageSystem::Dpkg, Some("0.21.0-4")).unwrap();
+        let (server, at) = sddm.display_server();
+        assert_eq!(server, DisplayServer::Wayland);
+        assert_eq!(at.map(|a| (a.path.as_str(), a.line)), Some((SDDM_CONF, 2)));
+        let (path, at) = sddm.server_path();
+        assert_eq!(path, "/opt/seat/X-final ; kept literally");
+        assert_eq!(
+            at.map(|a| (a.path.as_str(), a.line)),
+            Some(("/etc/sddm.conf.d/31-server-override.conf", 2))
+        );
+        let (dirs, at) = sddm.session_dirs(SessionKind::Wayland);
+        assert_eq!(dirs, ["/sessions/primary", "/sessions/secondary"]);
+        assert_eq!(
+            at.unwrap().path,
+            "/usr/lib/sddm/sddm.conf.d/24-wayland-paths"
+        );
+        let (dirs, at) = sddm.session_dirs(SessionKind::X11);
+        assert!(
+            dirs.is_empty() && at.is_some(),
+            "explicit empty session directory list"
+        );
+        assert_eq!(sddm.default_path(), ["/opt/seat/bin", "/usr/bin"]);
+    }
+
+    #[test]
+    fn sddm_builtin_values_follow_the_family_and_version() {
+        let t = tree();
+        let debian = Sddm::read(&t.fs(), PackageSystem::Dpkg, None).unwrap();
+        assert_eq!(debian.display_server(), (DisplayServer::X11, None));
+        assert_eq!(debian.default_path(), ["/bin", "/usr/bin"]);
+        assert_eq!(debian.server_path(), (SDDM_SERVER_PATH.to_owned(), None));
+        assert_eq!(debian.session_dirs(SessionKind::X11).0, SDDM_X11_DIRS);
+        assert_eq!(
+            debian.session_dirs(SessionKind::Wayland).0,
+            SDDM_WAYLAND_DIRS
+        );
+        let fedora = Sddm::read(&t.fs(), PackageSystem::Rpm, Some("0.21.0-14.fc44")).unwrap();
+        assert_eq!(fedora.display_server().0, DisplayServer::Wayland);
+        assert_eq!(
+            fedora.default_path(),
+            ["/usr/local/bin", "/usr/bin", "/usr/local/sbin", "/usr/sbin"]
+        );
+        // sddm-x11's file, then a value SDDM does not know.
+        t.file(
+            "/usr/lib/sddm/sddm.conf.d/x11.conf",
+            "[General]\nDisplayServer=x11\n",
+        );
+        let read = |t: &TempTree| Sddm::read(&t.fs(), PackageSystem::Rpm, None).unwrap();
+        assert_eq!(read(&t).display_server().0, DisplayServer::X11);
+        t.file(SDDM_CONF, "[General]\nDisplayServer=X11-User\n");
+        assert_eq!(read(&t).display_server().0, DisplayServer::X11User);
+        t.file(SDDM_CONF, "[General]\nDisplayServer=unknown\n");
+        assert_eq!(read(&t).display_server().0, DisplayServer::X11);
+        for (system, version, first) in [
+            (PackageSystem::Dpkg, Some("0.20.0-3"), SessionKind::X11),
+            (
+                PackageSystem::Dpkg,
+                Some("0.21.0+git20260517-3"),
+                SessionKind::Wayland,
+            ),
+            (
+                PackageSystem::Rpm,
+                Some("0.20.0-2.fc40"),
+                SessionKind::Wayland,
+            ),
+            (PackageSystem::Dpkg, None, SessionKind::Wayland),
+        ] {
+            assert_eq!(
+                Sddm::read(&t.fs(), system, version).unwrap().type_order()[0],
+                first,
+                "{version:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn sddm_sorts_each_configuration_directory_before_applying_the_next() {
+        let t = tree();
+        let system = "/usr/lib/sddm/sddm.conf.d/90-seat.conf";
+        let site = "/etc/sddm.conf.d/05-seat.conf";
+        t.file(
+            system,
+            "# seat configuration\nDisplayServer=x11-user # local seat\n",
+        )
+        .file(
+            "/usr/lib/sddm/sddm.conf.d/10-seat.conf",
+            "[General]\nDisplayServer=x11\n",
+        )
+        .file(
+            "/usr/lib/sddm/sddm.conf.d/.99-seat.conf",
+            "[General]\nDisplayServer=wayland\n",
+        );
+        let read = || {
+            let config = Sddm::read(&t.fs(), PackageSystem::Rpm, None).unwrap();
+            let (kind, at) = config.display_server();
+            let at = at.unwrap();
+            (kind, at.path.clone(), at.line)
+        };
+        assert_eq!(read(), (DisplayServer::X11User, system.to_owned(), 2));
+        t.file(site, "[General]\nDisplayServer=wayland\n");
+        assert_eq!(read(), (DisplayServer::Wayland, site.to_owned(), 2));
+        t.file(SDDM_CONF, "DisplayServer=x11\n");
+        assert_eq!(read(), (DisplayServer::X11, SDDM_CONF.to_owned(), 1));
+    }
+
+    #[test]
+    fn sddm_does_not_treat_unreadable_state_as_empty_state() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let t = tree();
+        t.file(
+            SDDM_STATE,
+            "[Last]\nSession=/usr/share/xsessions/regolith-x11.desktop\n",
+        );
+        let path = t.0.path(SDDM_STATE);
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let state = SddmState::read(&t.fs(), &[]).unwrap();
+        if std::fs::read(&path).is_err() {
+            assert_eq!(state, None);
+        } else {
+            assert_eq!(state.unwrap().last.unwrap().line, 2);
+        }
+    }
+
+    #[test]
+    fn session_menu_skips_an_unreadable_earlier_copy() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let t = tree();
+        let local = "/usr/local/share/wayland-sessions";
+        let system = "/usr/share/wayland-sessions";
+        let early = format!("{local}/granite.desktop");
+        let late = format!("{system}/granite.desktop");
+        t.file(&early, "[Desktop Entry]\nName=Granite\nHidden=true\n")
+            .file(&late, "[Desktop Entry]\nName=Granite\n");
+        let path = t.0.path(&early);
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let fs = t.fs();
+        let dirs = [local.to_owned(), system.to_owned()];
+        let copy = Gdm::menu_copy(&fs, &dirs, "granite").unwrap().unwrap();
+        if std::fs::read(&path).is_err() {
+            assert_eq!(copy.path, late);
+            assert!(copy.menu_dropped().is_none());
+        } else {
+            assert_eq!(copy.path, early);
+            assert!(copy.menu_dropped().is_some());
+        }
+    }
+
+    #[test]
+    fn sddm_lists_sessions_in_its_order() {
+        let t = tree();
+        let fs = t.fs();
+        let entry = |extra: &str| format!("[Desktop Entry]\nName=S\nExec=s\n{extra}");
+        let local = "/usr/local/share/wayland-sessions";
+        let usr = "/usr/share/wayland-sessions";
+        t.file(&format!("{local}/README"), &entry(""))
+            .file(&format!("{local}/.desktop"), &entry(""))
+            .file(&format!("{local}/Fir.desktop"), &entry(""))
+            .file(&format!("{local}/cedar.desktop"), "[Desktop Entry]\n")
+            .file(
+                &format!("{local}/beech.desktop"),
+                &entry("NoDisplay=TRUE\n"),
+            )
+            .file(&format!("{local}/hemlock.desktop"), &entry("Hidden=1\n"))
+            .file(&format!("{usr}/cedar.desktop"), &entry(""))
+            .file(
+                &format!("{usr}/snowcap.desktop"),
+                &entry("TryExec=snowcap\n"),
+            )
+            .file(
+                &format!("{usr}/absent.desktop"),
+                &entry("TryExec=/usr/bin/unavailable-session\n"),
+            )
+            .file("/usr/share/xsessions/x11-seat.desktop", &entry(""))
+            .exe("/opt/seat/bin/snowcap");
+        let listed = |sddm: &Sddm, path: &[String]| -> Vec<(String, String)> {
+            sddm.list(&fs, path)
+                .unwrap()
+                .into_iter()
+                .map(|l| (l.name, l.file.path))
+                .collect()
+        };
+        let sddm = Sddm::read(&fs, PackageSystem::Dpkg, Some("0.21.0-4")).unwrap();
+        let path = ["/opt/seat/bin".to_owned()];
+        let expected: Vec<(String, String)> = [
+            ("cedar", format!("{local}/cedar.desktop")),
+            ("Fir", format!("{local}/Fir.desktop")),
+            ("hemlock", format!("{local}/hemlock.desktop")),
+            ("snowcap", format!("{usr}/snowcap.desktop")),
+            (
+                "x11-seat",
+                "/usr/share/xsessions/x11-seat.desktop".to_owned(),
+            ),
+        ]
+        .into_iter()
+        .map(|(n, p)| (n.to_owned(), p))
+        .collect();
+        assert_eq!(listed(&sddm, &path), expected);
+        assert!(
+            !listed(&sddm, &path[..0])
+                .iter()
+                .any(|(n, _)| n == "snowcap")
+        );
+        let old = Sddm::read(&fs, PackageSystem::Dpkg, Some("0.20.0-3")).unwrap();
+        assert_eq!(listed(&old, &path)[0].0, "x11-seat");
+    }
+
+    #[test]
+    fn sddm_autologin_finds_names_suffixes_and_paths() {
+        let t = tree();
+        let fs = t.fs();
+        let wayland = "/usr/share/wayland-sessions/twin-seat.desktop";
+        let x11 = "/usr/share/xsessions/twin-seat.desktop";
+        t.file(wayland, "[Desktop Entry]\nHidden=true\nExec=wayland-seat\n")
+            .file(x11, "[Desktop Entry]\nExec=x11-seat\n")
+            .file(
+                "/outside-menu/twin-seat.desktop",
+                "[Desktop Entry]\nExec=external-seat\n",
+            );
+        let sddm = Sddm::read(&fs, PackageSystem::Rpm, None).unwrap();
+        let found = |sddm: &Sddm, value: &str| {
+            sddm.autologin_file(&fs, value)
+                .unwrap()
+                .map(|f| (f.path, f.exec))
+        };
+        for value in ["twin-seat", "twin-seat.desktop", wayland] {
+            assert_eq!(
+                found(&sddm, value),
+                Some((wayland.to_owned(), true)),
+                "{value}"
+            );
+        }
+        assert_eq!(found(&sddm, x11), Some((x11.to_owned(), true)));
+        assert_eq!(found(&sddm, "/outside-menu/twin-seat.desktop"), None);
+        assert_eq!(found(&sddm, ""), None);
+        let old = Sddm::read(&fs, PackageSystem::Dpkg, Some("0.20.0-3")).unwrap();
+        assert_eq!(found(&old, "twin-seat"), Some((x11.to_owned(), true)));
+    }
+
+    #[test]
+    fn sddm_state_follows_the_sddm_home() {
+        let t = tree();
+        let fs = t.fs();
+        let sddm_user = [User {
+            name: "sddm".to_owned(),
+            uid: Some(972),
+            home: "/var/lib/seat-greeter".to_owned(),
+            shell: "/bin/false".to_owned(),
+        }];
+        assert_eq!(
+            SddmState::read(&fs, &[]).unwrap(),
+            Some(SddmState {
+                path: SDDM_STATE.to_owned(),
+                last: None
+            })
+        );
+        t.file(
+            SDDM_STATE,
+            "[Last]\nSession=/usr/share/wayland-sessions/tamarack.desktop\nUser=deskowner\n",
+        );
+        let last = SddmState::read(&fs, &[]).unwrap().unwrap().last.unwrap();
+        assert_eq!(
+            (last.value.as_str(), last.line),
+            ("/usr/share/wayland-sessions/tamarack.desktop", 2)
+        );
+        assert_eq!(
+            SddmState::path(&sddm_user),
+            "/var/lib/seat-greeter/state.conf"
+        );
+        assert_eq!(
+            SddmState::read(&fs, &sddm_user).unwrap().unwrap().last,
+            None
+        );
+    }
+
+    #[test]
+    fn lightdm_builtin_session_follows_the_family() {
+        let t = tree();
+        assert_eq!(
+            LightDm::read_for(&t.fs(), PackageSystem::Rpm)
+                .unwrap()
+                .user_session(),
+            (LIGHTDM_FEDORA_DEFAULT_SESSION.to_owned(), None)
+        );
+        assert_eq!(
+            LightDm::read_for(&t.fs(), PackageSystem::Dpkg)
+                .unwrap()
+                .user_session()
+                .0,
+            LIGHTDM_DEFAULT_SESSION
         );
     }
 }

@@ -32,22 +32,31 @@ const DM_DEFAULT_PATH: &str = "/usr/local/bin:/usr/bin:/bin";
 
 /// The display manager's `PATH`: the one `/etc/environment` sets.
 pub(super) fn dm_path(world: &World) -> Result<Vec<String>, CheckError> {
+    Ok(environment_path(world)?.unwrap_or_else(|| path_entries(DM_DEFAULT_PATH)))
+}
+
+/// The `PATH` `/etc/environment` sets, if it sets one.
+pub(super) fn environment_path(world: &World) -> Result<Option<Vec<String>>, CheckError> {
     let text = world
         .inputs
         .fs
         .read_to_string("/etc/environment")?
         .unwrap_or_default();
-    let value = pam::parse_environment(&text)
+    Ok(pam::parse_environment(&text)
         .into_iter()
         .rev()
         .find(|s| s.name == "PATH")
         .and_then(|s| s.value)
-        .unwrap_or_else(|| DM_DEFAULT_PATH.to_owned());
-    Ok(value
+        .map(|value| path_entries(&value)))
+}
+
+/// A `PATH` value's absolute entries.
+fn path_entries(value: &str) -> Vec<String> {
+    value
         .split(':')
         .filter(|e| e.starts_with('/'))
         .map(str::to_owned)
-        .collect())
+        .collect()
 }
 
 /// The first user unit file of that name, as a path inside the root.
@@ -410,8 +419,9 @@ pub(super) fn polkit(world: &World) -> Result<Vec<Finding>, CheckError> {
     Ok(out)
 }
 
-/// SES-006's rule where the display manager cannot be told (and on rpm
-/// systems): AccountsService's `Session=` and `XSession=` keys alone.
+/// SES-006's rule where the display manager cannot be told (and, on rpm
+/// systems, where it is neither GDM, LightDM nor SDDM): AccountsService's
+/// `Session=` and `XSession=` keys alone.
 pub(super) fn accounts(world: &World) -> Result<Vec<Finding>, CheckError> {
     let fs = &world.inputs.fs;
     let Some(user) = &world.inputs.user else {
