@@ -56,7 +56,7 @@ fn opt_in_enabled(value: &[u8]) -> bool {
     value.trim_ascii().eq_ignore_ascii_case(b"true")
 }
 
-fn sway_resources(world: &World) -> session::Resolved {
+pub(super) fn sway_resources(world: &World) -> session::Resolved {
     let home = world.inputs.home.as_deref().map(HomeFiles::new);
     session::resolve_in(
         &world.inputs.fs,

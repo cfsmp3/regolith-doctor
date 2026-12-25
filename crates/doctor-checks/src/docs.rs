@@ -86,6 +86,10 @@ docs![
     "DNF-005",
     "DNF-006",
     "ENV-001",
+    "GPU-001",
+    "GPU-002",
+    "GPU-003",
+    "GPU-004",
     "INPUT-001",
     "INPUT-002",
     "INPUT-003",
@@ -286,6 +290,6 @@ mod tests {
         sorted.sort_unstable();
         sorted.dedup();
         assert_eq!(ids, sorted);
-        assert_eq!(ids.len(), 184);
+        assert_eq!(ids.len(), 188);
     }
 }

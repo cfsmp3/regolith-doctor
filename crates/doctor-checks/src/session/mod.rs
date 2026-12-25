@@ -19,6 +19,7 @@ mod env_vars;
 #[cfg(test)]
 pub(crate) mod fixture;
 mod glx;
+mod gpu;
 mod input;
 pub(crate) mod input_methods;
 mod launch;
@@ -26,6 +27,7 @@ mod launcher_pages;
 mod location;
 mod notification_queue;
 mod notify;
+mod nvidia;
 mod portals;
 mod screencast;
 mod services;
@@ -131,6 +133,10 @@ macro_rules! session_checks {
             checks.splice(launcher_end..launcher_end, location::checks());
             checks.splice(launcher_end..launcher_end, launcher_pages::checks());
             checks.splice(0..0, autostart::checks());
+            let refusal = checks.iter().position(|check| check.info().id == EnvironmentOverrides::ID)
+                .expect("session environment check") + 1;
+            checks.insert(refusal, Box::new(gpu::NvidiaSway));
+            checks.extend(gpu::checks());
             checks
         }
     };
@@ -150,9 +156,6 @@ session_checks! {
     /// SES-002: environment overrides of session identity or toolkit
     /// backends. See `docs/checks/SES-002.md`.
     EnvironmentOverrides = Ses 2, BOTH, Guided, "User environment overrides the session's identity or toolkit backends", env_vars::overrides, fixes: env_vars::override_fixes;
-    /// SES-003: proprietary NVIDIA without the unsupported-gpu resource.
-    /// See `docs/checks/SES-003.md`.
-    NvidiaSway = Ses 3, SWAY, Guided, "Proprietary NVIDIA driver with the sway session", ses::nvidia;
     /// SES-004: no polkit agent. See `docs/checks/SES-004.md`.
     PolkitAgent = Ses 4, BOTH, Guided, "No polkit agent in the session", ses::polkit, modern: true;
     /// SES-006: the display manager starts another session. See
@@ -526,6 +529,10 @@ mod tests {
                 "XWL-002",
                 "XWL-003",
                 "XWL-004",
+                "GPU-001",
+                "GPU-002",
+                "GPU-003",
+                "GPU-004",
             ]
         );
     }

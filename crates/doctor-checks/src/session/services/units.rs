@@ -15,6 +15,15 @@ pub(in crate::session) fn system_enablement(
     unit: &str,
     alias: Option<&str>,
 ) -> Result<Option<String>, FsError> {
+    system_dependencies(fs, unit, alias, &[".wants"])
+}
+
+pub(in crate::session) fn system_dependencies(
+    fs: &RootFs,
+    unit: &str,
+    alias: Option<&str>,
+    suffixes: &[&str],
+) -> Result<Option<String>, FsError> {
     if let Some(alias) = alias {
         let path = join(SYSTEM_DIR, alias);
         if fs.is_link(&path)? {
@@ -22,7 +31,7 @@ pub(in crate::session) fn system_enablement(
         }
     }
     for name in fs.read_dir(SYSTEM_DIR)? {
-        if name.ends_with(".wants") {
+        if suffixes.iter().any(|suffix| name.ends_with(suffix)) {
             let path = join(&join(SYSTEM_DIR, &name), unit);
             if fs.is_link(&path)? {
                 return Ok(Some(path));

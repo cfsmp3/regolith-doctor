@@ -27,6 +27,9 @@ mod location;
 #[path = "session/notifications.rs"]
 mod notifications;
 
+#[path = "session/nvidia.rs"]
+mod nvidia;
+
 #[path = "session/power_keys.rs"]
 mod power_keys;
 
