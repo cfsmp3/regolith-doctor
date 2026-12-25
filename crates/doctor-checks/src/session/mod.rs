@@ -37,6 +37,8 @@ mod xwayland;
 
 use std::collections::BTreeMap;
 
+pub(crate) use glx::newest_log;
+
 use doctor_core::fix::Proposal;
 use doctor_core::report::Skipped;
 use doctor_core::session::autostart as model_autostart;

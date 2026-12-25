@@ -157,6 +157,10 @@ fn clean_system_exits_zero_with_an_empty_report() {
             "DISP-010",
             "DISP-011",
             "DISP-012",
+            "DISP-013",
+            "DISP-014",
+            "DISP-015",
+            "DISP-016",
             "DNF-001",
             "DNF-002",
             "DNF-003",
@@ -365,7 +369,7 @@ fn text_output_names_the_check_and_the_file() {
     assert!(text.contains("ENV-001 error [i3, sway]:"), "{text}");
     assert!(text.contains("at /proc/sys/kernel/arch"), "{text}");
     assert!(
-        text.contains("204 checks run: 1 error, 0 warnings, 0 info"),
+        text.contains("208 checks run: 1 error, 0 warnings, 0 info"),
         "{text}"
     );
 }
@@ -411,10 +415,60 @@ fn apt_checks_can_be_selected_by_id_and_session() {
     // CAP-001 to CAP-003, DISP-012, MON-001, MON-003 through MON-005 and XWL-003 run in both.
     // LOOK-006 concerns GNOME.
     // All five AUD checks concern both sessions.
-    for (session, count) in [("i3", 172), ("sway", 191)] {
+    // DISP-013, DISP-014 and DISP-016 run in both. DISP-015 runs only in i3.
+    for (session, count) in [("i3", 176), ("sway", 194)] {
         let out = doctor(&["--json", "check", "--root", root, "--session", session]);
         let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
         assert_eq!(json["checks"].as_array().unwrap().len(), count, "{session}");
+    }
+}
+
+#[test]
+fn workspace_output_checks_are_documented_and_selectable_by_session() {
+    let root = doctor_core::testutil::TempTree::new();
+    root.file(
+        "/usr/share/xsessions/regolith-x11.desktop",
+        "[Desktop Entry]\nName=Regolith on X11\n",
+    )
+    .file(
+        "/usr/share/wayland-sessions/regolith-wayland.desktop",
+        "[Desktop Entry]\nName=Regolith on Wayland\n",
+    )
+    .dir("/home/user");
+    for id in ["DISP-013", "DISP-014", "DISP-015", "DISP-016"] {
+        let out = doctor(&["explain", id]);
+        assert_eq!(out.status.code(), Some(0), "{id}: {out:?}");
+        let page = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../docs/checks")
+            .join(format!("{id}.md"));
+        assert_eq!(out.stdout, std::fs::read(page).unwrap(), "{id}");
+        for session in ["i3", "sway"] {
+            let out = doctor(&[
+                "--json",
+                "check",
+                "--root",
+                root.root().to_str().unwrap(),
+                "--home",
+                "/home/user",
+                "--session",
+                session,
+                "--id",
+                id,
+            ]);
+            assert_eq!(out.status.code(), Some(0), "{id} {session}: {out:?}");
+            let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+            let expected: &[&str] = if id == "DISP-015" && session == "sway" {
+                &[]
+            } else {
+                &[id]
+            };
+            assert_eq!(
+                report["checks"],
+                serde_json::json!(expected),
+                "{id} {session}"
+            );
+            assert_eq!(report["findings"], serde_json::json!([]));
+        }
     }
 }
 
@@ -899,7 +953,7 @@ fn link_loops_fail_only_the_checks_that_need_the_file() {
             "START-006"
         ]
     );
-    assert_eq!(json["checks"].as_array().unwrap().len(), 204);
+    assert_eq!(json["checks"].as_array().unwrap().len(), 208);
     assert_eq!(json["findings"][0]["id"], "APT-002");
 }
 

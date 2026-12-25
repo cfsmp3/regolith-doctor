@@ -112,6 +112,25 @@ live_checks! {
     Rofications = Notif 2, BOTH, Guided, "More than one rofication-daemon", notif::daemons, has_commands;
 }
 
+/// The lines DISP-003 reports in this run, by its own rules: each
+/// finding's session with the file and line it cites. Empty without
+/// session data (no running session and no snapshot).
+pub(crate) fn workspace_output_lines(
+    cx: &Context,
+) -> Result<Vec<(Session, String, u32)>, CheckError> {
+    let mut lines = Vec::new();
+    for finding in WorkspaceOutputs.run(cx)? {
+        for session in &finding.sessions {
+            for evidence in &finding.evidence {
+                if let (Some(path), Some(line)) = (&evidence.path, evidence.line) {
+                    lines.push((*session, path.clone(), line));
+                }
+            }
+        }
+    }
+    Ok(lines)
+}
+
 /// The session a live check judges, with its probes.
 pub(crate) struct Live<'a> {
     /// The run's context: the root's files and the home.

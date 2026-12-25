@@ -297,6 +297,74 @@ fn snapshot(doc: Value) -> TempTree {
     snap
 }
 
+#[test]
+fn recorded_outputs_take_precedence_for_the_same_assignment_line() {
+    let (root, _) = recorded();
+    let config = "/etc/regolith/sway/config";
+    let partial = "/home/user/.config/regolith3/sway/config.d/62_docking";
+    let include = format!("include {partial}\n");
+    root.file(config, &include)
+        .file("/usr/bin/sway", "sway\n")
+        .file(
+            partial,
+            "workspace Drafting output HDMI-7\nworkspace Proofs output primary\nbindsym F8 focus output HDMI-7\n",
+        );
+    let snap = snapshot(json!({
+        "schema_version": 1,
+        "session": "sway",
+        "socket": null,
+        "probes": {
+            "wm.version": ok(json!({"variant": "sway", "loaded_config_file_name": config})),
+            "wm.config": ok(json!({"config": include})),
+            "wm.outputs": ok(json!([
+                {"name": "eDP-1", "active": true, "primary": false,
+                 "rect": {"x": 0, "y": 0, "width": 1600, "height": 900}}
+            ]))
+        }
+    }));
+    for replay in [false, true] {
+        let mut args = vec![
+            "--root",
+            root.root().to_str().unwrap(),
+            "--home",
+            "/home/user",
+            "--json",
+            "check",
+            "--session",
+            "sway",
+            "--id",
+            "DISP-003",
+            "--id",
+            "DISP-013",
+            "--id",
+            "DISP-014",
+        ];
+        if replay {
+            args.extend(["--snapshot", snap.root().to_str().unwrap()]);
+        }
+        let out = doctor(&args);
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let mut got: Vec<_> = report["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| {
+                let at = &f["evidence"][0];
+                assert_eq!(at["path"], partial);
+                assert_eq!(f["sessions"], json!(["sway"]));
+                (at["line"].as_u64().unwrap(), f["id"].as_str().unwrap())
+            })
+            .collect();
+        got.sort_unstable();
+        if replay {
+            assert_eq!(got, [(1, "DISP-003"), (2, "DISP-003"), (3, "DISP-013")]);
+        } else {
+            assert_eq!(got, [(1, "DISP-013"), (2, "DISP-014"), (3, "DISP-013")]);
+        }
+    }
+}
+
 fn live_text(root: &TempTree, snap: &TempTree, extra: &[&str]) -> String {
     let mut args = vec![
         "--root",

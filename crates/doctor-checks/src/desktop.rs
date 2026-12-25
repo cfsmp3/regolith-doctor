@@ -225,9 +225,13 @@ impl<'a> Desktop<'a> {
 
     /// The underlying WM configuration, including directives outside the keyboard view.
     pub(crate) fn wm_config(&self, session: Session) -> Config {
+        self.world().config(&self.cx.fs, session)
+    }
+
+    /// The window manager model's view of the root, read once.
+    pub(crate) fn world(&self) -> &World {
         self.world
             .get_or_init(|| World::read(&self.cx.fs, self.home.as_deref()))
-            .config(&self.cx.fs, session)
     }
 
     /// The installed package owning a file, by the path on disk (after

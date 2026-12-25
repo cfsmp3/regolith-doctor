@@ -37,6 +37,11 @@
 //! DISP-011 ([`monitors`]: a `monitors.xml` GNOME Flashback refuses) and
 //! DISP-012 ([`commands`]: xrandr layout commands). All five are
 //! report-only.
+//!
+//! DISP-013 to DISP-016, which read the window manager configuration's
+//! workspace and output lines, are registered here and judged in
+//! [`crate::wm::outputs`] and [`crate::wm::memory`]; all four are
+//! report-only.
 
 pub(crate) mod commands;
 pub(crate) mod layouts;
@@ -83,6 +88,18 @@ desktop_checks! {
     /// DISP-012: xrandr layout commands the session undoes or ignores. See
     /// `docs/checks/DISP-012.md`.
     XrandrLayouts = Disp 12, ReportOnly, BOTH, files: false, commands: false, "xrandr layout commands that the session undoes or ignores", commands::xrandr;
+    /// DISP-013: output names only the other session's naming scheme
+    /// produces. See `docs/checks/DISP-013.md`.
+    ForeignOutputNames = Disp 13, ReportOnly, BOTH, files: false, commands: false, "Output names that only the other session's naming scheme produces", crate::wm::outputs::foreign_names;
+    /// DISP-014: the words `primary` and `nonprimary` in output position.
+    /// See `docs/checks/DISP-014.md`.
+    PrimaryOutputWords = Disp 14, ReportOnly, BOTH, files: false, commands: false, "The output words primary and nonprimary resolve to no output", crate::wm::outputs::primary_words;
+    /// DISP-015: the i3 workspace-return helper missing, replaced or never
+    /// started. See `docs/checks/DISP-015.md`.
+    WorkspaceMemory = Disp 15, ReportOnly, I3, files: false, commands: false, "The i3 helper that returns workspaces to their monitor is missing, replaced or never started", crate::wm::memory::workspace_memory;
+    /// DISP-016: two assignment lines for one workspace. See
+    /// `docs/checks/DISP-016.md`.
+    RepeatedAssignments = Disp 16, ReportOnly, BOTH, files: false, commands: false, "Two workspace-to-output lines for one workspace", crate::wm::outputs::repeated_assignments;
 }
 
 /// The installed kanshi, as the package database records it.

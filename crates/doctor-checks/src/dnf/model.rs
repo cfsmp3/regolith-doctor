@@ -299,6 +299,9 @@ pub(crate) struct MainConfig {
     /// The main `sslverify` value and where it was set; `None` for the
     /// built-in default (true).
     pub sslverify: Option<(bool, Line)>,
+    /// The main `install_weak_deps` value and where it was set; `None`
+    /// for the built-in default (true).
+    pub install_weak_deps: Option<(bool, Line)>,
     /// `(path, line, kind)` of the first parse error of each main drop-in
     /// or `dnf.conf` that has one.
     pub parse_errors: Vec<(String, u32, &'static str)>,
@@ -326,6 +329,7 @@ impl MainConfig {
                 .collect(),
             pkg_gpgcheck: None,
             sslverify: None,
+            install_weak_deps: None,
             parse_errors: Vec::new(),
             protected_packages: vec![
                 "dnf5".to_owned(),
@@ -375,6 +379,11 @@ impl MainConfig {
                             config.pkg_gpgcheck = Some((value, at));
                         }
                     }
+                    "install_weak_deps" => {
+                        if let Some(value) = parse_bool(&value) {
+                            config.install_weak_deps = Some((value, at));
+                        }
+                    }
                     "sslverify" => {
                         if let Some(value) = parse_bool(&value) {
                             config.sslverify = Some((value, at));
@@ -405,6 +414,13 @@ impl MainConfig {
     pub(crate) fn varsdirs(&self, fs: &RootFs) -> Result<Vec<String>, FsError> {
         directory_list(fs, &self.varsdir)
     }
+}
+
+/// The main configuration's `install_weak_deps` (see
+/// [`MainConfig::install_weak_deps`]), on any system: with it false, `dnf
+/// install` leaves Recommended packages out.
+pub(crate) fn install_weak_deps(fs: &RootFs) -> Result<Option<(bool, Line)>, FsError> {
+    Ok(MainConfig::load(fs)?.install_weak_deps)
 }
 
 /// The `protected_packages` items of the main configuration (see

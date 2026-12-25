@@ -223,6 +223,73 @@ impl Drop for Tree {
 }
 
 #[test]
+fn workspace_memory_install_advice_uses_the_package_database() {
+    let ubuntu = Tree::new("workspace-memory-deb", System::Ubuntu);
+    let fedora = Tree::new("workspace-memory-rpm", System::Fedora);
+    for tree in [&ubuntu, &fedora] {
+        tree.file(
+            "/usr/share/wayland-sessions/regolith-wayland.desktop",
+            "[Desktop Entry]\nName=Regolith on Wayland\n",
+        );
+    }
+
+    ubuntu.file(
+        "/var/lib/dpkg/status",
+        "Package: regolith-i3-root-config\nStatus: install ok installed\nVersion: 1\nRecommends: workspace-restorer | regolith-i3-workspace-memory\n",
+    );
+    let deb = ubuntu.report("DISP-015");
+    assert_eq!(deb.len(), 1);
+    assert_eq!(deb[0]["evidence"][0]["path"], "/var/lib/dpkg/status");
+    assert_eq!(deb[0]["evidence"][0]["line"], 4);
+    assert_eq!(deb[0]["evidence"][0]["note"], "not-installed");
+    assert!(
+        deb[0]["fixes"][0]["summary"]
+            .as_str()
+            .unwrap()
+            .contains("apt install regolith-i3-workspace-memory")
+    );
+
+    let mut config = Rpm::regolith("regolith-i3-root-config");
+    config.recommends =
+        vec!["(regolith-i3-workspace-memory-tools or workspace-restorer)".to_owned()];
+    fedora.rpms(vec![config.clone()]);
+    assert!(fedora.report("DISP-015").is_empty());
+    config.recommends = vec!["(workspace-restorer or regolith-i3-workspace-memory)".to_owned()];
+    fedora.rpms(vec![config]);
+
+    let dropin = "/etc/dnf/libdnf5.conf.d/71-local-policy.conf";
+    let main = "/etc/dnf/dnf.conf";
+    fedora.file(dropin, "[main]\ninstall_weak_deps=no\n");
+    for (config, weak_deps_source) in [
+        ("[main]\n# Inherit local policy\n", Some(dropin)),
+        ("[main]\ninstall_weak_deps = True\n", None),
+        ("[main]\ninstall_weak_deps = invalid\n", Some(dropin)),
+        ("[main]\ninstall_weak_deps = False\n", Some(main)),
+    ] {
+        fedora.file(main, config);
+        let rpm = fedora.report("DISP-015");
+        assert_eq!(rpm.len(), 1);
+        let evidence = rpm[0]["evidence"].as_array().unwrap();
+        assert_eq!(evidence[0]["path"], "/usr/lib/sysimage/rpm/rpmdb.sqlite");
+        assert_eq!(evidence[0]["note"], "not-installed");
+        assert_eq!(evidence.len(), 1 + usize::from(weak_deps_source.is_some()));
+        if let Some(source) = weak_deps_source {
+            assert_eq!(evidence[1]["path"], source);
+            assert_eq!(evidence[1]["line"], 2);
+        }
+        assert!(
+            rpm[0]["fixes"][0]["summary"]
+                .as_str()
+                .unwrap()
+                .contains("dnf install regolith-i3-workspace-memory")
+        );
+    }
+
+    std::fs::remove_file(ubuntu.host("/usr/share/xsessions/regolith-x11.desktop")).unwrap();
+    assert!(ubuntu.report("DISP-015").is_empty());
+}
+
+#[test]
 fn shipped_sway_directives_stay_quiet_on_debian_and_fedora() {
     let fedora = Tree::new("shipped-sway-fc", System::Fedora);
     let ubuntu = Tree::new("shipped-sway-ubuntu", System::Ubuntu);

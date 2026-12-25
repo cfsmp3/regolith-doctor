@@ -646,7 +646,7 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
 /// The X server log to read: the newest regular file named `Xorg.<N>.log`
 /// (`N` digits only) in the home's log folder or in `/var/log`; on equal
 /// times the home's, then the smaller `N`.
-fn newest_log(fs: &RootFs, home: Option<&str>) -> Option<String> {
+pub(crate) fn newest_log(fs: &RootFs, home: Option<&str>) -> Option<String> {
     let mut dirs = Vec::new();
     if let Some(home) = home {
         dirs.push(doctor_core::session::join(home, HOME_LOGS));

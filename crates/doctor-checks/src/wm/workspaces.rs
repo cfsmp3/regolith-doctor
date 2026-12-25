@@ -28,7 +28,9 @@
 //! without case and open a workspace named T when none has that name; by
 //! number, a workspace with that number wins, and otherwise one named T
 //! opens. An output assignment matches the exact name; i3 also matches
-//! a target made of digits only by number, sway 1.11 does not.
+//! a target made of digits only by number, sway 1.11 does not. A sway
+//! build whose installed manual says so ([`sway_matches_numbers`]) matches
+//! such a target by number as i3 does, unless it starts with a zero.
 //!
 //! The body of an `exec` command is never read; output names are
 //! DISP-003's, names without their number XRES-007's.
@@ -39,9 +41,40 @@ use doctor_core::fix::Proposal;
 use doctor_core::wm::lines::{first_word, split_args};
 use doctor_core::wm::{Config, Role, VarKind, Wm};
 use doctor_core::xres::session::{Resolved, resolve};
-use doctor_core::{Context, Evidence, Finding, FixClass, Session, Severity};
+use doctor_core::{Context, Evidence, FileKind, Finding, FixClass, RootFs, Session, Severity};
 
 use super::{Facts, WorkspaceTargets, is_home, line_evidence, session_name, shipped_line};
+
+/// The installed sway manual page.
+pub(crate) const SWAY_MANUAL: &str = "/usr/share/man/man5/sway.5.gz";
+
+/// The installed sway binary.
+pub(crate) const SWAY_BINARY: &str = "/usr/bin/sway";
+
+/// The sentence of the manual of a sway build that matches a digits-only
+/// workspace name of a `workspace … output` line by number.
+const NUMBER_MATCHING: &[u8] = b"consists of digits only, the outputs are also used for every";
+
+/// The most the manual page may hold once uncompressed.
+const MANUAL_LIMIT: usize = 16 << 20;
+
+/// Whether the installed sway matches a digits-only `workspace … output`
+/// target by number: `/usr/bin/sway` is there and its manual page,
+/// gunzipped, holds [`NUMBER_MATCHING`]. A missing or unreadable page, or
+/// no sway at all, counts as upstream sway, which does not.
+pub(crate) fn sway_matches_numbers(fs: &RootFs) -> bool {
+    if fs.kind(SWAY_BINARY).ok() != Some(FileKind::File) {
+        return false;
+    }
+    fs.read(SWAY_MANUAL)
+        .ok()
+        .flatten()
+        .and_then(|bytes| doctor_core::inflate::gunzip(&bytes, MANUAL_LIMIT).ok())
+        .is_some_and(|text| {
+            text.windows(NUMBER_MATCHING.len())
+                .any(|w| w == NUMBER_MATCHING)
+        })
+}
 
 /// Targets that name no workspace of their own.
 const SPECIAL: [&str; 6] = [
@@ -77,8 +110,8 @@ enum Form {
 
 /// A workspace target as the window manager reads it.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Target {
-    text: String,
+pub(super) struct Target {
+    pub(super) text: String,
     reach: Reach,
     form: Form,
 }
@@ -204,7 +237,7 @@ fn sway_unquote(arg: &str) -> String {
 }
 
 /// The arguments of a sway command after its quotes are removed.
-fn sway_words(text: &str) -> Vec<String> {
+pub(super) fn sway_words(text: &str) -> Vec<String> {
     split_args(text)
         .into_iter()
         .map(|a| {
@@ -243,7 +276,7 @@ fn i3_text(text: &str) -> String {
 /// A double-quoted string at the start of `text` as i3 reads it (`\"` for
 /// a quote), and the text after its closing quote; `None` when it never
 /// closes.
-fn i3_quoted(text: &str) -> Option<(String, &str)> {
+pub(super) fn i3_quoted(text: &str) -> Option<(String, &str)> {
     let inner = text.strip_prefix('"')?;
     let mut out = String::new();
     let mut chars = inner.char_indices().peekable();
@@ -577,7 +610,7 @@ fn i3_rejects(config: &Config, file: usize, line: usize, text: &str) -> Option<(
 
 /// The target of a `workspace <T> output …` directive, as `wm` reads it;
 /// `None` for any other `workspace` line.
-fn output_target(text: &str, wm: Wm) -> Option<Target> {
+pub(super) fn output_target(text: &str, wm: Wm) -> Option<Target> {
     let (_, rest) = first_word(text);
     let text = match wm {
         Wm::I3 => {
@@ -691,6 +724,8 @@ fn advice(target: &Target, reference: &str, wm: Wm) -> String {
 
 pub(super) fn workspace_targets(cx: &Context, facts: &Facts) -> Vec<Proposal> {
     let mut findings = Vec::new();
+    // Read once, and only when a digits-only target is judged in sway.
+    let mut numbers: Option<bool> = None;
     for config in &facts.configs {
         let wm = Wm::of(config.session);
         let names = workspace_names(config, wm);
@@ -749,7 +784,16 @@ pub(super) fn workspace_targets(cx: &Context, facts: &Facts) -> Vec<Proposal> {
                     (Form::Output, _) => {
                         let digits = !target.text.is_empty()
                             && target.text.chars().all(|c| c.is_ascii_digit());
-                        if target.text == *name || (wm == Wm::I3 && digits) {
+                        let by_number = digits
+                            && match wm {
+                                Wm::I3 => true,
+                                Wm::Sway => {
+                                    !target.text.starts_with('0')
+                                        && *numbers
+                                            .get_or_insert_with(|| sway_matches_numbers(&cx.fs))
+                                }
+                            };
+                        if target.text == *name || by_number {
                             continue;
                         }
                         Kind::NeverApplies
@@ -983,6 +1027,86 @@ mod tests {
             t.file(NAV, "bindsym $mod+2 workspace $ws2\n")
                 .file(&format!("{UC}/50_ws"), "assign [class=\"x\"] 2\n");
             assert!(found(&t).is_empty());
+        }
+
+        #[test]
+        fn output_targets_keep_known_resource_evidence_with_an_undefined_suffix() {
+            let t = tree();
+            t.file(
+                NAV,
+                "bindsym $mod+2 workspace number $ws2\nbindsym F10 workspace number Scratch\n",
+            )
+            .file(
+                &format!("{UC}/50_ws"),
+                "set $named \"2: two\"\nworkspace $named output DP-37\nworkspace $ws2$undefined output DP-37\n",
+            );
+            let got: Vec<_> = found(&t)
+                .into_iter()
+                .filter(|(_, sessions, _, _)| sessions == &[Session::I3])
+                .collect();
+            assert_eq!(
+                got,
+                [(
+                    Severity::Error,
+                    vec![Session::I3],
+                    vec![line(3), (XR.to_owned(), Some(1))],
+                    "i3-rejects".to_owned(),
+                )],
+            );
+        }
+
+        #[test]
+        fn sway_number_assignments_follow_the_manual_for_the_installed_binary() {
+            let manual = |text: &str| doctor_core::archive::gzip(text.as_bytes());
+            let marker =
+                ".SH COMMANDS\nconsists of digits only, the outputs are also used for every\n";
+            let lines = "workspace 2 output DP-13\nworkspace 02 output DP-13\nworkspace \"$ws2\" output DP-13\nworkspace 2 output DP-11\n";
+            let kinds = |t: &TempTree| {
+                let mut got: Vec<(Vec<Session>, u32)> = found(t)
+                    .into_iter()
+                    .map(|(_, sessions, evidence, _)| (sessions, evidence[0].1.unwrap()))
+                    .collect();
+                got.sort();
+                got
+            };
+            // The numbered binding opens `02: Archive Review` in this tree, so
+            // sway derives its number from the spelling with the leading zero.
+            let t = tree();
+            t.file(XR, "wm.workspace.02.name: 02: Archive Review\n")
+                .file(&format!("{UC}/63_number_bindings"), lines)
+                .file(SWAY_BINARY, "sway\n")
+                .file(SWAY_MANUAL, manual(marker));
+            assert_eq!(
+                kinds(&t),
+                [(vec![Session::Sway], 2), (vec![Session::Sway], 3)]
+            );
+            // Only the plain decimal assignment starts to apply by number.
+            // An exact name match still works and the extra quotes still matter.
+            let t = tree();
+            t.file(&format!("{UC}/63_number_bindings"), lines)
+                .file(SWAY_BINARY, "sway\n")
+                .file(SWAY_MANUAL, manual(marker));
+            assert_eq!(kinds(&t), [(vec![Session::Sway], 3)]);
+            // A near sentence, no manual, or no sway: nothing changes.
+            for (binary, page) in [
+                (true, Some(marker.replace("every", "each"))),
+                (true, None),
+                (false, Some(marker.to_owned())),
+            ] {
+                let t = tree();
+                t.file(
+                    &format!("{UC}/63_number_bindings"),
+                    "workspace 2 output DP-13\n",
+                );
+                if binary {
+                    t.file(SWAY_BINARY, "sway\n");
+                }
+                if let Some(page) = page {
+                    t.file(SWAY_MANUAL, manual(&page));
+                }
+                assert_eq!(kinds(&t), [(vec![Session::Sway], 1)]);
+            }
+            assert!(!sway_matches_numbers(&RootFs::new(tree().root()).unwrap()));
         }
 
         #[test]

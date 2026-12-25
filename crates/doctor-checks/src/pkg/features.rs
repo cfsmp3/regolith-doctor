@@ -517,7 +517,7 @@ fn rpm_recommenders(database: &str, packages: &[RpmPackage], provider: &str) -> 
 /// Whether one `Recommends` entry, as rpm records it (a name, a path or a
 /// rich expression; versions are kept apart), names the package `name`.
 /// A path never does, nor does a name the package only provides.
-fn recommends_package(entry: &str, name: &str) -> bool {
+pub(crate) fn recommends_package(entry: &str, name: &str) -> bool {
     if entry.starts_with('(') {
         return rpmdep::parse_rich(entry).is_some_and(|expr| names_package(&expr, name));
     }
