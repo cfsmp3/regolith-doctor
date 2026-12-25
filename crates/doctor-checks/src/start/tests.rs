@@ -488,7 +488,9 @@ fn start_check_metadata_matches_the_catalogue() {
         "i3 (X11) and sway (Wayland)",
         "i3 (X11) and sway (Wayland)",
         "sway (Wayland)",
+        "i3 (X11) and sway (Wayland)",
         "i3 (X11)",
+        "i3 (X11) and sway (Wayland)",
     ]) {
         let info = check.info();
         let page = crate::docs::doc(info.id).unwrap();
@@ -661,6 +663,40 @@ fn fedora_startx_prefers_xinitrc_then_xclients_then_the_system_desktop() {
 }
 
 #[test]
+fn console_startx_identifies_the_fedora_system_client() {
+    let tree = TempTree::new();
+    tree.dir("/home/u")
+        .file("/etc/os-release", "ID=fedora\n")
+        .file("/etc/X11/xinit/xinitrc-common", "")
+        .file("/etc/X11/xinit/Xclients", "")
+        .file("/etc/passwd", "u:x:1000:1000::/home/u:/bin/bash\n")
+        .file(
+            "/usr/lib/sysimage/rpm/rpmdb.sqlite",
+            rpm_database(&[
+                Rpm::new("xorg-x11-xinit"),
+                Rpm::new("regolith-session-flashback"),
+            ]),
+        )
+        .file("/usr/bin/gnome-session", "")
+        .file("/home/u/.profile", "[ -t 0 ] && exec startx\n");
+    executable(&tree, "/usr/bin/gnome-session");
+    let found = console_info_findings(&tree);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(
+        found[0]
+            .message
+            .contains("/etc/X11/xinit/Xclients, which runs gnome-session")
+    );
+    assert_eq!(
+        found[0].evidence,
+        [
+            Evidence::file("/home/u/.profile").at_line(1),
+            Evidence::file("/etc/X11/xinit/Xclients"),
+        ]
+    );
+}
+
+#[test]
 fn vnc_reports_the_effective_setting_and_the_fedora_fallback() {
     let config = "/home/u/.config/tigervnc/config";
     let fedora = TempTree::new();
@@ -709,6 +745,12 @@ fn vnc_reports_the_effective_setting_and_the_fedora_fallback() {
     debian.file(config, "session=../sway\n");
     assert!(read().is_empty());
     debian.file(config, "session=missing\n");
+    let findings = read();
+    assert_eq!(findings.len(), 1);
+    assert_eq!(findings[0].severity, Severity::Error);
+    assert_eq!(findings[0].evidence[0], Evidence::file(config).at_line(1));
+    assert!(findings[0].message.contains("/etc/X11/Xsession"));
+    debian.file(config, "session=missing words\n");
     assert!(read().is_empty());
 }
 
@@ -760,4 +802,418 @@ fn unrelated_scripts_and_argumented_xsession_are_outside_the_routes() {
     assert!(remote_session(&model).unwrap().is_empty());
     assert!(xrdp_default(&model).unwrap().is_empty());
     assert!(model.startx.start.is_none());
+}
+
+const X11_LAUNCHER: &str = "/usr/bin/regolith-session-x11-launch";
+const WAYLAND_LAUNCHER: &str = "/usr/bin/regolith-session-wayland-launch";
+const UNIT: &str = "/usr/lib/systemd/user/regolith-x11.service";
+
+/// Both sessions with launchers that inherit the login environment.
+fn console_test_tree(extra: &[&str]) -> TempTree {
+    let mut packages = vec!["regolith-session-flashback", "regolith-session-sway"];
+    packages.extend(extra);
+    let tree = debian(&packages);
+    tree.dir("/home/u")
+        .file("/etc/passwd", "u:x:1000:1000::/home/u:/bin/bash\n")
+        .file("/etc/os-release", "ID=ubuntu\nVERSION_CODENAME=questing\n")
+        .file(
+            X11_LAUNCHER,
+            "#!/bin/sh\nexec gnome-session --session=regolith-x11\n",
+        )
+        .file(
+            WAYLAND_LAUNCHER,
+            "#!/bin/sh\nexec gnome-session --session=regolith-wayland\n",
+        );
+    tree
+}
+
+fn read_console_start_model(tree: &TempTree) -> Model {
+    let mut context = cx(tree);
+    context.home = Some("/home/u".into());
+    Model::read(&context).unwrap()
+}
+
+#[test]
+fn console_exec_words_keep_arguments_and_the_assignments_above_the_line() {
+    let tree = console_test_tree(&["xinit"]);
+    let path = "/home/u/.profile";
+    tree.file(
+        path,
+        "XDG_SESSION_TYPE=wayland\nexport XDG_SESSION_TYPE=x11\n\
+         [ -t 0 ] && env MARK=1 exec env FLAG=2 -- '/usr/bin/startx' '/usr/bin/i3' -- :4\n\
+         XDG_SESSION_TYPE=tty\n",
+    );
+    let model = read_console_start_model(&tree);
+    let [line] = model.console.lines.as_slice() else {
+        panic!("{:?}", model.console.lines);
+    };
+    assert_eq!(line.words, ["/usr/bin/startx", "/usr/bin/i3", "--", ":4"]);
+    assert_eq!(line.source(), Evidence::file(path).at_line(3));
+    assert_eq!(
+        line.start
+            .env
+            .assignments("XDG_SESSION_TYPE")
+            .collect::<Vec<_>>(),
+        [(Some("wayland"), 1), (Some("x11"), 2)]
+    );
+    assert_eq!(line.start.env.get("XDG_SESSION_TYPE"), Some("x11"));
+}
+
+#[test]
+fn console_checks_are_quiet_without_a_home_or_a_start_line() {
+    let tree = console_test_tree(&[]);
+    tree.file(LEADER, "plain");
+    assert!(console_info_findings(&tree).is_empty());
+    assert!(start_failure_findings(&tree).is_empty());
+
+    tree.file("/home/u/.profile", "[ -t 0 ] && exec sway\n");
+    assert_eq!(console_info_findings(&tree).len(), 1);
+    std::fs::remove_dir_all(tree.path("/home/u")).unwrap();
+    assert!(console_info_findings(&tree).is_empty());
+    assert!(start_failure_findings(&tree).is_empty());
+
+    let empty = TempTree::new();
+    assert!(console_info_findings(&empty).is_empty());
+    assert!(start_failure_findings(&empty).is_empty());
+}
+
+#[test]
+fn the_x11_condition_evidence_requires_a_unit() {
+    let tree = console_test_tree(&["xinit"]);
+    tree.file(LEADER, "Launched from the TTY. Launching a Wayland session")
+        .file("/home/u/.xinitrc", format!("exec {X11_LAUNCHER}\n"));
+    let drop_in = "/etc/systemd/user/regolith-x11.service.d/40-session.conf";
+    tree.file(
+        drop_in,
+        "[Unit]\nConditionEnvironment=XDG_SESSION_TYPE=x11\n",
+    );
+    let found = start_failure_findings(&tree);
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].evidence.last(), Some(&Evidence::file(LEADER)));
+    tree.file(UNIT, "[Unit]\nConditionEnvironment=OTHER=value\n");
+    let found = start_failure_findings(&tree);
+    assert_eq!(found.len(), 1);
+    assert_eq!(
+        found[0].evidence.last(),
+        Some(&Evidence::file(drop_in).at_line(2))
+    );
+    tree.file(drop_in, "[Unit]\nConditionEnvironment=OTHER=override\n");
+    let found = start_failure_findings(&tree);
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].evidence.last(), Some(&Evidence::file(LEADER)));
+}
+
+#[test]
+fn console_details_follow_the_startx_client_or_system_route() {
+    let tree = console_test_tree(&["xinit"]);
+    let profile = "/home/u/.profile";
+    tree.file("/usr/bin/regolith-session", "#!/bin/sh\n");
+    for (start, session, detail) in [
+        (
+            "regolith-session regolith-wayland",
+            Session::Sway,
+            "is the classic launcher",
+        ),
+        (
+            "gnome-session --builtin --session=regolith-x11",
+            Session::I3,
+            "is a direct gnome-session call",
+        ),
+        (
+            "/usr/bin/regolith-session wayland",
+            Session::Sway,
+            "invalid invocation of the legacy launcher",
+        ),
+        (
+            "startx /usr/bin/regolith-session-x11-launch",
+            Session::I3,
+            "is the supported X11 launcher",
+        ),
+        (
+            "xinit /usr/bin/gnome-session --builtin --session=regolith-x11",
+            Session::I3,
+            "is a direct gnome-session call",
+        ),
+        (
+            "startx /usr/bin/xterm -- :7",
+            Session::I3,
+            "in place of the start file",
+        ),
+        (
+            "startx /usr/bin/regolith-session-trixie-x11",
+            Session::I3,
+            "its replacement is exec /usr/bin/regolith-session-x11-launch",
+        ),
+        ("startx", Session::I3, "which reaches no start"),
+    ] {
+        tree.file(profile, format!("[ -t 0 ] && exec {start}\n"));
+        let findings = console_info_findings(&tree);
+        assert_eq!(findings.len(), 1, "{start}: {findings:?}");
+        assert_eq!(findings[0].sessions, [session]);
+        assert!(
+            findings[0].message.contains(detail),
+            "{}",
+            findings[0].message
+        );
+        if start.starts_with("startx ") || start.starts_with("xinit ") {
+            assert!(!findings[0].message.contains("starts an X server"));
+        }
+        assert_eq!(findings[0].evidence, [Evidence::file(profile).at_line(1)]);
+    }
+
+    tree.file(profile, "[ -t 0 ] && exec regolith-session custom-mode\n");
+    let findings = console_info_findings(&tree);
+    assert_eq!(findings.len(), 1);
+    assert_eq!(findings[0].sessions, [Session::I3, Session::Sway]);
+}
+
+#[test]
+fn repeated_starts_on_one_guarded_line_share_failure_evidence() {
+    let tree = console_test_tree(&["xinit"]);
+    let profile = "/home/u/.profile";
+    tree.file(LEADER, "systemd session leader").file(
+        profile,
+        format!("if [ -t 0 ]; then\n  exec xinit {X11_LAUNCHER}; exec startx {X11_LAUNCHER}\nfi\n"),
+    );
+    std::fs::remove_file(tree.path(OS_RELEASE)).unwrap();
+    let findings = start_failure_findings(&tree);
+    assert_eq!(findings.len(), 1, "{findings:?}");
+    assert_eq!(findings[0].sessions, [Session::I3]);
+    assert_eq!(
+        findings[0].evidence,
+        [
+            Evidence::file(profile).at_line(2),
+            Evidence::file(X11_LAUNCHER),
+            Evidence::file(LEADER),
+        ]
+    );
+    assert!(console_info_findings(&tree).is_empty());
+}
+
+#[test]
+fn a_startx_failure_includes_each_login_line_that_reaches_its_start_file() {
+    let tree = console_test_tree(&["xinit"]);
+    let profile = "/home/u/.profile";
+    let xinitrc = "/home/u/.xinitrc";
+    tree.file(profile, "[ -t 0 ] && exec startx\n[ -t 0 ] && exec xinit\n")
+        .file(xinitrc, format!("exec {X11_LAUNCHER}\n"))
+        .file(LEADER, "gnome-session leader");
+    let findings = start_failure_findings(&tree);
+    assert_eq!(findings.len(), 1);
+    assert_eq!(
+        findings[0].evidence[..3],
+        [
+            Evidence::file(xinitrc).at_line(1),
+            Evidence::file(profile).at_line(1),
+            Evidence::file(profile).at_line(2)
+        ]
+    );
+    assert!(console_info_findings(&tree).is_empty());
+}
+
+fn start_failure_findings(tree: &TempTree) -> Vec<Finding> {
+    console_failure(&read_console_start_model(tree)).unwrap()
+}
+
+fn console_info_findings(tree: &TempTree) -> Vec<Finding> {
+    console_only(&read_console_start_model(tree)).unwrap()
+}
+
+#[test]
+fn xinitrc_uses_the_detected_gnome_session_leader() {
+    let tree = console_test_tree(&["xinit"]);
+    tree.file("/home/u/.xinitrc", format!("exec {X11_LAUNCHER}\n"));
+    // An absent leader leaves its startup behavior unknown.
+    assert!(start_failure_findings(&tree).is_empty());
+
+    // A leader without either marker requests the TTY target and aborts.
+    tree.file(LEADER, "plain");
+    let found = start_failure_findings(&tree);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].severity, Severity::Error);
+    assert_eq!(found[0].sessions, [Session::I3]);
+    assert_eq!(
+        found[0].evidence,
+        [
+            Evidence::file("/home/u/.xinitrc").at_line(1),
+            Evidence::file(X11_LAUNCHER),
+            Evidence::file(OS_RELEASE).at_line(2),
+            Evidence::file(LEADER),
+        ]
+    );
+    assert!(
+        found[0]
+            .message
+            .contains("gnome-session-tty@regolith-x11.target")
+    );
+
+    // The non-systemd fallback still starts the session.
+    tree.file(
+        LEADER_BINARY,
+        "x Falling back to non-systemd startup procedure x",
+    );
+    assert!(start_failure_findings(&tree).is_empty());
+
+    // The TTY marker selects Wayland and skips the X11 service.
+    tree.file(
+        LEADER,
+        "x Launched from the TTY. Launching a Wayland session x",
+    )
+    .file(UNIT, "[Unit]\nConditionEnvironment=XDG_SESSION_TYPE=x11\n");
+    let found = start_failure_findings(&tree);
+    assert_eq!(found.len(), 1);
+    assert_eq!(
+        found[0].evidence.last(),
+        Some(&Evidence::file(UNIT).at_line(2))
+    );
+    assert!(found[0].message.contains("GNOME Flashback"));
+
+    // Check the assignment, old release, and fixed launcher in turn.
+    tree.file(
+        "/home/u/.xinitrc",
+        format!("export XDG_SESSION_TYPE=x11\nexec {X11_LAUNCHER}\n"),
+    );
+    assert!(start_failure_findings(&tree).is_empty());
+    tree.file(
+        "/home/u/.xinitrc",
+        format!("XDG_SESSION_TYPE=wayland\nexec {X11_LAUNCHER}\n"),
+    );
+    let found = start_failure_findings(&tree);
+    assert!(
+        found[0]
+            .evidence
+            .contains(&Evidence::file("/home/u/.xinitrc").at_line(1))
+    );
+    tree.file("/etc/os-release", "VERSION_CODENAME=jammy\n");
+    assert!(start_failure_findings(&tree).is_empty());
+    tree.file("/etc/os-release", "VERSION_CODENAME=questing\n")
+        .file(
+            X11_LAUNCHER,
+            "export XDG_SESSION_TYPE=x11\nexec gnome-session\n",
+        );
+    assert!(start_failure_findings(&tree).is_empty());
+
+    // An xinitrc requires the xinit package to be an effective start file.
+    let tree = console_test_tree(&[]);
+    tree.file("/home/u/.xinitrc", format!("exec {X11_LAUNCHER}\n"))
+        .file(LEADER, "plain");
+    assert!(start_failure_findings(&tree).is_empty());
+}
+
+#[test]
+fn direct_startx_session_reports_the_systemd_call_only() {
+    let tree = console_test_tree(&["xinit"]);
+    tree.file(LEADER, "plain").file(
+        "/home/u/.xinitrc",
+        "exec gnome-session --session=regolith-x11\n",
+    );
+    let found = start_failure_findings(&tree);
+    assert_eq!(found.len(), 1);
+    assert!(!found[0].evidence.contains(&Evidence::file(X11_LAUNCHER)));
+    tree.file(
+        "/home/u/.xinitrc",
+        "exec gnome-session --builtin --session=regolith-x11\n",
+    );
+    assert!(start_failure_findings(&tree).is_empty());
+}
+
+#[test]
+fn a_failing_console_start_supersedes_a_console_info() {
+    let tree = console_test_tree(&[]);
+    tree.file(
+        "/home/u/.profile",
+        "[ \"\x24(tty)\" = /dev/tty6 ] && exec sway\n",
+    );
+    let found = console_info_findings(&tree);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].severity, Severity::Info);
+    assert_eq!(found[0].sessions, [Session::Sway]);
+    assert_eq!(
+        found[0].evidence,
+        [Evidence::file("/home/u/.profile").at_line(1)]
+    );
+    assert!(found[0].message.contains("runs only from a text console"));
+
+    // An absent DISPLAY allows the command in the display manager's sway session.
+    tree.file("/home/u/.profile", "[ -z \"\x24DISPLAY\" ] && exec sway\n");
+    assert!(console_info_findings(&tree).is_empty());
+
+    // The launcher itself does not start X.
+    tree.file(
+        "/home/u/.profile",
+        format!("[ -t 0 ] && exec {X11_LAUNCHER}\n"),
+    );
+    let found = console_info_findings(&tree);
+    assert_eq!(found[0].sessions, [Session::I3]);
+    assert!(found[0].message.contains("starts an X server"));
+    tree.file(LEADER, "plain");
+    assert!(start_failure_findings(&tree).is_empty());
+
+    // An unavailable startx still points to the guarded command.
+    tree.file(
+        "/home/u/.profile",
+        "if [ \"\x24XDG_VTNR\" = 1 ]; then\n  exec startx\nfi\n",
+    );
+    let found = console_info_findings(&tree);
+    assert_eq!(
+        found[0].evidence,
+        [
+            Evidence::file("/home/u/.profile").at_line(2),
+            Evidence::file("/home/u/.profile").at_line(1),
+        ]
+    );
+    assert!(found[0].message.contains("no xinit package"));
+
+    // The missing TTY target replaces the informational finding.
+    tree.file(
+        "/home/u/.profile",
+        format!("[ \"\x24(tty)\" = /dev/tty6 ] && exec {WAYLAND_LAUNCHER}\n"),
+    );
+    let found = start_failure_findings(&tree);
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].sessions, [Session::Sway]);
+    assert_eq!(
+        found[0].evidence[0],
+        Evidence::file("/home/u/.profile").at_line(1)
+    );
+    assert!(console_info_findings(&tree).is_empty());
+
+    // SDDM can preserve the terminal.
+    let tree = console_test_tree(&["sddm"]);
+    tree.file(
+        "/home/u/.profile",
+        "[ \"\x24(tty)\" = /dev/tty6 ] && exec sway\n",
+    );
+    assert!(console_info_findings(&tree).is_empty());
+}
+
+#[test]
+fn the_named_x_client_bypasses_the_xinitrc() {
+    let tree = console_test_tree(&["xinit"]);
+    tree.file(LEADER, "plain")
+        .file("/home/u/.xinitrc", "exec i3\n")
+        .file(
+            "/home/u/.profile",
+            format!("[ -t 0 ] && exec startx {X11_LAUNCHER} -- :1\n"),
+        );
+    let found = start_failure_findings(&tree);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(
+        found[0].evidence[0],
+        Evidence::file("/home/u/.profile").at_line(1)
+    );
+    // The selected client's error accounts for the login line.
+    assert!(console_info_findings(&tree).is_empty());
+
+    // Removing the client argument restores the xinitrc route.
+    tree.file("/home/u/.profile", "[ -t 0 ] && exec startx\n");
+    assert!(start_failure_findings(&tree).is_empty());
+    let found = console_info_findings(&tree);
+    assert_eq!(found.len(), 1);
+    assert!(found[0].message.contains("/home/u/.xinitrc"));
+    assert!(
+        found[0]
+            .evidence
+            .contains(&Evidence::file("/home/u/.xinitrc").at_line(1))
+    );
 }

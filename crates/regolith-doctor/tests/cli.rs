@@ -270,7 +270,9 @@ fn clean_system_exits_zero_with_an_empty_report() {
             "START-001",
             "START-002",
             "START-003",
+            "START-004",
             "START-005",
+            "START-006",
             "XRES-001",
             "XRES-002",
             "XRES-003",
@@ -357,7 +359,7 @@ fn text_output_names_the_check_and_the_file() {
     assert!(text.contains("ENV-001 error [i3, sway]:"), "{text}");
     assert!(text.contains("at /proc/sys/kernel/arch"), "{text}");
     assert!(
-        text.contains("196 checks run: 1 error, 0 warnings, 0 info"),
+        text.contains("198 checks run: 1 error, 0 warnings, 0 info"),
         "{text}"
     );
 }
@@ -403,7 +405,7 @@ fn apt_checks_can_be_selected_by_id_and_session() {
     // CAP-001 to CAP-003, DISP-012 and XWL-003 run in both.
     // LOOK-006 concerns GNOME.
     // All five AUD checks concern both sessions.
-    for (session, count) in [("i3", 165), ("sway", 183)] {
+    for (session, count) in [("i3", 167), ("sway", 185)] {
         let out = doctor(&["--json", "check", "--root", root, "--session", session]);
         let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
         assert_eq!(json["checks"].as_array().unwrap().len(), count, "{session}");
@@ -820,10 +822,12 @@ fn link_loops_fail_only_the_checks_that_need_the_file() {
             "START-001",
             "START-002",
             "START-003",
-            "START-005"
+            "START-004",
+            "START-005",
+            "START-006"
         ]
     );
-    assert_eq!(json["checks"].as_array().unwrap().len(), 196);
+    assert_eq!(json["checks"].as_array().unwrap().len(), 198);
     assert_eq!(json["findings"][0]["id"], "APT-002");
 }
 

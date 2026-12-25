@@ -197,7 +197,9 @@ docs![
     "START-001",
     "START-002",
     "START-003",
+    "START-004",
     "START-005",
+    "START-006",
     "XRES-001",
     "XRES-002",
     "XRES-003",
@@ -299,6 +301,6 @@ mod tests {
         sorted.sort_unstable();
         sorted.dedup();
         assert_eq!(ids, sorted);
-        assert_eq!(ids.len(), 197);
+        assert_eq!(ids.len(), 199);
     }
 }

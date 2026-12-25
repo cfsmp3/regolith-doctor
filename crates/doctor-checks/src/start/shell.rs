@@ -171,13 +171,21 @@ pub(super) fn classify(inputs: &Inputs, program: &str, args: &[&str]) -> Result<
 #[derive(Debug, Clone, Default)]
 pub(super) struct Environment {
     values: BTreeMap<String, Option<String>>,
+    /// Every top-level assignment above the start, in order: the name, the
+    /// evaluated value and the line.
+    assigned: Vec<(String, Option<String>, u32)>,
 }
 
 impl Environment {
-    fn before(inputs: &Inputs, assignments: &[shell::Line], line: u32) -> Self {
+    pub(super) fn before(inputs: &Inputs, assignments: &[shell::Line], line: u32) -> Self {
         let mut env = Self::default();
         for assignment in assignments.iter().take_while(|a| a.line() < line) {
-            if let shell::Line::Assign { name, value, .. } = assignment {
+            if let shell::Line::Assign {
+                name,
+                value,
+                line: at,
+            } = assignment
+            {
                 let value = shell::evaluate(value, &|key| match key {
                     "HOME" => Some(inputs.home.clone()),
                     _ => env
@@ -186,7 +194,8 @@ impl Environment {
                         .cloned()
                         .or_else(|| Some((key == XDG_DIRS).then(|| "/etc/xdg".to_owned()))),
                 });
-                env.values.insert(name.clone(), value);
+                env.values.insert(name.clone(), value.clone());
+                env.assigned.push((name.clone(), value, *at));
             }
         }
         env
@@ -194,6 +203,18 @@ impl Environment {
 
     pub(super) fn get(&self, key: &str) -> Option<&str> {
         self.values.get(key).and_then(Option::as_deref)
+    }
+
+    /// The top-level assignments of `key` above the start: each evaluated
+    /// value and its line.
+    pub(super) fn assignments<'a>(
+        &'a self,
+        key: &'a str,
+    ) -> impl Iterator<Item = (Option<&'a str>, u32)> + 'a {
+        self.assigned
+            .iter()
+            .filter(move |(name, _, _)| name == key)
+            .map(|(_, value, line)| (value.as_deref(), *line))
     }
 
     pub(super) fn dirs(&self) -> Vec<String> {
@@ -317,7 +338,24 @@ fn invocation(command: &Command<'_>) -> Option<Vec<String>> {
     )
 }
 
-fn materialize(
+/// Program and arguments of a top-level `exec` line, as `invocation` reads
+/// a start: `env` wrappers, `exec` and `--` are passed over, quotes are
+/// taken off whole words. `None` for a command that is no `exec` of a
+/// program.
+pub(super) fn exec_words(command: &Command<'_>) -> Option<Vec<String>> {
+    let words = unwrap_env(&command.words);
+    let words = unwrap_env(words.strip_prefix(&["exec"])?);
+    let words = words.strip_prefix(&["--"]).unwrap_or(words);
+    let (first, args) = words.split_first()?;
+    Some(
+        std::iter::once(literal(first))
+            .chain(args.iter().map(|word| literal(word)))
+            .map(str::to_owned)
+            .collect(),
+    )
+}
+
+pub(super) fn materialize(
     inputs: &Inputs,
     path: &str,
     assignments: &[shell::Line],

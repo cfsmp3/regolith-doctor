@@ -1,11 +1,13 @@
 //! Checks for starts that do not go through a display-manager session entry.
 
+pub(crate) mod console;
 mod model;
 mod shell;
 
 use std::collections::BTreeSet;
 
 use doctor_core::fix::Proposal;
+use doctor_core::os_release;
 use doctor_core::registry::CheckRun;
 use doctor_core::session::{X11Startup, join, settings};
 use doctor_core::{
@@ -13,8 +15,10 @@ use doctor_core::{
     Judged, Session, Severity,
 };
 
+use self::console::Line;
 use self::model::{Model, Route};
 use self::shell::{Kind, Start, spec};
+use crate::power::units;
 
 const BOTH: &[Session] = &[Session::I3, Session::Sway];
 
@@ -84,11 +88,18 @@ pub(super) fn checks() -> Vec<Box<dyn Check>> {
             &[Session::Sway][..],
             remote_session as _,
         ),
+        (4, "A console-only start", BOTH, console_only as _),
         (
             5,
             "xrdp opens another desktop",
             &[Session::I3][..],
             xrdp_default as _,
+        ),
+        (
+            6,
+            "A console start that never brings its session up",
+            BOTH,
+            console_failure as _,
         ),
     ]
     .into_iter()
@@ -313,9 +324,16 @@ fn remote_session(model: &Model) -> Result<Vec<Finding>, CheckError> {
         } else {
             Severity::Error
         };
+        // The `session=` line comes first, then what the target reached.
+        let evidence = std::iter::once(config.source.clone()).chain(
+            target
+                .evidence()
+                .into_iter()
+                .filter(|evidence| *evidence != config.source),
+        );
         failures.push(finding(3, severity, &[Session::Sway],
             format!("TigerVNC session={} at {location}:{line} has no X session entry. The resulting start is {outcome}{program}. Use {x11} for X11 or wayvnc for remote sway.", config.name),
-            target.evidence(), format!("Select the regolith-x11 session to use {x11}.")));
+            evidence, format!("Select the regolith-x11 session to use {x11}.")));
     }
     Ok(failures)
 }
@@ -351,6 +369,414 @@ fn xrdp_default(model: &Model) -> Result<Vec<Finding>, CheckError> {
         std::iter::once(stock.clone()).chain(route.trace.iter().cloned()),
         fix,
     )])
+}
+
+/// The leader's string from gnome-session 50 on: a start with session type
+/// `tty` becomes a Wayland session.
+const TTY_MARKER: &[u8] = b"Launched from the TTY. Launching a Wayland session";
+
+/// The string of gnome-session 46 to 48: when the session target cannot
+/// start, the session manager runs its own startup instead.
+const FALLBACK_MARKER: &[u8] = b"Falling back to non-systemd startup procedure";
+
+/// The session leader.
+const LEADER: &str = "/usr/bin/gnome-session";
+
+/// The session manager of gnome-session 48 and earlier.
+const LEADER_BINARY: &str = "/usr/libexec/gnome-session-binary";
+
+/// The file whose `VERSION_CODENAME` the launchers source.
+const OS_RELEASE: &str = "/etc/os-release";
+
+/// What the installed gnome-session does with a session type of `tty`,
+/// decided by its bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Leader {
+    /// The type becomes `wayland`.
+    Wayland,
+    /// The session manager falls back to its own startup.
+    Fallback,
+    /// The leader asks for `gnome-session-tty@<session>.target` and aborts.
+    Aborts,
+    /// No gnome-session that decides it.
+    Unknown,
+}
+
+fn contains(bytes: &[u8], marker: &[u8]) -> bool {
+    bytes.windows(marker.len()).any(|window| window == marker)
+}
+
+fn leader(model: &Model) -> Result<Leader, CheckError> {
+    let fs = &model.inputs.fs;
+    let program = fs.read(LEADER)?;
+    if program
+        .as_deref()
+        .is_some_and(|bytes| contains(bytes, TTY_MARKER))
+    {
+        return Ok(Leader::Wayland);
+    }
+    if fs
+        .read(LEADER_BINARY)?
+        .is_some_and(|bytes| contains(&bytes, FALLBACK_MARKER))
+    {
+        return Ok(Leader::Fallback);
+    }
+    Ok(if program.is_some() {
+        Leader::Aborts
+    } else {
+        Leader::Unknown
+    })
+}
+
+/// The last `VERSION_CODENAME` of `/etc/os-release` and its line.
+fn codename(model: &Model) -> Result<Option<(String, u32)>, CheckError> {
+    let Some(text) = model.inputs.fs.read_to_string(OS_RELEASE)? else {
+        return Ok(None);
+    };
+    Ok(text
+        .lines()
+        .enumerate()
+        .filter_map(|(index, line)| {
+            os_release::parse_line(line)
+                .filter(|(key, _)| *key == "VERSION_CODENAME")
+                .map(|(_, value)| (value, index as u32 + 1))
+        })
+        .last())
+}
+
+/// A console start: a line that may run a launcher or gnome-session, whether
+/// an X server runs under it, and the login lines that lead to it.
+struct ConsoleStart<'a> {
+    start: &'a Start,
+    under_x: bool,
+    via: Vec<Evidence>,
+}
+
+/// The console starts of the root: the console-only lines themselves (a),
+/// the start file at the end of the startx route while the route exists
+/// (b), and the clients the console-only `startx`/`xinit` lines name (c).
+fn console_starts(model: &Model) -> Vec<ConsoleStart<'_>> {
+    let console = &model.console;
+    let mut starts = Vec::new();
+    for line in &console.lines {
+        match &line.startx {
+            None => starts.push(ConsoleStart {
+                start: &line.start,
+                under_x: false,
+                via: Vec::new(),
+            }),
+            Some(Some(client)) if console.xinit => starts.push(ConsoleStart {
+                start: client,
+                under_x: true,
+                via: Vec::new(),
+            }),
+            Some(_) => {}
+        }
+    }
+    if let Some(start) = model.startx.start.as_ref().filter(|_| console.xinit) {
+        starts.push(ConsoleStart {
+            start,
+            under_x: true,
+            via: console
+                .lines
+                .iter()
+                .filter(|line| matches!(line.startx, Some(None)))
+                .map(Line::source)
+                .collect(),
+        });
+    }
+    starts
+}
+
+/// START-006's findings, with every login line they cover.
+fn console_errors(model: &Model) -> Result<(Vec<Finding>, Vec<Evidence>), CheckError> {
+    let fs = &model.inputs.fs;
+    let leader = leader(model)?;
+    let codename = codename(model)?;
+    let mut findings: Vec<Finding> = Vec::new();
+    let mut covered = Vec::new();
+    for console in console_starts(model) {
+        let start = console.start;
+        let (session, launcher) = match start.kind {
+            Kind::Launcher(session) => (session, true),
+            Kind::Direct {
+                session,
+                builtin: false,
+            } => (session, false),
+            _ => continue,
+        };
+        // An X11 start is judged only under an X server.
+        if session == Session::I3 && !console.under_x {
+            continue;
+        }
+        let Some(source) = start.source.clone() else {
+            continue;
+        };
+        let (value, name) = match session {
+            Session::Sway => ("wayland", spec(session).name),
+            _ => ("x11", spec(Session::I3).name),
+        };
+        let path = spec(session).launcher;
+        if launcher {
+            let marker = format!("export XDG_SESSION_TYPE={value}");
+            if fs
+                .read_to_string(path)?
+                .is_some_and(|text| text.lines().any(|line| line.trim() == marker))
+            {
+                continue;
+            }
+            // Only there does the launcher pass --builtin.
+            if codename
+                .as_ref()
+                .is_some_and(|(codename, _)| matches!(codename.as_str(), "jammy" | "bookworm"))
+            {
+                continue;
+            }
+        }
+        if start
+            .env
+            .assignments("XDG_SESSION_TYPE")
+            .any(|(assigned, _)| assigned == Some(value))
+        {
+            continue;
+        }
+        let outcome = match leader {
+            Leader::Wayland if session == Session::I3 => format!(
+                "The session type stays tty, so {LEADER} rewrites it to wayland and starts gnome-session@{name}.target, whose regolith-x11.service its ConditionEnvironment=XDG_SESSION_TYPE=x11 skips: GNOME Flashback comes up without i3."
+            ),
+            Leader::Aborts => format!(
+                "The session type stays tty, so {LEADER} requests gnome-session-tty@{name}.target, which nothing provides, and aborts: the session never comes up."
+            ),
+            _ => continue,
+        };
+        covered.push(source.clone());
+        covered.extend(console.via.iter().cloned());
+        if let Some(existing) = findings
+            .iter_mut()
+            .find(|finding| finding.evidence.first() == Some(&source))
+        {
+            for via in console.via {
+                if !existing.evidence.contains(&via) {
+                    existing.evidence.push(via);
+                }
+            }
+            continue;
+        }
+        let location = format!(
+            "{}:{}",
+            source.path.as_deref().unwrap_or_default(),
+            source.line.unwrap_or_default()
+        );
+        let setter = if launcher {
+            format!("neither {path} nor the lines above it set XDG_SESSION_TYPE={value}")
+        } else {
+            format!("a direct gnome-session call with no XDG_SESSION_TYPE={value} above it")
+        };
+        let mut evidence = vec![source];
+        evidence.extend(console.via);
+        if launcher {
+            evidence.push(Evidence::file(path));
+        }
+        if let Some((_, line)) = &codename {
+            evidence.push(Evidence::file(OS_RELEASE).at_line(*line));
+        }
+        if let Some((_, line)) = start.env.assignments("XDG_SESSION_TYPE").last() {
+            evidence.extend(start.source.iter().map(|source| {
+                Evidence::file(source.path.clone().unwrap_or_default()).at_line(line)
+            }));
+        }
+        evidence.push(Evidence::file(LEADER));
+        if leader == Leader::Wayland {
+            if let Some(condition) = units::environment_condition(
+                fs,
+                model.inputs.home.as_deref(),
+                "regolith-x11.service",
+                "XDG_SESSION_TYPE=x11",
+            )? {
+                evidence.push(Evidence::file(condition.path).at_line(condition.line));
+            }
+        }
+        findings.push(finding(
+            6,
+            Severity::Error,
+            &[session],
+            format!(
+                "{} at {location} starts the {name} session from a text console, and {setter}. {outcome}",
+                start.program
+            ),
+            evidence,
+            format!(
+                "Put export XDG_SESSION_TYPE={value} above the line, or start the session from the display manager."
+            ),
+        ));
+    }
+    Ok((findings, covered))
+}
+
+fn console_failure(model: &Model) -> Result<Vec<Finding>, CheckError> {
+    Ok(console_errors(model)?.0)
+}
+
+/// The sentence added for an X11 start no X server runs under.
+const NO_X_SERVER: &str = " Nothing on the console path starts an X server for it.";
+
+/// What a start runs, in START-001's classes.
+fn describe(model: &Model, start: &Start, under_x: bool) -> Result<String, CheckError> {
+    let x11 = !under_x;
+    Ok(match start.kind {
+        Kind::Wm(wm) => {
+            let mut text = format!("On the console path {}.", wm_start(model, start, wm)?);
+            if wm == Session::I3 && x11 {
+                text.push_str(NO_X_SERVER);
+            }
+            text
+        }
+        Kind::Launcher(session) => format!(
+            "{} is the supported {} launcher.{}",
+            start.program,
+            if session == Session::I3 {
+                "X11"
+            } else {
+                "Wayland"
+            },
+            if session == Session::I3 && x11 {
+                NO_X_SERVER
+            } else {
+                ""
+            }
+        ),
+        Kind::Direct { session, .. } => format!(
+            "{} is a direct gnome-session call for the {} session.{}",
+            start.program,
+            spec(session).name,
+            if session == Session::I3 && x11 {
+                NO_X_SERVER
+            } else {
+                ""
+            }
+        ),
+        Kind::Classic(session) => format!(
+            "{} is the classic launcher {} for the {} session.",
+            start.program,
+            shell::CLASSIC,
+            spec(session).name
+        ),
+        _ => format!("{} starts there.", start.program),
+    })
+}
+
+/// What a removed launcher is, with its replacement.
+fn removed(start: &Start, tags: &[Session]) -> String {
+    format!(
+        "{} is a removed launcher or an invalid invocation of the legacy launcher; its replacement is {}.",
+        start.program,
+        replacement(tags)
+    )
+}
+
+/// What a console-only `startx` or `xinit` line leads to.
+fn startx_route(
+    model: &Model,
+    line: &Line,
+    client: Option<&Start>,
+    evidence: &mut Vec<Evidence>,
+) -> Result<String, CheckError> {
+    let name = line.startx_name();
+    if !model.console.xinit {
+        return Ok(format!(
+            "It invokes {name}, but no xinit package is installed, so there is no startx route to follow."
+        ));
+    }
+    let what = |start: &Start| -> Result<String, CheckError> {
+        if matches!(start.kind, Kind::Removed(_)) {
+            Ok(removed(start, &model.tags(start.kind)))
+        } else {
+            describe(model, start, true)
+        }
+    };
+    if let Some(client) = client {
+        return Ok(format!(
+            "{name} runs the client {} in place of the start file. {}",
+            client.program,
+            what(client)?
+        ));
+    }
+    let route = &model.startx;
+    for item in route.evidence() {
+        if !evidence.contains(&item) {
+            evidence.push(item);
+        }
+    }
+    Ok(match &route.start {
+        Some(start) => {
+            // A start with no file of its own is the system Xclients' choice.
+            let file = match start.source.as_ref().and_then(|source| source.path.clone()) {
+                Some(path) => path,
+                None => {
+                    let xclients = Evidence::file(model::XCLIENTS);
+                    if !evidence.contains(&xclients) {
+                        evidence.push(xclients);
+                    }
+                    model::XCLIENTS.to_owned()
+                }
+            };
+            format!(
+                "The console path takes the startx route to {file}, which runs {}. {}",
+                start.program,
+                what(start)?
+            )
+        }
+        None => format!(
+            "The console path takes the startx route, which reaches {}.",
+            route.outcome().unwrap_or("no start")
+        ),
+    })
+}
+
+fn console_only(model: &Model) -> Result<Vec<Finding>, CheckError> {
+    let (_, covered) = console_errors(model)?;
+    let mut findings = Vec::new();
+    for line in &model.console.lines {
+        let source = line.source();
+        if covered.contains(&source) {
+            continue;
+        }
+        let tags = line
+            .session()
+            .map_or_else(|| model.tags(line.start.kind), |session| vec![session]);
+        if tags.is_empty() {
+            continue;
+        }
+        let path = source.path.clone().unwrap_or_default();
+        let mut evidence = vec![source.clone()];
+        if let Some(condition) = line
+            .condition
+            .filter(|&condition| Some(condition) != source.line)
+        {
+            evidence.push(Evidence::file(&path).at_line(condition));
+        }
+        let description = match &line.startx {
+            Some(client) => startx_route(model, line, client.as_ref(), &mut evidence)?,
+            None if matches!(line.start.kind, Kind::Removed(_)) => removed(&line.start, &tags),
+            None => describe(model, &line.start, false)?,
+        };
+        findings.push(finding(
+            4,
+            Severity::Info,
+            &tags,
+            format!(
+                "{} at {path}:{} runs only from a text console: its guard is false in every display-manager session that reads the file. {description}",
+                line.start.program,
+                source.line.unwrap_or_default()
+            ),
+            evidence,
+            format!(
+                "Keep the line for console logins; the regular Regolith session starts from the display manager or with {}.",
+                replacement(&tags)
+            ),
+        ));
+    }
+    Ok(findings)
 }
 
 #[cfg(test)]

@@ -25,9 +25,17 @@ file. A user `xstartup` takes precedence on Debian. Fedora reads
 `key=value` settings in all three files.
 
 An unknown name lacks a corresponding entry in `/usr/share/xsessions`.
-Debian judges the name if a matching program exists in `/usr/bin`. Fedora chooses the desktop file whose name sorts first. The
-finding names the configured value and the result. A fallback to the
-Regolith X11 launcher is informational.
+Debian judges the name if a matching program exists in `/usr/bin`.
+When it does not, `/etc/X11/Xsession` finds no program for the word
+and falls back to its default start: `~/.xsession` or `~/.Xsession`
+when `allow-user-xsession` lets it, else the `x-session-manager`,
+`x-window-manager` and `x-terminal-emulator` alternatives. The finding
+then names the start that fallback reaches, or `/etc/X11/Xsession`
+when nothing resolves, and the evidence names it too. A value of more
+than one word is not judged. Fedora chooses the desktop file whose
+name sorts first. The finding names the configured value and the
+result, with the `session=` line first in the evidence. A fallback to
+the Regolith X11 launcher is informational.
 
 ## Fix
 

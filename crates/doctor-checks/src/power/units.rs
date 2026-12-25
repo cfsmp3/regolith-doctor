@@ -258,6 +258,31 @@ pub(crate) fn session_unit(
     })
 }
 
+/// The `ConditionEnvironment=` line of the selected session unit, with its
+/// drop-ins, whose value is `value`.
+pub(crate) fn environment_condition(
+    fs: &RootFs,
+    home: Option<&str>,
+    name: &str,
+    value: &str,
+) -> Result<Option<Condition>, FsError> {
+    let dirs = session_dirs(home);
+    let Unit::Real { path, text } = find_in(fs, &dirs, name)? else {
+        return Ok(None);
+    };
+    let mut conditions = Conditions::default();
+    conditions.read(&path, &text);
+    for unit in drop_ins(fs, &dirs, name)?.into_values() {
+        if let Unit::Real { path, text } = unit {
+            conditions.read(&path, &text);
+        }
+    }
+    Ok(conditions
+        .environment
+        .into_iter()
+        .find(|condition| condition.value == value))
+}
+
 /// The sibling name for a file disabled by a guided fix.
 pub(crate) const DISABLED_SUFFIX: &str = ".disabled";
 
