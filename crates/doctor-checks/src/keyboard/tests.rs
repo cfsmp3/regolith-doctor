@@ -137,6 +137,51 @@ fn messages(found: &[Finding]) -> Vec<String> {
 }
 
 #[test]
+fn sway_num_lock_check_leaves_an_unreachable_binding_to_keyboard_check() {
+    let tree = system(&[]);
+    let partial = "/home/user/.config/regolith3/common-wm/config.d/46_shortcuts";
+    tree.file(
+        "/var/lib/dpkg/status",
+        [
+            "dpkg",
+            "regolith-session-sway",
+            "regolith-session-flashback",
+        ]
+        .map(stanza)
+        .concat(),
+    )
+    .file("/usr/bin/sway", "sway")
+    .file(partial, "bindsym Mod2+F33 nop\nbindcode Mod2+24 nop\n");
+    let cx = context(&tree);
+    let origins_for = |session| reported_bindings(&cx, session).unwrap();
+    let origin = doctor_core::wm::Origin {
+        path: partial.into(),
+        line: 1,
+    };
+    assert!(origins_for(Session::Sway).contains(&origin));
+    assert!(origins_for(Session::I3).contains(&origin));
+    let keyboard = UnreachableBindings.run(&cx).unwrap();
+    assert_eq!(
+        keyboard
+            .iter()
+            .filter(|f| {
+                f.evidence[0].path.as_deref() == Some(partial) && f.evidence[0].line == Some(1)
+            })
+            .count(),
+        2,
+    );
+    let all = crate::wm::checks();
+    let check = all
+        .iter()
+        .find(|c| c.info().id == doctor_core::CheckId::new(doctor_core::Area::Cfg, 22))
+        .unwrap();
+    let warnings = check.run(&cx).unwrap();
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert_eq!(warnings[0].evidence[1].path.as_deref(), Some(partial));
+    assert_eq!(warnings[0].evidence[1].line, Some(2));
+}
+
+#[test]
 fn a_us_system_reports_nothing() {
     let tree = system(&[]);
     for check in checks() {

@@ -1138,6 +1138,112 @@ fn piece_text(command: &str, start: usize, end: usize) -> String {
     command[start..end].trim().to_owned()
 }
 
+fn command_start(bytes: &[u8], start: usize) -> usize {
+    start
+        + bytes[start..]
+            .iter()
+            .take_while(|&&b| is_c_space(b))
+            .count()
+}
+
+/// The first command in a later mouse-binding list that still acts on the
+/// clicked window if the build carries that window across semicolons.
+pub fn clicked_window_command(command: &str) -> Option<String> {
+    let bytes = command.as_bytes();
+    let mut head = Some(0);
+    let mut delimiter = b';';
+    let mut later = false;
+    let mut scoped = false;
+    while let Some(at) = head {
+        let mut start = command_start(bytes, at);
+        if delimiter == b';' {
+            scoped = bytes.get(start) == Some(&b'[');
+            if scoped {
+                start = command_start(bytes, start + criteria(bytes, start).ok()?);
+            }
+        }
+        let (range, next, matched) = argsep(bytes, start);
+        if later && !scoped {
+            let piece = &command[range];
+            let words = split_args(piece.as_bytes());
+            if let Some(name) = words.first() {
+                let name = piece[name.clone()].to_ascii_lowercase();
+                let arg = words
+                    .get(1)
+                    .map(|word| super::super::lines::strip_quotes(&piece[word.clone()]));
+                let targets_view = match name.as_str() {
+                    "focus" => !arg.is_some_and(|a| a.eq_ignore_ascii_case("output")),
+                    "scratchpad" => {
+                        words.len() == 2 && arg.is_some_and(|a| a.eq_ignore_ascii_case("show"))
+                    }
+                    "allow_tearing"
+                    | "border"
+                    | "floating"
+                    | "fullscreen"
+                    | "inhibit_idle"
+                    | "kill"
+                    | "layout"
+                    | "mark"
+                    | "max_render_time"
+                    | "move"
+                    | "opacity"
+                    | "resize"
+                    | "shortcuts_inhibitor"
+                    | "split"
+                    | "splith"
+                    | "splitt"
+                    | "splitv"
+                    | "sticky"
+                    | "swap"
+                    | "title_format"
+                    | "unmark"
+                    | "urgent" => true,
+                    _ => false,
+                };
+                if targets_view {
+                    return Some(name);
+                }
+            }
+        }
+        later |= matched == b';';
+        delimiter = matched;
+        head = next;
+    }
+    None
+}
+
+#[cfg(test)]
+#[test]
+fn clicked_window_uses_later_lists_and_their_own_criteria() {
+    for (command, expected) in [
+        (
+            "focus parent; floating toggle; focus child",
+            Some("floating"),
+        ),
+        (r#"[app_id="x; y"] focus; border toggle"#, Some("border")),
+        (r#"nop; [title="x; y"] nop, move left; kill"#, Some("kill")),
+        (r#"nop; [title="x"] nop, move left"#, None),
+        (
+            r#"exec "one; fullscreen"; nop, sticky toggle"#,
+            Some("sticky"),
+        ),
+        (r"exec echo \;fullscreen", None),
+        (
+            "focus; focus output left, scratchpad show",
+            Some("scratchpad"),
+        ),
+        ("focus; scratchpad move, focus output left", None),
+        ("fullscreen, opacity 0.5", None),
+        ("nop; fullscreenish", None),
+    ] {
+        assert_eq!(
+            clicked_window_command(command).as_deref(),
+            expected,
+            "{command}"
+        );
+    }
+}
+
 /// Judges a command list as sway 1.11 reads it at the key press.
 pub fn judge(command: &str, modes: &[String]) -> Verdict {
     let bytes = command.as_bytes();
@@ -1145,18 +1251,13 @@ pub fn judge(command: &str, modes: &[String]) -> Verdict {
     let mut matched = b';';
     let mut piece = 0;
     let mut codes: Vec<FieldCode> = Vec::new();
-    while let Some(mut at) = head {
-        while at < bytes.len() && is_c_space(bytes[at]) {
-            at += 1;
-        }
+    while let Some(head_start) = head {
+        let mut at = command_start(bytes, head_start);
         let piece_start = at;
         if matched == b';' && bytes.get(at) == Some(&b'[') {
             match criteria(bytes, at) {
                 Ok(length) => {
-                    at += length;
-                    while at < bytes.len() && is_c_space(bytes[at]) {
-                        at += 1;
-                    }
+                    at = command_start(bytes, at + length);
                 }
                 Err(reason) => {
                     let (range, _, _) = argsep(bytes, at);

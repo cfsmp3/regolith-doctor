@@ -222,6 +222,31 @@ impl Drop for Tree {
     }
 }
 
+#[test]
+fn shipped_sway_directives_stay_quiet_on_debian_and_fedora() {
+    let fedora = Tree::new("shipped-sway-fc", System::Fedora);
+    let ubuntu = Tree::new("shipped-sway-ubuntu", System::Ubuntu);
+    let debian = Tree::new("shipped-sway-debian", System::Ubuntu);
+    debian.file("/etc/os-release", "ID=debian\nVERSION_CODENAME=trixie\n");
+    for tree in [fedora, ubuntu, debian] {
+        tree.file(
+            "/usr/share/regolith/sway/config.d/63_window_defaults",
+            "bindsym button3 focus parent; sticky toggle\n\
+             bindsym KP_Begin nop\n\
+             tiling_drag modifier\n\
+             output DP-6 mirror off\n",
+        )
+        .program("/usr/bin/sway")
+        .file(
+            "/usr/share/man/man5/sway.5.gz",
+            gzip(b"Mouse bindings are supported."),
+        );
+        for id in ["CFG-021", "CFG-022", "CFG-023", "CFG-024"] {
+            assert!(tree.report(id).is_empty(), "{id}");
+        }
+    }
+}
+
 /// A user partial copied from an Ubuntu system.
 const COPIED: &str = "\
 bindsym $mod+Shift+Return exec --no-startup-id x-terminal-emulator -e 'sudo apt-get upgrade'

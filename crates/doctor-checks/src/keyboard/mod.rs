@@ -75,6 +75,24 @@ desktop_checks! {
     LockSafety = Pwr 3, ReportOnly, SESSIONS, files: false, commands: false, "Lock and brightness safety", lock::evaluate;
 }
 
+/// The primary binding locations KBD-002 reports for one session.
+pub(crate) fn reported_bindings(
+    cx: &Context,
+    session: Session,
+) -> Result<std::collections::HashSet<doctor_core::wm::Origin>, CheckError> {
+    let mut desktop = Desktop::load(cx)?;
+    Ok(bindings::evaluate_sessions(&mut desktop, &[session])?
+        .into_iter()
+        .filter_map(|p| {
+            let evidence = p.finding.evidence.into_iter().next()?;
+            Some(doctor_core::wm::Origin {
+                path: evidence.path?,
+                line: evidence.line?,
+            })
+        })
+        .collect())
+}
+
 /// The place a session's layouts come from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OriginKind {
