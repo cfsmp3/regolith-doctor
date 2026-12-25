@@ -12,8 +12,8 @@ use doctor_core::utc::Utc;
 use doctor_core::{CheckError, Evidence, FileKind, Finding, FsError, RootFs, Session, Severity};
 
 use super::{
-    AccountsSession, CrashReports, Grouped, LinkedState, NvidiaSway, Oomd, PolkitAgent,
-    SessionFiles, World, at, finding, the_sessions,
+    AccountsSession, CrashReports, Grouped, LinkedState, Oomd, PolkitAgent, SessionFiles, World,
+    at, finding, the_sessions,
 };
 use crate::packager::Packager;
 
@@ -263,54 +263,25 @@ pub(super) fn files(world: &World) -> Result<Vec<Finding>, CheckError> {
     Ok(out)
 }
 
-/// The resource that makes the sway session start with `--unsupported-gpu`.
-const UNSUPPORTED_GPU: &str = "regolith.sway.unsupported_gpu";
-
 /// Whether the proprietary NVIDIA driver is loaded, with the evidence:
-/// `/sys/module/nvidia` when it is a directory, otherwise the first line
-/// of `/proc/modules` that starts with `nvidia `. SES-003's rule; COMP-001
-/// shares it.
+/// the sysfs module directory, or the first module-list line naming it.
 pub(super) fn nvidia_loaded(fs: &RootFs) -> Result<Option<Evidence>, CheckError> {
+    nvidia_loaded_from(fs, || fs.read_to_string(super::nvidia::MODULES))
+}
+
+pub(super) fn nvidia_loaded_from<T: AsRef<str>>(
+    fs: &RootFs,
+    modules: impl FnOnce() -> Result<Option<T>, FsError>,
+) -> Result<Option<Evidence>, CheckError> {
     if fs.kind("/sys/module/nvidia")? == FileKind::Dir {
         return Ok(Some(Evidence::file("/sys/module/nvidia")));
     }
-    let modules = fs.read_to_string("/proc/modules")?.unwrap_or_default();
-    Ok(modules
-        .lines()
-        .position(|l| l.starts_with("nvidia "))
-        .map(|i| at("/proc/modules", Some(i as u32 + 1))))
-}
-
-/// SES-003.
-pub(super) fn nvidia(world: &World) -> Result<Vec<Finding>, CheckError> {
-    let fs = &world.inputs.fs;
-    if !world.models.iter().any(|m| m.spec.session == Session::Sway) {
-        return Ok(Vec::new());
-    }
-    let Some(xresources) = world.inputs.in_home(".config/regolith3/Xresources") else {
-        return Ok(Vec::new());
-    };
-    let Some(evidence) = nvidia_loaded(fs)? else {
-        return Ok(Vec::new());
-    };
-    let text = fs.read_to_string(&xresources)?.unwrap_or_default();
-    let set = text.lines().any(|line| {
-        line.split_once(':').is_some_and(|(name, value)| {
-            name.trim() == UNSUPPORTED_GPU && value.trim().eq_ignore_ascii_case("true")
-        })
-    });
-    if set {
-        return Ok(Vec::new());
-    }
-    Ok(vec![finding(
-        NvidiaSway::ID,
-        Severity::Warning,
-        &[Session::Sway],
-        "The proprietary NVIDIA driver is loaded, and sway refuses to start on it without --unsupported-gpu".to_owned(),
-        vec![evidence],
-        NvidiaSway::FIX_CLASS,
-        format!("Add the line `{UNSUPPORTED_GPU}: true` to {xresources}."),
-    )])
+    Ok(modules()?.and_then(|text| {
+        text.as_ref()
+            .lines()
+            .position(|line| line.starts_with("nvidia "))
+            .map(|i| at(super::nvidia::MODULES, Some(i as u32 + 1)))
+    }))
 }
 
 /// Programs known to be polkit authentication agents.
