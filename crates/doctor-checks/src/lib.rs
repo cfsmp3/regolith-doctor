@@ -35,6 +35,7 @@ pub mod settings;
 #[cfg(test)]
 mod shown;
 mod start;
+mod text;
 pub mod upgrade;
 pub mod wm;
 mod wm_view;

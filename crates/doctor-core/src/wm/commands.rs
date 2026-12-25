@@ -18,6 +18,9 @@ pub mod i3;
 pub mod shell;
 pub mod sway;
 
+mod pattern;
+pub use pattern::invalid_criterion_pattern;
+
 use std::ops::Range;
 
 use super::Wm;
@@ -56,6 +59,8 @@ pub enum Cause {
 pub struct Refusal {
     /// Where the refusal is: the byte offset in the command.
     pub at: usize,
+    /// Where the refused command word starts, after any leading criteria.
+    pub command_at: usize,
     /// The piece it is in, counted from 0.
     pub piece: usize,
     /// What is refused.
@@ -64,6 +69,38 @@ pub struct Refusal {
     /// a quoted `exec` argument where the parser stops (empty otherwise).
     pub codes: Vec<FieldCode>,
 }
+
+/// A criterion as read from a window rule, with its spelling's byte range.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Criterion<'a> {
+    /// Attribute name.
+    pub name: &'a str,
+    /// Decoded value, absent for a flag.
+    pub value: Option<String>,
+    /// Bytes of this criterion in the criteria block.
+    pub span: Range<usize>,
+}
+
+/// The X11 window types recognised by i3 and sway.
+pub fn is_window_type(value: &str) -> bool {
+    [
+        "normal",
+        "dialog",
+        "utility",
+        "toolbar",
+        "splash",
+        "menu",
+        "dropdown_menu",
+        "popup_menu",
+        "tooltip",
+        "notification",
+    ]
+    .iter()
+    .any(|kind| value.eq_ignore_ascii_case(kind))
+}
+
+/// The words accepted by an urgency criterion.
+pub const URGENCY_WORDS: [&str; 6] = ["latest", "newest", "last", "recent", "oldest", "first"];
 
 /// What a window manager makes of a binding command.
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -40,6 +40,9 @@ mod power_keys;
 #[path = "session/start_paths.rs"]
 mod start_paths;
 
+#[path = "session/window_rules.rs"]
+mod window_rules;
+
 #[path = "session/xwayland.rs"]
 mod xwayland;
 

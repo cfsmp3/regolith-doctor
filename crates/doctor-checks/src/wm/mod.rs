@@ -28,6 +28,7 @@ mod keys;
 mod legacy;
 mod lid;
 mod names;
+mod rules;
 mod sway_build;
 pub(crate) mod workspaces;
 
@@ -145,6 +146,8 @@ wm_checks! {
     /// CFG-019: two user bindings the session's resource values put on one
     /// key. See `docs/checks/CFG-019.md`.
     UserPairs = Cfg 19, ReportOnly, BOTH, false, "Two of the user's bindings become one key only under the session's resource values", keys::user_pairs;
+    /// CFG-020: home window rules that cannot match or cannot act.
+    WindowRules = Cfg 20, Guided, BOTH, true, "A home window rule cannot match or cannot act as written", rules::window_rules;
     /// CFG-021: later mouse commands that still target the clicked window.
     ClickedWindow = Cfg 21, ReportOnly, SWAY, false, "Later mouse binding commands act on the clicked window", sway_build::clicked_window;
     /// CFG-022: keyboard bindings whose behavior differs with Num Lock.
