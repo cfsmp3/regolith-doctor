@@ -20,6 +20,7 @@ pub mod display;
 pub mod dnf;
 pub mod docs;
 pub mod env;
+mod exit;
 mod input;
 pub mod keyboard;
 pub mod live;
@@ -52,6 +53,7 @@ pub fn registry() -> Registry {
         .chain(pkg::checks())
         .chain(settings::checks())
         .chain(power::checks())
+        .chain(exit::checks())
         .chain(look::checks())
         .chain(session::checks())
         .chain(input::checks())

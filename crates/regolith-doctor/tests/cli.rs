@@ -159,6 +159,11 @@ fn clean_system_exits_zero_with_an_empty_report() {
             "DNF-005",
             "DNF-006",
             "ENV-001",
+            "EXIT-001",
+            "EXIT-002",
+            "EXIT-003",
+            "EXIT-004",
+            "EXIT-005",
             "GPU-001",
             "GPU-002",
             "GPU-003",
@@ -348,7 +353,7 @@ fn text_output_names_the_check_and_the_file() {
     assert!(text.contains("ENV-001 error [i3, sway]:"), "{text}");
     assert!(text.contains("at /proc/sys/kernel/arch"), "{text}");
     assert!(
-        text.contains("187 checks run: 1 error, 0 warnings, 0 info"),
+        text.contains("192 checks run: 1 error, 0 warnings, 0 info"),
         "{text}"
     );
 }
@@ -388,13 +393,13 @@ fn apt_checks_can_be_selected_by_id_and_session() {
     assert_eq!(json["checks"], serde_json::json!(["APT-001", "APT-010"]));
     // Sway-only checks: SES-003, SES-017, PWR-001, PWR-007, PWR-010, DISP-001,
     // DISP-007 through DISP-010, BAR-006, BAR-007, INPUT-002, KBD-008,
-    // KBD-010, PORT-005, XWL-001, XWL-002 and XWL-004.
+    // KBD-010, EXIT-002, PORT-005, XWL-001, XWL-002 and XWL-004.
     // i3-only checks: COMP-001, COMP-003, COMP-004, INPUT-001, INPUT-003,
     // BAR-001, CAP-004, DISP-005, DISP-011, CFG-003 and KBD-007.
     // CAP-001 to CAP-003, DISP-012 and XWL-003 run in both.
     // LOOK-006 concerns GNOME.
     // All five AUD checks concern both sessions.
-    for (session, count) in [("i3", 161), ("sway", 174)] {
+    for (session, count) in [("i3", 165), ("sway", 179)] {
         let out = doctor(&["--json", "check", "--root", root, "--session", session]);
         let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
         assert_eq!(json["checks"].as_array().unwrap().len(), count, "{session}");
@@ -416,6 +421,25 @@ fn explain_prints_the_check_doc() {
             .unwrap()
             .contains("does not run this check yet")
     );
+}
+
+#[test]
+fn exit_area_selects_only_the_documented_end_session_checks() {
+    let root = fixture("ubuntu-noble");
+    let root = root.to_str().unwrap();
+    let out = doctor(&["--json", "check", "--root", root, "--area", "exit"]);
+    assert_eq!(out.status.code(), Some(0));
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let ids = ["EXIT-001", "EXIT-002", "EXIT-003", "EXIT-004", "EXIT-005"];
+    assert_eq!(report["checks"], serde_json::json!(ids));
+    assert_eq!(report["findings"], serde_json::json!([]));
+    for id in ids {
+        let out = doctor(&["explain", id]);
+        assert_eq!(out.status.code(), Some(0), "{id}");
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert!(text.starts_with(&format!("# {id}: ")), "{text}");
+        assert!(text.contains("| Status | implemented |"), "{text}");
+    }
 }
 
 #[test]
@@ -722,7 +746,7 @@ fn link_loops_fail_only_the_checks_that_need_the_file() {
             "START-005"
         ]
     );
-    assert_eq!(json["checks"].as_array().unwrap().len(), 187);
+    assert_eq!(json["checks"].as_array().unwrap().len(), 192);
     assert_eq!(json["findings"][0]["id"], "APT-002");
 }
 

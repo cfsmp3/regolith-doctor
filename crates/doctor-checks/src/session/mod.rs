@@ -30,7 +30,7 @@ mod notify;
 mod nvidia;
 mod portals;
 mod screencast;
-mod services;
+pub(crate) mod services;
 mod ses;
 mod terminal;
 mod xwayland;

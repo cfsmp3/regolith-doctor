@@ -341,40 +341,45 @@ impl Sway {
 impl Facts {
     /// The first reason powerd does not start in sway, if any.
     pub(super) fn powerd_problem(&self) -> Result<Option<Evidence>, FsError> {
-        let fs = &self.fs;
-        let home = self.home.as_deref();
-        if !self.inputs.is_installed(POWERD) {
-            return Ok(Some(
-                Evidence::file(DPKG_STATUS).with_note(format!("{POWERD} is not installed")),
-            ));
-        }
-        let (path, text) = match units::find(fs, home, POWERD_UNIT)? {
-            Unit::Absent => {
-                return Ok(Some(
-                    Unusable::Absent(join(units::PACKAGE_DIR, POWERD_UNIT)).evidence(POWERD_UNIT),
-                ));
-            }
-            Unit::Masked(path) => return Ok(Some(Unusable::Masked(path).evidence(POWERD_UNIT))),
-            Unit::Real { path, text } => (path, text),
-        };
-        if let Err(evidence) = units::wanted(fs, home, WAYLAND_TARGET, POWERD_UNIT)? {
-            return Ok(Some(evidence));
-        }
-        let Some(exec) = units::exec_start(&text) else {
-            return Ok(Some(Unusable::NoCommand(path).evidence(POWERD_UNIT)));
-        };
-        if !units::program_present(fs, exec.program())? {
-            return Ok(Some(
-                Unusable::NoProgram {
-                    unit: path,
-                    line: exec.line,
-                    program: exec.program().to_owned(),
-                }
-                .evidence(POWERD_UNIT),
-            ));
-        }
-        Ok(None)
+        powerd_problem(&self.inputs)
     }
+}
+
+/// The first reason the sway power daemon cannot start.
+pub(crate) fn powerd_problem(inputs: &Inputs) -> Result<Option<Evidence>, FsError> {
+    let fs = &inputs.fs;
+    let home = inputs.home.as_deref();
+    if !inputs.is_installed(POWERD) {
+        return Ok(Some(
+            Evidence::file(DPKG_STATUS).with_note(format!("{POWERD} is not installed")),
+        ));
+    }
+    let (path, text) = match units::find(fs, home, POWERD_UNIT)? {
+        Unit::Absent => {
+            return Ok(Some(
+                Unusable::Absent(join(units::PACKAGE_DIR, POWERD_UNIT)).evidence(POWERD_UNIT),
+            ));
+        }
+        Unit::Masked(path) => return Ok(Some(Unusable::Masked(path).evidence(POWERD_UNIT))),
+        Unit::Real { path, text } => (path, text),
+    };
+    if let Err(evidence) = units::wanted(fs, home, WAYLAND_TARGET, POWERD_UNIT)? {
+        return Ok(Some(evidence));
+    }
+    let Some(exec) = units::exec_start(&text) else {
+        return Ok(Some(Unusable::NoCommand(path).evidence(POWERD_UNIT)));
+    };
+    if !units::program_present(fs, exec.program())? {
+        return Ok(Some(
+            Unusable::NoProgram {
+                unit: path,
+                line: exec.line,
+                program: exec.program().to_owned(),
+            }
+            .evidence(POWERD_UNIT),
+        ));
+    }
+    Ok(None)
 }
 
 /// Whether the X11 session's power plugin runs: required by the session,

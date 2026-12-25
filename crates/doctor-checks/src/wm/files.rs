@@ -13,7 +13,7 @@
 use doctor_core::fix::Proposal;
 use doctor_core::wm::lines::{first_word, logical};
 use doctor_core::wm::partials::leftover_name;
-use doctor_core::wm::{Config, File, Model, Role, SHIPPED_ROOT, SkipReason, Wm};
+use doctor_core::wm::{Config, File, Model, Role, SHIPPED_ROOT, SkipReason, Wm, World};
 use doctor_core::{Context, Evidence, Finding, FixClass, Session, Severity};
 
 use super::names::{NEW_PREFIX, OLD_PREFIX};
@@ -21,6 +21,19 @@ use super::{
     BOTH, Facts, Leftovers, NeverRead, SameName, file_evidence, is_home, is_user_partial, proposal,
     session_name,
 };
+
+/// The shipped partials omitted by the configuration in force.
+pub(crate) fn dropped_partials(cx: &Context, world: &World, config: &Config) -> Vec<File> {
+    let wm = Wm::of(config.session);
+    world
+        .config_from(&cx.fs, config.session, &packaged_root(wm))
+        .files
+        .into_iter()
+        .filter(|file| {
+            file.kind == Role::Shipped && !config.files.iter().any(|read| read.path == file.path)
+        })
+        .collect()
+}
 
 /// The names of the variables a file defines through `set` or
 /// `set_from_resource`, in reading order, each once (case ignored for
@@ -128,7 +141,7 @@ pub(super) fn is_copy(config: &Config, file: &File) -> bool {
 
 /// The user partials of `config` that CFG-002 reports, as indices into its
 /// files.
-pub(super) fn same_name_files(config: &Config) -> Vec<usize> {
+pub(crate) fn same_name_files(config: &Config) -> Vec<usize> {
     config
         .files
         .iter()
@@ -355,13 +368,7 @@ pub(super) fn never_read(cx: &Context, facts: &Facts) -> Vec<Proposal> {
         let Some(root) = config.root.as_ref().filter(|r| r.path != packaged_root(wm)) else {
             continue;
         };
-        let packaged = world.config_from(&cx.fs, config.session, &packaged_root(wm));
-        let read: Vec<&str> = config.files.iter().map(|f| f.path.as_str()).collect();
-        let dropped: Vec<&File> = packaged
-            .files
-            .iter()
-            .filter(|f| f.kind == Role::Shipped && !read.contains(&f.path.as_str()))
-            .collect();
+        let dropped = dropped_partials(cx, world, config);
         if dropped.is_empty() {
             continue;
         }
@@ -380,7 +387,7 @@ pub(super) fn never_read(cx: &Context, facts: &Facts) -> Vec<Proposal> {
         .with_sessions(&[config.session])
         .with_evidence(Evidence::file(root.path.clone()));
         for file in dropped {
-            finding = finding.with_evidence(Evidence::file(file.path.clone()));
+            finding = finding.with_evidence(Evidence::file(file.path));
         }
         findings.push(finding.with_fix(
             FixClass::ReportOnly,

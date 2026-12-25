@@ -124,7 +124,7 @@ fn number(target: &str, wm: Wm) -> Option<String> {
 /// The text after a criteria block (`[ … ]`) at the start of `text`, quotes
 /// inside it honoured (`'` as well as `"` for sway); `text` itself when it
 /// does not start with one, `None` when the block never closes.
-fn after_criteria(text: &str, wm: Wm) -> Option<&str> {
+pub(crate) fn after_criteria(text: &str, wm: Wm) -> Option<&str> {
     let text = text.trim_start();
     if !text.starts_with('[') {
         return Some(text);
@@ -149,7 +149,7 @@ fn after_criteria(text: &str, wm: Wm) -> Option<&str> {
 
 /// A command list split into its commands at `;` and `,` outside quotes:
 /// double quotes for i3, double and single quotes for sway.
-fn commands(list: &str, wm: Wm) -> Vec<&str> {
+pub(crate) fn commands(list: &str, wm: Wm) -> Vec<&str> {
     let mut out = Vec::new();
     let mut quote: Option<char> = None;
     let mut escaped = false;

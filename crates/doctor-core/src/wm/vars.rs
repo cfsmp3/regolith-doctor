@@ -200,6 +200,12 @@ impl Table {
         self.names(self.replace_sway(text).1)
     }
 
+    /// Expands a sway command and identifies the variable names it used.
+    pub fn expand_and_uses_sway(&self, text: &str) -> (String, Vec<String>) {
+        let (expansion, used) = self.replace_sway(text);
+        (expansion.text, self.names(used))
+    }
+
     /// sway's replacement, with the definitions that supplied each part of
     /// the expanded text.
     pub(super) fn trace_sway(&self, text: &str) -> Expansion {
@@ -337,6 +343,17 @@ mod tests {
         t.define_sway("$a", "A");
         t.define_sway("$ab", "AB");
         assert_eq!(t.uses_sway("$ab $A \\$a $$a $a"), ["$ab", "$a"]);
+    }
+
+    #[test]
+    fn sway_expansion_returns_the_names_used_by_that_pass() {
+        let mut table = Table::default();
+        table.define_sway("$launch", "run");
+        table.define_sway("$launcher", "open");
+        let (text, names) =
+            table.expand_and_uses_sway(r"$Launcher $launcher $launch-extra \$launch");
+        assert_eq!(text, r"$Launcher open run-extra \$launch");
+        assert_eq!(names, ["$launcher", "$launch"]);
     }
 
     #[test]

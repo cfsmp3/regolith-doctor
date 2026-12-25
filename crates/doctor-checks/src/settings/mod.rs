@@ -12,7 +12,7 @@
 //! with the command that undoes each one.
 
 mod disp;
-mod grabs;
+pub(crate) mod grabs;
 mod kbd;
 pub(crate) use grabs::binding_accel;
 pub(crate) use kbd::accels;

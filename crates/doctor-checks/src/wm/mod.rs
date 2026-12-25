@@ -22,13 +22,13 @@ mod commands;
 mod dead;
 pub(crate) mod debian;
 mod defaults;
-mod files;
+pub(crate) mod files;
 mod help;
 mod keys;
 mod legacy;
 mod lid;
 mod names;
-mod workspaces;
+pub(crate) mod workspaces;
 
 use std::path::Path;
 

@@ -11,6 +11,8 @@ mod audio;
 mod autostart;
 #[path = "session/capture.rs"]
 mod capture;
+#[path = "session/end_session.rs"]
+mod end_session;
 #[path = "session/input.rs"]
 mod input;
 #[path = "session/input_devices.rs"]

@@ -33,6 +33,8 @@ pub enum Area {
     Dnf,
     /// The platform Regolith runs on.
     Env,
+    /// End-session requests and post-logout scripts.
+    Exit,
     /// Graphics drivers in the Regolith sessions.
     Gpu,
     /// Pointer and touchpad input.
@@ -65,7 +67,7 @@ pub enum Area {
 
 impl Area {
     /// Every area, in sort order.
-    pub const ALL: [Area; 24] = [
+    pub const ALL: [Area; 25] = [
         Area::Apt,
         Area::Aud,
         Area::Auto,
@@ -76,6 +78,7 @@ impl Area {
         Area::Disp,
         Area::Dnf,
         Area::Env,
+        Area::Exit,
         Area::Gpu,
         Area::Input,
         Area::Kbd,
@@ -105,6 +108,7 @@ impl Area {
             Area::Disp => "DISP",
             Area::Dnf => "DNF",
             Area::Env => "ENV",
+            Area::Exit => "EXIT",
             Area::Gpu => "GPU",
             Area::Input => "INPUT",
             Area::Kbd => "KBD",

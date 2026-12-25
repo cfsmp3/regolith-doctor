@@ -445,6 +445,12 @@ pub struct Config {
     /// (empty for i3, which runs an `exec` line as it reads it).
     #[serde(skip)]
     pub startup: Vec<Startup>,
+    /// The resolved resource database used to expand this configuration.
+    #[serde(skip)]
+    pub resources: Option<xsession::Resolved>,
+    /// The variables after the last line, as seen by sway IPC commands.
+    #[serde(skip)]
+    pub variables_in_force: Table,
 }
 
 impl Config {
@@ -464,6 +470,8 @@ impl Config {
             statements: Vec::new(),
             switch_offs: Vec::new(),
             startup: Vec::new(),
+            resources: None,
+            variables_in_force: Table::default(),
         }
     }
 
@@ -794,6 +802,8 @@ impl World {
         }]);
         walker.run_startup();
         let mut config = walker.config;
+        config.resources = Some(walker.resolved);
+        config.variables_in_force = walker.table;
         link_same_keys(&mut config, wm);
         config
     }
