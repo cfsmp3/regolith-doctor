@@ -11,7 +11,7 @@ use doctor_core::wm::validate::{self as wmv, Kind, Message, Status, Validation};
 use doctor_core::{Check, CheckId, Context, Evidence, Finding, FixClass, Session};
 
 use super::WmRejects;
-use crate::wm::{DuplicateBinding, Leftovers, NeverRead, UndefinedVariable};
+use crate::wm::{DuplicateBinding, Leftovers, NeedsSwayPatch, NeverRead, UndefinedVariable};
 
 /// Validates `sessions`, i3 first, as the user: each installed session's
 /// checker run on its root configuration, every message attributed, then
@@ -19,6 +19,7 @@ use crate::wm::{DuplicateBinding, Leftovers, NeverRead, UndefinedVariable};
 /// reported by CFG-001, CFG-004, CFG-007 or CFG-014 when that check has a
 /// finding for the same session whose first evidence is the message's file
 /// and line (the file alone for directories and unreadable files).
+/// CFG-024 owns its sway parse errors at the judged file and line.
 pub fn validate(cx: &Context, sessions: &[Session]) -> Result<Vec<Validation>, RunError> {
     let home = cx.home.as_deref().and_then(Path::to_str);
     let world = World::read(&cx.fs, home);
@@ -52,11 +53,12 @@ fn mark(cx: &Context, results: &mut [Validation]) {
 
 /// The findings of the static checks a message can coincide with.
 fn static_findings(cx: &Context) -> Vec<Finding> {
-    let checks: [&dyn Check; 4] = [
+    let checks: [&dyn Check; 5] = [
         &DuplicateBinding,
         &NeverRead,
         &UndefinedVariable,
         &Leftovers,
+        &NeedsSwayPatch,
     ];
     checks
         .iter()
@@ -76,7 +78,16 @@ fn reported_by(statics: &[Finding], session: Session, message: &Message) -> Opti
         .iter()
         .filter(|f| f.sessions.contains(&session))
         .find(|f| {
-            f.evidence.first().is_some_and(|e| {
+            let evidence = if f.id == NeedsSwayPatch::ID {
+                if message.kind != Kind::ParseError {
+                    return false;
+                }
+                // CFG-024 names its kind before the judged line.
+                f.evidence.get(1)
+            } else {
+                f.evidence.first()
+            };
+            evidence.is_some_and(|e| {
                 e.path.as_deref() == Some(path) && (by_path || e.line == message.line)
             })
         })
@@ -501,5 +512,37 @@ Version: 1
         )];
         mark(&cx, &mut placeless);
         assert_eq!(placeless[0].messages[0].reported_by, None);
+    }
+
+    #[test]
+    fn cfg_024_owns_its_sway_parse_errors() {
+        let t = tree("", "");
+        let path = "/home/u/.config/regolith3/sway/config";
+        let refusal = "Invalid output subcommand: primary.";
+        t.file(
+            path,
+            "output DP-7 primary on\noutput * mirror DP-7\nunknown_directive\n",
+        );
+        let mut cx = Context::new(RootFs::new(t.root()).unwrap());
+        cx.home = Some("/home/u".into());
+
+        let mut results = vec![validation(
+            Session::Sway,
+            Status::Checked,
+            vec![
+                message(Kind::ParseError, Some(path), Some(1), refusal),
+                message(Kind::ParseError, Some(path), Some(2), refusal),
+                message(Kind::ParseError, Some(path), Some(3), "Unknown command"),
+            ],
+        )];
+        mark(&cx, &mut results);
+        assert_eq!(results[0].messages[0].reported_by, Some(NeedsSwayPatch::ID));
+        assert_eq!(results[0].messages[1].reported_by, None);
+        assert_eq!(results[0].messages[2].reported_by, None);
+        let (findings, skipped) = judgement(results);
+        assert!(skipped.is_empty());
+        assert_eq!(findings.len(), 2);
+        assert_eq!(findings[0].finding.evidence[0].line, Some(2));
+        assert_eq!(findings[1].finding.evidence[0].line, Some(3));
     }
 }

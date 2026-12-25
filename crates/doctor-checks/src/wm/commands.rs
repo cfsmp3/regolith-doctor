@@ -54,13 +54,17 @@ fn modes(config: &Config) -> Vec<String> {
     modes
 }
 
-/// The evidence of a binding: its line, then for each variable its command
-/// uses whose value comes from a `set` line in the home or from a resource
-/// value that differs from its default, that line or where the resolver
-/// found the value.
-fn evidence(config: &Config, binding: &Binding) -> Vec<Evidence> {
-    let mut list = vec![line_evidence(config, binding.file, binding.line)];
-    for &index in &binding.uses {
+/// The judged line followed by the home `set` and resource origins, in
+/// order of use. CFG-018 needs only resource values that change the text.
+pub(super) fn evidence(
+    config: &Config,
+    file: usize,
+    line: usize,
+    uses: &[usize],
+    include_equal_defaults: bool,
+) -> Vec<Evidence> {
+    let mut list = vec![line_evidence(config, file, line)];
+    for &index in uses {
         let variable = &config.variables[index];
         let item = match variable.kind {
             VarKind::Set if is_home(config, &config.files[variable.file]) => {
@@ -69,7 +73,11 @@ fn evidence(config: &Config, binding: &Binding) -> Vec<Evidence> {
             VarKind::SetFromResource => variable
                 .resource
                 .as_ref()
-                .filter(|r| !r.uses_default && variable.default.as_ref() != Some(&variable.value))
+                .filter(|r| {
+                    !r.uses_default
+                        && (include_equal_defaults
+                            || variable.default.as_ref() != Some(&variable.value))
+                })
                 .and_then(|r| r.source.as_ref())
                 .map(|source| Evidence::file(source.path.clone()).at_line(source.line)),
             VarKind::Set => None,
@@ -268,7 +276,7 @@ pub(super) fn binding_commands(_cx: &Context, facts: &Facts) -> Vec<Proposal> {
                 format!("{}:{}: {message}", origin.path, origin.line),
             )
             .with_sessions(&[config.session]);
-            for item in evidence(config, binding) {
+            for item in evidence(config, binding.file, binding.line, &binding.uses, false) {
                 finding = finding.with_evidence(item);
             }
             let finding = if edits.is_some() {

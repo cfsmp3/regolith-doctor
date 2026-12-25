@@ -28,6 +28,7 @@ mod keys;
 mod legacy;
 mod lid;
 mod names;
+mod sway_build;
 pub(crate) mod workspaces;
 
 use std::path::Path;
@@ -144,6 +145,14 @@ wm_checks! {
     /// CFG-019: two user bindings the session's resource values put on one
     /// key. See `docs/checks/CFG-019.md`.
     UserPairs = Cfg 19, ReportOnly, BOTH, false, "Two of the user's bindings become one key only under the session's resource values", keys::user_pairs;
+    /// CFG-021: later mouse commands that still target the clicked window.
+    ClickedWindow = Cfg 21, ReportOnly, SWAY, false, "Later mouse binding commands act on the clicked window", sway_build::clicked_window;
+    /// CFG-022: keyboard bindings whose behavior differs with Num Lock.
+    NumLockBindings = Cfg 22, ReportOnly, SWAY, false, "Sway binding matching ignores locked Num Lock", sway_build::num_lock_bindings;
+    /// CFG-023: i3 drag styles read as off.
+    DragOff = Cfg 23, ReportOnly, SWAY, false, "Sway reads an i3 tiling drag style as off", sway_build::drag_off;
+    /// CFG-024: home directives that require a patched sway build.
+    NeedsSwayPatch = Cfg 24, ReportOnly, SWAY, false, "Sway rejects a directive this build does not support", sway_build::needs_patch;
     /// KBD-004: literal modifiers against swapped modifier resources. See
     /// `docs/checks/KBD-004.md`.
     LiteralModifiers = Kbd 4, ReportOnly, BOTH, false, "Swapped modifiers break user bindings", keys::literal_modifiers;
@@ -246,24 +255,98 @@ pub(crate) fn combo(binding: &Binding) -> String {
     format!("{} {keys}{mode}", binding.kind.as_str())
 }
 
-/// What sway-regolith logs for a key combination holding the key `none`
-/// (its patch 10-bind-none-disables-binding, from 1.11.2-2): the line binds
-/// nothing and draws no error, so `none` switches a binding off.
-const SWAY_NONE_OFF: &[u8] = b"contains the key none, nothing to do";
+const SWAY_BINARY: &str = "/usr/bin/sway";
+const SWAY_MANUAL: &str = "/usr/share/man/man5/sway.5.gz";
+
+#[derive(Clone, Copy)]
+enum SwayCapability {
+    NoneOff,
+    DragStyles,
+    NumLock,
+    Primary,
+    Mirror,
+    ClickedWindow,
+}
+
+/// The source and exact bytes each capability leaves in an installed build.
+const SWAY_MARKERS: [(&str, &[u8]); 6] = [
+    (SWAY_BINARY, b"contains the key none, nothing to do"),
+    (SWAY_BINARY, b"tiling_drag swap_modifier"),
+    (SWAY_BINARY, b"Setting locked modifiers of %s to 0x%x"),
+    (SWAY_BINARY, b"Expected 'output <name> primary on|off'"),
+    (SWAY_BINARY, b"Invalid mirror source '%s'."),
+    (SWAY_MANUAL, b"as if their command started with criteria"),
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Marker {
+    Present,
+    Missing(&'static str),
+    NoBinary,
+    Unknown,
+}
+
+impl Marker {
+    fn absence(self) -> Option<Evidence> {
+        match self {
+            Self::Missing(path) => Some(
+                Evidence::file(path)
+                    .with_note(format!("The capability marker is missing from {path}.")),
+            ),
+            Self::NoBinary => Some(
+                Evidence::file(SWAY_BINARY)
+                    .with_note(format!("{SWAY_BINARY} is absent or unreadable.")),
+            ),
+            Self::Present | Self::Unknown => None,
+        }
+    }
+}
+
+struct SwayBuild<'a> {
+    fs: &'a doctor_core::RootFs,
+    binary: Option<Vec<u8>>,
+}
+
+impl<'a> SwayBuild<'a> {
+    fn read(fs: &'a doctor_core::RootFs) -> Self {
+        Self {
+            fs,
+            binary: fs.read(SWAY_BINARY).ok().flatten(),
+        }
+    }
+
+    fn marker(&self, capability: SwayCapability) -> Marker {
+        let Some(binary) = &self.binary else {
+            return Marker::NoBinary;
+        };
+        let (path, marker) = SWAY_MARKERS[capability as usize];
+        let manual;
+        let bytes = if path == SWAY_MANUAL {
+            let Some(compressed) = self.fs.read(path).ok().flatten() else {
+                return Marker::Unknown;
+            };
+            let Ok(text) = doctor_core::inflate::gunzip(&compressed, 4 * 1024 * 1024) else {
+                return Marker::Unknown;
+            };
+            manual = text;
+            &manual
+        } else {
+            binary
+        };
+        if bytes.windows(marker.len()).any(|window| window == marker) {
+            Marker::Present
+        } else {
+            Marker::Missing(path)
+        }
+    }
+}
 
 /// Whether the installed sway takes the key `none` as a binding switched
 /// off, as sway-regolith does, rather than rejecting the line (`Unknown key
 /// or button 'none'`, and the swaynag), as upstream sway does: its binary
 /// holds the patch's message. Unknown (no binary) counts as upstream.
 pub(crate) fn sway_switches_none_off(fs: &doctor_core::RootFs) -> bool {
-    fs.read("/usr/bin/sway")
-        .ok()
-        .flatten()
-        .is_some_and(|bytes| {
-            bytes
-                .windows(SWAY_NONE_OFF.len())
-                .any(|w| w == SWAY_NONE_OFF)
-        })
+    SwayBuild::read(fs).marker(SwayCapability::NoneOff) == Marker::Present
 }
 
 /// Whether a key is `none` (in any letter case), the key that switches a

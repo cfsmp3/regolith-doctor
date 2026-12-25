@@ -333,12 +333,29 @@ const KEYCODE: u8 = 1;
 const MOUSESYM: u8 = 2;
 const MOUSECODE: u8 = 3;
 
-fn is_button(name: &str) -> bool {
+/// Whether the name is a numbered mouse button such as `button3`.
+pub fn is_numbered_button(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     lower
         .strip_prefix("button")
         .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
-        || name.starts_with("BTN_")
+}
+
+fn is_button(name: &str) -> bool {
+    is_numbered_button(name) || name.starts_with("BTN_")
+}
+
+impl Identity {
+    /// Whether sway reads this binding as a keyboard keysym or keycode.
+    pub fn is_sway_keyboard(&self) -> bool {
+        matches!(
+            self,
+            Self::Sway {
+                input_type: KEYSYM | KEYCODE,
+                ..
+            }
+        )
+    }
 }
 
 /// Parses a sway binding command. `args` are the line's arguments as sway

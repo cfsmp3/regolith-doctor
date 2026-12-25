@@ -51,11 +51,18 @@ use crate::wm::{ShippedMove, ShippedMoves};
 use crate::wm_view::{Binding, Place, WmConfig, workspace_key};
 
 pub(super) fn evaluate(desktop: &mut Desktop<'_>) -> Result<Vec<Proposal>, CheckError> {
+    evaluate_sessions(desktop, SESSIONS)
+}
+
+pub(super) fn evaluate_sessions(
+    desktop: &mut Desktop<'_>,
+    sessions: &[Session],
+) -> Result<Vec<Proposal>, CheckError> {
     let mut out = Vec::new();
     // CFG-001's moves of shipped bindings, read when a clash below can
     // move one too.
     let mut moves: Option<ShippedMoves> = None;
-    for &session in SESSIONS {
+    for &session in sessions {
         if !desktop.installed(session) {
             continue;
         }
