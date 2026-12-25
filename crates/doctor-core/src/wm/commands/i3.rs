@@ -18,7 +18,7 @@
 //! commands. When no token matches, i3 refuses the text there.
 
 use super::shell::ShellText;
-use super::{Cause, FieldCode, Refusal, Verdict, codes_in};
+use super::{Cause, Criterion, FieldCode, Refusal, Verdict, codes_in};
 
 /// A token of the grammar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -541,6 +541,79 @@ fn rules(state: &str) -> &'static [(Token, &'static str)] {
         .expect("every state the grammar names is defined")
 }
 
+/// The initial command literals, excluding the criteria opener.
+pub fn command_words() -> impl Iterator<Item = &'static str> {
+    rules("INITIAL")
+        .iter()
+        .filter_map(|(token, _)| match token {
+            Lit(word) if *word != "[" => Some(*word),
+            _ => None,
+        })
+}
+
+/// The leading configuration criteria, if the block has i3's syntax.
+pub fn rule_criteria(text: &str) -> Option<Vec<Criterion<'_>>> {
+    let bytes = text.strip_prefix('[')?.as_bytes();
+    let mut at = 0;
+    let mut criteria = Vec::new();
+    loop {
+        let rest = std::str::from_utf8(bytes.get(at..)?)
+            .ok()?
+            .trim_start_matches([' ', '\t', '\r', '\n']);
+        at = bytes.len() - rest.len();
+        if rest.starts_with(']') {
+            return Some(criteria);
+        }
+        let start = at + 1;
+        let (name, state) = rules("CRITERIA").iter().find_map(|(token, state)| {
+            let Lit(name) = token else { return None };
+            rest.as_bytes()
+                .get(..name.len())
+                .filter(|prefix| prefix.eq_ignore_ascii_case(name.as_bytes()))
+                .map(|_| (*name, *state))
+        })?;
+        at += name.len();
+        let value = if state == "CRITERIA" {
+            None
+        } else {
+            skip_blanks(bytes, &mut at);
+            if bytes.get(at) != Some(&b'=') {
+                return None;
+            }
+            at += 1;
+            skip_blanks(bytes, &mut at);
+            let quoted = bytes.get(at) == Some(&b'"');
+            let (value, _) = parse_string(bytes, &mut at, true)?;
+            if quoted {
+                if bytes.get(at) != Some(&b'"') {
+                    return None;
+                }
+                at += 1;
+            }
+            let value = String::from_utf8(value).ok()?;
+            if state == "CRITERION_FROM"
+                && !["auto", "user"]
+                    .iter()
+                    .any(|word| value.eq_ignore_ascii_case(word))
+            {
+                return None;
+            }
+            Some(value)
+        };
+        criteria.push(Criterion {
+            name,
+            value,
+            span: start..at + 1,
+        });
+    }
+}
+
+fn skip_blanks(bytes: &[u8], at: &mut usize) {
+    while matches!(bytes.get(*at), Some(b' ' | b'\t' | b'\r' | b'\n')) {
+        *at += 1;
+    }
+}
+
 fn is_c_space(b: u8) -> bool {
     matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c)
 }
@@ -633,6 +706,7 @@ pub fn judge(command: &str) -> Verdict {
     let mut state = "INITIAL";
     let mut walk = 0;
     let mut piece = 0;
+    let mut command_at = 0;
     // The command word of the command being read, as written.
     let mut word = String::new();
     // The `exec` texts, with their pieces.
@@ -656,6 +730,7 @@ pub fn judge(command: &str) -> Verdict {
                     }
                     if state == "INITIAL" {
                         word = command[walk..walk + literal.len()].to_owned();
+                        command_at = walk;
                     }
                     walk += literal.len();
                 }
@@ -713,6 +788,11 @@ pub fn judge(command: &str) -> Verdict {
         };
         return Verdict::Refused(Refusal {
             at: walk.min(bytes.len()),
+            command_at: if state == "INITIAL" && !after_quoted_exec {
+                walk.min(bytes.len())
+            } else {
+                command_at
+            },
             piece,
             cause,
             codes,
@@ -755,6 +835,62 @@ fn codes_after(command: &str, mut at: usize, piece: usize) -> Vec<FieldCode> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rule_criteria_preserve_spans_and_enforce_from_values() {
+        let block =
+            r#"[ ClAsS = "Café \"Notes\"" floating_from = AUTO tiling_from="user" all] exec notes"#;
+        let fields: Vec<_> = rule_criteria(block)
+            .unwrap()
+            .into_iter()
+            .map(|item| (item.name, item.value, &block[item.span]))
+            .collect();
+        assert_eq!(
+            fields,
+            [
+                (
+                    "class",
+                    Some("Café \"Notes\"".into()),
+                    r#"ClAsS = "Café \"Notes\"""#
+                ),
+                ("floating_from", Some("AUTO".into()), "floating_from = AUTO"),
+                ("tiling_from", Some("user".into()), r#"tiling_from="user""#),
+                ("all", None, "all"),
+            ]
+        );
+        for bad in [
+            "title",
+            "[title  notes]",
+            r#"[title="notes]"#,
+            "[floating_from=keyboard]",
+            "[unsupported=notes]",
+        ] {
+            assert!(rule_criteria(bad).is_none(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn refusal_offsets_distinguish_unknown_commands_and_trailing_exec_words() {
+        for (input, tail, stopped) in [
+            ("nop,  flotating enable", "flotating enable", "flotating"),
+            (
+                r#"nop;  exec "paperwork" %f"#,
+                r#"exec "paperwork" %f"#,
+                "%f",
+            ),
+        ] {
+            let Verdict::Refused(refusal) = judge(input) else {
+                panic!("accepted {input}");
+            };
+            assert_eq!(&input[refusal.command_at..], tail);
+            assert!(input[refusal.at..].starts_with(stopped));
+        }
+        let words: Vec<_> = command_words().collect();
+        assert!(words.contains(&"floating"));
+        assert!(words.contains(&"exec"));
+        assert!(!words.contains(&"["));
+        assert!(!words.contains(&"include"));
+    }
 
     #[test]
     fn every_state_the_grammar_names_exists() {

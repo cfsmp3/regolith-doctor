@@ -20,7 +20,10 @@
 //! the rest never do, and nothing is shown.
 
 use super::shell::ShellText;
-use super::{Cause, FieldCode, Refusal, Verdict, codes_in};
+use super::{
+    Cause, Criterion, FieldCode, Refusal, URGENCY_WORDS, Verdict, codes_in,
+    invalid_criterion_pattern, is_window_type,
+};
 
 /// The commands sway takes at run time: the runtime-only handlers and the
 /// handlers it takes both in the configuration and at run time.
@@ -994,6 +997,41 @@ fn exec_text(args: &[Arg]) -> Option<ShellText> {
 /// sway's criteria reader at `at`: the length of the criteria, or sway's
 /// reason for refusing them.
 fn criteria(bytes: &[u8], at: usize) -> Result<usize, String> {
+    let mut empty = true;
+    let length = read_criteria(bytes, at, |item| {
+        empty &= criterion(item.name, item.value.as_deref())?;
+        Ok(())
+    })?;
+    if empty {
+        return Err("Criteria is empty".to_owned());
+    }
+    Ok(length)
+}
+
+/// Reads the leading block of a window rule. Configuration loading checks
+/// the criterion patterns that the runtime command model leaves opaque.
+pub fn rule_criteria(text: &str) -> Option<(usize, Vec<Criterion<'_>>)> {
+    let mut items = Vec::new();
+    let mut empty = true;
+    let length = read_criteria(text.as_bytes(), 0, |item| {
+        empty &= criterion(item.name, item.value.as_deref())?;
+        if PATTERNS.contains(&item.name)
+            && item.value.as_deref().is_some_and(invalid_criterion_pattern)
+        {
+            return Err("Invalid criterion pattern".to_owned());
+        }
+        items.push(item);
+        Ok(())
+    })
+    .ok()?;
+    (!empty).then_some((length, items))
+}
+
+fn read_criteria<'a>(
+    bytes: &'a [u8],
+    at: usize,
+    mut visit: impl FnMut(Criterion<'a>) -> Result<(), String>,
+) -> Result<usize, String> {
     let mut head = at;
     let skip_spaces = |head: &mut usize| {
         while bytes.get(*head) == Some(&b' ') {
@@ -1005,14 +1043,14 @@ fn criteria(bytes: &[u8], at: usize) -> Result<usize, String> {
         return Err("No criteria".to_owned());
     }
     head += 1;
-    let mut empty = true;
     while head < bytes.len() && bytes[head] != b']' {
         skip_spaces(&mut head);
         let name_start = head;
         while head < bytes.len() && (bytes[head].is_ascii_lowercase() || bytes[head] == b'_') {
             head += 1;
         }
-        let name = String::from_utf8_lossy(&bytes[name_start..head]).into_owned();
+        let name_end = head;
+        let name = std::str::from_utf8(&bytes[name_start..name_end]).expect("ASCII criterion name");
         skip_spaces(&mut head);
         let mut value: Option<String> = None;
         if bytes.get(head) == Some(&b'=') {
@@ -1041,34 +1079,37 @@ fn criteria(bytes: &[u8], at: usize) -> Result<usize, String> {
                 head += 1;
             }
         }
-        empty &= criterion(&name, value.as_deref())?;
+        let end = if value.is_some() { head } else { name_end };
+        visit(Criterion {
+            name,
+            value,
+            span: name_start..end,
+        })?;
         skip_spaces(&mut head);
     }
     if bytes.get(head) != Some(&b']') {
         return Err("No closing brace found in criteria".to_owned());
     }
-    if empty {
-        return Err("Criteria is empty".to_owned());
-    }
     Ok(head + 1 - at)
 }
+
+const PATTERNS: [&str; 11] = [
+    "app_id",
+    "con_mark",
+    "class",
+    "instance",
+    "window_role",
+    "shell",
+    "title",
+    "workspace",
+    "sandbox_engine",
+    "sandbox_app_id",
+    "sandbox_instance_id",
+];
 
 /// One criterion: whether it leaves the criteria empty, or sway's reason
 /// for refusing it.
 fn criterion(name: &str, value: Option<&str>) -> Result<bool, String> {
-    const PATTERNS: [&str; 11] = [
-        "app_id",
-        "con_mark",
-        "class",
-        "instance",
-        "window_role",
-        "shell",
-        "title",
-        "workspace",
-        "sandbox_engine",
-        "sandbox_app_id",
-        "sandbox_instance_id",
-    ];
     const NUMBERS: [&str; 3] = ["con_id", "id", "pid"];
     const FLAGS: [&str; 3] = ["all", "floating", "tiling"];
     let known = PATTERNS.contains(&name)
@@ -1107,7 +1148,7 @@ fn criterion(name: &str, value: Option<&str>) -> Result<bool, String> {
         return Ok(value.bytes().filter(u8::is_ascii_digit).all(|b| b == b'0'));
     }
     if name == "urgent" {
-        if !["latest", "newest", "last", "recent", "oldest", "first"].contains(&value) {
+        if !URGENCY_WORDS.contains(&value) {
             return Err(
                 "The value for 'urgent' must be 'first', 'last', 'latest', 'newest', 'oldest' or 'recent'"
                     .to_owned(),
@@ -1116,21 +1157,7 @@ fn criterion(name: &str, value: Option<&str>) -> Result<bool, String> {
         return Ok(false);
     }
     // window_type: an unknown type matches nothing and counts as empty.
-    let known_type = [
-        "normal",
-        "dialog",
-        "utility",
-        "toolbar",
-        "splash",
-        "menu",
-        "dropdown_menu",
-        "popup_menu",
-        "tooltip",
-        "notification",
-    ]
-    .iter()
-    .any(|t| value.eq_ignore_ascii_case(t));
-    Ok(!known_type)
+    Ok(!is_window_type(value))
 }
 
 /// The piece starting at `start`, blanks around it removed, for a message.
@@ -1261,7 +1288,7 @@ pub fn judge(command: &str, modes: &[String]) -> Verdict {
                 }
                 Err(reason) => {
                     let (range, _, _) = argsep(bytes, at);
-                    return refused(command, piece_start, range.end, piece, reason);
+                    return refused(command, piece_start, range.end, piece_start, piece, reason);
                 }
             }
         }
@@ -1310,12 +1337,13 @@ pub fn judge(command: &str, modes: &[String]) -> Verdict {
                 command,
                 piece_start,
                 range.end,
+                start,
                 this_piece,
                 format!("Unknown/invalid command '{}'", name.text),
             );
         }
         if let Err(reason) = check(&lower, &args, modes) {
-            return refused(command, piece_start, range.end, this_piece, reason);
+            return refused(command, piece_start, range.end, start, this_piece, reason);
         }
         if lower == "exec" || lower == "exec_always" {
             if let Some(text) = exec_text(&args) {
@@ -1326,9 +1354,17 @@ pub fn judge(command: &str, modes: &[String]) -> Verdict {
     Verdict::Accepted(codes)
 }
 
-fn refused(command: &str, start: usize, end: usize, piece: usize, reason: String) -> Verdict {
+fn refused(
+    command: &str,
+    start: usize,
+    end: usize,
+    command_at: usize,
+    piece: usize,
+    reason: String,
+) -> Verdict {
     Verdict::Refused(Refusal {
         at: start,
+        command_at,
         piece,
         cause: Cause::Piece {
             text: piece_text(command, start, end),
@@ -1341,6 +1377,62 @@ fn refused(command: &str, start: usize, end: usize, piece: usize, reason: String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn window_rule_criteria_keep_byte_spans_and_check_load_time_patterns() {
+        let input = r#"[title = "État \"Ouvert\"" all window_type=TOOLTIP urgent=recent] nop"#;
+        let (end, fields) = rule_criteria(input).unwrap();
+        assert_eq!(&input[end..], " nop");
+        assert_eq!(
+            &input[fields[0].span.clone()],
+            r#"title = "État \"Ouvert\"""#
+        );
+        assert_eq!(fields[0].value.as_deref(), Some("État \"Ouvert\""));
+        assert_eq!(&input[fields[1].span.clone()], "all");
+        assert_eq!(fields[1].value, None);
+        for word in ["latest", "newest", "last", "recent", "oldest", "first"] {
+            assert!(rule_criteria(&format!("[urgent={word}]")).is_some());
+        }
+        for bad in [
+            r#"[title="("]"#,
+            "[]",
+            "[window_type=ornament]",
+            "[urgent=RECENT]",
+            "[id=letter]",
+            "[con_id=letter]",
+        ] {
+            assert!(rule_criteria(bad).is_none(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn criterion_reader_stops_at_a_visitor_error() {
+        let mut visited = Vec::new();
+        let result = read_criteria(b"[title=invoice all class=paperwork]", 0, |item| {
+            visited.push(item.name);
+            if item.name == "all" {
+                Err("stop at flag".into())
+            } else {
+                Ok(())
+            }
+        });
+        assert_eq!(result, Err("stop at flag".into()));
+        assert_eq!(visited, ["title", "all"]);
+    }
+
+    #[test]
+    fn refusal_command_offset_identifies_criteria_unknown_words_and_bad_arguments() {
+        for (input, refused) in [
+            ("nop;   [bogus=2] focus", "[bogus=2] focus"),
+            ("nop,   flotating enable", "flotating enable"),
+            ("nop;   [all] floating", "floating"),
+        ] {
+            let Verdict::Refused(refusal) = judge(input, &[]) else {
+                panic!("accepted {input}");
+            };
+            assert_eq!(&input[refusal.command_at..], refused);
+        }
+    }
 
     fn words(text: &str) -> Vec<&str> {
         split_args(text.as_bytes())

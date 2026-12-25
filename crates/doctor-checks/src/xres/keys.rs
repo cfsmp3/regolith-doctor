@@ -121,20 +121,7 @@ fn rename_of(key: &str) -> Option<(&'static Rename, Vec<String>)> {
 }
 
 /// The edit distance between two keys, counted in characters.
-fn levenshtein(a: &str, b: &str) -> usize {
-    let b: Vec<char> = b.chars().collect();
-    let mut row: Vec<usize> = (0..=b.len()).collect();
-    for (i, ca) in a.chars().enumerate() {
-        let mut previous = row[0];
-        row[0] = i + 1;
-        for (j, cb) in b.iter().enumerate() {
-            let substitution = previous + usize::from(ca != *cb);
-            previous = row[j + 1];
-            row[j + 1] = substitution.min(row[j] + 1).min(row[j + 1] + 1);
-        }
-    }
-    row[b.len()]
-}
+use crate::text::levenshtein;
 
 /// The single readable key closest to `key`, at most two edits away.
 fn suggestion<'k>(known: &'k Known, key: &str) -> Option<&'k str> {

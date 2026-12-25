@@ -304,6 +304,22 @@ fn lead(words: &[&str]) -> Option<(Form, Reach, usize)> {
     Some((form, reach, at))
 }
 
+/// Whether the command begins with a workspace operation, even if its
+/// target is absent or malformed.
+pub(super) fn is_workspace_command(command: &str, wm: Wm) -> bool {
+    let list = commands(command, wm);
+    let Some(&command) = list.first() else {
+        return false;
+    };
+    match wm {
+        Wm::I3 => lead(&command.split_ascii_whitespace().collect::<Vec<_>>()).is_some(),
+        Wm::Sway => {
+            let words = sway_words(command);
+            lead(&words.iter().map(String::as_str).collect::<Vec<_>>()).is_some()
+        }
+    }
+}
+
 /// The target of one i3 command, if it is a workspace or move command.
 fn i3_command(command: &str) -> Option<Target> {
     let command = after_criteria(command, Wm::I3)?;
@@ -450,7 +466,7 @@ fn assign_target(rest: &str, wm: Wm) -> Option<Target> {
 }
 
 /// The command list of a `for_window` line (its text after the keyword).
-fn for_window_commands(rest: &str, wm: Wm) -> Option<String> {
+pub(super) fn for_window_commands(rest: &str, wm: Wm) -> Option<String> {
     let after = after_criteria(rest, wm)?;
     Some(match wm {
         Wm::I3 => after.to_owned(),
@@ -804,6 +820,20 @@ pub(super) fn workspace_targets(cx: &Context, facts: &Facts) -> Vec<Proposal> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn window_rule_commands_keep_workspace_operations_with_the_workspace_check() {
+        for wm in [Wm::I3, Wm::Sway] {
+            let raw = r#"[title="Invoice #[2]"] move container to workspace "Accounting West""#;
+            let command = for_window_commands(raw, wm).unwrap();
+            assert_eq!(command, r#"move container to workspace "Accounting West""#);
+            assert!(is_workspace_command(&command, wm));
+            assert!(is_workspace_command("workspace", wm));
+            assert!(!is_workspace_command("", wm));
+            assert!(!is_workspace_command("floating enable, workspace 3", wm));
+            assert!(for_window_commands("[title=invoice", wm).is_none());
+        }
+    }
 
     mod check {
         use doctor_core::testutil::TempTree;

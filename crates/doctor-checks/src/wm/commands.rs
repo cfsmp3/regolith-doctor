@@ -31,7 +31,7 @@ use super::{BindingCommands, Facts, is_home, line_evidence, names, proposal, ses
 /// The modes a sway configuration defines besides `default`: its
 /// top-level `mode … {` blocks, empty ones included, and the modes its
 /// bindings are in.
-fn modes(config: &Config) -> Vec<String> {
+pub(super) fn modes(config: &Config) -> Vec<String> {
     let blocks = config
         .statements
         .iter()
@@ -91,7 +91,7 @@ pub(super) fn evidence(
     list
 }
 
-fn shown_codes(codes: &[FieldCode]) -> String {
+pub(super) fn shown_codes(codes: &[FieldCode]) -> String {
     codes
         .iter()
         .map(|c| c.code.as_str())

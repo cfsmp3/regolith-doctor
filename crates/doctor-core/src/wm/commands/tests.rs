@@ -340,3 +340,23 @@ const MEASURED: &[(&str, bool, bool)] = &[
     ("move workspace to output", false, true),
     ("focus floating", false, false),
 ];
+#[test]
+fn window_types_ignore_case_but_require_the_entire_name() {
+    for kind in [
+        "NORMAL",
+        "Dialog",
+        "utility",
+        "toolbar",
+        "splash",
+        "menu",
+        "DROPDOWN_MENU",
+        "popup_menu",
+        "tooltip",
+        "notification",
+    ] {
+        assert!(is_window_type(kind), "{kind}");
+    }
+    for kind in ["", "dock", "menu ", "pop", "drop-down-menu"] {
+        assert!(!is_window_type(kind), "{kind}");
+    }
+}
