@@ -32,21 +32,16 @@ enum Inputd {
     Current,
 }
 
-fn package(desktop: &Desktop<'_>) -> Result<Inputd, CheckError> {
-    let fs = &desktop.cx.fs;
+fn package(
+    fs: &RootFs,
+    dpkg_version: impl FnOnce() -> Result<Option<Option<Version>>, CheckError>,
+) -> Result<Inputd, CheckError> {
     let old = match PackageSystem::of(fs)? {
         PackageSystem::Dpkg => {
-            let installed = desktop.set()?;
-            let Some(package) = installed
-                .packages()
-                .iter()
-                .find(|p| !p.foreign && p.name() == INPUTD)
-            else {
+            let Some(version) = dpkg_version()? else {
                 return Ok(Inputd::Absent(DPKG_STATUS));
             };
-            package.version.as_ref().is_some_and(|version| {
-                version < &Version::parse(MIN_INPUTD).expect("valid minimum")
-            })
+            version.is_some_and(|v| v < Version::parse(MIN_INPUTD).expect("valid minimum"))
         }
         PackageSystem::Rpm => {
             let packages = installed::rpm_packages(fs)?.unwrap_or_default();
@@ -83,7 +78,20 @@ pub(crate) enum SwayMirror {
 }
 
 pub(crate) fn sway(desktop: &Desktop<'_>) -> Result<SwayMirror, CheckError> {
-    let inputd = package(desktop)?;
+    let fs = &desktop.cx.fs;
+    let inputd = package(fs, || Ok(inputd_version(&desktop.set()?)))?;
+    sway_with(fs, desktop.home(), inputd)
+}
+
+fn inputd_version(installed: &installed::InstalledSet<'_>) -> Option<Option<Version>> {
+    installed
+        .packages()
+        .iter()
+        .find(|p| !p.foreign && p.name() == INPUTD)
+        .map(|p| p.version.clone())
+}
+
+fn sway_with(fs: &RootFs, home: Option<&str>, inputd: Inputd) -> Result<SwayMirror, CheckError> {
     if let Inputd::Absent(database) = inputd {
         return Ok(SwayMirror::Unavailable(missing(
             Session::Sway,
@@ -94,9 +102,8 @@ pub(crate) fn sway(desktop: &Desktop<'_>) -> Result<SwayMirror, CheckError> {
             Repair::None,
         )));
     }
-    let fs = &desktop.cx.fs;
-    let dirs = units::dirs(desktop.home());
-    if let Some(problem) = unit_problem(fs, desktop.home(), &dirs)? {
+    let dirs = units::dirs(home);
+    if let Some(problem) = unit_problem(fs, home, &dirs)? {
         return Ok(SwayMirror::Unavailable(problem));
     }
     if !wanted(fs, &dirs)? {
@@ -115,6 +122,22 @@ pub(crate) fn sway(desktop: &Desktop<'_>) -> Result<SwayMirror, CheckError> {
     } else {
         SwayMirror::Active
     })
+}
+
+/// Whether sway's mirror can start and includes accelerator mirroring.
+pub(crate) fn mirrors_accelerators(
+    inputs: &doctor_core::session::Inputs,
+) -> Result<bool, CheckError> {
+    let installed = installed::InstalledSet::new(&inputs.packages);
+    let version = inputd_version(&installed);
+    if !crate::settings::grabs::mirrors_shortcuts(version.as_ref().and_then(Option::as_ref)) {
+        return Ok(false);
+    }
+    let inputd = package(&inputs.fs, || Ok(version))?;
+    Ok(matches!(
+        sway_with(&inputs.fs, inputs.home.as_deref(), inputd)?,
+        SwayMirror::Active
+    ))
 }
 
 fn unit_problem(

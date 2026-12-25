@@ -30,7 +30,7 @@ pub(crate) const IBUS_RESOURCE: &str = "regolith.experimental.ibus";
 const INPUTD_KEYS: &[u8] = b"nop regolith-inputd";
 const IBUS_UNIT: &str = "org.freedesktop.IBus.session.GNOME.service";
 
-fn marker(fs: &RootFs, path: &str, marker: &[u8]) -> Result<Option<bool>, CheckError> {
+pub(crate) fn marker(fs: &RootFs, path: &str, marker: &[u8]) -> Result<Option<bool>, CheckError> {
     Ok(markers(fs, path, [marker])?.map(|[present]| present))
 }
 

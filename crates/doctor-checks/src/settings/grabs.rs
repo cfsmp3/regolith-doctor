@@ -248,11 +248,12 @@ fn from_database(origin: &Origin) -> bool {
 
 /// Whether the installed regolith-inputd mirrors shortcuts.
 fn inputd_mirrors(packages: &Packages) -> bool {
+    mirrors_shortcuts(packages.inputd_version.as_ref())
+}
+
+pub(crate) fn mirrors_shortcuts(version: Option<&Version>) -> bool {
     let floor = Version::parse(INPUTD_SHORTCUTS).expect("a valid version");
-    packages
-        .inputd_version
-        .as_ref()
-        .is_some_and(|v| *v >= floor)
+    version.is_some_and(|v| *v >= floor)
 }
 
 /// The settings a session's GNOME side grabs (i3) or mirrors (sway).

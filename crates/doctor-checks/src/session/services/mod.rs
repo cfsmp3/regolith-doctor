@@ -6,7 +6,7 @@ pub(super) mod night_light;
 pub(super) mod ssh;
 
 mod pam;
-pub(super) mod units;
+pub(crate) mod units;
 
 #[cfg(test)]
 mod tests;

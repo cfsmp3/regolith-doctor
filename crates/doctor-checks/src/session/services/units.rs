@@ -1,7 +1,7 @@
 //! The target dependencies read by the session-service checks. Wants
 //! accumulate across the template and the selected drop-ins.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use doctor_core::session::{Spec, join};
 use doctor_core::{Evidence, FileKind, FsError, RootFs};
@@ -45,14 +45,14 @@ pub(super) fn session_target(spec: &Spec) -> String {
     format!("gnome-session@{}.target", spec.name)
 }
 
-pub(in crate::session) struct Resolver<'a> {
+pub(crate) struct Resolver<'a> {
     fs: &'a RootFs,
     home: Option<&'a str>,
     dirs: Vec<String>,
 }
 
 impl<'a> Resolver<'a> {
-    pub(in crate::session) fn new(fs: &'a RootFs, home: Option<&'a str>) -> Self {
+    pub(crate) fn new(fs: &'a RootFs, home: Option<&'a str>) -> Self {
         Self {
             fs,
             home,
@@ -117,20 +117,9 @@ impl<'a> Resolver<'a> {
         let target = session_target(spec);
         let mut wants = BTreeSet::new();
         self.unit_wants("gnome-session@.target", &mut wants)?;
-        let mut seen = BTreeSet::new();
-        for dir in &self.dirs {
-            let folder = join(dir, &format!("{target}.d"));
-            for name in self.fs.read_dir(&folder)? {
-                if !name.ends_with(".conf") || !seen.insert(name.clone()) {
-                    continue;
-                }
-                let path = join(&folder, &name);
-                if !units::links_to_null(self.fs, &path)? && self.fs.kind(&path)? == FileKind::File
-                {
-                    if let Some(bytes) = self.fs.read(&path)? {
-                        add_wants(&String::from_utf8_lossy(&bytes), &mut wants);
-                    }
-                }
+        for path in self.dropins(&target)? {
+            if let Some(bytes) = self.fs.read(&path)? {
+                add_wants(&String::from_utf8_lossy(&bytes), &mut wants);
             }
         }
         if wants.contains(unit) {
@@ -171,8 +160,58 @@ impl<'a> Resolver<'a> {
         Ok(system_enablement(self.fs, unit, Some(alias))?.is_some())
     }
 
-    pub(super) fn find(&self, unit: &str) -> Result<Unit, FsError> {
+    pub(crate) fn find(&self, unit: &str) -> Result<Unit, FsError> {
         units::find(self.fs, self.home, unit)
+    }
+
+    fn dropins(&self, unit: &str) -> Result<Vec<String>, FsError> {
+        let mut by_name = BTreeMap::new();
+        for dir in &self.dirs {
+            let folder = join(dir, &format!("{unit}.d"));
+            for name in self.fs.read_dir(&folder)? {
+                if name.ends_with(".conf") && !by_name.contains_key(&name) {
+                    by_name.insert(name.clone(), join(&folder, &name));
+                }
+            }
+        }
+        let mut paths = Vec::new();
+        for path in by_name.into_values() {
+            if !units::links_to_null(self.fs, &path)? && self.fs.kind(&path)? == FileKind::File {
+                paths.push(path);
+            }
+        }
+        Ok(paths)
+    }
+
+    /// The base unit and effective list with the origin of each member.
+    /// An empty directive resets the list for callers which need that rule.
+    pub(crate) fn effective_list(
+        &self,
+        unit: &str,
+        key: &str,
+    ) -> Result<(String, BTreeMap<String, Evidence>), FsError> {
+        let mut values = BTreeMap::new();
+        let (path, text) = match self.find(unit)? {
+            Unit::Absent => (join(PACKAGE_DIR, unit), String::new()),
+            Unit::Masked(path) => return Ok((path, values)),
+            Unit::Real { path, text } => (path, text),
+        };
+        read_list(&path, &text, key, &mut values);
+        for dropin in self.dropins(unit)? {
+            if let Some(text) = self.fs.read_to_string(&dropin)? {
+                read_list(&dropin, &text, key, &mut values);
+            }
+        }
+        Ok((path, values))
+    }
+
+    pub(crate) fn wants_directly(&self, target: &str, unit: &str) -> Result<bool, FsError> {
+        for dir in &self.dirs {
+            if self.wants_link(dir, target, unit)? {
+                return Ok(true);
+            }
+        }
+        Ok(self.effective_list(target, "Wants")?.1.contains_key(unit))
     }
 
     fn unit_wants(&self, unit: &str, wants: &mut BTreeSet<String>) -> Result<(), FsError> {
@@ -185,6 +224,41 @@ impl<'a> Resolver<'a> {
     fn wants_link(&self, dir: &str, target: &str, unit: &str) -> Result<bool, FsError> {
         self.fs
             .is_link(join(dir, &format!("{target}.wants/{unit}")))
+    }
+}
+
+fn read_list(path: &str, text: &str, key: &str, values: &mut BTreeMap<String, Evidence>) {
+    let mut in_unit = false;
+    let mut lines = text.lines().enumerate();
+    while let Some((index, line)) = lines.next() {
+        let line = line.trim();
+        if line.starts_with('[') && line.ends_with(']') {
+            in_unit = line == "[Unit]";
+        }
+        let Some((_, value)) = line
+            .split_once('=')
+            .filter(|(name, _)| in_unit && name.trim() == key)
+        else {
+            continue;
+        };
+        let mut value = value.trim().to_owned();
+        while value.ends_with('\\') {
+            value.pop();
+            let Some((_, next)) =
+                lines.find(|(_, line)| !line.trim_start().starts_with(['#', ';']))
+            else {
+                break;
+            };
+            value.push(' ');
+            value.push_str(next.trim());
+        }
+        if value.trim().is_empty() {
+            values.clear();
+        } else {
+            for word in units::command_words(&value) {
+                values.insert(word, Evidence::file(path).at_line(index as u32 + 1));
+            }
+        }
     }
 }
 
@@ -217,6 +291,52 @@ mod tests {
 
     const PROBE: &str = "probe.service";
     const TEMPLATE: &str = "/usr/lib/systemd/user/gnome-session@.target";
+
+    #[test]
+    fn effective_on_success_uses_the_last_unmasked_assignment_origin() {
+        let tree = TempTree::new();
+        let unit = "desktop.service";
+        let vendor = "/usr/lib/systemd/user/desktop.service.d/55-actions.conf";
+        let local = "/etc/systemd/user/desktop.service.d/55-actions.conf";
+        tree.file(
+            "/usr/lib/systemd/user/desktop.service",
+            "[Unit]\nOnSuccess=retired.target\n",
+        )
+        .file(
+            "/etc/systemd/user/desktop.service.d/20-clear.conf",
+            "[Unit]\nOnSuccess = \n",
+        )
+        .file(
+            vendor,
+            "[Unit]\nOnSuccess=cleanup.target \\\n# keep both\n session-close.target\n[Service]\nOnSuccess=ignored.target\n",
+        );
+        let fs = RootFs::new(tree.root()).unwrap();
+        let resolver = Resolver::new(&fs, None);
+        let (_, values) = resolver.effective_list(unit, "OnSuccess").unwrap();
+        assert_eq!(values.len(), 2);
+        for target in ["cleanup.target", "session-close.target"] {
+            assert_eq!(values[target], Evidence::file(vendor).at_line(2));
+        }
+        tree.file(
+            "/etc/systemd/user/desktop.service.d/90-review.conf",
+            "[Unit]\nOnSuccess=review.target \\\n# end of drop-in\n",
+        );
+        let (_, values) = resolver.effective_list(unit, "OnSuccess").unwrap();
+        assert_eq!(values.len(), 3);
+        assert!(values.contains_key("review.target"));
+
+        tree.link(local, "/dev/null");
+        let (_, values) = resolver.effective_list(unit, "OnSuccess").unwrap();
+        assert_eq!(values.len(), 1);
+        assert!(values.contains_key("review.target"));
+
+        let mask = "/etc/systemd/user/desktop.service";
+        tree.link(mask, "/dev/null");
+        assert_eq!(
+            resolver.effective_list(unit, "OnSuccess").unwrap(),
+            (mask.to_owned(), BTreeMap::new())
+        );
+    }
 
     #[test]
     fn higher_priority_templates_and_dropins_shadow_by_name() {

@@ -9,7 +9,7 @@ pub(crate) const INIT: &str = "/usr/share/regolith-compositor/init";
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(crate) struct Word {
     pub(crate) text: String,
-    raw: String,
+    pub(crate) raw: String,
 }
 
 impl Word {
@@ -25,12 +25,22 @@ impl Word {
 /// splits them at `;`, `&&`, `||`, `|` and `&`; `None` when a quote is
 /// never closed, which `sh` refuses to run. Nothing is expanded.
 pub(crate) fn simple_commands(line: &str) -> Option<Vec<Vec<Word>>> {
+    command_words(line, false)
+}
+
+/// Shell commands with comment handling.
+pub(crate) fn shell_commands(line: &str) -> Option<Vec<Vec<Word>>> {
+    command_words(line, true)
+}
+
+fn command_words(line: &str, comments: bool) -> Option<Vec<Vec<Word>>> {
     let mut commands = Vec::new();
     let mut words: Vec<Word> = Vec::new();
     let mut word: Option<Word> = None;
     let mut chars = line.chars().peekable();
     while let Some(c) = chars.next() {
         match c {
+            '#' if comments && word.is_none() => break,
             ' ' | '\t' | '\n' => words.extend(word.take()),
             ';' | '&' | '|' => {
                 if c != ';' && chars.peek() == Some(&c) {
@@ -108,7 +118,7 @@ pub(crate) fn simple_commands(line: &str) -> Option<Vec<Vec<Word>>> {
 }
 
 /// Whether a word, as written, is a `NAME=value` assignment.
-fn is_assignment(raw: &str) -> bool {
+pub(crate) fn is_assignment(raw: &str) -> bool {
     let Some((name, _)) = raw.split_once('=') else {
         return false;
     };

@@ -1786,5 +1786,5 @@ fn layout_and_tray_findings_keep_their_order() {
         .filter(|c| c.keeps_order())
         .map(|c| c.info().id.to_string())
         .collect();
-    assert_eq!(keeping, ["BAR-004", "DISP-006"]);
+    assert_eq!(keeping, ["BAR-004", "DISP-006", "EXIT-001"]);
 }
