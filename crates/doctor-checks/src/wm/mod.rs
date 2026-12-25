@@ -26,7 +26,7 @@ pub(crate) mod files;
 mod help;
 mod keys;
 mod legacy;
-mod lid;
+pub(crate) mod lid;
 mod names;
 mod rules;
 mod sway_build;

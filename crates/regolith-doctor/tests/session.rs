@@ -28,6 +28,9 @@ mod location;
 #[path = "session/login_screen.rs"]
 mod login_screen;
 
+#[path = "session/monitor_settings.rs"]
+mod monitor_settings;
+
 #[path = "session/notifications.rs"]
 mod notifications;
 

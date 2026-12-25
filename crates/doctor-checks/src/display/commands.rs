@@ -11,13 +11,34 @@
 use doctor_core::fix::Proposal;
 use doctor_core::wm::lines::{split_args, strip_quotes};
 use doctor_core::wm::{self, Config, Role, World};
-use doctor_core::{CheckError, FixClass, Session, Severity};
+use doctor_core::{CheckError, FixClass, FsError, RootFs, Session, Severity};
 
 use super::XrandrLayouts;
 use crate::desktop::{Desktop, at, finding};
 
 /// The X session start files, inside the home (KBD-003's).
 const X_START_FILES: [&str; 2] = [".xprofile", ".xsessionrc"];
+
+/// Commands beginning at the first column of the user's X startup files.
+pub(crate) fn x_start_lines(
+    fs: &RootFs,
+    home: &str,
+    mut visit: impl FnMut(&str, u32, &str),
+) -> Result<(), FsError> {
+    for name in X_START_FILES {
+        let path = format!("{home}/{name}");
+        let Some(bytes) = fs.read(&path)? else {
+            continue;
+        };
+        for (index, line) in String::from_utf8_lossy(&bytes).split('\n').enumerate() {
+            let line = line.trim_end_matches('\r');
+            if !line.starts_with([' ', '\t']) {
+                visit(&path, index as u32 + 1, line);
+            }
+        }
+    }
+    Ok(())
+}
 
 /// The xrandr options that, with `--output`, change the layout.
 const LAYOUT_OPTIONS: [&str; 14] = [
@@ -229,21 +250,11 @@ pub(super) fn xrandr(desktop: &mut Desktop<'_>) -> Result<Vec<Proposal>, CheckEr
         if session != Session::I3 {
             continue;
         }
-        for name in X_START_FILES {
-            let path = format!("{home}/{name}");
-            let Some(bytes) = fs.read(&path)? else {
-                continue;
-            };
-            for (index, line) in String::from_utf8_lossy(&bytes).split('\n').enumerate() {
-                let line = line.trim_end_matches('\r');
-                if line.starts_with([' ', '\t']) {
-                    continue;
-                }
-                if let Some(kind) = judge(&words(line), &home) {
-                    push(kind, line, &path, index as u32 + 1, false);
-                }
+        x_start_lines(fs, &home, |path, index, line| {
+            if let Some(kind) = judge(&words(line), &home) {
+                push(kind, line, path, index, false);
             }
-        }
+        })?;
     }
     Ok(out)
 }

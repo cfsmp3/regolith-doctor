@@ -569,6 +569,21 @@ pub fn rpm_header(entries: &[(u32, u32, usize, Vec<u8>)]) -> Vec<u8> {
     out
 }
 
+/// A SQLite database holding one named table, with consecutive row IDs.
+///
+/// # Panics
+/// When there are no rows or a row is too large for a 4096-byte page.
+pub fn sqlite_table(name: &str, rows: Vec<Vec<crate::sqlite::Value>>) -> Vec<u8> {
+    let mut builder = crate::sqlite::tests::Builder::new(4096);
+    let rows: Vec<_> = rows
+        .into_iter()
+        .enumerate()
+        .map(|(index, row)| (index as i64 + 1, row))
+        .collect();
+    let root = builder.table(&rows, 1);
+    builder.finish(&[(name, root)])
+}
+
 /// An `rpmdb.sqlite` holding the packages, in order.
 pub fn rpm_database(packages: &[Rpm]) -> Vec<u8> {
     rpm_database_of_headers(&packages.iter().map(Rpm::header).collect::<Vec<_>>())

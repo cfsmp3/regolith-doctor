@@ -292,10 +292,7 @@ impl<'a> Desktop<'a> {
 
     /// `~/` at the start of a path expanded to the home.
     pub(crate) fn expand_home(&self, path: &str) -> String {
-        match (path.strip_prefix("~/"), self.home()) {
-            (Some(rest), Some(home)) => format!("{home}/{rest}"),
-            _ => path.to_owned(),
-        }
+        expand_home(self.home(), path)
     }
 
     /// Whether a path inside the root lies in the home.
@@ -307,6 +304,14 @@ impl<'a> Desktop<'a> {
     }
 }
 
+/// Expand a leading `~/` when the home directory is known.
+pub(crate) fn expand_home(home: Option<&str>, path: &str) -> String {
+    match (path.strip_prefix("~/"), home) {
+        (Some(rest), Some(home)) => format!("{home}/{rest}"),
+        _ => path.to_owned(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
@@ -315,6 +320,20 @@ mod tests {
     use doctor_core::{Context, RootFs};
 
     use super::*;
+
+    #[test]
+    fn only_a_leading_home_prefix_is_expanded() {
+        assert_eq!(expand_home(Some("/home/u"), "~/screen"), "/home/u/screen");
+        assert_eq!(expand_home(None, "~/screen"), "~/screen");
+        assert_eq!(
+            expand_home(Some("/home/u"), "~another/screen"),
+            "~another/screen"
+        );
+        assert_eq!(
+            expand_home(Some("/home/u"), "/tmp/~/screen"),
+            "/tmp/~/screen"
+        );
+    }
 
     /// A tree with an installed `bar` that depends on `a | b`, `c` and `a`,
     /// of which only `c` is installed; `bar` ships `/usr/bin/bar`, which

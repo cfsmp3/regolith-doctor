@@ -1,5 +1,22 @@
 use super::*;
 
+#[test]
+fn only_monitor_checks_collect_color_profile_parameters() {
+    for text in [
+        "color_profile srgb scale 2",
+        "color_profile icc /home/u/studio-color.icc scale 2",
+    ] {
+        let words: Vec<_> = text.split_whitespace().map(str::to_owned).collect();
+        assert_eq!(
+            monitor_parameters(&words),
+            [Parameter::ColorProfile, Parameter::Scale]
+        );
+        let mut display = Vec::new();
+        sway_parameters(&words, &mut display);
+        assert_eq!(display, [Parameter::Scale]);
+    }
+}
+
 use doctor_core::testutil::TempTree;
 use doctor_core::{Check, Context};
 

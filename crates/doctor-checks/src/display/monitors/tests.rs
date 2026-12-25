@@ -5,6 +5,86 @@ use doctor_core::{Check, Context, RootFs};
 
 const HOME: &str = "/srv/u";
 
+#[test]
+fn user_monitors_reads_logical_and_disabled_panels_from_the_session_home() {
+    let tree = TempTree::new();
+    let fs = RootFs::new(tree.root()).unwrap();
+    let mut cx = Context::new(fs);
+    let inspect = |cx: &Context| {
+        let inputs = Inputs::read(cx).unwrap();
+        let model = SessionModel::build(
+            &inputs,
+            doctor_core::session::Spec::of(Session::I3).unwrap(),
+        )
+        .unwrap();
+        user_monitors(&inputs, &model).unwrap()
+    };
+    let path = "/home/u/.config/monitors.xml";
+    let logical = lm(0, 0, "", true, FHD).replace("<connector>C0x0", "<connector>eDP-41");
+    let second = lm(1920, 0, "", false, FHD);
+    let disabled = "<disabled><monitorspec><connector>DSI-42</connector><vendor>V</vendor><product>P</product><serial>S</serial></monitorspec></disabled>";
+    let valid = doc("physical", &[logical, second])
+        .replace("</configuration>", &format!("{disabled}\n</configuration>"));
+    tree.file(path, &valid);
+    let no_home = inspect(&cx);
+    assert!(no_home.panels.is_empty() && no_home.primary.is_none());
+    cx.home = Some("/home/u".into());
+    let saved = inspect(&cx);
+    assert_eq!(saved.primary, Some(Evidence::file(path).at_line(3)));
+    assert_eq!(
+        saved.panels,
+        [at(path, Some(3), "eDP-41"), at(path, Some(4), "DSI-42")]
+    );
+    let duplicate = valid.replace("DSI-42", "eDP-41");
+    tree.file(path, &duplicate);
+    let saved = inspect(&cx);
+    assert!(saved.primary.is_none());
+    assert_eq!(saved.panels.len(), 2);
+    assert_eq!(refusal(&duplicate, Rules::V358), None);
+    let different_serial = duplicate.replace(
+        "<disabled><monitorspec><connector>eDP-41</connector><vendor>V</vendor><product>P</product><serial>S",
+        "<disabled><monitorspec><connector>eDP-41</connector><vendor>V</vendor><product>P</product><serial>Other",
+    );
+    tree.file(path, different_serial);
+    assert_eq!(inspect(&cx).primary, Some(Evidence::file(path).at_line(3)));
+}
+
+#[test]
+fn monitors_file_reader_ignores_link_loops_and_invalid_utf8() {
+    let tree = TempTree::new();
+    tree.link("/loop.xml", "/loop.xml")
+        .file("/invalid.xml", b"\xff");
+    let fs = RootFs::new(tree.root()).unwrap();
+    assert!(matches!(
+        fs.kind("/loop.xml"),
+        Err(FsError::TooManyLinks(_))
+    ));
+    assert_eq!(file_text(&fs, "/loop.xml").unwrap(), None);
+    assert_eq!(file_text(&fs, "/invalid.xml").unwrap(), None);
+    assert_eq!(file_text(&fs, "/absent.xml").unwrap(), None);
+}
+
+#[test]
+fn monitors_file_reader_skips_a_file_it_cannot_open() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tree = TempTree::new();
+    tree.file("/protected.xml", "<monitors version=\"2\"/>");
+    std::fs::set_permissions(
+        tree.path("/protected.xml"),
+        std::fs::Permissions::from_mode(0o0),
+    )
+    .unwrap();
+    let fs = RootFs::new(tree.root()).unwrap();
+    assert_eq!(fs.kind("/protected.xml").unwrap(), FileKind::File);
+    match fs.read("/protected.xml") {
+        Err(FsError::Io { .. }) => assert_eq!(file_text(&fs, "/protected.xml").unwrap(), None),
+        // A privileged test runner can still open the file.
+        Ok(Some(_)) => assert!(file_text(&fs, "/protected.xml").unwrap().is_some()),
+        other => panic!("{other:?}"),
+    }
+}
+
 fn lm(x: i32, y: i32, scale: &str, primary: bool, size: (i32, i32)) -> String {
     let primary = if primary {
         "<primary>yes</primary>"
