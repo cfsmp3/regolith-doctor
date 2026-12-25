@@ -7,12 +7,13 @@ use doctor_core::dpkg;
 use doctor_core::session::{Inputs, X11Startup, desktop, join, shell};
 use doctor_core::{Context, Evidence, FileKind, FsError, Session, Stat};
 
-use super::shell::{FEDORA_XSESSION, Kind, Start, scan_start};
+use super::console::{Console, xinit_package};
+use super::shell::{DEBIAN_XSESSION, FEDORA_XSESSION, Kind, Start, scan_start};
 
 const OPTIONS: &str = "/etc/X11/Xsession.options";
 const FEDORA_XRDP_SCRIPT: &str = "/usr/libexec/xrdp/startwm.sh";
 const XS_SESSIONS: &str = "/usr/share/xsessions";
-const XCLIENTS: &str = "/etc/X11/xinit/Xclients";
+pub(super) const XCLIENTS: &str = "/etc/X11/xinit/Xclients";
 const DESKTOP: &str = "/etc/sysconfig/desktop";
 const BUILTIN: &[u8] = b"Use builtin session management (rather than the systemd based one)";
 
@@ -107,11 +108,13 @@ pub(super) struct Model {
     pub configured_vnc: Option<ConfiguredSession>,
     pub startx: Route,
     pub markers: Markers,
+    pub console: Console,
 }
 
 impl Model {
     pub(super) fn read(cx: &Context) -> Result<Self, FsError> {
         let inputs = Inputs::read(cx)?;
+        let console = Console::read(&inputs)?;
         let mut router = Router {
             inputs: &inputs,
             starts: BTreeMap::new(),
@@ -133,6 +136,7 @@ impl Model {
             configured_vnc,
             startx,
             markers,
+            console,
         })
     }
 
@@ -407,11 +411,11 @@ impl Router<'_> {
         let Some(family) = self.inputs.x11_family else {
             return Ok(Route::default());
         };
-        let (package, files): (_, &[_]) = match family {
-            X11Startup::Xsession => ("xinit", &[".xinitrc"]),
-            X11Startup::Xinit => ("xorg-x11-xinit", &[".xinitrc", ".Xclients"]),
+        let files: &[_] = match family {
+            X11Startup::Xsession => &[".xinitrc"],
+            X11Startup::Xinit => &[".xinitrc", ".Xclients"],
         };
-        if !self.inputs.is_installed(package) {
+        if !self.inputs.is_installed(xinit_package(family)) {
             return Ok(Route::default());
         }
         for name in files {
@@ -479,7 +483,7 @@ impl Router<'_> {
         Ok((Route::default(), None))
     }
 
-    fn unknown_vnc(&self, family: X11Startup, name: &str) -> Result<Option<Route>, FsError> {
+    fn unknown_vnc(&mut self, family: X11Startup, name: &str) -> Result<Option<Route>, FsError> {
         if family == X11Startup::Xsession {
             if name_component(name) {
                 let path = join("/usr/bin", name);
@@ -488,6 +492,17 @@ impl Router<'_> {
                         Some(Start::program(self.inputs, path, &[])?),
                         false,
                     )));
+                }
+                // Xsession finds no program for a single word and falls
+                // back to its default target. A value of more words is not
+                // judged.
+                if !name.contains(char::is_whitespace) {
+                    let mut target = self.xsession(family)?;
+                    if target.outcome().is_none() {
+                        target.label = Some(DEBIAN_XSESSION.to_owned());
+                        target.trace.push(Evidence::file(DEBIAN_XSESSION));
+                    }
+                    return Ok(Some(target));
                 }
             }
             return Ok(None);

@@ -1,7 +1,7 @@
 //! The programs the doctor may start besides the journal reader, and how
 //! it starts them.
 //!
-//! Exactly six programs, each in a fixed shape:
+//! Exactly seven programs, each in a fixed shape:
 //!
 //! | Program | Arguments | Environment |
 //! |---|---|---|
@@ -9,6 +9,7 @@
 //! | `/usr/bin/sway` | `-C -d -c <root configuration or its copy>` | `HOME`, `XDG_RUNTIME_DIR=<private dir>`, `WLR_BACKENDS=headless`, `WLR_RENDERER=pixman` |
 //! | `/usr/bin/bash` | `-n <file>` | none |
 //! | `/usr/bin/dash` | `-n <file>` | none |
+//! | `/usr/bin/zsh` | `-n <file>` | none |
 //! | `/usr/bin/fc-match` | `[-f <format>] <pattern>` | `HOME`, `XDG_CACHE_HOME=<private dir>` |
 //! | the sway bar's i3status-rs | `--version`, or `--doctor --doctor-skip-live --noicons --font=<font> <configuration>` | `HOME`, `PATH=/usr/bin:/bin`, `XDG_CACHE_HOME=<private dir>` |
 //!
@@ -58,6 +59,8 @@ pub enum Program {
     Bash,
     /// dash, only to parse a file.
     Dash,
+    /// zsh, only to parse a file.
+    Zsh,
     /// fontconfig's matcher.
     FcMatch,
 }
@@ -70,6 +73,7 @@ impl Program {
             Program::Sway => "/usr/bin/sway",
             Program::Bash => "/usr/bin/bash",
             Program::Dash => "/usr/bin/dash",
+            Program::Zsh => "/usr/bin/zsh",
             Program::FcMatch => "/usr/bin/fc-match",
         }
     }
@@ -191,9 +195,13 @@ pub fn sway_check(config: Input<'_>, home: Option<&str>) -> Result<Output, RunEr
     )
 }
 
-/// `bash -n <file>` or `dash -n <file>`, with an empty environment.
+/// `bash -n <file>`, `dash -n <file>` or `zsh -n <file>`, with an empty
+/// environment.
 pub fn parse_shell(shell: Program, file: &str) -> Result<Output, RunError> {
-    debug_assert!(matches!(shell, Program::Bash | Program::Dash));
+    debug_assert!(matches!(
+        shell,
+        Program::Bash | Program::Dash | Program::Zsh
+    ));
     run(shell, &["-n", file], &|_, _| {})
 }
 
@@ -694,11 +702,12 @@ echo "stderr of $0" >&2"#,
     }
 
     #[test]
-    fn the_five_programs_have_fixed_paths() {
+    fn desktop_and_shell_programs_have_fixed_paths() {
         assert_eq!(Program::I3.path(), "/usr/bin/i3");
         assert_eq!(Program::Sway.path(), "/usr/bin/sway");
         assert_eq!(Program::Bash.path(), "/usr/bin/bash");
         assert_eq!(Program::Dash.path(), "/usr/bin/dash");
+        assert_eq!(Program::Zsh.path(), "/usr/bin/zsh");
         assert_eq!(Program::FcMatch.path(), "/usr/bin/fc-match");
     }
 
@@ -811,7 +820,7 @@ echo "stderr of $0" >&2"#,
     #[test]
     fn shells_parse_with_an_empty_environment_and_fc_match_gets_its_cache() {
         let tree = crate::testutil::TempTree::new();
-        for shell in [Program::Bash, Program::Dash] {
+        for shell in [Program::Bash, Program::Dash, Program::Zsh] {
             stand_in(&tree, shell);
             let output = parse_shell(shell, "/etc/profile").unwrap();
             let stdout = text(&output.stdout);
