@@ -8,6 +8,36 @@ const I3_FILE: &str = "/srv/u/.config/regolith3/i3/config.d/90_layout";
 const SWAY_FILE: &str = "/srv/u/.config/regolith3/sway/config.d/90_layout";
 const COMMON: &str = "/srv/u/.config/regolith3/common-wm/config.d/90_layout";
 
+#[test]
+fn x_start_files_visit_first_column_lines_with_original_positions() {
+    let tree = TempTree::new();
+    let xprofile = "/home/u/.xprofile";
+    let xsessionrc = "/home/u/.xsessionrc";
+    tree.file(
+        xprofile,
+        " xrandr --auto\r\nxrandr --fb 2880x1800\r\n\txrandr --auto",
+    );
+    let fs = RootFs::new(tree.root()).unwrap();
+    let lines = || {
+        let mut seen = Vec::new();
+        x_start_lines(&fs, "/home/u", |path, line, text| {
+            seen.push((path.to_owned(), line, text.to_owned()));
+        })
+        .unwrap();
+        seen
+    };
+    let first = (xprofile.to_owned(), 2, "xrandr --fb 2880x1800".to_owned());
+    assert_eq!(lines(), std::slice::from_ref(&first));
+    tree.file(xsessionrc, "autorandr --change");
+    assert_eq!(
+        lines(),
+        [
+            first,
+            (xsessionrc.to_owned(), 1, "autorandr --change".to_owned())
+        ]
+    );
+}
+
 fn judged(line: &str) -> Option<Kind> {
     judge(&words(line), HOME)
 }

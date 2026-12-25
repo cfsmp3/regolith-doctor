@@ -14,9 +14,9 @@ use doctor_core::installed::PackageSystem;
 use doctor_core::kanshi::KanshiVersion;
 use doctor_core::markup::{self, Element, Node};
 use doctor_core::session::env::Scope;
-use doctor_core::session::{DEFAULT_CONFIG_DIRS, Inputs, join};
+use doctor_core::session::{DEFAULT_CONFIG_DIRS, Inputs, SessionModel, join};
 use doctor_core::version::Version;
-use doctor_core::{CheckError, FileKind, FixClass, FsError, Session, Severity};
+use doctor_core::{CheckError, Evidence, FileKind, FixClass, FsError, RootFs, Session, Severity};
 
 use super::MonitorsRefused;
 use super::layouts::{config_home, session_model};
@@ -66,12 +66,25 @@ enum Mode {
 }
 
 /// A monitor's identity, as `<monitorspec>` or `<disabled>` gives it.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default)]
 struct Spec {
     connector: String,
+    connector_line: u32,
     vendor: String,
     product: String,
     serial: String,
+}
+
+impl Spec {
+    fn same_monitor(&self, other: &Self) -> bool {
+        (&self.connector, &self.vendor, &self.product, &self.serial)
+            == (
+                &other.connector,
+                &other.vendor,
+                &other.product,
+                &other.serial,
+            )
+    }
 }
 
 /// One `<monitor>`: its identity and mode size.
@@ -90,6 +103,7 @@ struct Logical {
     y: i32,
     scale: f32,
     primary: bool,
+    primary_line: u32,
     rotated: bool,
     monitors: Vec<Monitor>,
 }
@@ -215,7 +229,10 @@ fn spec(element: &Element) -> Result<Spec, Stop> {
     let mut spec = Spec::default();
     for child in element.elements() {
         let field = match child.name.as_str() {
-            "connector" => &mut spec.connector,
+            "connector" => {
+                spec.connector_line = child.line;
+                &mut spec.connector
+            }
             "vendor" => &mut spec.vendor,
             "product" => &mut spec.product,
             "serial" => &mut spec.serial,
@@ -274,6 +291,7 @@ fn logical(element: &Element) -> Result<Logical, Stop> {
         y: 0,
         scale: 0.0,
         primary: false,
+        primary_line: 0,
         rotated: false,
         monitors: Vec::new(),
     };
@@ -292,7 +310,12 @@ fn logical(element: &Element) -> Result<Logical, Stop> {
                     lm.scale = value;
                 }
             }
-            "primary" => lm.primary = boolean(child)?.unwrap_or(lm.primary),
+            "primary" => {
+                if let Some(primary) = boolean(child)? {
+                    lm.primary = primary;
+                    lm.primary_line = child.line;
+                }
+            }
             "presentation" => {
                 boolean(child)?;
             }
@@ -478,7 +501,7 @@ fn disabled_assigned(config: &Configuration) -> Judged {
         config
             .logical
             .iter()
-            .any(|lm| lm.monitors.iter().any(|m| &m.spec == spec))
+            .any(|lm| lm.monitors.iter().any(|m| m.spec.same_monitor(spec)))
     };
     if config.disabled.iter().any(enabled) {
         Err(Stop::Unmodelled)
@@ -539,8 +562,8 @@ fn verify_352(config: &Configuration) -> Judged {
     Ok(())
 }
 
-/// Reads and verifies one `<configuration>`.
-fn configuration(element: &Element, rules: Rules) -> Judged {
+/// Reads one `<configuration>`.
+fn configuration(element: &Element, rules: Rules) -> Result<Configuration, Stop> {
     only_elements(element)?;
     let mut config = Configuration {
         line: element.line,
@@ -582,13 +605,17 @@ fn configuration(element: &Element, rules: Rules) -> Judged {
             _ => {}
         }
     }
+    Ok(config)
+}
+
+fn verify(config: &Configuration, rules: Rules) -> Judged {
     match rules {
-        Rules::V352 => verify_352(&config),
+        Rules::V352 => verify_352(config),
         Rules::V358 => match config.mode {
-            Some(mode) => verify_358(&config, mode),
+            Some(mode) => verify_358(config, mode),
             None => match (
-                verify_358(&config, Mode::Physical),
-                verify_358(&config, Mode::Logical),
+                verify_358(config, Mode::Physical),
+                verify_358(config, Mode::Logical),
             ) {
                 (Ok(()), _) | (_, Ok(())) => Ok(()),
                 (Err(Stop::Refused(_, physical)), Err(Stop::Refused(_, logical))) => {
@@ -609,13 +636,13 @@ fn configuration(element: &Element, rules: Rules) -> Judged {
 /// line and reason of the first refusal, when it is a modelled one.
 pub(super) fn judge(text: &str, rules: Rules) -> Option<(u32, String)> {
     let root = markup::parse(text).ok()?;
-    match read(&root, rules) {
+    match read(&root, rules, |_, _| {}) {
         Err(Stop::Refused(line, reason)) => Some((line, reason)),
         _ => None,
     }
 }
 
-fn read(root: &Element, rules: Rules) -> Judged {
+fn read(root: &Element, rules: Rules, mut visit: impl FnMut(&Configuration, bool)) -> Judged {
     if root.name != "monitors" {
         return Err(Stop::Refused(
             root.line,
@@ -643,12 +670,81 @@ fn read(root: &Element, rules: Rules) -> Judged {
     only_elements(root)?;
     for child in root.elements() {
         if child.name == "configuration" {
-            configuration(child, rules)?;
+            let config = configuration(child, rules)?;
+            let verified = verify(&config, rules);
+            visit(&config, verified.is_ok());
+            verified?;
         }
         // `<policy>` and `<stores>` are outside the model; anything else
         // is skipped.
     }
     Ok(())
+}
+
+/// The user's saved X11 monitor configuration, for the monitor checks.
+#[derive(Default)]
+pub(crate) struct UserMonitors {
+    pub panels: Vec<Evidence>,
+    pub primary: Option<Evidence>,
+}
+
+pub(crate) fn user_monitors(
+    inputs: &Inputs,
+    model: &SessionModel,
+) -> Result<UserMonitors, FsError> {
+    let mut saved = UserMonitors::default();
+    let Some(dir) = config_home(model, Scope::Session, inputs.home.as_deref()) else {
+        return Ok(saved);
+    };
+    let path = join(&dir, "monitors.xml");
+    let Some(text) = file_text(&inputs.fs, &path)? else {
+        return Ok(saved);
+    };
+    let Ok(root) = markup::parse(&text) else {
+        return Ok(saved);
+    };
+    let rules = rules_of(
+        inputs.installed.get("gnome-flashback").map(String::as_str),
+        inputs.system,
+    );
+    let result = read(&root, rules, |config, valid| {
+        if valid && saved.primary.is_none() && config.logical.len() >= 2 {
+            saved.primary = config
+                .logical
+                .iter()
+                .find(|logical| logical.primary)
+                .map(|logical| Evidence::file(&path).at_line(logical.primary_line));
+        }
+        for spec in config
+            .logical
+            .iter()
+            .flat_map(|logical| logical.monitors.iter().map(|m| &m.spec))
+            .chain(&config.disabled)
+        {
+            if crate::wm::lid::built_in_panel(&spec.connector) {
+                saved
+                    .panels
+                    .push(at(&path, Some(spec.connector_line), &spec.connector));
+            }
+        }
+    });
+    if result.is_err() {
+        saved.primary = None;
+    }
+    Ok(saved)
+}
+
+fn file_text(fs: &RootFs, path: &str) -> Result<Option<String>, FsError> {
+    match fs.kind(path) {
+        Ok(FileKind::File) => {}
+        Ok(_) | Err(FsError::TooManyLinks(_)) => return Ok(None),
+        Err(e) => return Err(e),
+    }
+    match fs.read(path) {
+        Ok(Some(bytes)) => Ok(String::from_utf8(bytes).ok()),
+        Ok(None) | Err(FsError::Io { .. }) => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 /// The rule set of the installed gnome-flashback: 3.52 for an upstream
@@ -712,19 +808,7 @@ pub(super) fn refused(desktop: &mut Desktop<'_>) -> Result<Vec<Proposal>, CheckE
             continue;
         }
         judged.push(path.clone());
-        match fs.kind(&path) {
-            Ok(FileKind::File) => {}
-            Ok(_) | Err(FsError::TooManyLinks(_)) => continue,
-            Err(e) => return Err(e.into()),
-        }
-        let bytes = match fs.read(&path) {
-            Ok(Some(bytes)) => bytes,
-            Ok(None) => continue,
-            Err(FsError::Io { .. }) => continue,
-            Err(e) => return Err(e.into()),
-        };
-        // GLib's markup parser refuses a file that is not UTF-8.
-        let Ok(text) = String::from_utf8(bytes) else {
+        let Some(text) = file_text(fs, &path)? else {
             continue;
         };
         let Some((line, reason)) = judge(&text, rules) else {

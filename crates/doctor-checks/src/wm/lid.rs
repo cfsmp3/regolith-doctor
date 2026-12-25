@@ -32,6 +32,11 @@ const SUSPEND_WORDS: [&str; 4] = [
 /// Built-in panel names that differ between machines.
 const PANEL_PREFIXES: [&str; 3] = ["eDP-", "LVDS-", "DSI-"];
 
+/// Whether a connector name has a built-in panel prefix.
+pub(crate) fn built_in_panel(name: &str) -> bool {
+    PANEL_PREFIXES.iter().any(|prefix| name.starts_with(prefix))
+}
+
 /// Whether a lid-close command suspends or hands the lid to the
 /// clamshell script.
 fn suspends(command: &str) -> bool {

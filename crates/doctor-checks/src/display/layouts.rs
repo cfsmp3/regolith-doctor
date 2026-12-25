@@ -385,13 +385,14 @@ pub(super) fn shadowed(desktop: &mut Desktop<'_>) -> Result<Vec<Proposal>, Check
 
 /// A layout parameter, as both sway and kanshi name it in messages.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Parameter {
+pub(crate) enum Parameter {
     Mode,
     Position,
     Scale,
     Transform,
     AdaptiveSync,
     OnOff,
+    ColorProfile,
 }
 
 impl Parameter {
@@ -403,6 +404,7 @@ impl Parameter {
             Parameter::Transform => "transform",
             Parameter::AdaptiveSync => "adaptive_sync",
             Parameter::OnOff => "on/off",
+            Parameter::ColorProfile => "color_profile",
         }
     }
 
@@ -447,6 +449,10 @@ fn sets(output: &ProfileOutput) -> Vec<Parameter> {
 /// The parameters sway output subcommands set, in order, each once: the
 /// words after `output NAME`, or the lines of its block.
 fn sway_parameters(words: &[String], found: &mut Vec<Parameter>) {
+    parse_sway_parameters(words, found, false);
+}
+
+fn parse_sway_parameters(words: &[String], found: &mut Vec<Parameter>, monitor: bool) {
     let mut add = |parameter: Parameter| {
         if !found.contains(&parameter) {
             found.push(parameter);
@@ -457,6 +463,10 @@ fn sway_parameters(words: &[String], found: &mut Vec<Parameter>) {
         let word = words[i].to_ascii_lowercase();
         let rest = &words[i + 1..];
         let taken = match word.as_str() {
+            "color_profile" if monitor => {
+                add(Parameter::ColorProfile);
+                1 + usize::from(rest.first().is_some_and(|w| w == "icc"))
+            }
             "mode" | "resolution" | "res" => {
                 add(Parameter::Mode);
                 let custom = usize::from(rest.first().is_some_and(|w| w == "--custom"));
@@ -503,6 +513,13 @@ fn sway_parameters(words: &[String], found: &mut Vec<Parameter>) {
         };
         i += 1 + taken;
     }
+}
+
+/// The monitor parameters set by a sway output statement or its block line.
+pub(crate) fn monitor_parameters(words: &[String]) -> Vec<Parameter> {
+    let mut found = Vec::new();
+    parse_sway_parameters(words, &mut found, true);
+    found
 }
 
 /// A user `output NAME …` line of the sway session, with the parameters

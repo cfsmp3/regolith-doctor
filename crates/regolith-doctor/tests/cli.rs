@@ -217,6 +217,11 @@ fn clean_system_exits_zero_with_an_empty_report() {
             "LOOK-005",
             "LOOK-006",
             "LOOK-007",
+            "MON-001",
+            "MON-002",
+            "MON-003",
+            "MON-004",
+            "MON-005",
             "NOTIF-001",
             "NOTIF-002",
             "NOTIF-003",
@@ -360,7 +365,7 @@ fn text_output_names_the_check_and_the_file() {
     assert!(text.contains("ENV-001 error [i3, sway]:"), "{text}");
     assert!(text.contains("at /proc/sys/kernel/arch"), "{text}");
     assert!(
-        text.contains("199 checks run: 1 error, 0 warnings, 0 info"),
+        text.contains("204 checks run: 1 error, 0 warnings, 0 info"),
         "{text}"
     );
 }
@@ -400,16 +405,82 @@ fn apt_checks_can_be_selected_by_id_and_session() {
     assert_eq!(json["checks"], serde_json::json!(["APT-001", "APT-010"]));
     // Sway-only checks: SES-003, SES-017, PWR-001, PWR-007, PWR-010, DISP-001,
     // DISP-007 through DISP-010, BAR-006, BAR-007, INPUT-002, KBD-008,
-    // KBD-010, EXIT-002, PORT-005, XWL-001, XWL-002, XWL-004 and CFG-021 through CFG-024.
+    // KBD-010, EXIT-002, MON-002, PORT-005, XWL-001, XWL-002, XWL-004 and CFG-021 through CFG-024.
     // i3-only checks: COMP-001, COMP-003, COMP-004, INPUT-001, INPUT-003,
     // BAR-001, CAP-004, DISP-005, DISP-011, CFG-003 and KBD-007.
-    // CAP-001 to CAP-003, DISP-012 and XWL-003 run in both.
+    // CAP-001 to CAP-003, DISP-012, MON-001, MON-003 through MON-005 and XWL-003 run in both.
     // LOOK-006 concerns GNOME.
     // All five AUD checks concern both sessions.
-    for (session, count) in [("i3", 168), ("sway", 186)] {
+    for (session, count) in [("i3", 172), ("sway", 191)] {
         let out = doctor(&["--json", "check", "--root", root, "--session", session]);
         let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
         assert_eq!(json["checks"].as_array().unwrap().len(), count, "{session}");
+    }
+}
+
+#[test]
+fn monitor_checks_are_selectable_and_explained() {
+    let ids = ["MON-001", "MON-002", "MON-003", "MON-004", "MON-005"];
+    let root = fixture("ubuntu-noble");
+    let root = root.to_str().unwrap();
+    for session in ["i3", "sway"] {
+        let expected: Vec<_> = ids
+            .into_iter()
+            .filter(|id| session == "sway" || *id != "MON-002")
+            .collect();
+        let out = doctor(&[
+            "--json",
+            "check",
+            "--root",
+            root,
+            "--session",
+            session,
+            "--area",
+            "mon",
+        ]);
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(report["checks"], serde_json::json!(expected));
+        assert_eq!(report["findings"], serde_json::json!([]));
+
+        for id in ids {
+            let out = doctor(&[
+                "--json",
+                "check",
+                "--root",
+                root,
+                "--session",
+                session,
+                "--id",
+                id,
+            ]);
+            assert_eq!(out.status.code(), Some(0), "{out:?}");
+            let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+            let selected: Vec<_> = expected
+                .iter()
+                .copied()
+                .filter(|check| *check == id)
+                .collect();
+            assert_eq!(
+                report["checks"],
+                serde_json::json!(selected),
+                "{session} {id}"
+            );
+            assert_eq!(report["findings"], serde_json::json!([]));
+        }
+    }
+    for id in ids {
+        let out = doctor(&["explain", id]);
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        let check_doc = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../docs/checks")
+            .join(format!("{id}.md"));
+        assert_eq!(out.stdout, std::fs::read(check_doc).unwrap(), "{id}");
+        let out = doctor(&["--json", "explain", id]);
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(doc["id"], id);
+        assert_eq!(doc["implemented"], true);
     }
 }
 
@@ -828,7 +899,7 @@ fn link_loops_fail_only_the_checks_that_need_the_file() {
             "START-006"
         ]
     );
-    assert_eq!(json["checks"].as_array().unwrap().len(), 199);
+    assert_eq!(json["checks"].as_array().unwrap().len(), 204);
     assert_eq!(json["findings"][0]["id"], "APT-002");
 }
 

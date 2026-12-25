@@ -38,14 +38,15 @@
 //! DISP-012 ([`commands`]: xrandr layout commands). All five are
 //! report-only.
 
-mod commands;
-mod layouts;
-mod monitors;
+pub(crate) mod commands;
+pub(crate) mod layouts;
+pub(crate) mod monitors;
 
 use doctor_core::dpkg::filter::has_wildcard;
 use doctor_core::fix::{Edit, FileEdit, Proposal, Repair};
-use doctor_core::installed::PackageSystem;
+use doctor_core::installed::{InstalledSet, PackageSystem};
 use doctor_core::kanshi::{Form, Kanshi, KanshiVersion, Reading, displayd_form, quote_words};
+use doctor_core::resources::Resources;
 use doctor_core::{CheckError, FileKind, FixClass, FsError, RootFs, Session, Severity};
 
 use crate::desktop::{Desktop, at, desktop_checks, finding};
@@ -97,7 +98,10 @@ impl InstalledKanshi {
     /// The installed `kanshi` package of `desktop`'s package database.
     pub(crate) fn of(desktop: &Desktop<'_>) -> Result<InstalledKanshi, CheckError> {
         let system = PackageSystem::of(&desktop.cx.fs)?;
-        let set = desktop.set()?;
+        Ok(Self::in_set(system, &desktop.set()?))
+    }
+
+    pub(crate) fn in_set(system: PackageSystem, set: &InstalledSet<'_>) -> Self {
         let recorded = set
             .packages()
             .iter()
@@ -107,7 +111,7 @@ impl InstalledKanshi {
             PackageSystem::Dpkg => KanshiVersion::from_debian(version),
             PackageSystem::Rpm => KanshiVersion::from_rpm(version),
         });
-        Ok(InstalledKanshi { recorded, level })
+        InstalledKanshi { recorded, level }
     }
 
     /// How the installed kanshi reads: its line (1.9 when unknown) and the
@@ -149,19 +153,14 @@ impl Setup {
             return Ok(None);
         }
         let config = format!("{home}/{CONFIG}");
-        let default_folder = format!("{home}/{PROFILE_FOLDER}");
-        let folder = normalize(
-            &desktop.expand_home(
-                desktop
-                    .resources(Session::Sway)
-                    .value_or("kanshi.path", &default_folder),
-            ),
-        );
-        let generated = match desktop.cx.fs.read(&config) {
-            Ok(Some(bytes)) if displayd => {
-                displayd_form(&bytes, format!("{folder}/profiles").as_bytes())
-            }
-            _ => None,
+        let (folder, default_folder) =
+            kanshi_folders(&home, desktop.resources(Session::Sway), |path| {
+                desktop.expand_home(path)
+            });
+        let generated = if displayd {
+            generated_kanshi_config(&desktop.cx.fs, &config, &folder)
+        } else {
+            None
         };
         Ok(Some(Setup {
             installed: InstalledKanshi::of(desktop)?,
@@ -194,6 +193,23 @@ impl Setup {
         let (version, shown) = self.installed.reading();
         self.read(fs, version, &shown)
     }
+}
+
+/// The selected and default profile folders of Regolith's kanshi unit.
+pub(crate) fn kanshi_folders(
+    home: &str,
+    resources: &Resources,
+    expand: impl FnOnce(&str) -> String,
+) -> (String, String) {
+    let default = format!("{home}/{PROFILE_FOLDER}");
+    let configured = resources.value_or("kanshi.path", &default);
+    (normalize(&expand(configured)), default)
+}
+
+/// Recognize the include line displayd generated for this folder.
+pub(crate) fn generated_kanshi_config(fs: &RootFs, config: &str, folder: &str) -> Option<Form> {
+    let bytes = fs.read(config).ok()??;
+    displayd_form(&bytes, format!("{folder}/profiles").as_bytes())
 }
 
 /// A path with `.` and `..` components and repeated slashes removed.
@@ -445,6 +461,78 @@ mod tests {
 
     const HOME: &str = "/home/user";
     const KANSHI: &str = "/home/user/.config/regolith3/kanshi";
+
+    #[test]
+    fn generated_include_uses_the_resolved_kanshi_profile_directory() {
+        let tree = TempTree::new();
+        let home = "/home/u";
+        let default = "/home/u/.config/regolith3/kanshi";
+        let config = "/home/u/.config/regolith3/kanshi/config";
+        let fs = RootFs::new(tree.root()).unwrap();
+        let expand = |path: &str| crate::desktop::expand_home(Some(home), path);
+        let folders = |resources: &Resources| kanshi_folders(home, resources, expand);
+        assert_eq!(
+            folders(&Resources::default()),
+            (default.into(), default.into())
+        );
+        assert_eq!(generated_kanshi_config(&fs, config, default), None);
+
+        tree.file(
+            "/home/u/.config/regolith3/Xresources",
+            "kanshi.path: ~/layouts//draft/../saved\n",
+        );
+        let resources = Resources::load(&fs, Some(home)).unwrap();
+        let (selected, fallback) = folders(&resources);
+        assert_eq!(fallback, default);
+        assert_eq!(selected, "/home/u/layouts/saved");
+        tree.file(config, "include /home/u/layouts/saved/profiles/*\n");
+        assert_eq!(
+            generated_kanshi_config(&fs, config, &selected),
+            Some(Form::Plain)
+        );
+        assert_eq!(generated_kanshi_config(&fs, config, default), None);
+        tree.file(
+            config,
+            "include /home/u/layouts/saved/profiles/*\n# local addition\n",
+        );
+        assert_eq!(generated_kanshi_config(&fs, config, &selected), None);
+    }
+
+    #[test]
+    fn installed_kanshi_uses_the_packages_upstream_release_line() {
+        use doctor_core::installed::read_database;
+        use doctor_core::testutil::{Rpm, rpm_database};
+
+        let tree = TempTree::new();
+        let fs = RootFs::new(tree.root()).unwrap();
+        let recorded = |system| {
+            let packages = read_database(&fs).unwrap().unwrap();
+            InstalledKanshi::in_set(system, &InstalledSet::new(&packages))
+        };
+        tree.file(
+            "/var/lib/dpkg/status",
+            "Package: kanshi\nStatus: deinstall ok config-files\nVersion: 1.7.1-3\n",
+        );
+        let absent = recorded(PackageSystem::Dpkg);
+        assert_eq!(absent.recorded, None);
+        assert_eq!(absent.reading(), (KanshiVersion::V1_9, "unknown".into()));
+        tree.file(
+            "/var/lib/dpkg/status",
+            "Package: kanshi\nStatus: install ok installed\nVersion: 1:1.7.1-3\n",
+        );
+        let debian = recorded(PackageSystem::Dpkg);
+        assert_eq!(debian.recorded.as_deref(), Some("1:1.7.1-3"));
+        assert_eq!(debian.reading(), (KanshiVersion::V1_7, "1.7.1".into()));
+
+        let mut rpm = Rpm::new("kanshi");
+        rpm.version = "1.8.0".into();
+        tree.file("/etc/os-release", "ID=fedora\n")
+            .file(doctor_core::rpmdb::PATHS[0], rpm_database(&[rpm]));
+        assert_eq!(
+            recorded(PackageSystem::Rpm).reading(),
+            (KanshiVersion::V1_8, "1.8.0".into())
+        );
+    }
 
     /// A sway system with `packages` installed and the user's home.
     fn tree(packages: &[&str]) -> TempTree {
