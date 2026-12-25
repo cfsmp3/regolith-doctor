@@ -25,6 +25,8 @@ mod key_remaps;
 mod launcher_pages;
 #[path = "session/location.rs"]
 mod location;
+#[path = "session/login_screen.rs"]
+mod login_screen;
 
 #[path = "session/notifications.rs"]
 mod notifications;
