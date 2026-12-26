@@ -185,9 +185,8 @@ pub struct Bar {
 }
 
 impl Bar {
-    /// Reads both folders.
-    pub fn load(fs: &RootFs, user_dir: &str, package_dir: &str) -> Result<Bar, FsError> {
-        let mut bar = Bar {
+    fn new(user_dir: &str, package_dir: &str) -> Self {
+        Self {
             user_dir: user_dir.to_owned(),
             package_dir: package_dir.to_owned(),
             user_dir_exists: false,
@@ -197,7 +196,12 @@ impl Bar {
             blocks: Vec::new(),
             globals: Vec::new(),
             fatal: false,
-        };
+        }
+    }
+
+    /// Reads the folders with the either/or loader.
+    pub fn load(fs: &RootFs, user_dir: &str, package_dir: &str) -> Result<Bar, FsError> {
+        let mut bar = Self::new(user_dir, package_dir);
         let user = list(fs, user_dir)?;
         let package = list(fs, package_dir)?;
         bar.user_dir_exists = user.is_some();
@@ -232,6 +236,101 @@ impl Bar {
         Ok(bar)
     }
 
+    /// Reads both folders as a single ordered stream, with user entries
+    /// taking precedence at equal names.
+    pub fn load_layered(fs: &RootFs, user_dir: &str, package_dir: &str) -> Self {
+        let mut bar = Self::new(user_dir, package_dir);
+        let mut entries = BTreeMap::new();
+        for (dir, user) in [(package_dir, false), (user_dir, true)] {
+            if let Ok(Some(names)) = list(fs, dir) {
+                bar.read.push(dir.to_owned());
+                if user {
+                    bar.user_dir_exists = true;
+                } else {
+                    bar.package_dir_exists = true;
+                }
+                entries.extend(names.into_iter().map(|name| (name, (dir, user))));
+            }
+        }
+        bar.fatal = bar.read.is_empty();
+        let mut globals = Vec::new();
+        for (name, (dir, user)) in entries {
+            let path = join(dir, &name);
+            let entry = match read_entry(fs, &path) {
+                Ok(Content::Bytes(bytes)) => {
+                    bar.parse(&path, &name, user, &bytes, &mut globals, true)
+                }
+                outcome => Entry {
+                    path,
+                    name,
+                    user,
+                    outcome: Outcome::Failed(Failure {
+                        line: None,
+                        reason: match outcome {
+                            Ok(Content::Failed(reason)) => reason,
+                            _ => FailReason::Unreadable,
+                        },
+                    }),
+                    dropped: None,
+                    lines: 0,
+                },
+            };
+            bar.files.push(entry);
+        }
+        bar.overlay();
+        bar
+    }
+
+    fn overlay(&mut self) {
+        let mut matched = BTreeMap::<_, Vec<_>>::new();
+        for (position, block) in self
+            .blocks
+            .iter()
+            .enumerate()
+            .filter(|(_, block)| !block.user)
+        {
+            matched.entry(block_key(block)).or_default().push(position);
+        }
+        let mut blocks: Vec<_> = std::mem::take(&mut self.blocks)
+            .into_iter()
+            .map(Some)
+            .collect();
+        for position in 0..blocks.len() {
+            let Some(user) = blocks[position].as_ref().filter(|block| block.user) else {
+                continue;
+            };
+            let Some(shipped) = matched.remove(&block_key(user)) else {
+                continue;
+            };
+            let mut base = None;
+            for index in shipped {
+                base = blocks[index].take();
+            }
+            if let (Some(base), Some(user)) = (base, &mut blocks[position]) {
+                for (key, value) in base.properties {
+                    let own = user
+                        .origins
+                        .get(&key)
+                        .is_some_and(|(path, line)| path == &user.path && *line >= user.line);
+                    if !own {
+                        user.properties.insert(key.clone(), value);
+                        user.origins.insert(key.clone(), base.origins[&key].clone());
+                    }
+                }
+                user.properties.retain(|key, _| {
+                    base.origins.contains_key(key)
+                        || user
+                            .origins
+                            .get(key)
+                            .is_some_and(|(path, line)| path == &user.path && *line >= user.line)
+                });
+                user.origins
+                    .retain(|key, _| user.properties.contains_key(key));
+            }
+        }
+        self.blocks = blocks.into_iter().flatten().collect();
+    }
+
     /// Reads one folder; whether every file loaded.
     fn folder(
         &mut self,
@@ -256,7 +355,7 @@ impl Bar {
                 continue;
             }
             let entry = match read_entry(fs, &path)? {
-                Content::Bytes(bytes) => self.parse(&path, name, user, &bytes, &mut globals),
+                Content::Bytes(bytes) => self.parse(&path, name, user, &bytes, &mut globals, false),
                 Content::Failed(reason) => Entry {
                     path,
                     name: name.clone(),
@@ -280,6 +379,7 @@ impl Bar {
         user: bool,
         bytes: &[u8],
         globals: &mut Vec<Global>,
+        layered: bool,
     ) -> Entry {
         let mut entry = Entry {
             path: path.to_owned(),
@@ -290,6 +390,7 @@ impl Bar {
             lines: 0,
         };
         let mut current: Option<Block> = None;
+        let mut orphan = false;
         let mut rest = bytes;
         let mut number = 0u32;
         while !rest.is_empty() {
@@ -307,8 +408,20 @@ impl Bar {
                     (line, false)
                 }
             };
-            if line.len() >= LINE_BUFFER {
-                entry.outcome = fail(number, FailReason::LineTooLong);
+            let limit = if layered {
+                16 * 1024 * 1024
+            } else {
+                LINE_BUFFER
+            };
+            if line.len() >= limit {
+                entry.outcome = if layered {
+                    Outcome::Failed(Failure {
+                        line: None,
+                        reason: FailReason::Unreadable,
+                    })
+                } else {
+                    fail(number, FailReason::LineTooLong)
+                };
                 return entry;
             }
             if !complete {
@@ -322,6 +435,7 @@ impl Bar {
             match parse_line(text) {
                 Line::Skip => {}
                 Line::Section(section) => {
+                    orphan = false;
                     if let Some(block) = current.take() {
                         self.blocks.push(block);
                     }
@@ -343,7 +457,7 @@ impl Bar {
                         .insert("name".to_owned(), (path.to_owned(), number));
                     current = Some(block);
                 }
-                Line::Property(key, value) => match &mut current {
+                Line::Property(key, value) if !orphan => match &mut current {
                     Some(block) => {
                         block.origins.insert(key.clone(), (path.to_owned(), number));
                         block.properties.insert(key, value);
@@ -359,9 +473,18 @@ impl Bar {
                         globals.push((key, value, path.to_owned(), number));
                     }
                 },
+                Line::Property(..) => {}
                 Line::Error(reason) => {
-                    entry.outcome = fail(number, reason);
-                    return entry;
+                    if entry.outcome == Outcome::Loaded {
+                        entry.outcome = fail(number, reason);
+                    }
+                    if !layered {
+                        return entry;
+                    }
+                    if text.first() == Some(&b'[') {
+                        self.blocks.extend(current.take());
+                        orphan = true;
+                    }
                 }
             }
         }
@@ -390,6 +513,13 @@ impl Bar {
         bar.folder(fs, package_dir, &names, false)?;
         Ok(bar.blocks)
     }
+}
+
+fn block_key(block: &Block) -> (String, String) {
+    (
+        block.name.clone(),
+        block.get("instance").unwrap_or_default().to_owned(),
+    )
 }
 
 fn fail(line: u32, reason: FailReason) -> Outcome {
@@ -757,5 +887,109 @@ mod tests {
         // The shipped blocks of a folder that is not there are none.
         assert!(Bar::shipped_blocks(&fs, "/none").unwrap().is_empty());
         assert_eq!(Bar::shipped_blocks(&fs, "/s").unwrap()[0].name, "b");
+    }
+}
+
+#[cfg(test)]
+mod layered_tests {
+    use super::*;
+    use crate::testutil::TempTree;
+
+    #[test]
+    fn layered_line_limit_does_not_stop_later_files() {
+        let tree = TempTree::new();
+        let prefix = "label=";
+        let limit = 16 * 1024 * 1024;
+        let boundary = format!("{prefix}{}\n", "x".repeat(limit - prefix.len()));
+        tree.file("/configs/17_oversized", boundary)
+            .file("/configs/18_following", "[next]\n");
+        let fs = RootFs::new(tree.root()).unwrap();
+        let bar = Bar::load_layered(&fs, "/personal", "/configs");
+        assert_eq!(bar.read, ["/configs"]);
+        assert_eq!(
+            bar.files[0].outcome,
+            Outcome::Failed(Failure {
+                line: None,
+                reason: FailReason::Unreadable,
+            })
+        );
+        assert_eq!(bar.files[1].outcome, Outcome::Loaded);
+        assert_eq!(bar.blocks[0].name, "next");
+        assert!(!bar.fatal);
+    }
+
+    #[test]
+    fn an_overlay_preserves_other_instances_and_its_explicit_settings() {
+        let tree = TempTree::new();
+        tree.file(
+            "/defaults/10_interfaces",
+            "[iface]\ninstance=lan\nlabel=copper\ninterval=5\n[iface]\ninstance=wlan\nlabel=radio\n",
+        )
+        .file(
+            "/custom/20_interface",
+            "extra=global\n[iface]\ninstance=lan\nlabel=office\n",
+        );
+        let fs = RootFs::new(tree.root()).unwrap();
+        let bar = Bar::load_layered(&fs, "/custom", "/defaults");
+        assert_eq!(bar.blocks.len(), 2);
+        assert_eq!(bar.blocks[0].get("instance"), Some("wlan"));
+        assert_eq!(bar.blocks[0].get("label"), Some("radio"));
+        let ethernet = &bar.blocks[1];
+        assert_eq!(ethernet.get("instance"), Some("lan"));
+        assert_eq!(ethernet.get("label"), Some("office"));
+        assert_eq!(ethernet.get("interval"), Some("5"));
+        assert_eq!(ethernet.get("extra"), None);
+        assert_eq!(
+            ethernet.origin("interval"),
+            Some(("/defaults/10_interfaces", 4))
+        );
+        assert_eq!(ethernet.origin("label"), Some(("/custom/20_interface", 4)));
+    }
+
+    #[test]
+    fn user_files_mask_names_and_move_overlaid_blocks_after_shipped_blocks() {
+        let tree = TempTree::new();
+        tree.file("/defaults/01_setup", "interval=6\n")
+            .file("/defaults/24_transfer", "[throughput]\ncolor=#bbddbb\n")
+            .file("/defaults/26_gauge", "[barometer]\n")
+            .file("/defaults/31_cabinet", "[cabinet_sensor]\n")
+            .file("/personal/29_interval", "interval=14\n")
+            .dir("/personal/26_gauge")
+            .file("/personal/45_transfer_label", "[throughput]\nlabel=LAN\n");
+        let fs = RootFs::new(tree.root()).unwrap();
+        let bar = Bar::load_layered(&fs, "/personal", "/defaults");
+        let names: Vec<_> = bar.blocks.iter().map(|block| block.name.as_str()).collect();
+        assert_eq!(names, ["cabinet_sensor", "throughput"]);
+        assert_eq!(bar.blocks[0].get("interval"), Some("14"));
+        assert_eq!(bar.blocks[1].get("color"), Some("#bbddbb"));
+        assert_eq!(bar.blocks[1].get("label"), Some("LAN"));
+        assert_eq!(bar.blocks[1].path, "/personal/45_transfer_label");
+    }
+
+    #[test]
+    fn malformed_sections_leave_the_following_valid_blocks_intact() {
+        let tree = TempTree::new();
+        tree.file(
+            "/personal/16_lighting",
+            "[lamps]\n[cutoff\nlumens=12\n[dimmer]\nmissing_equals\ninterval=18\n",
+        )
+        .file("/defaults/22_power", "[power_meter]\n")
+        .file("/personal/57_pending", "[pending]");
+        let fs = RootFs::new(tree.root()).unwrap();
+        let bar = Bar::load_layered(&fs, "/personal", "/defaults");
+        assert!(matches!(
+            bar.files[0].outcome,
+            Outcome::Failed(Failure { line: Some(2), .. })
+        ));
+        assert_eq!(
+            bar.blocks
+                .iter()
+                .map(|block| block.name.as_str())
+                .collect::<Vec<_>>(),
+            ["lamps", "dimmer", "power_meter"]
+        );
+        assert_eq!(bar.blocks[1].get("interval"), Some("18"));
+        assert!(bar.blocks.iter().all(|block| block.get("lumens").is_none()));
+        assert_eq!(bar.files[2].dropped, Some(1));
     }
 }

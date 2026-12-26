@@ -570,7 +570,7 @@ impl Gdm {
         if system == PackageSystem::Dpkg {
             return Self::read(fs, installed);
         }
-        if !os_release::read(fs)?.is_some_and(|osr| osr.id() == "fedora") {
+        if os_release::read(fs)?.is_none_or(|osr| osr.id() != "fedora") {
             return Ok(None);
         }
         let Some(version) = installed.get("gdm") else {

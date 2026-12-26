@@ -344,10 +344,10 @@ fn suspend(id: CheckId, model: &mut Graphics) -> Result<Option<Finding>, CheckEr
     let Some(preserve) = driver.preserve.as_ref().filter(|value| value.number == 1) else {
         return Ok(None);
     };
-    if !driver
+    if driver
         .notifiers
         .as_ref()
-        .is_some_and(|value| value.number == 0)
+        .is_none_or(|value| value.number != 0)
     {
         return Ok(None);
     }
@@ -387,11 +387,11 @@ fn suspend(id: CheckId, model: &mut Graphics) -> Result<Option<Finding>, CheckEr
 }
 
 fn explicit_sync(id: CheckId, model: &mut Graphics) -> Result<Option<Finding>, CheckError> {
-    if !model
+    if model
         .driver()?
         .series
         .as_ref()
-        .is_some_and(|series| series.number >= 555)
+        .is_none_or(|series| series.number < 555)
     {
         return Ok(None);
     }

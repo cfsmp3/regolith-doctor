@@ -106,6 +106,25 @@ pub(crate) fn status_programs(
     desktop: &mut Desktop<'_>,
     allowed: bool,
 ) -> Result<Vec<StatusProgram>, CheckError> {
+    commands(desktop)?
+        .into_iter()
+        .map(|command| {
+            let mut program = command.program;
+            version(desktop, &mut program, allowed)?;
+            Ok(program)
+        })
+        .collect()
+}
+
+pub(super) struct StatusCommand {
+    pub program: StatusProgram,
+    pub words: Vec<String>,
+    pub text: String,
+    pub line: u32,
+    pub resource: Option<doctor_core::wm::Origin>,
+}
+
+pub(super) fn commands(desktop: &mut Desktop<'_>) -> Result<Vec<StatusCommand>, CheckError> {
     let bars = desktop.wm(Session::Sway)?.bars.clone();
     let mut wm_path: Option<Option<Vec<String>>> = None;
     let mut out = Vec::new();
@@ -143,7 +162,7 @@ pub(crate) fn status_programs(
             || DEFAULT_FONT.to_owned(),
             |font| split_words(&font.value).join(" "),
         );
-        let mut program = StatusProgram {
+        let program = StatusProgram {
             bar_path: bar.place.path.clone(),
             bar_line: bar.place.line,
             user: bar.place.user,
@@ -155,8 +174,13 @@ pub(crate) fn status_programs(
             fragments: doctor::uses_fragments(&words[1..]),
             font,
         };
-        version(desktop, &mut program, allowed)?;
-        out.push(program);
+        out.push(StatusCommand {
+            program,
+            words,
+            text: command.value.clone(),
+            line: command.line,
+            resource: command.resource.clone(),
+        });
     }
     Ok(out)
 }

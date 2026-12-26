@@ -1135,7 +1135,7 @@ fn parity_advice(cx: &Context, key: &str, default: &str, theirs: &str) -> (Strin
 /// session's user folder (`~/.config/regolith3/<wm>/config.d`) or a user
 /// root configuration that the session loads. `common-wm` says nothing
 /// about which sessions the user runs.
-fn configures(config: &Config) -> bool {
+pub(crate) fn configures(config: &Config) -> bool {
     config.files.iter().any(|f| {
         is_home(config, f) && (f.folder == Some(Folder::UserSession) || f.kind == Role::Root)
     })

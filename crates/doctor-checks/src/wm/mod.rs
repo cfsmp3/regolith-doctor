@@ -25,6 +25,7 @@ mod defaults;
 pub(crate) mod files;
 mod help;
 mod keys;
+pub(crate) use keys::configures;
 mod legacy;
 pub(crate) mod lid;
 pub(crate) mod memory;

@@ -114,6 +114,10 @@ fn clean_system_exits_zero_with_an_empty_report() {
             "BAR-005",
             "BAR-006",
             "BAR-007",
+            "BAR-008",
+            "BAR-009",
+            "BAR-010",
+            "BAR-011",
             "CAP-001",
             "CAP-002",
             "CAP-003",
@@ -369,7 +373,7 @@ fn text_output_names_the_check_and_the_file() {
     assert!(text.contains("ENV-001 error [i3, sway]:"), "{text}");
     assert!(text.contains("at /proc/sys/kernel/arch"), "{text}");
     assert!(
-        text.contains("208 checks run: 1 error, 0 warnings, 0 info"),
+        text.contains("212 checks run: 1 error, 0 warnings, 0 info"),
         "{text}"
     );
 }
@@ -416,7 +420,8 @@ fn apt_checks_can_be_selected_by_id_and_session() {
     // LOOK-006 concerns GNOME.
     // All five AUD checks concern both sessions.
     // DISP-013, DISP-014 and DISP-016 run in both. DISP-015 runs only in i3.
-    for (session, count) in [("i3", 176), ("sway", 194)] {
+    // BAR-008 is i3-only and BAR-009 is sway-only. BAR-010 and BAR-011 run in both.
+    for (session, count) in [("i3", 179), ("sway", 197)] {
         let out = doctor(&["--json", "check", "--root", root, "--session", session]);
         let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
         assert_eq!(json["checks"].as_array().unwrap().len(), count, "{session}");
@@ -468,6 +473,64 @@ fn workspace_output_checks_are_documented_and_selectable_by_session() {
                 "{id} {session}"
             );
             assert_eq!(report["findings"], serde_json::json!([]));
+        }
+    }
+}
+
+#[test]
+fn layered_bar_checks_are_documented_and_selectable_by_session() {
+    let tree = doctor_core::testutil::TempTree::new();
+    tree.file(
+        "/usr/share/xsessions/regolith-x11.desktop",
+        "[Desktop Entry]\nName=Regolith on X11\n",
+    )
+    .file(
+        "/usr/share/wayland-sessions/regolith-wayland.desktop",
+        "[Desktop Entry]\nName=Regolith on Wayland\n",
+    )
+    .file(
+        "/var/lib/dpkg/status",
+        "Package: regolith-session-flashback\nStatus: install ok installed\nVersion: 1\n\nPackage: regolith-session-sway\nStatus: install ok installed\nVersion: 1\n",
+    )
+    .dir("/home/user");
+    for (id, sessions) in [
+        ("BAR-008", &["i3"][..]),
+        ("BAR-009", &["sway"][..]),
+        ("BAR-010", &["i3", "sway"][..]),
+        ("BAR-011", &["i3", "sway"][..]),
+    ] {
+        let explained = doctor(&["explain", id]);
+        assert!(explained.status.success(), "{id}: {explained:?}");
+        let page = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../docs/checks")
+            .join(format!("{id}.md"));
+        assert_eq!(explained.stdout, std::fs::read(page).unwrap(), "{id}");
+        for session in ["i3", "sway"] {
+            let checked = doctor(&[
+                "--json",
+                "check",
+                "--root",
+                tree.root().to_str().unwrap(),
+                "--home",
+                "/home/user",
+                "--id",
+                id,
+                "--session",
+                session,
+            ]);
+            assert!(checked.status.success(), "{id} {session}: {checked:?}");
+            let report: serde_json::Value = serde_json::from_slice(&checked.stdout).unwrap();
+            let expected: Vec<_> = sessions
+                .contains(&session)
+                .then_some(id)
+                .into_iter()
+                .collect();
+            assert_eq!(
+                report["checks"],
+                serde_json::json!(expected),
+                "{id} {session}"
+            );
+            assert_eq!(report["findings"], serde_json::json!([]), "{id} {session}");
         }
     }
 }
@@ -953,7 +1016,7 @@ fn link_loops_fail_only_the_checks_that_need_the_file() {
             "START-006"
         ]
     );
-    assert_eq!(json["checks"].as_array().unwrap().len(), 208);
+    assert_eq!(json["checks"].as_array().unwrap().len(), 212);
     assert_eq!(json["findings"][0]["id"], "APT-002");
 }
 

@@ -240,6 +240,8 @@ pub struct BarSetting {
     pub keyword: String,
     /// The rest of the line, variables replaced.
     pub value: String,
+    /// The assigning line when a status command starts with a resource value.
+    pub resource: Option<doctor_core::wm::Origin>,
 }
 
 /// A `bar { … }` block.
@@ -410,14 +412,28 @@ impl WmConfig {
                     continue;
                 }
                 if depth == 1 {
-                    let text = statements
-                        .get(&(bar.file, index))
-                        .map_or(raw, |s| s.text.as_str());
+                    let statement = statements.get(&(bar.file, index));
+                    let text = statement.map_or(raw, |s| s.text.as_str());
                     let (keyword, value) = first_word(text);
+                    let resource = (keyword == "status_command")
+                        .then(|| {
+                            let start = text.len() - value.len();
+                            statement?
+                                .substitutions
+                                .iter()
+                                .find(|substitution| substitution.span.contains(&start))
+                                .and_then(|substitution| {
+                                    config.variables[substitution.definition].resource.as_ref()
+                                })
+                                .filter(|resource| resource.key == "wm.bar.status_command")
+                                .and_then(|resource| resource.source.clone())
+                        })
+                        .flatten();
                     settings.push(BarSetting {
                         line: line.first,
                         keyword: keyword.to_owned(),
                         value: value.to_owned(),
+                        resource,
                     });
                 }
             }

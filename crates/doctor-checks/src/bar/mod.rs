@@ -25,6 +25,7 @@ mod config;
 mod devices;
 mod doctor;
 mod files;
+mod model;
 pub mod program;
 mod programs;
 pub(crate) mod scripts;
@@ -124,13 +125,17 @@ impl Desktop<'_> {
         };
         let home = self.home.clone();
         let folders = i3xrocks::folders(&model.command, home.as_deref());
+        Ok(self.i3_bar_runs(folders)?.then_some(model))
+    }
+
+    fn i3_bar_runs(&mut self, folders: Option<(String, String)>) -> Result<bool, CheckError> {
+        let home = self.home.clone();
         let config = self.wm(Session::I3)?;
-        let runs = !config.read
+        Ok(!config.read
             || config.bars.iter().any(|bar| {
                 bar.get("status_command")
                     .is_some_and(|c| i3xrocks::folders(&c.value, home.as_deref()) == folders)
-            });
-        Ok(runs.then_some(model))
+            }))
     }
 
     fn sway_bar(&self) -> Result<StatusConfig, CheckError> {
@@ -241,7 +246,7 @@ const BOTH: &[Session] = &[Session::I3, Session::Sway];
 
 desktop_checks! {
     /// BAR-001: what the X11 bar loads. See `docs/checks/BAR-001.md`.
-    BarFiles = Bar 1, Auto, I3, files: true, commands: false, "i3xrocks conf.d files the parser mishandles", files::evaluate;
+    BarFiles = Bar 1, Auto, I3, files: true, commands: false, "i3xrocks conf.d files the parser mishandles", model::evaluate_files;
     /// BAR-002: programs the bar's blocks start. See
     /// `docs/checks/BAR-002.md`.
     BarPrograms = Bar 2, ReportOnly, BOTH, files: false, commands: false, "A bar block needs a command or package that is missing", programs::evaluate;
@@ -254,4 +259,16 @@ desktop_checks! {
     /// BAR-007: an i3status-rs older than 0.40.0, without `--doctor`. See
     /// `docs/checks/BAR-007.md`.
     BarVersion = Bar 7, Guided, SWAY, files: false, commands: false, "The sway bar's i3status-rs is too old to have a doctor", version::evaluate;
+    /// BAR-008: shipped blocks a layered i3xrocks shows again. See
+    /// `docs/checks/BAR-008.md`.
+    BarReturns = Bar 8, Auto, I3, files: true, commands: false, "Shipped blocks return in the layered X11 bar", model::evaluate_returns;
+    /// BAR-009: i3status-rs fragments skipped or never read. See
+    /// `docs/checks/BAR-009.md`.
+    BarFragments = Bar 9, ReportOnly, SWAY, files: false, commands: false, "Fragments the sway bar cannot read or ignores", model::evaluate_fragments;
+    /// BAR-010: a shared block one session's bar hides or changes. See
+    /// `docs/checks/BAR-010.md`.
+    BarParity = Bar 10, ReportOnly, BOTH, files: false, commands: false, "A shared bar block is hidden or changed in one session", model::evaluate_parity;
+    /// BAR-011: a time format only one bar uses. See
+    /// `docs/checks/BAR-011.md`.
+    BarTime = Bar 11, ReportOnly, BOTH, files: false, commands: false, "A time format reaches only one bar", model::evaluate_time;
 }

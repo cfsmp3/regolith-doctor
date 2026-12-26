@@ -164,6 +164,108 @@ fn a_dry_run_prints_a_patch_and_writes_nothing() {
 }
 
 #[test]
+fn masking_a_returned_bar_block_creates_an_empty_file_and_can_be_undone() {
+    let tree = Tree::ubuntu("bar-mask");
+    let user = "/home/user/.config/regolith3/i3xrocks/conf.d";
+    let shipped = "/usr/share/i3xrocks/conf.d/80_brightness";
+    let mask = format!("{user}/80_brightness");
+    tree.file(
+        "/usr/share/xsessions/regolith-x11.desktop",
+        "[Desktop Entry]\nName=Regolith on X11\n",
+    )
+    .file(
+        "/usr/share/wayland-sessions/regolith-wayland.desktop",
+        "[Desktop Entry]\nName=Regolith on Wayland\n",
+    )
+    .file(
+        "/var/lib/dpkg/status",
+        "Package: regolith-session-flashback\nStatus: install ok installed\nVersion: 1\n\nPackage: regolith-session-sway\nStatus: install ok installed\nVersion: 1\n",
+    )
+    .file("/usr/bin/i3xrocks", "user directory %s and directory %s")
+    .file(&format!("{user}/01_setup"), "interval=3\n")
+    .file(shipped, "[brightness]\n");
+
+    let dry = tree.doctor(
+        &[
+            "--home",
+            "/home/user",
+            "fix",
+            "--dry-run",
+            "--id",
+            "BAR-008",
+        ],
+        "",
+    );
+    assert_eq!(dry.status.code(), Some(1), "{}", stderr(&dry));
+    assert_eq!(
+        stdout(&dry),
+        format!("diff --git a{mask} b{mask}\nnew file mode 100644\n")
+    );
+    assert!(!tree.host(&mask).exists());
+    let (code, applied) = tree.json(&["--home", "/home/user", "fix", "--yes", "--id", "BAR-008"]);
+    assert_eq!(code, 0, "{applied}");
+    assert_eq!(tree.read(&mask), "");
+    assert_eq!(tree.mode(&mask), 0o644);
+    assert_eq!(tree.read(shipped), "[brightness]\n");
+    assert_eq!(
+        tree.json(&["--home", "/home/user", "check", "--id", "BAR-008"])
+            .1["findings"],
+        serde_json::json!([])
+    );
+    let (code, undone) = tree.json(&["--home", "/home/user", "undo"]);
+    assert_eq!((code, undone["state"].as_str()), (0, Some("undone")));
+    assert!(!tree.host(&mask).exists());
+    assert_eq!(tree.read(shipped), "[brightness]\n");
+}
+
+#[test]
+fn migrating_an_empty_partial_keeps_both_creates_in_the_patch() {
+    let tree = Tree::ubuntu("partial-create");
+    let old = "/home/user/.config/regolith2/i3/config.d";
+    let new = "/home/user/.config/regolith3/i3/config.d";
+    let empty = format!("{new}/31_reserved");
+    let keys = format!("{new}/32_shortcut");
+    tree.file(
+        "/var/lib/dpkg/status",
+        "Package: regolith-session-flashback\nStatus: install ok installed\nVersion: 1\n",
+    )
+    .file(
+        "/etc/regolith/i3/config",
+        "include ~/.config/regolith3/i3/config.d/*\n",
+    )
+    .file(&format!("{old}/31_reserved"), "")
+    .file(&format!("{old}/32_shortcut"), "bindsym Mod4+F10 nop\n");
+    let args = [
+        "--home",
+        "/home/user",
+        "fix",
+        "--dry-run",
+        "--id",
+        "CFG-003",
+    ];
+    let (code, plan) = tree.json(&args);
+    assert_eq!(code, 1, "{plan}");
+    let changes = plan["changes"].as_array().unwrap();
+    assert_eq!(changes.len(), 2, "{plan}");
+    for (change, path) in changes.iter().zip([&empty, &keys]) {
+        assert_eq!(change["path"], path.as_str());
+        assert_eq!(change["action"], "create");
+    }
+    let patch = stdout(&tree.doctor(&args, ""));
+    assert!(
+        patch.contains(&format!(
+            "diff --git a{empty} b{empty}\nnew file mode 100644\n"
+        )),
+        "{patch}"
+    );
+    assert!(
+        patch.contains(&format!("diff --git a{keys} b{keys}\n")),
+        "{patch}"
+    );
+    assert!(patch.contains("+bindsym Mod4+F10 nop\n"), "{patch}");
+}
+
+#[test]
 fn fix_undo_and_history() {
     let tree = Tree::ubuntu("cycle");
     tree.with_keyring().file(LIST, signed_entry("plucky"));

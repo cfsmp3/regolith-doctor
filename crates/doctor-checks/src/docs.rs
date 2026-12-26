@@ -40,6 +40,10 @@ docs![
     "BAR-005",
     "BAR-006",
     "BAR-007",
+    "BAR-008",
+    "BAR-009",
+    "BAR-010",
+    "BAR-011",
     "CAP-001",
     "CAP-002",
     "CAP-003",
@@ -311,6 +315,6 @@ mod tests {
         sorted.sort_unstable();
         sorted.dedup();
         assert_eq!(ids, sorted);
-        assert_eq!(ids.len(), 209);
+        assert_eq!(ids.len(), 213);
     }
 }

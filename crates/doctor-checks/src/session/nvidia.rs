@@ -366,9 +366,9 @@ impl Nvidia {
         if !live
             && config.nouveau
             && !config.nvidia_blacklisted
-            && !fs
+            && fs
                 .read_to_string(PRIME)?
-                .is_some_and(|text| text.trim() == "off")
+                .is_none_or(|text| text.trim() != "off")
         {
             result.selected = drivers.first().map(|p| {
                 package_source(p, database).with_note("NVIDIA driver selected for the offline root")

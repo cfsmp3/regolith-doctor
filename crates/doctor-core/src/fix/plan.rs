@@ -213,6 +213,11 @@ impl Change {
                 patch.extend(diff::created(relative.as_bytes(), after));
                 patch
             }
+            (Action::Create, Some(after), _) if after.is_empty() => {
+                let mut patch = diff::git_header(relative.as_bytes());
+                patch.extend(b"new file mode 100644\n");
+                patch
+            }
             (Action::Create, Some(after), _) => diff::created(relative.as_bytes(), after),
             (Action::Remove, None, _) if self.link => {
                 let mut patch = diff::git_header(relative.as_bytes());
@@ -941,7 +946,7 @@ impl Plan {
                 });
                 continue;
             }
-            if after.as_deref() == Some(original.bytes.as_slice()) {
+            if !original.absent && after.as_deref() == Some(original.bytes.as_slice()) {
                 continue;
             }
             changes.push(Change {
@@ -1060,12 +1065,16 @@ impl Plan {
     /// [`Plan::diff`] prints for that file, from its header lines to the
     /// next file's.
     pub fn file_diffs(changes: &[Change]) -> Vec<Vec<u8>> {
-        let git = changes.iter().any(|c| c.action == Action::Move || c.link);
+        let empty_create =
+            |c: &Change| c.action == Action::Create && c.after.as_deref() == Some(b"");
+        let git = changes
+            .iter()
+            .any(|c| c.action == Action::Move || c.link || empty_create(c));
         changes
             .iter()
             .map(|change| {
                 let mut out = Vec::new();
-                if git && change.action != Action::Move && !change.link {
+                if git && change.action != Action::Move && !change.link && !empty_create(change) {
                     out.extend(diff::git_header(
                         change.path.trim_start_matches('/').as_bytes(),
                     ));
@@ -2950,6 +2959,33 @@ mod tests {
         let mut accepted = plan.all();
         accepted[1] = false;
         assert_eq!(plan.changes(&accepted).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn an_empty_create_has_a_git_header_and_file_mode() {
+        let tree = TempTree::new();
+        tree.dir("/etc/doctor");
+        let path = "/etc/doctor/blank-override";
+        let plan = build(
+            &tree,
+            vec![check(
+                1,
+                vec![fix(
+                    1,
+                    "Create an empty override",
+                    vec![edit(path, Edit::Create { bytes: Vec::new() })],
+                )],
+            )],
+        )
+        .unwrap();
+        let changes = plan.changes(&plan.all()).unwrap();
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].action, Action::Create);
+        assert_eq!(changes[0].after.as_deref(), Some(&b""[..]));
+        assert_eq!(
+            Plan::diff(&changes),
+            b"diff --git a/etc/doctor/blank-override b/etc/doctor/blank-override\nnew file mode 100644\n"
+        );
     }
 
     #[test]

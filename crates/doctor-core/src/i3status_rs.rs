@@ -25,6 +25,7 @@
 //! configuration is read by [`doctor`].
 
 pub mod doctor;
+pub mod fragments;
 
 use std::collections::BTreeMap;
 use std::ops::Range;
@@ -332,31 +333,47 @@ fn judge(
         Err(refusal) => return Ok(Err(refusal)),
     };
     for (key, value) in &top {
-        let start = Some(key.span().start);
-        match key.get_ref().as_str() {
-            name if !TOP_LEVEL.contains(&name) => {
-                return Ok(Err(judge.refuse(start, format!("unknown field `{name}`"))));
-            }
-            "block" => {
-                let tables = value
-                    .get_ref()
-                    .as_array()
-                    .is_some_and(|items| items.iter().all(Value::is_table));
-                if !tables {
-                    return Ok(Err(
-                        judge.refuse(start, "`block` must be a list of tables".into())
-                    ));
-                }
-            }
-            what @ ("theme" | "icons") => {
-                if let Err(refusal) = look_up(fs, &judge, what, value, home)? {
-                    return Ok(Err(refusal));
-                }
-            }
-            _ => {}
+        if let Err(refusal) = judge_field(fs, &judge, key.get_ref(), key.span().start, value, home)?
+        {
+            return Ok(Err(refusal));
         }
     }
     Ok(parse_blocks(&judge, true))
+}
+
+fn judge_field(
+    fs: &RootFs,
+    judge: &Judge<'_>,
+    key: &str,
+    offset: usize,
+    value: &Spanned<Value>,
+    home: Option<&str>,
+) -> Result<Result<(), Refusal>, FsError> {
+    let error = match key {
+        key if !TOP_LEVEL.contains(&key) => Some(format!("unknown field `{key}`")),
+        "block"
+            if !value
+                .get_ref()
+                .as_array()
+                .is_some_and(|items| items.iter().all(Value::is_table)) =>
+        {
+            Some("`block` must be a list of tables".into())
+        }
+        what @ ("theme" | "icons") => return look_up(fs, judge, what, value, home),
+        _ => None,
+    };
+    Ok(error.map_or(Ok(()), |message| Err(judge.refuse(Some(offset), message))))
+}
+
+fn block_name(value: Option<&Value>, known_only: bool) -> Result<&str, String> {
+    let block = value
+        .ok_or_else(|| "missing field `block`".to_owned())?
+        .as_str()
+        .ok_or_else(|| "block must be a string".to_owned())?;
+    if known_only && !is_block_name(block) {
+        return Err(format!("unknown block '{block}'"));
+    }
+    Ok(block)
 }
 
 fn parse_blocks(judge: &Judge<'_>, known_only: bool) -> Result<Vec<Block>, Refusal> {
@@ -375,16 +392,9 @@ fn parse_blocks(judge: &Judge<'_>, known_only: bool) -> Result<Vec<Block>, Refus
                 settings.insert(key.into_inner(), value.into_inner());
             }
         }
-        let Some(name) = name else {
-            return Err(judge.refuse(Some(header), "missing field `block`".into()));
-        };
-        let start = name.span().start;
-        let Some(block) = name.get_ref().as_str() else {
-            return Err(judge.refuse(Some(start), "block must be a string".into()));
-        };
-        if known_only && !is_block_name(block) {
-            return Err(judge.refuse(Some(start), format!("unknown block '{block}'")));
-        }
+        let start = name.as_ref().map_or(header, |name| name.span().start);
+        let block = block_name(name.as_ref().map(Spanned::get_ref), known_only)
+            .map_err(|message| judge.refuse(Some(start), message))?;
         blocks.push(Block {
             block: block.to_owned(),
             index,

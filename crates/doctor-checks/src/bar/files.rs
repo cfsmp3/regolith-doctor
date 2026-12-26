@@ -20,39 +20,47 @@ use doctor_core::fix::{Edit, FileEdit, Proposal, Reason, Repair};
 use doctor_core::i3xrocks::{Bar, Entry, Failure, Outcome, is_leftover};
 use doctor_core::{CheckError, FixClass, Session, Severity};
 
-use super::BarFiles;
+use super::{BarFiles, model::Model};
 use crate::desktop::{Desktop, at, finding};
 
 /// Where user leftovers go.
 const DISABLED: &str = ".config/regolith3/i3xrocks/disabled";
 
-pub(super) fn evaluate(desktop: &mut Desktop<'_>) -> Result<Vec<Proposal>, CheckError> {
+pub(super) fn evaluate(
+    desktop: &mut Desktop<'_>,
+    model: &mut Model,
+) -> Result<Vec<Proposal>, CheckError> {
     let Some(home) = desktop.home().map(str::to_owned) else {
         return Ok(Vec::new());
     };
     if !desktop.installed(Session::I3) {
         return Ok(Vec::new());
     }
-    let Some(model) = desktop.i3_bar()? else {
+    let Some(model) = model.i3(desktop)? else {
         return Ok(Vec::new());
     };
     let bar = &model.bar;
+    let layered = model.layered;
     let mut out = Vec::new();
     let user_files: Vec<&Entry> = bar.files.iter().filter(|f| f.user).collect();
     let move_to = |entry: &Entry| format!("{home}/{DISABLED}/{}", entry.name);
 
-    for broken in &user_files {
+    for broken in bar.files.iter().filter(|file| file.user || layered) {
         if let Outcome::Failed(failure) = broken.outcome {
-            out.push(broken_file(bar, broken, failure));
+            out.push(if layered {
+                layered_failure(broken, failure)
+            } else {
+                broken_file(bar, broken, failure)
+            });
         }
     }
-    out.extend(sectionless_globals(bar));
+    out.extend(sectionless_globals(bar, layered));
     let user_read = bar.read.contains(&bar.user_dir);
     let user_complete = user_read
         && !user_files
             .iter()
             .any(|f| matches!(f.outcome, Outcome::Failed(_)));
-    if user_complete {
+    if user_complete && !layered {
         let user_blocks = bar.blocks.iter().filter(|b| b.user).count();
         let shipped = Bar::shipped_blocks(&desktop.cx.fs, &bar.package_dir)?;
         let folder = at(
@@ -187,17 +195,15 @@ pub(super) fn evaluate(desktop: &mut Desktop<'_>) -> Result<Vec<Proposal>, Check
 /// Globals of user files that define no block and replace a global an
 /// earlier file of the folder set, with the blocks after them that take the
 /// new value: one warning per line.
-fn sectionless_globals(bar: &Bar) -> Vec<Proposal> {
+fn sectionless_globals(bar: &Bar, layered: bool) -> Vec<Proposal> {
     let mut out = Vec::new();
     for (index, global) in bar.globals.iter().enumerate() {
         if !global.user || bar.blocks.iter().any(|b| b.path == global.path) {
             continue;
         }
-        let Some(earlier) = bar.globals[..index]
-            .iter()
-            .rev()
-            .find(|e| e.user == global.user && e.key == global.key && e.path != global.path)
-        else {
+        let Some(earlier) = bar.globals[..index].iter().rev().find(|e| {
+            (layered || e.user == global.user) && e.key == global.key && e.path != global.path
+        }) else {
             continue;
         };
         let taken: Vec<String> = bar
@@ -242,6 +248,29 @@ fn move_repair(entry: &Entry, to: &str) -> Repair {
         path: entry.path.clone(),
         edit: Edit::Move { to: to.to_owned() },
     }])
+}
+
+fn layered_failure(entry: &Entry, failure: Failure) -> Proposal {
+    let reason = failure.reason.as_str();
+    let skipped = failure
+        .line
+        .map_or_else(|| "the file".to_owned(), |line| format!("line {line}"));
+    Proposal::manual(finding(
+        BarFiles::ID,
+        Severity::Error,
+        FixClass::Auto,
+        &[Session::I3],
+        format!(
+            "i3xrocks skips {skipped} in {} ({reason}); the remaining blocks of both folders still load",
+            entry.path
+        ),
+        vec![at(
+            &entry.path,
+            failure.line,
+            format!("{reason}: {skipped} is skipped"),
+        )],
+        "Correct the configuration or replace the unreadable file.",
+    ))
 }
 
 fn broken_file(bar: &Bar, broken: &Entry, failure: Failure) -> Proposal {

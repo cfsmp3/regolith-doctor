@@ -8,7 +8,10 @@ use doctor_core::testutil::TempTree;
 use doctor_core::{Check, CheckId, Context, Evidence, Finding, RootFs, Session, Severity};
 
 use super::program::{DEFAULT_FONT, PROGRAM, StatusProgram, VersionSource, sway_programs, version};
-use super::{BarConfig, BarDevices, BarDoctor, BarFiles, BarPrograms, BarVersion, STATUS_CONFIG};
+use super::{
+    BarConfig, BarDevices, BarDoctor, BarFiles, BarFragments, BarParity, BarPrograms, BarReturns,
+    BarTime, BarVersion, STATUS_CONFIG,
+};
 use crate::desktop::Desktop;
 
 const HOME: &str = "/home/user";
@@ -139,6 +142,518 @@ fn summary(finding: &Finding) -> (CheckId, Severity, Vec<Session>, &str, &str) {
 
 fn messages(found: &[Proposal]) -> Vec<&str> {
     found.iter().map(|p| p.finding.message.as_str()).collect()
+}
+
+const SWAY_FRAGMENTS: &str = "/usr/share/regolith/i3status-rust/conf.d";
+const USER_FRAGMENTS: &str = "/home/user/.config/regolith3/i3status-rust/conf.d";
+const STATUS_BIN: &str = "/usr/bin/i3status-rs";
+const FRAGMENT_MARKER: &str = "Skipped configuration fragments: ";
+const TIME_HELPER: &str = "/usr/libexec/i3status-rs/regolith-bar-time";
+
+fn installed_bar_pair() -> TempTree {
+    let tree = tree();
+    i3(&tree);
+    sway(&tree);
+    packages(
+        &tree,
+        &[
+            ("regolith-session-flashback", "1", "", &[]),
+            ("regolith-session-sway", "1", "", &[]),
+            ("i3status-rust", "0.40.0-4", "", &[STATUS_BIN]),
+        ],
+    );
+    tree.file("/usr/bin/i3xrocks", "user directory %s and directory %s");
+    executable(&tree, STATUS_BIN);
+    tree
+}
+
+fn sway_command(tree: &TempTree, command: &str) {
+    tree.file(
+        SWAY_PARTIAL,
+        format!("bar {{\n  status_command {command}\n}}\n"),
+    );
+}
+
+fn fragment_bar(tree: &TempTree) {
+    tree.file(STATUS_BIN, FRAGMENT_MARKER);
+    sway_command(
+        tree,
+        &format!("{STATUS_BIN} -d {SWAY_FRAGMENTS} -u {USER_FRAGMENTS}"),
+    );
+}
+
+#[test]
+fn layered_bar_skips_only_bad_lines_and_unreadable_files() {
+    let tree = installed_bar_pair();
+    tree.dir(CONF_D);
+    assert!(proposals(&BarFiles, &tree).is_empty());
+
+    let shipped = format!("{SHIPPED_CONF_D}/24_chart");
+    let user = format!("{CONF_D}/36_preface");
+    let unreadable = format!("{SHIPPED_CONF_D}/47_unreadable");
+    tree.file(&format!("{SHIPPED_CONF_D}/01_setup"), "interval=8\n")
+        .file(&shipped, "[chart]\nbare\n")
+        .file(&user, "interval=6\nbare\n")
+        .link(&unreadable, "47_unreadable")
+        .file(
+            &format!("{CONF_D}/92_caption"),
+            format!("[caption]\nlabel={}\n", "w".repeat(9000)),
+        );
+    let found = proposals(&BarFiles, &tree);
+    assert_eq!(found.len(), 4, "{:?}", messages(&found));
+    for (proposal, path, line, skipped) in [
+        (&found[0], &shipped, Some(2), "line 2"),
+        (&found[1], &user, Some(2), "line 2"),
+        (&found[2], &unreadable, None, "the file"),
+    ] {
+        assert_eq!(proposal.finding.severity, Severity::Error);
+        assert_eq!(
+            proposal.finding.evidence[0].path.as_deref(),
+            Some(path.as_str())
+        );
+        assert_eq!(proposal.finding.evidence[0].line, line);
+        assert!(
+            proposal
+                .finding
+                .message
+                .contains(&format!("skips {skipped}"))
+        );
+        assert!(proposal.finding.message.contains("remaining blocks"));
+    }
+    let globals = &found[3].finding;
+    assert_eq!(globals.severity, Severity::Warning);
+    assert!(globals.message.contains("replaces"));
+    assert!(globals.message.contains("[caption]"));
+    assert_eq!(
+        evidence(globals)[1],
+        ev(
+            &format!("{SHIPPED_CONF_D}/01_setup"),
+            Some(1),
+            "the global it replaces"
+        )
+    );
+}
+
+#[test]
+fn a_layered_bar_is_judged_only_when_i3_starts_it() {
+    let tree = installed_bar_pair();
+    tree.file(&format!("{CONF_D}/01_setup"), "")
+        .file(I3_PARTIAL, "bar {\n  status_command other-bar\n}\n");
+    assert!(proposals(&BarReturns, &tree).is_empty());
+    tree.file(I3_PARTIAL, I3_BAR);
+    tree.file(XRESOURCES, "wm.bar.status_command: other-bar\n");
+    assert!(proposals(&BarReturns, &tree).is_empty());
+    tree.file(XRESOURCES, "");
+    assert_eq!(proposals(&BarReturns, &tree).len(), 1);
+}
+
+#[test]
+fn returned_blocks_require_a_copied_setup_and_a_shipped_section() {
+    let tree = installed_bar_pair();
+    tree.file(&format!("{SHIPPED_CONF_D}/38_old~"), "[old]\n")
+        .file(&format!("{SHIPPED_CONF_D}/54_environment"), "colour=blue\n")
+        .file(&format!("{CONF_D}/29_personal"), "[personal]\n");
+    assert!(proposals(&BarReturns, &tree).is_empty());
+    tree.file(&format!("{CONF_D}/01_setup"), "interval=3\n");
+    let found = proposals(&BarReturns, &tree);
+    assert_eq!(found.len(), 1, "{:?}", messages(&found));
+    assert_eq!(found[0].finding.severity, Severity::Warning);
+    assert_eq!(
+        found[0].repair,
+        Repair::Edits(vec![FileEdit {
+            path: format!("{CONF_D}/80_time"),
+            edit: Edit::Create { bytes: Vec::new() },
+        }])
+    );
+    tree.file("/usr/bin/i3xrocks", "");
+    assert!(proposals(&BarReturns, &tree).is_empty());
+    assert!(messages(&proposals(&BarFiles, &tree))[0].contains("not shown"));
+}
+
+#[test]
+fn folder_support_follows_the_binary_and_keeps_the_resource_origin() {
+    let tree = installed_bar_pair();
+    tree.file(
+        SWAY_PARTIAL,
+        "set_from_resource $status wm.bar.status_command i3status-rs\nbar {\n  status_command $status\n}\n",
+    )
+    .file(
+        XRESOURCES,
+        format!("# sway bar\nwm.bar.status_command: {STATUS_BIN} -d {SWAY_FRAGMENTS}\n"),
+    );
+    let programs = sway_programs(&cx(&tree)).unwrap();
+    assert_eq!(programs.len(), 1);
+    assert_eq!(programs[0].source, Some(VersionSource::Package));
+    assert_eq!(programs[0].version, doctor::Version::of_package("0.40.0-4"));
+    let found = proposals(&BarFragments, &tree);
+    assert_eq!(found.len(), 1, "{:?}", messages(&found));
+    assert_eq!(found[0].finding.severity, Severity::Error);
+    let locations = evidence(&found[0].finding);
+    assert_eq!(locations.len(), 2);
+    assert_eq!(locations[0], ev(XRESOURCES, Some(2), "unsupported"));
+    assert_eq!(locations[1].0, STATUS_BIN);
+    assert_eq!(locations[1].1, None);
+
+    tree.file(STATUS_BIN, FRAGMENT_MARKER);
+    assert!(proposals(&BarFragments, &tree).is_empty());
+    sway_command(
+        &tree,
+        &format!("{STATUS_BIN} {STATUS_CONFIG} -u {USER_FRAGMENTS}"),
+    );
+    let found = proposals(&BarFragments, &tree);
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].finding.severity, Severity::Error);
+    let locations = evidence(&found[0].finding);
+    assert_eq!(locations.len(), 2);
+    assert_eq!(locations[0], ev(SWAY_PARTIAL, Some(2), "conflict"));
+    assert_eq!(locations[1].0, STATUS_BIN);
+    assert_eq!(locations[1].1, None);
+}
+
+#[test]
+fn skipped_home_fragments_and_unread_user_folder_are_reported() {
+    let tree = installed_bar_pair();
+    fragment_bar(&tree);
+    for (name, text) in [
+        ("21_bracket.toml", "[[block\n"),
+        ("22_root_key.toml", "undocumented_key = true\n"),
+        ("23_block_kind.toml", "[[block]]\nblock = 'weather_vane'\n"),
+    ] {
+        tree.file(&format!("{USER_FRAGMENTS}/{name}"), text);
+    }
+    tree.file(&format!("{SWAY_FRAGMENTS}/22_bad_vendor.toml"), "[[block\n");
+    let found = proposals(&BarFragments, &tree);
+    assert_eq!(found.len(), 3, "{:?}", messages(&found));
+    for (proposal, basename) in
+        found
+            .iter()
+            .zip(["21_bracket.toml", "22_root_key.toml", "23_block_kind.toml"])
+    {
+        assert_eq!(proposal.finding.severity, Severity::Warning);
+        assert_eq!(
+            proposal.finding.evidence[0].path.as_deref(),
+            Some(format!("{USER_FRAGMENTS}/{basename}").as_str())
+        );
+        assert!(proposal.finding.message.contains("skipped"));
+    }
+    sway_command(&tree, &format!("{STATUS_BIN} {STATUS_CONFIG}"));
+    let found = proposals(&BarFragments, &tree);
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].finding.severity, Severity::Warning);
+    assert_eq!(
+        evidence(&found[0].finding)[0],
+        ev(USER_FRAGMENTS, None, "ignored")
+    );
+    for name in ["21_bracket.toml", "22_root_key.toml", "23_block_kind.toml"] {
+        assert!(found[0].finding.message.contains(name));
+    }
+}
+
+#[test]
+fn parity_reports_each_side_and_requires_home_configuration_for_both() {
+    let tree = installed_bar_pair();
+    fragment_bar(&tree);
+    let shipped = format!("{SHIPPED_CONF_D}/50_memory");
+    let user = format!("{CONF_D}/50_memory");
+    let shipped_sway = format!("{SWAY_FRAGMENTS}/50_memory.toml");
+    let user_sway = format!("{USER_FRAGMENTS}/50_memory.toml");
+    let i3_partial = format!("{USER_I3}/24_i3_local");
+    let sway_partial = format!("{USER_SWAY}/24_sway_local");
+    let sway_memory = "[[block]]\nblock = 'memory'\nid = 'ram_meter'\n";
+    tree.file(&shipped, "[memory]\ninterval=7\n")
+        .file(&shipped_sway, sway_memory)
+        .file(&i3_partial, "set $meter i3\n")
+        .file(&user, "");
+    assert!(proposals(&BarParity, &tree).is_empty());
+
+    tree.file(&sway_partial, "set $meter sway\n");
+    let hidden = proposals(&BarParity, &tree);
+    assert_parity(
+        &hidden,
+        Session::I3,
+        Severity::Warning,
+        &user,
+        &shipped_sway,
+    );
+    tree.file(&user, "[memory]\ninterval=3\n");
+    let changed = proposals(&BarParity, &tree);
+    assert_parity(&changed, Session::I3, Severity::Info, &user, &shipped_sway);
+
+    tree.file(&user, "[memory]\ninterval=7\n")
+        .file(&user_sway, "");
+    let hidden = proposals(&BarParity, &tree);
+    assert_parity(
+        &hidden,
+        Session::Sway,
+        Severity::Warning,
+        &user_sway,
+        &shipped,
+    );
+    tree.file(&user_sway, format!("{sway_memory}interval = 3\n"));
+    let changed = proposals(&BarParity, &tree);
+    assert_parity(
+        &changed,
+        Session::Sway,
+        Severity::Info,
+        &user_sway,
+        &shipped,
+    );
+
+    tree.file(&user_sway, sway_memory);
+    assert!(proposals(&BarParity, &tree).is_empty());
+    sway_command(&tree, &format!("{STATUS_BIN} ~/memoryless.toml"));
+    tree.file(
+        &format!("{HOME}/memoryless.toml"),
+        "[[block]]\nblock='cpu'\n",
+    );
+    let hidden = proposals(&BarParity, &tree);
+    assert_parity(
+        &hidden,
+        Session::Sway,
+        Severity::Warning,
+        &format!("{HOME}/memoryless.toml"),
+        &shipped,
+    );
+}
+
+fn assert_parity(
+    found: &[Proposal],
+    session: Session,
+    severity: Severity,
+    path: &str,
+    other: &str,
+) {
+    assert_eq!(found.len(), 1, "{:?}", messages(found));
+    let finding = &found[0].finding;
+    assert_eq!(finding.sessions, [session]);
+    assert_eq!(finding.severity, severity);
+    assert_eq!(finding.evidence[0].path.as_deref(), Some(path));
+    assert_eq!(finding.evidence[1].path.as_deref(), Some(other));
+}
+
+#[test]
+fn parity_distinguishes_an_either_or_override_from_a_broken_folder() {
+    let tree = installed_bar_pair();
+    fragment_bar(&tree);
+    let shipped = format!("{SHIPPED_CONF_D}/80_battery");
+    let other = format!("{SWAY_FRAGMENTS}/80_battery.toml");
+    let user = format!("{CONF_D}/80_battery");
+    tree.file("/usr/bin/i3xrocks", "")
+        .file(&format!("{USER_I3}/23_i3_bar"), "set $meter i3\n")
+        .file(&format!("{USER_SWAY}/23_sway_bar"), "set $meter sway\n")
+        .file(&shipped, "[battery]\ninterval=10\n")
+        .file(&other, "[[block]]\nblock='battery'\nid='charge_level'\n")
+        .dir(CONF_D);
+    assert_parity(
+        &proposals(&BarParity, &tree),
+        Session::I3,
+        Severity::Warning,
+        CONF_D,
+        &other,
+    );
+    tree.file(&user, "[battery]\ninterval=20\n");
+    assert_parity(
+        &proposals(&BarParity, &tree),
+        Session::I3,
+        Severity::Info,
+        &user,
+        &other,
+    );
+    tree.file(&user, "[broken\n");
+    assert!(proposals(&BarParity, &tree).is_empty());
+    tree.file(&user, "[battery]\ninterval=10\n");
+    assert!(proposals(&BarParity, &tree).is_empty());
+}
+
+#[test]
+fn parity_counts_matching_sections_and_fragment_ids_across_different_files() {
+    let tree = installed_bar_pair();
+    fragment_bar(&tree);
+    let shipped = format!("{SHIPPED_CONF_D}/80_volume");
+    let other = format!("{SWAY_FRAGMENTS}/80_volume.toml");
+    let overlay = format!("{CONF_D}/83_volume_setting");
+    let fragment = format!("{USER_FRAGMENTS}/84_audio_setting.toml");
+    tree.file(&format!("{USER_I3}/23_i3_bar"), "set $meter i3\n")
+        .file(&format!("{USER_SWAY}/23_sway_bar"), "set $meter sway\n")
+        .file(&shipped, "[volume]\ninstance=main\n")
+        .file(&other, "[[block]]\nblock='sound'\nid='main_audio'\n")
+        .file(&overlay, "[volume]\ninstance=main\nlabel=mixer\n");
+    assert_parity(
+        &proposals(&BarParity, &tree),
+        Session::I3,
+        Severity::Info,
+        &overlay,
+        &other,
+    );
+    tree.file(&fragment, "[[block]]\nid='main_audio'\nformat='volume'\n");
+    assert!(proposals(&BarParity, &tree).is_empty());
+    tree.file(&fragment, "[[block]]\nid='main_audio'\nremove=true\n");
+    assert_parity(
+        &proposals(&BarParity, &tree),
+        Session::Sway,
+        Severity::Warning,
+        &fragment,
+        &shipped,
+    );
+}
+
+#[test]
+fn parity_uses_the_loaded_bar_and_reports_a_shared_change_once() {
+    let tree = installed_bar_pair();
+    let shipped = format!("{SHIPPED_CONF_D}/90_time");
+    let user = format!("{CONF_D}/90_time");
+    let sway_clock = format!("{SWAY_FRAGMENTS}/90_time.toml");
+    let home_status = format!("{HOME}/desk-clock.toml");
+    tree.file(STATUS_BIN, FRAGMENT_MARKER)
+        .file(&format!("{USER_I3}/45_i3_meter"), "set $meter i3\n")
+        .file(&format!("{USER_SWAY}/45_sway_meter"), "set $meter sway\n")
+        .file(&shipped, "[time]\ninterval=3\n")
+        .file(&user, "")
+        .file(&sway_clock, "[[block]]\nblock='time'\nid='time'\n")
+        .file(&format!("{SHIPPED_CONF_D}/72_workbench"), "[instruments]\n")
+        .file(&format!("{SWAY_FRAGMENTS}/72_workbench.toml"), "[[block]]\nblock='net'\n")
+        .file(&format!("{SHIPPED_CONF_D}/73_preflight"), "[preflight]\n")
+        .file(&format!("{SWAY_FRAGMENTS}/73_preflight.toml"), "[[block\n")
+        .file(&format!("{SHIPPED_CONF_D}/74_empty"), "[blank]\n")
+        .file(&format!("{SWAY_FRAGMENTS}/74_empty.toml"), "")
+        .file(&format!("{SWAY_FRAGMENTS}/75_sway_extra.toml"), "[[block]]\nblock='cpu'\n")
+        .file(
+            &format!("{USER_FRAGMENTS}/93_second_face.toml"),
+            "[[block]]\nblock='time'\nid='secondary_face'\n",
+        )
+        .file(XRESOURCES, "wm.bar.status_config: ~/desk-clock.toml\n")
+        .file(
+            &home_status,
+            format!("[[block]]\nblock='custom'\ncommand='{TIME_HELPER} time'\n"),
+        )
+        .file(
+            SWAY_PARTIAL,
+            format!(
+                "bar {{\n  status_command {STATUS_BIN}\n}}\nbar {{\n  status_command {STATUS_BIN}\n}}\nbar {{\n  status_command {STATUS_BIN} -d {SWAY_FRAGMENTS} -u {USER_FRAGMENTS}\n}}\nbar {{\n  status_command {STATUS_BIN} -d {SWAY_FRAGMENTS} -u /etc/bar-parts\n}}\nbar {{\n  status_command {STATUS_BIN} -d {SWAY_FRAGMENTS} {STATUS_CONFIG}\n}}\n"
+            ),
+        )
+        .file(I3_PARTIAL, "bar {\n  status_command other-status\n}\n");
+    assert!(proposals(&BarParity, &tree).is_empty());
+
+    tree.file(I3_PARTIAL, I3_BAR);
+    assert_parity(
+        &proposals(&BarParity, &tree),
+        Session::I3,
+        Severity::Warning,
+        &user,
+        &sway_clock,
+    );
+
+    tree.file(&user, "[time]\ninterval=3\n");
+    assert!(proposals(&BarParity, &tree).is_empty());
+}
+
+#[test]
+fn clock_formats_point_to_the_bar_that_misses_the_customization() {
+    use doctor_core::gvariant::Value;
+    use doctor_core::testutil::{gvdb, variant};
+
+    let tree = installed_bar_pair();
+    let clock_key = "/org/gnome/desktop/interface/clock-format";
+    let clock_db = gvdb(&[(clock_key, variant(&Value::String("12h".into())))], &[]);
+    let user_db = "/home/user/.config/dconf/user";
+    let schemas = "/usr/share/glib-2.0/schemas";
+    let stock = "[[block]]\nblock='time'\nformat=' $timestamp '\n";
+    sway_command(&tree, &format!("{STATUS_BIN} {STATUS_CONFIG}"));
+    tree.file(STATUS_CONFIG, stock)
+        .file(&format!("{schemas}/gschemas.compiled"), "")
+        .file(
+            &format!("{schemas}/org.gnome.desktop.interface.gschema.xml"),
+            r#"<schemalist><schema id="org.gnome.desktop.interface" path="/org/gnome/desktop/interface/"><key name="clock-show-date" type="b"><default>true</default></key></schema></schemalist>"#,
+        );
+    assert!(proposals(&BarTime, &tree).is_empty());
+    tree
+        .file(
+            &format!("{schemas}/org.gnome.desktop.interface.gschema.xml"),
+            r#"<schemalist><schema id="org.gnome.desktop.interface" path="/org/gnome/desktop/interface/"><key name="clock-format" type="s"><default>'24h'</default></key></schema></schemalist>"#,
+        )
+        .file("/etc/dconf/profile/user", "user-db:user\nsystem-db:distribution\n")
+    .file("/etc/dconf/db/distribution", &clock_db)
+    .file("/etc/xdg/regolith3/Xresources", "i3xrocks.date.format2: %R\n");
+    assert!(proposals(&BarTime, &tree).is_empty());
+    tree.file(STATUS_CONFIG, "[[block]]\nblock='time'\n");
+    assert!(proposals(&BarTime, &tree).is_empty());
+
+    tree.file(XRESOURCES, "i3xrocks.date.format2: %A %R\n");
+    tree.file(STATUS_CONFIG, "[[block]]\nblock='cpu'\n");
+    assert!(proposals(&BarTime, &tree).is_empty());
+    tree.file(STATUS_CONFIG, stock);
+    assert_clock(&tree, Session::Sway, Severity::Warning, XRESOURCES);
+    tree.file(XRESOURCES, "").file(user_db, &clock_db);
+    assert_clock(&tree, Session::Sway, Severity::Warning, user_db);
+
+    tree.file(
+        STATUS_CONFIG,
+        format!("[[block]]\nblock='custom'\ncommand='{TIME_HELPER} datetime'\n"),
+    );
+    assert_clock(&tree, Session::Sway, Severity::Warning, user_db);
+    tree.file(TIME_HELPER, "");
+    assert!(proposals(&BarTime, &tree).is_empty());
+    tree.file(XRESOURCES, "i3xrocks.date.format2: %A %R\n");
+    assert!(proposals(&BarTime, &tree).is_empty());
+
+    tree.file(XRESOURCES, "").file(
+        user_db,
+        gvdb(&[(clock_key, variant(&Value::String("24h".into())))], &[]),
+    );
+    let home_status = format!("{HOME}/afternoon.toml");
+    sway_command(&tree, &format!("{STATUS_BIN} {home_status}"));
+    tree.file(&home_status, stock);
+    assert_clock(&tree, Session::I3, Severity::Info, &home_status);
+
+    fragment_bar(&tree);
+    let home_fragment = format!("{USER_FRAGMENTS}/96_clock_style.toml");
+    tree.file(
+        &format!("{SWAY_FRAGMENTS}/90_time.toml"),
+        "[[block]]\nblock='time'\nid='clock_face'\n",
+    )
+    .file(
+        &home_fragment,
+        "[[block]]\nid='clock_face'\nformat=' $timestamp '\n",
+    );
+    assert_clock(&tree, Session::I3, Severity::Info, &home_fragment);
+}
+
+#[test]
+fn multiple_sway_bars_share_decisions_but_retain_distinct_command_evidence() {
+    let tree = installed_bar_pair();
+    let package_clock = format!("{SWAY_FRAGMENTS}/90_time.toml");
+    let user_clock = format!("{USER_FRAGMENTS}/94_local_clock.toml");
+    let command = format!("{STATUS_BIN} --conf-dir {SWAY_FRAGMENTS} -u {USER_FRAGMENTS}");
+    tree.file(STATUS_BIN, FRAGMENT_MARKER)
+        .file(
+            SWAY_PARTIAL,
+            format!(
+                "bar {{\n  status_command {command}\n}}\nbar {{\n  status_command {command}\n}}\nbar {{\n  status_command {STATUS_BIN} -d{SWAY_FRAGMENTS} -- {STATUS_CONFIG}\n}}\nbar {{\n  status_command ./i3status-rs -d{SWAY_FRAGMENTS}\n}}\n"
+            ),
+        )
+        .file(&package_clock, "[[block]]\nblock='time'\nid='office_clock'\n")
+        .file(&user_clock, "[[block]]\nid='office_clock'\nformat='weekday'\n");
+    assert_clock(&tree, Session::I3, Severity::Info, &user_clock);
+    let found = proposals(&BarFragments, &tree);
+    assert_eq!(found.len(), 2, "{:?}", messages(&found));
+    assert_eq!(
+        evidence(&found[0].finding)[0],
+        ev(SWAY_PARTIAL, Some(8), "conflict")
+    );
+    assert_eq!(
+        evidence(&found[1].finding),
+        [ev(SWAY_PARTIAL, Some(11), "unsupported")]
+    );
+}
+
+fn assert_clock(tree: &TempTree, session: Session, severity: Severity, source: &str) {
+    let found = proposals(&BarTime, tree);
+    assert_eq!(found.len(), 1, "{source}: {:?}", messages(&found));
+    let finding = &found[0].finding;
+    assert_eq!(finding.sessions, [session]);
+    assert_eq!(finding.severity, severity);
+    assert_eq!(finding.evidence[0].path.as_deref(), Some(source));
 }
 
 // BAR-001
