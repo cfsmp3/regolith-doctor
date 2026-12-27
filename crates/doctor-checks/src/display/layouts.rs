@@ -448,11 +448,17 @@ fn sets(output: &ProfileOutput) -> Vec<Parameter> {
 
 /// The parameters sway output subcommands set, in order, each once: the
 /// words after `output NAME`, or the lines of its block.
+#[cfg(test)]
 fn sway_parameters(words: &[String], found: &mut Vec<Parameter>) {
-    parse_sway_parameters(words, found, false);
+    parse_sway_parameters(words, found, false, |_| {});
 }
 
-fn parse_sway_parameters(words: &[String], found: &mut Vec<Parameter>, monitor: bool) {
+fn parse_sway_parameters(
+    words: &[String],
+    found: &mut Vec<Parameter>,
+    monitor: bool,
+    mut scale: impl FnMut(&str),
+) {
     let mut add = |parameter: Parameter| {
         if !found.contains(&parameter) {
             found.push(parameter);
@@ -486,6 +492,9 @@ fn parse_sway_parameters(words: &[String], found: &mut Vec<Parameter>, monitor: 
             }
             "scale" => {
                 add(Parameter::Scale);
+                if let Some(value) = rest.first() {
+                    scale(value);
+                }
                 1
             }
             "transform" => {
@@ -518,7 +527,7 @@ fn parse_sway_parameters(words: &[String], found: &mut Vec<Parameter>, monitor: 
 /// The monitor parameters set by a sway output statement or its block line.
 pub(crate) fn monitor_parameters(words: &[String]) -> Vec<Parameter> {
     let mut found = Vec::new();
-    parse_sway_parameters(words, &mut found, true);
+    parse_sway_parameters(words, &mut found, true, |_| {});
     found
 }
 
@@ -529,6 +538,7 @@ struct SwayLine {
     line: u32,
     name: String,
     parameters: Vec<Parameter>,
+    scales: Vec<String>,
 }
 
 /// Whether a file of `config` lives in the home.
@@ -550,7 +560,10 @@ fn sway_lines(config: &Config) -> Vec<SwayLine> {
             .collect();
         if statement.in_block {
             if let Some(index) = block {
-                sway_parameters(&words, &mut lines[index].parameters);
+                let line = &mut lines[index];
+                parse_sway_parameters(&words, &mut line.parameters, false, |value| {
+                    line.scales.push(value.to_owned());
+                });
             }
             continue;
         }
@@ -563,20 +576,29 @@ fn sway_lines(config: &Config) -> Vec<SwayLine> {
         };
         let origin = config.origin(statement.file, statement.line);
         let mut parameters = Vec::new();
+        let mut scales = Vec::new();
         let mut rest = &words[2..];
         if statement.opens {
             rest = rest.strip_suffix(&["{".to_owned()]).unwrap_or(rest);
             block = Some(lines.len());
         }
-        sway_parameters(rest, &mut parameters);
+        parse_sway_parameters(rest, &mut parameters, false, |value| {
+            scales.push(value.to_owned());
+        });
         lines.push(SwayLine {
             path: origin.path,
             line: origin.line,
             name: name.clone(),
             parameters,
+            scales,
         });
     }
     lines
+}
+
+/// Scale values on user output directives, including block settings.
+pub(crate) fn sway_scales(config: &Config) -> impl Iterator<Item = String> {
+    sway_lines(config).into_iter().flat_map(|line| line.scales)
 }
 
 /// Whether the shipped reload hook is loaded and no user partial of its

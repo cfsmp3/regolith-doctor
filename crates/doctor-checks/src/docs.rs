@@ -160,6 +160,10 @@ docs![
     "LOOK-005",
     "LOOK-006",
     "LOOK-007",
+    "LOOK-009",
+    "LOOK-010",
+    "LOOK-011",
+    "LOOK-012",
     "MON-001",
     "MON-002",
     "MON-003",
@@ -330,6 +334,6 @@ mod tests {
         sorted.sort_unstable();
         sorted.dedup();
         assert_eq!(ids, sorted);
-        assert_eq!(ids.len(), 228);
+        assert_eq!(ids.len(), 232);
     }
 }

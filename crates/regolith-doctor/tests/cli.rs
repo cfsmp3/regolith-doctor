@@ -233,6 +233,10 @@ fn clean_system_exits_zero_with_an_empty_report() {
             "LOOK-005",
             "LOOK-006",
             "LOOK-007",
+            "LOOK-009",
+            "LOOK-010",
+            "LOOK-011",
+            "LOOK-012",
             "MON-001",
             "MON-002",
             "MON-003",
@@ -388,7 +392,7 @@ fn text_output_names_the_check_and_the_file() {
     assert!(text.contains("ENV-001 error [i3, sway]:"), "{text}");
     assert!(text.contains("at /proc/sys/kernel/arch"), "{text}");
     assert!(
-        text.contains("227 checks run: 1 error, 0 warnings, 0 info"),
+        text.contains("231 checks run: 1 error, 0 warnings, 0 info"),
         "{text}"
     );
 }
@@ -439,7 +443,8 @@ fn apt_checks_can_be_selected_by_id_and_session() {
     // BAR-008 is i3-only and BAR-009 is sway-only. BAR-010 and BAR-011 run in both.
     // PWR-011 through PWR-017 run in both sessions.
     // INPUT-010 is i3-only and INPUT-011 is sway-only. INPUT-012 and INPUT-013 run in both.
-    for (session, count) in [("i3", 193), ("sway", 211)] {
+    // LOOK-009 is sway-only. LOOK-010 through LOOK-012 run in both.
+    for (session, count) in [("i3", 196), ("sway", 215)] {
         let out = doctor(&["--json", "check", "--root", root, "--session", session]);
         let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
         assert_eq!(json["checks"].as_array().unwrap().len(), count, "{session}");
@@ -1057,7 +1062,7 @@ fn link_loops_fail_only_the_checks_that_need_the_file() {
         ]
     );
     let checks = json["checks"].as_array().unwrap();
-    assert_eq!(checks.len(), 227);
+    assert_eq!(checks.len(), 231);
     for id in ["CAP-005", "CAP-006", "CAP-007", "CAP-008"] {
         assert!(checks.iter().any(|check| check == id), "{id}");
     }

@@ -421,6 +421,8 @@ pub struct Profile {
     pub name: String,
     /// Its outputs, in file order.
     pub outputs: Vec<ProfileOutput>,
+    /// Scale values on the profile's outputs, in written order.
+    pub scales: Vec<String>,
 }
 
 /// A global `output` directive.
@@ -752,6 +754,7 @@ impl Reader<'_> {
         let aliases = gate.level >= KanshiVersion::V1_7;
         let mut seen: Vec<&[u8]> = Vec::new();
         let mut outputs = Vec::new();
+        let mut scales = Vec::new();
         for child in &dir.children {
             match c_str(&child.name) {
                 b"...output" if gate.level < KanshiVersion::V1_9 => {
@@ -793,6 +796,7 @@ impl Reader<'_> {
                         name: lossy(criterion),
                         profile: Some(name.clone()),
                     });
+                    scales.extend(output.scales);
                     outputs.push(ProfileOutput {
                         path: path.to_owned(),
                         line: child.line,
@@ -821,6 +825,7 @@ impl Reader<'_> {
                 line: dir.line,
                 name,
                 outputs,
+                scales,
             },
         ));
         Ok(())
@@ -972,10 +977,12 @@ impl From<&str> for Problem {
 }
 
 /// The parameters of an output directive that matter here.
+#[derive(Default)]
 struct Output {
     alias: Option<Vec<u8>>,
     /// The parameters set, in the order written.
     settings: Vec<Setting>,
+    scales: Vec<String>,
 }
 
 /// Reads an output directive's parameters, inline and in its block.
@@ -983,10 +990,7 @@ fn output(dir: &Directive, gate: Gate<'_>) -> Result<Output, Problem> {
     if dir.params.is_empty() {
         return Err("output needs a criterion".into());
     }
-    let mut out = Output {
-        alias: None,
-        settings: Vec::new(),
-    };
+    let mut out = Output::default();
     let mut i = 1;
     while i < dir.params.len() {
         let taken = parameter(&mut out, &dir.params[i], &dir.params[i + 1..], gate)?;
@@ -1072,6 +1076,9 @@ fn parameter(
     };
     if valid {
         out.settings.push(setting);
+        if setting == Setting::Scale {
+            out.scales.push(lossy(value));
+        }
         Ok(1)
     } else {
         Err(format!("invalid {shown} '{}'", lossy(value)))

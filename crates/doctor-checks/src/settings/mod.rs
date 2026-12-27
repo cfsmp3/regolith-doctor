@@ -11,6 +11,7 @@
 //! guided fixes are `gsettings` commands the user runs in the session,
 //! with the command that undoes each one.
 
+pub(crate) mod cursor;
 mod disp;
 pub(crate) mod grabs;
 mod kbd;
@@ -393,7 +394,7 @@ pub(crate) fn session_name(session: Session) -> &'static str {
 }
 
 macro_rules! settings_checks {
-    ($($(#[$doc:meta])* $name:ident = $area:ident $number:literal, $class:ident, $commands:literal, $title:literal, $eval:path;)*) => {
+    ($($(#[$doc:meta])* $name:ident = $area:ident $number:literal, $scope:expr, $class:ident, $commands:literal, $title:literal, $eval:path;)*) => {
         $(
             $(#[$doc])*
             #[derive(Debug, Clone, Copy, Default)]
@@ -409,7 +410,7 @@ macro_rules! settings_checks {
                     CheckInfo {
                         id: Self::ID,
                         title: $title,
-                        sessions: SESSIONS,
+                        sessions: $scope,
                         fix_class: FixClass::$class,
                     }
                 }
@@ -439,22 +440,30 @@ macro_rules! settings_checks {
 settings_checks! {
     /// DISP-002: DPI and scaling settings that disagree. See
     /// `docs/checks/DISP-002.md`.
-    Scaling = Disp 2, ReportOnly, false, "DPI and scaling settings disagree", disp::evaluate;
+    Scaling = Disp 2, SESSIONS, ReportOnly, false, "DPI and scaling settings disagree", disp::evaluate;
     /// KBD-001: a GNOME or XKB shortcut on one of Regolith's keys or on the
     /// combination of a binding. See `docs/checks/KBD-001.md`.
-    Shortcuts = Kbd 1, Guided, true, "A GNOME or XKB shortcut takes a key a binding uses", kbd::evaluate;
+    Shortcuts = Kbd 1, SESSIONS, Guided, true, "A GNOME or XKB shortcut takes a key a binding uses", kbd::evaluate;
     /// LOOK-001: theme names that are not installed. See
     /// `docs/checks/LOOK-001.md`.
-    MissingTheme = Look 1, Guided, true, "Theme, icon theme or cursor theme that is not installed", look::evaluate_missing;
+    MissingTheme = Look 1, SESSIONS, Guided, true, "Theme, icon theme or cursor theme that is not installed", look::evaluate_missing;
     /// LOOK-003: a dark theme without `prefer-dark`. See
     /// `docs/checks/LOOK-003.md`.
-    DarkMode = Look 3, Guided, true, "Dark mode does not reach GTK4 and libadwaita apps", look::evaluate_dark;
+    DarkMode = Look 3, SESSIONS, Guided, true, "Dark mode does not reach GTK4 and libadwaita apps", look::evaluate_dark;
+    /// LOOK-009: user seat cursor lines overridden by regolith-inputd.
+    SeatCursor = Look 9, &[Session::Sway], Guided, true, "Inputd overrides a sway seat cursor", cursor::seat;
+    /// LOOK-010: X cursor resources disagree with GNOME's settings.
+    CursorResources = Look 10, SESSIONS, ReportOnly, false, "X cursor resources disagree with GNOME's settings", cursor::resources::evaluate;
+    /// LOOK-011: cursor environment settings differ from GNOME's choice.
+    CursorEnvironment = Look 11, SESSIONS, ReportOnly, false, "Cursor environment settings differ from GNOME's choice", cursor::environment::evaluate;
+    /// LOOK-012: names and sizes unavailable in the cursor theme.
+    CursorCoverage = Look 12, SESSIONS, ReportOnly, false, "Cursor theme names and sizes are unavailable", cursor::assets::evaluate;
     /// PWR-002: idle and power settings that are ignored. See
     /// `docs/checks/PWR-002.md`.
-    IgnoredPower = Pwr 2, ReportOnly, false, "Idle, blank and suspend configured in a way that is ignored or doubled", pwr::evaluate;
+    IgnoredPower = Pwr 2, SESSIONS, ReportOnly, false, "Idle, blank and suspend configured in a way that is ignored or doubled", pwr::evaluate;
     /// SES-007: Regolith's session defaults lost to user values. See
     /// `docs/checks/SES-007.md`.
-    LostDefaults = Ses 7, Guided, true, "Regolith's session defaults lost to user values", ses::evaluate;
+    LostDefaults = Ses 7, SESSIONS, Guided, true, "Regolith's session defaults lost to user values", ses::evaluate;
 }
 
 #[cfg(test)]

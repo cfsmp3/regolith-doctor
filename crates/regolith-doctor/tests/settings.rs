@@ -355,3 +355,109 @@ fn guided_settings_fixes_are_commands_in_manual_items() {
     assert_eq!(check.status.code(), Some(0));
     assert_eq!(json(&check)["findings"], serde_json::json!([]));
 }
+
+#[test]
+fn sway_cursor_fix_prints_both_commands_and_undo_without_writing_to_the_root() {
+    use std::os::unix::fs::PermissionsExt;
+
+    const SEAT: &str = "/home/user/.config/regolith3/sway/config";
+    const UNIT: &str = "/usr/lib/systemd/user/regolith-init-inputd.service";
+    const INPUTD: &str = "/usr/bin/regolith-inputd";
+    const THEME: &str = "/org/gnome/desktop/interface/cursor-theme";
+    const SIZE: &str = "/org/gnome/desktop/interface/cursor-size";
+
+    let tree = tree(None);
+    let cursor_values = |theme: &str, size| {
+        gvdb(
+            &[
+                (THEME, variant(&Value::String(theme.into()))),
+                (SIZE, variant(&Value::Int32(size))),
+            ],
+            &[],
+        )
+    };
+    let previous = cursor_values("Adwaita", 24);
+    let seat = "seat * xcursor_theme Breeze 36\n";
+    let mut status = std::fs::read_to_string(tree.path("/var/lib/dpkg/status")).unwrap();
+    status.push_str("\nPackage: regolith-inputd\nStatus: install ok installed\nArchitecture: all\nVersion: 1.0-1regolith-resolute\n");
+    tree.file("/var/lib/dpkg/status", status)
+        .file(
+            &format!("{DIR}/interface.gschema.xml"),
+            "<schemalist>
+  <schema id='org.gnome.desktop.interface' path='/org/gnome/desktop/interface/'>
+    <key name='cursor-theme' type='s'><default>'Adwaita'</default></key>
+    <key name='cursor-size' type='i'><default>24</default></key>
+  </schema>
+</schemalist>",
+        )
+        .file(
+            "/usr/share/wayland-sessions/regolith-wayland.desktop",
+            "[Desktop Entry]\nName=Regolith / Wayland\nDesktopNames=Regolith-Wayland;GNOME;sway\n",
+        )
+        .file(SEAT, seat)
+        .file(USER_DB, &previous)
+        .file(UNIT, format!("[Service]\nExecStart={INPUTD}\n"))
+        .link(
+            "/usr/lib/systemd/user/regolith-wayland.target.wants/regolith-init-inputd.service",
+            UNIT,
+        )
+        .file(INPUTD, "seat * xcursor_theme ");
+    std::fs::set_permissions(tree.path(INPUTD), std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let check = || {
+        doctor(
+            tree.root(),
+            &[
+                "--home",
+                "/home/user",
+                "--json",
+                "check",
+                "--id",
+                "LOOK-009",
+            ],
+        )
+    };
+    let before = json(&check());
+    let findings = before["findings"].as_array().unwrap();
+    assert_eq!(findings.len(), 1, "{before:#}");
+    assert_eq!(findings[0]["sessions"], serde_json::json!(["sway"]));
+    assert_eq!(findings[0]["evidence"][0]["path"], SEAT);
+
+    for mode in ["--dry-run", "--yes"] {
+        let plan = json(&doctor(
+            tree.root(),
+            &[
+                "--home",
+                "/home/user",
+                "--json",
+                "fix",
+                mode,
+                "--id",
+                "LOOK-009",
+            ],
+        ));
+        if mode == "--dry-run" {
+            assert_eq!(plan["changes"], serde_json::json!([]));
+        } else {
+            assert_eq!(plan["applied"], serde_json::json!([]));
+        }
+        let item = &plan["manual"][0];
+        assert_eq!(item["id"], "LOOK-009");
+        assert_eq!(
+            item["command"],
+            "gsettings set org.gnome.desktop.interface cursor-theme ''\\''Breeze'\\''' && gsettings set org.gnome.desktop.interface cursor-size 36"
+        );
+        assert_eq!(
+            item["undo_command"],
+            "gsettings set org.gnome.desktop.interface cursor-theme ''\\''Adwaita'\\''' && gsettings set org.gnome.desktop.interface cursor-size 24"
+        );
+    }
+    assert_eq!(std::fs::read(tree.path(USER_DB)).unwrap(), previous);
+    assert_eq!(std::fs::read_to_string(tree.path(SEAT)).unwrap(), seat);
+
+    // The on-disk state after the guided command and after its undo.
+    tree.file(USER_DB, cursor_values("Breeze", 36));
+    assert_eq!(json(&check())["findings"], serde_json::json!([]));
+    tree.file(USER_DB, previous);
+    assert_eq!(json(&check())["findings"], before["findings"]);
+}

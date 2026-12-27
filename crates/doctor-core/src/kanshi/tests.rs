@@ -17,6 +17,46 @@ fn refusal_line(tree: &TempTree, text: &str) -> Option<Option<u32>> {
 }
 
 #[test]
+fn both_grammars_keep_each_profiles_output_scales_in_order() {
+    let tree = TempTree::new();
+    tree.file(
+        CONFIG,
+        "profile docked {\n output DP-1 scale 1.25\n output DP-2 scale 2\n}\n\
+         profile mobile {\n output eDP-1 enable\n}\n",
+    );
+    let fs = RootFs::new(tree.root()).unwrap();
+    for version in [KanshiVersion::V1_2, KanshiVersion::V1_9] {
+        let config = Kanshi::load_as(&fs, CONFIG, Some("/home/u"), version)
+            .unwrap()
+            .unwrap();
+        assert!(
+            config.refusals.is_empty(),
+            "{version:?}: {:?}",
+            config.refusals
+        );
+        let [docked, mobile] = config.profiles.as_slice() else {
+            panic!("expected two profiles for {version:?}");
+        };
+        assert_eq!(docked.scales, ["1.25", "2"], "{version:?}");
+        assert!(mobile.scales.is_empty(), "{version:?}");
+    }
+}
+
+#[test]
+fn legacy_an_unterminated_profile_name_is_refused() {
+    let tree = TempTree::new();
+    tree.file(CONFIG, "profile \"docked\n");
+    let fs = RootFs::new(tree.root()).unwrap();
+    let config = Kanshi::load_as(&fs, CONFIG, Some("/home/u"), KanshiVersion::V1_2)
+        .unwrap()
+        .unwrap();
+    assert!(config.profiles.is_empty());
+    assert_eq!(config.refusals.len(), 1);
+    assert_eq!(config.refusals[0].line, Some(2));
+    assert_eq!(config.refusals[0].message, "unterminated quoted string");
+}
+
+#[test]
 fn accepted_configurations() {
     let tree = TempTree::new();
     tree.file(
