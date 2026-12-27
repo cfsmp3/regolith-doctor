@@ -83,6 +83,29 @@ pub(crate) fn sway(desktop: &Desktop<'_>) -> Result<SwayMirror, CheckError> {
     sway_with(fs, desktop.home(), inputd)
 }
 
+pub(crate) fn mirrors_cursor(desktop: &Desktop<'_>) -> Result<bool, CheckError> {
+    use doctor_core::session::programs::Resolution;
+
+    if !matches!(sway(desktop)?, SwayMirror::Active) {
+        return Ok(false);
+    }
+    let fs = &desktop.cx.fs;
+    let units::Unit::Real { text, .. } = units::find(fs, desktop.home(), INPUTD_UNIT)? else {
+        return Ok(false);
+    };
+    let Some(exec) = units::exec_start(&text) else {
+        return Ok(false);
+    };
+    let Resolution::Found(path) = units::resolve_program(fs, exec.program())? else {
+        return Ok(false);
+    };
+    Ok(crate::settings::cursor::has_marker(
+        fs,
+        &path,
+        b"seat * xcursor_theme ",
+    ))
+}
+
 fn inputd_version(installed: &installed::InstalledSet<'_>) -> Option<Option<Version>> {
     installed
         .packages()

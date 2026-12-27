@@ -35,7 +35,7 @@ mod screencast;
 pub(crate) mod services;
 mod ses;
 mod terminal;
-mod xwayland;
+pub(crate) mod xwayland;
 
 use std::collections::BTreeMap;
 

@@ -271,6 +271,8 @@ pub struct WmConfig {
     pub codes: Vec<Binding>,
     /// The `input … xkb_*` settings, in reading order.
     pub inputs: Vec<InputSetting>,
+    /// Cursor settings for sway seats, in configuration order.
+    pub(crate) seat_cursors: Vec<SeatCursor>,
     /// Other `input` directives in the sway configuration.
     pub(crate) pointer_inputs: Vec<InputSetting>,
     /// Sway mapping directives in effective configuration read order.
@@ -361,6 +363,14 @@ impl WmConfig {
                 };
                 let Some(line) = line else { continue };
                 let origin = place(s.file, s.line);
+                if let Some((theme, size)) = seat_cursor(&line) {
+                    view.seat_cursors.push(SeatCursor {
+                        place: origin.clone(),
+                        written: config.raw(s.file, s.line).trim().to_owned(),
+                        theme,
+                        size,
+                    });
+                }
                 view.input_mappings
                     .extend(InputMapping::read(&line, origin.clone()));
                 if let Some(input) = input(&line, origin) {
@@ -663,6 +673,78 @@ fn code(session: Session, mut binding: Binding) -> Option<Binding> {
     binding.keycode = Some(key.parse().ok()?);
     binding.keysym = None;
     Some(binding)
+}
+
+/// A cursor setting for a sway seat.
+#[derive(Debug, Clone)]
+pub(crate) struct SeatCursor {
+    pub(crate) place: Place,
+    pub(crate) written: String,
+    pub(crate) theme: String,
+    pub(crate) size: Option<i32>,
+}
+
+fn seat_cursor(line: &str) -> Option<(String, Option<i32>)> {
+    let (keyword, rest) = first_word(line);
+    if !keyword.eq_ignore_ascii_case("seat") {
+        return None;
+    }
+    let mut words = split_words(rest).into_iter();
+    words.next()?;
+    if !words.next()?.eq_ignore_ascii_case("xcursor_theme") {
+        return None;
+    }
+    let theme = words.next()?;
+    let size = match words.next() {
+        Some(word) => Some(word.parse().ok()?),
+        None => None,
+    };
+    words.next().is_none().then_some((theme, size))
+}
+
+#[cfg(test)]
+#[test]
+fn sway_seat_lines_keep_their_sources_and_unquote_themes() {
+    let tree = crate::session::fixture::regolith("");
+    let path = "/home/user/.config/regolith3/sway/config";
+    tree.file(
+        path,
+        "seat * xcursor_theme \"Theme A\" 32\nseat seat0 {\n  xcursor_theme 'Theme B'\n}\n",
+    );
+    let fs = doctor_core::RootFs::new(tree.root()).unwrap();
+    let config = doctor_core::wm::World::read(&fs, Some("/home/user")).config(&fs, Session::Sway);
+    let view = WmConfig::new(&config);
+    let [first, second] = view.seat_cursors.as_slice() else {
+        panic!("expected two seat cursor lines");
+    };
+    assert_eq!(
+        (&*first.theme, first.size, first.place.line),
+        ("Theme A", Some(32), 1)
+    );
+    assert_eq!(
+        (&*second.theme, second.size, second.place.line),
+        ("Theme B", None, 3)
+    );
+    assert!(first.place.user && second.place.user);
+}
+
+#[cfg(test)]
+#[test]
+fn only_complete_seat_cursor_directives_set_the_cursor() {
+    for line in [
+        "output DP-1 scale 2",
+        "seat",
+        "seat * hide_cursor 5000",
+        "seat * xcursor_theme",
+        "seat * xcursor_theme Adwaita invalid",
+        "seat * xcursor_theme Adwaita 24 extra",
+    ] {
+        assert_eq!(seat_cursor(line), None, "{line}");
+    }
+    assert_eq!(
+        seat_cursor("SEAT * XCURSOR_THEME Adwaita 24"),
+        Some(("Adwaita".into(), Some(24)))
+    );
 }
 
 /// An `input IDENTIFIER PROPERTY VALUE` line.

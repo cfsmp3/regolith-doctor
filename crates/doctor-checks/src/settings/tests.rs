@@ -21,6 +21,7 @@ const SCHEMAS: &str = r#"<schemalist>
     <key name="gtk-theme" type="s"><default>'Adwaita'</default></key>
     <key name="icon-theme" type="s"><default>'Adwaita'</default></key>
     <key name="cursor-theme" type="s"><default>'Adwaita'</default></key>
+    <key name="cursor-size" type="i"><default>24</default></key>
     <key name="color-scheme" enum="org.gnome.desktop.interface.ColorScheme"><default>'default'</default></key>
     <key name="text-scaling-factor" type="d"><range min="0.5" max="3.0"/><default>1.0</default></key>
     <key name="scaling-factor" type="u"><default>0</default></key>
@@ -200,6 +201,537 @@ fn a_healthy_system_has_nothing_to_report() {
             assert!(found.is_empty(), "{}: {found:#?}", check.info().id);
         }
     }
+}
+
+const CURSOR_THEME_KEY: &str = "/org/gnome/desktop/interface/cursor-theme";
+const CURSOR_SIZE_KEY: &str = "/org/gnome/desktop/interface/cursor-size";
+const CURSOR_INPUTD: &str = "/usr/bin/regolith-inputd";
+const CURSOR_SEAT: &str = "/home/user/.config/regolith3/sway/config";
+
+fn cursor_system(user: &[(&str, Value)]) -> TempTree {
+    let tree = system(false, user);
+    let path = "/var/lib/dpkg/status";
+    let mut status = std::fs::read_to_string(tree.path(path)).unwrap();
+    status.push_str(&stanza("regolith-session-flashback"));
+    status.push_str(&stanza("regolith-session-sway"));
+    tree.file(path, status)
+        .file("/etc/passwd", "user:x:1000:1000:U:/home/user:/bin/bash\n");
+    tree
+}
+
+fn cursor_mirror(tree: &TempTree, program: &str) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let unit = "/usr/lib/systemd/user/regolith-init-inputd.service";
+    tree.file(unit, format!("[Service]\nExecStart={CURSOR_INPUTD}\n"))
+        .link(
+            "/usr/lib/systemd/user/regolith-wayland.target.wants/regolith-init-inputd.service",
+            unit,
+        )
+        .file(CURSOR_INPUTD, program);
+    std::fs::set_permissions(
+        tree.path(CURSOR_INPUTD),
+        std::fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+}
+
+fn cursor_toc(size: u32) -> Vec<u8> {
+    let mut bytes = b"Xcur".to_vec();
+    for word in [16u32, 1, 1, 0xfffd0002, size, 28] {
+        bytes.extend(word.to_le_bytes());
+    }
+    bytes
+}
+
+#[test]
+fn look_009_offers_two_key_fix_and_restores_the_previous_values() {
+    let tree = cursor_system(&[
+        (CURSOR_THEME_KEY, Value::String("Breeze".into())),
+        (CURSOR_SIZE_KEY, Value::Int32(28)),
+    ]);
+    tree.file(
+        CURSOR_SEAT,
+        "# Personal pointer\nseat * xcursor_theme Adwaita 32\n",
+    );
+    assert!(proposals(&tree, &SeatCursor).is_empty());
+    cursor_mirror(&tree, "seat * xcursor_theme");
+    assert!(proposals(&tree, &SeatCursor).is_empty());
+    tree.file(CURSOR_INPUTD, "seat * xcursor_theme ");
+    let found = proposals(&tree, &SeatCursor);
+    let [proposal] = found.as_slice() else {
+        panic!("expected one cursor finding: {found:#?}");
+    };
+    let evidence = &proposal.finding.evidence;
+    assert_eq!(proposal.finding.sessions, [Session::Sway]);
+    assert_eq!(proposal.finding.severity, Severity::Warning);
+    assert_eq!(evidence[0].note.as_deref(), Some("overridden"));
+    assert_eq!(evidence[0].path.as_deref(), Some(CURSOR_SEAT));
+    assert_eq!(evidence[0].line, Some(2));
+    assert_eq!(evidence[2].layer.as_deref(), Some("user database"));
+    assert_eq!(
+        command(&proposal.repair),
+        (
+            "gsettings set org.gnome.desktop.interface cursor-theme ''\\''Adwaita'\\''' && gsettings set org.gnome.desktop.interface cursor-size 32",
+            "gsettings set org.gnome.desktop.interface cursor-theme ''\\''Breeze'\\''' && gsettings set org.gnome.desktop.interface cursor-size 28"
+        )
+    );
+    tree.file(CURSOR_SEAT, "seat * xcursor_theme Breeze 28\n");
+    assert!(proposals(&tree, &SeatCursor).is_empty());
+}
+
+#[test]
+fn look_009_resets_an_unset_key_on_undo_and_refuses_locked_keys() {
+    let tree = cursor_system(&[]);
+    cursor_mirror(&tree, "seat * xcursor_theme ");
+    tree.file(CURSOR_SEAT, "seat seat0 {\n xcursor_theme Breeze\n}\n");
+    let found = proposals(&tree, &SeatCursor);
+    assert_eq!(found.len(), 1, "{found:#?}");
+    assert_eq!(
+        command(&found[0].repair).1,
+        "gsettings reset org.gnome.desktop.interface cursor-theme"
+    );
+    assert_eq!(
+        found[0].finding.evidence[2].layer.as_deref(),
+        Some("schema default")
+    );
+
+    tree.file(CURSOR_SEAT, "seat * xcursor_theme Breeze 48\n")
+        .file("/etc/dconf/profile/user", "user-db:user\nsystem-db:site\n");
+    for (key, value) in [
+        (CURSOR_SIZE_KEY, Value::Int32(32)),
+        (CURSOR_THEME_KEY, Value::String("DMZ-White".into())),
+    ] {
+        tree.file(
+            "/etc/dconf/db/site",
+            gvdb(&[(key, variant(&value))], &[key]),
+        );
+        let found = proposals(&tree, &SeatCursor);
+        assert_eq!(found.len(), 1, "{found:#?}");
+        assert_eq!(found[0].repair, Repair::Refused(Reason::Locked));
+        assert!(
+            found[0]
+                .finding
+                .evidence
+                .iter()
+                .any(|evidence| { evidence.layer.as_deref() == Some("profile database") })
+        );
+    }
+}
+
+#[test]
+fn look_010_reports_the_winning_resources_at_the_session_scale() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tree = cursor_system(&[]);
+    let defaults = "/home/user/.Xdefaults";
+    let resources = "/home/user/.Xresources";
+    tree.file(defaults, "Xcursor.theme: Obsolete\nXcursor.size: 96\n")
+        .file(resources, "Xcursor.theme: Adwaita\nXcursor.size: 48\n");
+    let found = proposals(&tree, &CursorResources);
+    let [size] = found.as_slice() else {
+        panic!("expected only the sway size finding: {found:#?}");
+    };
+    assert_eq!(size.finding.sessions, [Session::Sway]);
+    assert_eq!(size.finding.evidence[0].note.as_deref(), Some("x11-only"));
+    assert_eq!(size.finding.evidence[1].path.as_deref(), Some(resources));
+    assert_eq!(size.finding.evidence[1].line, Some(2));
+    assert!(size.finding.message.contains("loader is inactive"));
+
+    tree.file("/usr/bin/regolith-session-x11", "wait_for_xsettings")
+        .file("/usr/lib/regolith/regolith-load-xwayland-resources", "")
+        .file(resources, "Xcursor.size: 31\n");
+    for path in ["/usr/bin/xrdb", "/usr/bin/xrescat"] {
+        tree.file(path, "");
+        std::fs::set_permissions(tree.path(path), std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let found = proposals(&tree, &CursorResources);
+    assert_eq!(found.len(), 3, "{found:#?}");
+    let missing = found
+        .iter()
+        .find(|proposal| proposal.finding.evidence[0].note.as_deref() == Some("not-installed"))
+        .unwrap();
+    assert_eq!(missing.finding.sessions, [Session::I3, Session::Sway]);
+    assert_eq!(missing.finding.evidence[1].path.as_deref(), Some(defaults));
+    assert!(found.iter().all(|proposal| proposal.repair == Repair::None));
+    let sway_size = found
+        .iter()
+        .find(|proposal| proposal.finding.sessions == [Session::Sway])
+        .unwrap();
+    assert!(
+        sway_size
+            .finding
+            .message
+            .contains("loader passes this value")
+    );
+
+    tree.file(
+        resources,
+        "Xcursor.theme: Adwaita\nXcursor.size: malformed\n",
+    );
+    assert!(proposals(&tree, &CursorResources).is_empty());
+}
+
+#[test]
+fn look_011_distinguishes_session_values_from_sway_replacements() {
+    let tree = cursor_system(&[]);
+    let session = "/etc/environment";
+    let i3_env = "/home/user/.config/regolith3/i3/env";
+    let sway_env = "/home/user/.config/regolith3/sway/env";
+    tree.file(session, "XCURSOR_THEME=SessionTheme\n")
+        .file(i3_env, "XCURSOR_SIZE=48\n")
+        .file(
+            sway_env,
+            "XCURSOR_THEME=WindowTheme\nXCURSOR_SIZE=invalid\n",
+        )
+        .file(CURSOR_SEAT, "seat * xcursor_theme Adwaita 24\n");
+    let found = proposals(&tree, &CursorEnvironment);
+    assert_eq!(found.len(), 3, "{found:#?}");
+    let [session_value, wm_theme, wm_size] = found.as_slice() else {
+        unreachable!();
+    };
+    assert_eq!(session_value.finding.sessions, [Session::I3, Session::Sway]);
+    assert_eq!(
+        session_value.finding.evidence[0].note.as_deref(),
+        Some("disagrees")
+    );
+    assert_eq!(
+        session_value.finding.evidence[1].path.as_deref(),
+        Some(session)
+    );
+    for (proposal, line) in [(wm_theme, 1), (wm_size, 2)] {
+        assert_eq!(proposal.finding.sessions, [Session::Sway]);
+        assert_eq!(
+            proposal.finding.evidence[0].note.as_deref(),
+            Some("replaced")
+        );
+        assert_eq!(proposal.finding.evidence[1].path.as_deref(), Some(sway_env));
+        assert_eq!(proposal.finding.evidence[1].line, Some(line));
+        assert_eq!(proposal.repair, Repair::None);
+    }
+}
+
+#[test]
+fn look_012_uses_the_cursor_toc_and_sway_and_kanshi_scales() {
+    let tree = cursor_system(&[]);
+    let arrow = "/usr/share/icons/Adwaita/cursors/left_ptr";
+    let alias = "/home/user/.local/share/icons/default/index.theme";
+    cursor_mirror(&tree, "seat * xcursor_theme ");
+    tree.file(arrow, cursor_toc(24))
+        .file(alias, "[Icon Theme]\nInherits=Absent,Adwaita\n")
+        .file(
+            CURSOR_SEAT,
+            "output DP-1 scale 1.5\noutput DP-2 {\n scale 2\n}\n",
+        )
+        .file(
+            "/usr/lib/systemd/user/regolith-init-kanshi.service",
+            "[Service]\nExecStart=/usr/bin/kanshi -c %h/profiles\n",
+        )
+        .file(
+            "/home/user/profiles",
+            "profile docked {\n output DP-1 scale 1.5\n output DP-2 scale 2.5\n}\n",
+        );
+    let found = proposals(&tree, &CursorCoverage);
+    let by_kind = |kind| {
+        found
+            .iter()
+            .filter(move |proposal| proposal.finding.evidence[0].note.as_deref() == Some(kind))
+    };
+    let aliases: Vec<_> = by_kind("default-differs").collect();
+    assert_eq!(aliases.len(), 1, "{found:#?}");
+    assert_eq!(aliases[0].finding.sessions, [Session::I3]);
+    assert_eq!(aliases[0].finding.evidence[1].path.as_deref(), Some(alias));
+    assert!(aliases[0].finding.message.contains("uninstalled theme"));
+    let missing: Vec<_> = by_kind("missing-names").collect();
+    assert_eq!(missing.len(), 2, "{found:#?}");
+    assert!(
+        missing
+            .iter()
+            .all(|proposal| proposal.finding.message.contains("resize"))
+    );
+    let sizes: Vec<_> = by_kind("size-unavailable").collect();
+    assert_eq!(sizes.len(), 3, "{found:#?}");
+    for (proposal, requested) in sizes.into_iter().zip([36, 48, 60]) {
+        assert_eq!(proposal.finding.sessions, [Session::Sway]);
+        assert_eq!(proposal.finding.evidence[1].path.as_deref(), Some(arrow));
+        assert!(proposal.finding.message.contains(&format!(
+            "Requested size {requested}, closest nominal size 24"
+        )));
+    }
+    assert!(found.iter().all(|proposal| proposal.repair == Repair::None));
+    tree.file(alias, "Inherits=Adwaita,Absent\n");
+    assert!(proposals(&tree, &CursorCoverage).iter().all(|proposal| {
+        proposal.finding.evidence[0].note.as_deref() != Some("default-differs")
+    }));
+}
+
+#[test]
+fn look_012_uses_x11_resources_and_searches_the_session_path() {
+    let tree = cursor_system(&[(
+        "/org/gnome/desktop/interface/scaling-factor",
+        Value::Uint32(2),
+    )]);
+    let defaults = "/home/user/.Xdefaults";
+    let alias = "/home/user/.icons/default/index.theme";
+    let custom_arrow = "/home/user/cursors/DMZ-White/cursors/default";
+    tree.file("/usr/bin/regolith-session-x11", "wait_for_xsettings")
+        .file(defaults, "Xcursor.theme: DMZ-White\nXcursor.size: 0\n")
+        .file(alias, "Inherits=DMZ-White\n")
+        .dir("/usr/share/icons/DMZ-White/cursors")
+        .file("/etc/environment", "XCURSOR_PATH=~/cursors\n")
+        .file(custom_arrow, cursor_toc(24));
+    let found = proposals(&tree, &CursorCoverage);
+    let [alias, missing, size] = found.as_slice() else {
+        panic!("expected the alias, names and size reports: {found:#?}");
+    };
+    assert!(alias.finding.message.contains("points away from GNOME"));
+    assert_eq!(
+        missing.finding.evidence[1].path.as_deref(),
+        Some(custom_arrow)
+    );
+    assert_eq!(missing.finding.evidence[1].line, None);
+    assert!(size.finding.message.contains("Requested size 48"));
+    assert!(
+        found
+            .iter()
+            .all(|proposal| proposal.finding.sessions == [Session::I3])
+    );
+
+    tree.file(defaults, "Xcursor.theme: DMZ-White\nXcursor.size: 24\n");
+    for name in [
+        "hand2",
+        "xterm",
+        "watch",
+        "left_ptr_watch",
+        "cross",
+        "question_arrow",
+        "crossed_circle",
+        "fleur",
+        "sb_h_double_arrow",
+        "sb_v_double_arrow",
+    ] {
+        tree.file(
+            &format!("/home/user/cursors/DMZ-White/cursors/{name}"),
+            "Xcur",
+        );
+    }
+    let found = proposals(&tree, &CursorCoverage);
+    assert_eq!(found.len(), 1, "{found:#?}");
+    assert_eq!(
+        found[0].finding.evidence[0].note.as_deref(),
+        Some("default-differs")
+    );
+
+    // Without the mirror, sway uses the user's last seat theme.
+    tree.file(
+        CURSOR_SEAT,
+        "seat * xcursor_theme Adwaita 24\nseat * xcursor_theme DMZ-White 24\n",
+    )
+    .file(custom_arrow, "Xcur");
+    let found = proposals(&tree, &CursorCoverage);
+    assert_eq!(found.len(), 1, "{found:#?}");
+    assert_eq!(found[0].finding.sessions, [Session::I3]);
+}
+
+#[test]
+fn look_010_reads_the_look_root_and_keeps_both_gnome_origins() {
+    let tree = cursor_system(&[]);
+    let root = "/usr/share/regolith-look/default/root";
+    tree.file(root, "Xcursor.theme: Missing\nXcursor.size: 72\n")
+        .file(
+            REGOLITH_OVERRIDE,
+            "[org.gnome.desktop.interface]\ncursor-theme='DMZ-White'\ncursor-size=36\n\
+             [org.gnome.desktop.interface:Regolith-Wayland]\ncursor-theme='Breeze'\n",
+        );
+    let found = proposals(&tree, &CursorResources);
+    let missing = found
+        .iter()
+        .find(|proposal| proposal.finding.evidence[0].note.as_deref() == Some("not-installed"))
+        .unwrap();
+    assert_eq!(missing.finding.sessions, [Session::I3, Session::Sway]);
+    assert_eq!(missing.finding.evidence[1].path.as_deref(), Some(root));
+    assert_eq!(
+        missing.finding.evidence[2].layer.as_deref(),
+        Some("schema override")
+    );
+    assert_eq!(
+        missing.finding.evidence[3].layer.as_deref(),
+        Some("Regolith-Wayland override")
+    );
+    assert_eq!(found.len(), 2, "{found:#?}");
+}
+
+#[test]
+fn look_012_follows_kanshi_config_selection_and_ignores_duplicate_sizes() {
+    let tree = cursor_system(&[]);
+    cursor_mirror(&tree, "seat * xcursor_theme ");
+    tree.file("/usr/share/icons/Adwaita/cursors/left_ptr", cursor_toc(24))
+        .file(
+            CURSOR_SEAT,
+            "output DP-0 scale\noutput DP-1 scale 0\noutput DP-2 scale invalid\n",
+        )
+        .file(
+            "/home/user/.config/kanshi/config",
+            "profile docked {\n output DP-1 scale 2\n output DP-2 scale 2\n}\n",
+        )
+        .file(
+            "/home/user/docked",
+            "profile docked {\n output DP-1 scale 3\n}\n",
+        );
+    for (args, requested) in [("-c~/docked", 72), ("-- -c /unused", 48)] {
+        tree.file(
+            "/usr/lib/systemd/user/regolith-init-kanshi.service",
+            format!("[Service]\nExecStart=/usr/bin/kanshi {args}\n"),
+        );
+        let found = proposals(&tree, &CursorCoverage);
+        let sizes: Vec<_> = found
+            .iter()
+            .filter(|proposal| {
+                proposal.finding.evidence[0].note.as_deref() == Some("size-unavailable")
+            })
+            .collect();
+        let [size] = sizes.as_slice() else {
+            panic!("expected one size finding for {args}: {found:#?}");
+        };
+        assert_eq!(size.finding.sessions, [Session::Sway]);
+        assert!(
+            size.finding
+                .message
+                .contains(&format!("Requested size {requested},"))
+        );
+    }
+}
+
+#[test]
+fn look_012_skips_an_unknown_search_path_and_ignores_malformed_home_aliases() {
+    let tree = cursor_system(&[]);
+    cursor_mirror(&tree, "seat * xcursor_theme ");
+    let arrow = "/usr/share/icons/Adwaita/cursors/left_ptr";
+    let alias = "/home/user/.local/share/icons/default/index.theme";
+    tree.file(arrow, cursor_toc(24))
+        .file(alias, "Inherits=Gone\n");
+    assert_eq!(proposals(&tree, &CursorCoverage).len(), 3);
+    tree.file(
+        "/home/user/.profile",
+        "export XCURSOR_PATH=$(find-cursors)\n",
+    );
+    let found = proposals(&tree, &CursorCoverage);
+    assert_eq!(found.len(), 1, "{found:#?}");
+    assert_eq!(
+        found[0].finding.evidence[0].note.as_deref(),
+        Some("default-differs")
+    );
+    for index in [b"\xff".as_slice(), b"[Icon Theme]\n", b"Inherits=\n"] {
+        tree.file(alias, index);
+        assert!(proposals(&tree, &CursorCoverage).is_empty());
+    }
+}
+
+#[test]
+fn cursor_checks_keep_theme_findings_when_the_size_setting_is_unavailable() {
+    let tree = cursor_system(&[]);
+    cursor_mirror(&tree, "seat * xcursor_theme ");
+    tree.file(CURSOR_SEAT, "seat * xcursor_theme Other 32\n")
+        .file(
+            "/home/user/.Xresources",
+            "Xcursor.theme: Other\nXcursor.size: 32\n",
+        )
+        .file("/etc/environment", "XCURSOR_SIZE=32\n")
+        .file("/usr/share/icons/Adwaita/cursors/left_ptr", cursor_toc(24));
+    let schema = format!("{DIR}/org.gnome.gschema.xml");
+    let size = "    <key name=\"cursor-size\" type=\"i\"><default>24</default></key>\n";
+    for replacement in [
+        "",
+        "    <key name=\"cursor-size\" type=\"s\"><default>'24'</default></key>\n",
+    ] {
+        tree.file(&schema, SCHEMAS.replace(size, replacement));
+        assert!(proposals(&tree, &SeatCursor).is_empty());
+        assert!(proposals(&tree, &CursorEnvironment).is_empty());
+        let resource = proposals(&tree, &CursorResources);
+        assert_eq!(resource.len(), 1, "{resource:#?}");
+        assert_eq!(
+            resource[0].finding.evidence[0].note.as_deref(),
+            Some("not-installed")
+        );
+        let assets = proposals(&tree, &CursorCoverage);
+        assert_eq!(assets.len(), 2, "{assets:#?}");
+        assert!(assets.iter().all(|proposal| {
+            proposal.finding.evidence[0].note.as_deref() == Some("missing-names")
+        }));
+    }
+}
+
+#[test]
+fn cursor_checks_leave_an_uninstalled_or_unsearchable_theme_alone() {
+    let tree = cursor_system(&[(CURSOR_THEME_KEY, Value::String("Other".into()))]);
+    tree.file("/usr/share/icons/Adwaita/cursors/left_ptr", cursor_toc(24));
+    assert!(proposals(&tree, &CursorCoverage).is_empty());
+    tree.dir("/usr/local/share/icons/Other/cursors");
+    assert!(proposals(&tree, &CursorCoverage).is_empty());
+    tree.file("/etc/environment", "XCURSOR_PATH=/missing\n");
+    assert!(proposals(&tree, &CursorCoverage).is_empty());
+    tree.file("/etc/environment", "");
+    tree.file(
+        &format!("{DIR}/org.gnome.gschema.xml"),
+        SCHEMAS.replace(
+            "    <key name=\"cursor-theme\" type=\"s\"><default>'Adwaita'</default></key>\n",
+            "",
+        ),
+    );
+    assert!(proposals(&tree, &CursorCoverage).is_empty());
+}
+
+#[test]
+fn x11_cursor_checks_use_automatic_scale_without_a_scaling_key() {
+    let tree = cursor_system(&[]);
+    tree.file(
+        &format!("{DIR}/org.gnome.gschema.xml"),
+        SCHEMAS.replace(
+            "    <key name=\"scaling-factor\" type=\"u\"><default>0</default></key>\n",
+            "",
+        ),
+    )
+    .file("/home/user/.Xresources", "Xcursor.size: 72\n")
+    .file("/home/user/.config/regolith3/i3/env", "XCURSOR_SIZE=72\n");
+    assert!(proposals(&tree, &CursorEnvironment).is_empty());
+    let found = proposals(&tree, &CursorResources);
+    assert_eq!(found.len(), 1, "{found:#?}");
+    assert_eq!(found[0].finding.sessions, [Session::Sway]);
+}
+
+#[test]
+fn cursor_checks_need_an_installed_session() {
+    let tree = TempTree::new();
+    tree.file("/etc/environment", "XCURSOR_THEME=Other\n")
+        .file("/usr/share/icons/Adwaita/cursors/left_ptr", cursor_toc(24));
+    assert!(proposals(&tree, &CursorEnvironment).is_empty());
+    assert!(proposals(&tree, &CursorCoverage).is_empty());
+}
+
+#[test]
+fn cursor_checks_ignore_a_non_string_theme_setting() {
+    let tree = cursor_system(&[]);
+    let schema = SCHEMAS.replace(
+        "<key name=\"cursor-theme\" type=\"s\"><default>'Adwaita'</default></key>",
+        "<key name=\"cursor-theme\" type=\"i\"><default>1</default></key>",
+    );
+    tree.file(&format!("{DIR}/org.gnome.gschema.xml"), schema)
+        .file(
+            "/home/user/.Xresources",
+            "Xcursor.theme: Other\nXcursor.size: 48\n",
+        )
+        .file("/etc/environment", "XCURSOR_THEME=Other\n")
+        .file("/usr/share/icons/Adwaita/cursors/left_ptr", cursor_toc(24));
+    assert!(proposals(&tree, &SeatCursor).is_empty());
+    assert!(proposals(&tree, &CursorCoverage).is_empty());
+    assert!(proposals(&tree, &CursorEnvironment).is_empty());
+    let found = proposals(&tree, &CursorResources);
+    assert_eq!(found.len(), 1, "{found:#?}");
+    assert_eq!(found[0].finding.sessions, [Session::Sway]);
+    assert_eq!(
+        found[0].finding.evidence[1].note.as_deref(),
+        Some("Xcursor.size: 48")
+    );
 }
 
 #[test]

@@ -390,6 +390,47 @@ fn application_class(name: &str) -> Option<&str> {
     }
 }
 
+/// The preprocessor options for application resources read through xrdb.
+pub(crate) fn resource_options(layers: &doctor_core::session::settings::Layers) -> Options {
+    Options {
+        layout: Layout::Logical,
+        include_dirs: layers
+            .priority()
+            .map(|(dir, _)| format!("{dir}/Xresources.d"))
+            .collect(),
+        defines: vec![("COLOR".into(), "1".into())],
+        stdin: false,
+    }
+}
+
+/// Whether sway loads resources into Xwayland's resource database.
+pub(crate) fn resource_loader(
+    world: &World,
+    home: Option<&HomeFiles>,
+    layers: &doctor_core::session::settings::Layers,
+) -> Result<bool, CheckError> {
+    let fs = &world.inputs.fs;
+    if fs.kind(LOADER)? != FileKind::File {
+        return Ok(false);
+    }
+    let resolved = session::resolve_in(fs, home, Session::Sway, layers);
+    let key = MODE_RESOURCE.as_bytes();
+    let mode = resolved
+        .lookup(key)
+        .filter(|_| !resolved.uses_default(key))
+        .map_or(DEFAULT_RESOURCE_MODE.as_bytes(), |entry| {
+            entry.definition.value.as_slice()
+        });
+    let path = world
+        .models
+        .iter()
+        .find(|model| model.spec.session == Session::Sway)
+        .and_then(|model| model.session_path());
+    Ok(mode == b"force"
+        && may_exist(world, "xrdb".into(), path.as_deref())?
+        && may_exist(world, "xrescat".into(), path.as_deref())?)
+}
+
 /// XWL-004.
 pub(super) fn resources(world: &World) -> Result<Vec<Finding>, CheckError> {
     if !installed(world, Session::Sway) {
@@ -404,15 +445,7 @@ pub(super) fn resources(world: &World) -> Result<Vec<Finding>, CheckError> {
         return Ok(Vec::new());
     }
     let layers = doctor_core::session::settings::Layers::for_home(fs, Some(&home), Session::Sway);
-    let options = Options {
-        layout: Layout::Logical,
-        include_dirs: layers
-            .priority()
-            .map(|(dir, _)| format!("{dir}/Xresources.d"))
-            .collect(),
-        defines: vec![("COLOR".into(), "1".into())],
-        stdin: false,
-    };
+    let options = resource_options(&layers);
     let Some(output) = cpp::preprocess(fs, &path, &options) else {
         return Ok(Vec::new());
     };
@@ -432,26 +465,8 @@ pub(super) fn resources(world: &World) -> Result<Vec<Finding>, CheckError> {
     let Some(first) = first else {
         return Ok(Vec::new());
     };
-    if fs.kind(LOADER)? == FileKind::File {
-        let resolved = session::resolve_in(fs, Some(&home), Session::Sway, &layers);
-        let key = MODE_RESOURCE.as_bytes();
-        let mode = resolved
-            .lookup(key)
-            .filter(|_| !resolved.uses_default(key))
-            .map_or(DEFAULT_RESOURCE_MODE.as_bytes(), |entry| {
-                entry.definition.value.as_slice()
-            });
-        let path = world
-            .models
-            .iter()
-            .find(|model| model.spec.session == Session::Sway)
-            .and_then(|model| model.session_path());
-        if mode == b"force"
-            && may_exist(world, "xrdb".into(), path.as_deref())?
-            && may_exist(world, "xrescat".into(), path.as_deref())?
-        {
-            return Ok(Vec::new());
-        }
+    if resource_loader(world, Some(&home), &layers)? {
+        return Ok(Vec::new());
     }
     let mut evidence = vec![at(&first.path, Some(first.line))];
     if first.path != path {

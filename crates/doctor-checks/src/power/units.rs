@@ -404,8 +404,12 @@ pub(crate) fn exec_start(text: &str) -> Option<ExecStart> {
 /// Whether a unit's program is present: an absolute path that leads to an
 /// executable file, or a name found in systemd's search path.
 pub(crate) fn program_present(fs: &RootFs, program: &str) -> Result<bool, FsError> {
+    Ok(resolve_program(fs, program)?.may_exist())
+}
+
+pub(crate) fn resolve_program(fs: &RootFs, program: &str) -> Result<programs::Resolution, FsError> {
     let search: Vec<String> = EXEC_PATH.iter().map(|d| (*d).to_owned()).collect();
-    Ok(programs::resolve(fs, program, Some(&search))?.may_exist())
+    programs::resolve(fs, program, Some(&search))
 }
 
 /// Why a unit cannot run, as evidence.
