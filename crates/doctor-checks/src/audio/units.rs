@@ -8,7 +8,7 @@ use doctor_core::{Evidence, FsError, RootFs};
 
 use crate::power::units::{self, Unit};
 
-pub(super) const INHIBITOR: &str = "sway-audio-idle-inhibit.service";
+pub(crate) const INHIBITOR: &str = "sway-audio-idle-inhibit.service";
 pub(super) const SOCKETS: &str = "sockets.target";
 pub(super) const DEFAULT: &str = "default.target";
 pub(super) const CORE: &str = "pipewire.service";
@@ -36,7 +36,7 @@ impl ServerKind {
     }
 }
 
-pub(super) struct Activation {
+pub(crate) struct Activation {
     pub name: &'static str,
     pub unit: Unit,
     pub wants: Result<String, Evidence>,
@@ -63,6 +63,13 @@ impl Activation {
 
     pub fn real(&self) -> bool {
         matches!(self.unit, Unit::Real { .. })
+    }
+
+    pub(crate) fn inhibitor_accepts(&self, desktop: &str) -> bool {
+        if let Unit::Real { text, .. } = &self.unit {
+            return self.wanted() && accepts_desktop(text, desktop);
+        }
+        false
     }
 
     pub fn user_link(&self, dir: &str) -> Option<&str> {
@@ -187,7 +194,7 @@ impl Stack {
                 Activation::read(fs, home, "wireplumber.service", CORE)?,
                 Activation::read(fs, home, "pipewire-media-session.service", CORE)?,
             ],
-            inhibitor: Activation::read(fs, home, INHIBITOR, "graphical-session.target")?,
+            inhibitor: read_inhibitor(fs, home)?,
         })
     }
 
@@ -205,13 +212,12 @@ impl Stack {
     }
 
     pub fn inhibitor_accepts(&self, desktop: &str) -> bool {
-        if let Unit::Real { text, .. } = &self.inhibitor.unit {
-            if self.inhibitor.wanted() {
-                return accepts_desktop(text, desktop);
-            }
-        }
-        false
+        self.inhibitor.inhibitor_accepts(desktop)
     }
+}
+
+pub(crate) fn read_inhibitor(fs: &RootFs, home: Option<&str>) -> Result<Activation, FsError> {
+    Activation::read(fs, home, INHIBITOR, "graphical-session.target")
 }
 
 fn values<'a>(text: &'a str, section: &'a str, key: &'a str) -> impl Iterator<Item = &'a str> {

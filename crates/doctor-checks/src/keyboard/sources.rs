@@ -33,9 +33,9 @@ use crate::settings::{fix_summary, restore_command, set_command};
 use crate::wm_view::split_words;
 
 /// The X session start files that may run `setxkbmap`, inside the home.
-pub(super) const X_START_FILES: [&str; 2] = [".xprofile", ".xsessionrc"];
+pub(crate) const X_START_FILES: [&str; 2] = [".xprofile", ".xsessionrc"];
 
-pub(super) fn first_column(line: &str) -> Option<&str> {
+pub(crate) fn first_column(line: &str) -> Option<&str> {
     let line = line.trim_end_matches('\r');
     (!line.starts_with([' ', '\t', '#'])).then_some(line)
 }

@@ -15,7 +15,7 @@ Two or more different startup mechanisms launch the same program in a Regolith s
 
 ## How it is detected
 
-The doctor compares session autostart, loaded window-manager commands, the legacy program resources, enabled home user units, and the desktop entries an explicit dex autostart command selects. Each mechanism counts once. Programs with their own checks and known single-instance programs are excluded. AUD-002 owns PulseAudio startup warnings, and INPUT-009 checks device configuration commands from `xinput` and `xsetwacom`. All contributing locations appear in the warning. The check skips builtin startup layouts.
+The doctor compares session autostart, loaded window-manager commands, the legacy program resources, enabled home user units, and the desktop entries an explicit dex autostart command selects. Each mechanism counts once. Programs with their own checks and known single-instance programs are excluded. AUD-002 owns PulseAudio startup warnings, and INPUT-009 checks device configuration commands from `xinput` and `xsetwacom`. PWR-016 owns `sway-audio-idle-inhibit`. All contributing locations appear in the warning. The check skips builtin startup layouts.
 
 ## Fix
 
