@@ -193,6 +193,10 @@ fn recording_commands_follow_the_session_protocol_and_xwayland_mode() {
         .file(
             "/srv/user/.config/autostart/no-exec.desktop",
             "[Desktop Entry]\nType=Application\nName=No command\n",
+        )
+        .file(
+            "/srv/user/.config/autostart/x11.desktop",
+            "[Desktop Entry]\nType=Application\nName=Recorder on X11\nExec=env GDK_BACKEND=x11 kazam\nOnlyShowIn=Regolith;\n",
         );
 
     for (session, kind, expected) in [
@@ -225,14 +229,9 @@ fn recording_commands_follow_the_session_protocol_and_xwayland_mode() {
         }
     }
     let rows = findings(&tree, "XWL-002", &["sway"]);
-    assert!(
-        rows.iter().any(|row| row["evidence"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|evidence| { evidence["path"] == SWAY && evidence["line"] == 7 })),
-        "{rows:?}"
-    );
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["evidence"][0]["path"], SWAY);
+    assert_eq!(rows[0]["evidence"][0]["line"], 7);
 
     tree.file(SWAY, &format!("xwayland enable\n{sway_commands}"));
     let rows = findings(&tree, "CAP-007", &["sway"]);

@@ -205,6 +205,17 @@ fn argsep(bytes: &[u8], mut start: usize) -> (std::ops::Range<usize>, Option<usi
     }
 }
 
+/// The nonempty pieces of a sway command chain, in execution order.
+pub fn command_parts(command: &str) -> impl Iterator<Item = &str> {
+    let mut start = Some(0);
+    std::iter::from_fn(move || {
+        let (range, next, _) = argsep(command.as_bytes(), start?);
+        start = next;
+        Some(command[range].trim())
+    })
+    .filter(|part| !part.is_empty())
+}
+
 /// sway's `split_args`: the words of a command, each as written (quotes
 /// and backslashes kept). Blanks inside quotes or brackets do not split.
 fn split_args(bytes: &[u8]) -> Vec<std::ops::Range<usize>> {
@@ -1377,6 +1388,16 @@ fn refused(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn command_parts_skip_empty_pieces_and_keep_quoted_separators() {
+        let command = r#"; , nop "one,two;three" , exec echo 'a;b,c'; ; focus next,"#;
+        assert_eq!(
+            command_parts(command).collect::<Vec<_>>(),
+            [r#"nop "one,two;three""#, "exec echo 'a;b,c'", "focus next"]
+        );
+        assert_eq!(command_parts(" , ; ").next(), None);
+    }
 
     #[test]
     fn window_rule_criteria_keep_byte_spans_and_check_load_time_patterns() {

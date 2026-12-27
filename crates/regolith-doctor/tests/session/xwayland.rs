@@ -128,6 +128,7 @@ fn an_empty_partial_masks_the_shipped_guard_in_the_replacement_model() {
 fn disabled_xwayland_reports_each_existing_x11_command_at_its_source() {
     let tree = Tree::new("xwl-commands");
     let autostart = "/etc/xdg/autostart/browser.desktop";
+    let home_autostart = "/home/user/.config/autostart/clipboard.desktop";
     sway_config(&tree)
         .file(MODE, "wm.xwayland.mode: disable\n")
         .file(
@@ -152,6 +153,10 @@ fn disabled_xwayland_reports_each_existing_x11_command_at_its_source() {
         .file(
             "/etc/xdg/autostart/not-for-sway.desktop",
             "[Desktop Entry]\nType=Application\nName=Other desktop\nExec=xclip\nOnlyShowIn=XFCE;\n",
+        )
+        .file(
+            home_autostart,
+            "[Desktop Entry]\nType=Application\nName=Clipboard\nExec=xclip -o\n",
         );
     for program in [
         "xclip",
@@ -165,13 +170,14 @@ fn disabled_xwayland_reports_each_existing_x11_command_at_its_source() {
     }
 
     let results = findings(&tree, "XWL-002");
-    assert_eq!(results.len(), 5, "{results:?}");
+    assert_eq!(results.len(), 6, "{results:?}");
     for (path, line, program) in [
         (OVERRIDE, Some(1), "xclip"),
         (OVERRIDE, Some(2), "qt-app"),
         (OVERRIDE, Some(3), "sdl-app"),
         (OVERRIDE, Some(4), "xdotool"),
         (autostart, None, "browser"),
+        (home_autostart, None, "xclip"),
     ] {
         let result = results
             .iter()

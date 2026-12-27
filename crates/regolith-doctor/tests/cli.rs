@@ -319,6 +319,9 @@ fn clean_system_exits_zero_with_an_empty_report() {
             "XWL-002",
             "XWL-003",
             "XWL-004",
+            "XWL-005",
+            "XWL-006",
+            "XWL-007",
         ])
     );
     assert_eq!(json["findings"], serde_json::json!([]));
@@ -392,7 +395,7 @@ fn text_output_names_the_check_and_the_file() {
     assert!(text.contains("ENV-001 error [i3, sway]:"), "{text}");
     assert!(text.contains("at /proc/sys/kernel/arch"), "{text}");
     assert!(
-        text.contains("231 checks run: 1 error, 0 warnings, 0 info"),
+        text.contains("234 checks run: 1 error, 0 warnings, 0 info"),
         "{text}"
     );
 }
@@ -432,7 +435,8 @@ fn apt_checks_can_be_selected_by_id_and_session() {
     assert_eq!(json["checks"], serde_json::json!(["APT-001", "APT-010"]));
     // Sway-only checks: SES-003, SES-017, PWR-001, PWR-007, PWR-010, DISP-001,
     // DISP-007 through DISP-010, BAR-006, BAR-007, INPUT-002, KBD-008,
-    // KBD-010, EXIT-002, MON-002, PORT-005, XWL-001, XWL-002, XWL-004 and CFG-021 through CFG-024.
+    // KBD-010, EXIT-002, MON-002, PORT-005, XWL-001, XWL-002, XWL-004 through XWL-007
+    // and CFG-021 through CFG-024.
     // i3-only checks: COMP-001, COMP-003, COMP-004, INPUT-001, INPUT-003,
     // BAR-001, CAP-004, DISP-005, DISP-011, CFG-003 and KBD-007.
     // CAP-001 to CAP-003, DISP-012, MON-001, MON-003 through MON-005 and XWL-003 run in both.
@@ -444,7 +448,7 @@ fn apt_checks_can_be_selected_by_id_and_session() {
     // PWR-011 through PWR-017 run in both sessions.
     // INPUT-010 is i3-only and INPUT-011 is sway-only. INPUT-012 and INPUT-013 run in both.
     // LOOK-009 is sway-only. LOOK-010 through LOOK-012 run in both.
-    for (session, count) in [("i3", 196), ("sway", 215)] {
+    for (session, count) in [("i3", 196), ("sway", 218)] {
         let out = doctor(&["--json", "check", "--root", root, "--session", session]);
         let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
         assert_eq!(json["checks"].as_array().unwrap().len(), count, "{session}");
@@ -1062,7 +1066,7 @@ fn link_loops_fail_only_the_checks_that_need_the_file() {
         ]
     );
     let checks = json["checks"].as_array().unwrap();
-    assert_eq!(checks.len(), 231);
+    assert_eq!(checks.len(), 234);
     for id in ["CAP-005", "CAP-006", "CAP-007", "CAP-008"] {
         assert!(checks.iter().any(|check| check == id), "{id}");
     }

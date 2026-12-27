@@ -385,6 +385,27 @@ fn blocks_bars_modes_and_bindings_of_every_spelling() {
         "bar {\n  id\n}\ninput * {\n  xkb_layout us\n}\n",
     );
     let c = config(&t, Session::I3);
+    let headers: Vec<_> = c
+        .statements
+        .iter()
+        .map(|entry| entry.block_header)
+        .collect();
+    assert_eq!(
+        headers,
+        [
+            None,
+            Some(0),
+            None,
+            Some(2),
+            Some(2),
+            Some(4),
+            None,
+            None,
+            None,
+            None,
+            None
+        ]
+    );
     assert_eq!(
         c.bars[0].status_command.as_deref(),
         Some("i3status -c \"x y\"")

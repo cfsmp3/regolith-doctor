@@ -27,6 +27,8 @@ mod input_methods;
 mod keep_awake;
 #[path = "session/key_remaps.rs"]
 mod key_remaps;
+#[path = "session/keyboard_capture.rs"]
+mod keyboard_capture;
 #[path = "session/launcher_pages.rs"]
 mod launcher_pages;
 #[path = "session/location.rs"]
