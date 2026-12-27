@@ -47,6 +47,8 @@ pub enum Area {
     Loc,
     /// Looks, themes, fonts and wallpaper.
     Look,
+    /// Removable media and its handlers.
+    Media,
     /// Monitor colour profiles, rotation and primary display.
     Mon,
     /// Notifications.
@@ -69,7 +71,7 @@ pub enum Area {
 
 impl Area {
     /// Every area, in sort order.
-    pub const ALL: [Area; 26] = [
+    pub const ALL: [Area; 27] = [
         Area::Apt,
         Area::Aud,
         Area::Auto,
@@ -87,6 +89,7 @@ impl Area {
         Area::Lnch,
         Area::Loc,
         Area::Look,
+        Area::Media,
         Area::Mon,
         Area::Notif,
         Area::Pkg,
@@ -118,6 +121,7 @@ impl Area {
             Area::Lnch => "LNCH",
             Area::Loc => "LOC",
             Area::Look => "LOOK",
+            Area::Media => "MEDIA",
             Area::Mon => "MON",
             Area::Notif => "NOTIF",
             Area::Pkg => "PKG",

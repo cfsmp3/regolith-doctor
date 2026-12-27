@@ -38,6 +38,10 @@ const OTHER_OWNERS: &[&str] = &[
     // INPUT-009
     "xinput",
     "xsetwacom",
+    // MEDIA-003
+    "udiskie",
+    "devmon",
+    "pcmanfm",
     // NOTIF-001
     "rofication-daemon",
     "dunst",
@@ -97,8 +101,12 @@ struct Program {
 
 impl Program {
     fn new(word: &str, args: &[String]) -> Option<Self> {
+        Self::identify(word, args).filter(|program| !excluded(&program.name))
+    }
+
+    fn identify(word: &str, args: &[String]) -> Option<Self> {
         let name = wm::base_name(word);
-        (!name.is_empty() && name != ":" && !excluded(name)).then(|| Self {
+        (!name.is_empty() && name != ":").then(|| Self {
             name: name.to_owned(),
             args: if wm::GENERIC_LAUNCHERS.contains(&name) {
                 args.to_vec()
@@ -111,6 +119,12 @@ impl Program {
     fn from_words(words: &[String]) -> Option<Self> {
         let (program, args) = words.split_first()?;
         Self::new(program, args)
+    }
+
+    /// The program a command starts, including programs other checks own.
+    fn any_from_words(words: &[String]) -> Option<Self> {
+        let (program, args) = words.split_first()?;
+        Self::identify(program, args)
     }
 
     fn gesture(word: &str, args: &[String]) -> Option<Self> {
@@ -284,6 +298,20 @@ fn legacy_variables<'a>(config: &'a Config, programs: &mut Programs) -> BTreeSet
     variables
 }
 
+fn configured_execs<'a>(
+    config: &'a Config,
+    legacy: &'a BTreeSet<(usize, &'a str)>,
+) -> impl Iterator<Item = &'a wm::Exec> {
+    config.execs.iter().filter(|exec| {
+        let raw = config.raw(exec.file, exec.line);
+        let (_, command) = wm::lines::first_word(raw.trim_start());
+        !wm::program_words(command)
+            .first()
+            .and_then(|word| word.strip_prefix('$'))
+            .is_some_and(|variable| legacy.contains(&(exec.file, variable)))
+    })
+}
+
 fn record_execs(
     world: &World,
     model: &SessionModel,
@@ -297,18 +325,8 @@ fn record_execs(
     } else {
         legacy_variables(config, programs)
     };
-    for exec in &config.execs {
+    for exec in configured_execs(config, &legacy) {
         let file = &config.files[exec.file];
-        let raw = config.raw(exec.file, exec.line);
-        let (_, command) = wm::lines::first_word(raw.trim_start());
-        let raw_program = wm::program_words(command);
-        if raw_program
-            .first()
-            .and_then(|word| word.strip_prefix('$'))
-            .is_some_and(|variable| legacy.contains(&(exec.file, variable)))
-        {
-            continue;
-        }
         let words = wm::program_words(&exec.command);
         let user = in_home(&file.path)
             && (file.kind == Role::User
@@ -525,6 +543,98 @@ pub(super) fn gesture_starts(
         .collect())
 }
 
+/// The `ExecStart=` value of a unit as written, for evidence notes.
+fn unit_command(fs: &RootFs, unit: &HomeUnit) -> Result<String, CheckError> {
+    Ok(fs
+        .read_to_string(&unit.path)?
+        .and_then(|text| {
+            text.lines()
+                .nth(unit.exec.line as usize - 1)
+                .and_then(|line| line.split_once('='))
+                .map(|(_, command)| command.trim().to_owned())
+        })
+        .unwrap_or_default())
+}
+
+fn desktop_launches(
+    inputs: &Inputs,
+    model: &SessionModel,
+) -> Result<impl Iterator<Item = DesktopEntry>, CheckError> {
+    Ok(autostart::evaluate(inputs, model)?
+        .into_iter()
+        .filter(autostart::Item::started)
+        .filter_map(|item| item.winner))
+}
+
+/// The commands the session starts from its desktop entries, WM and user units.
+pub(crate) fn commands(
+    inputs: &Inputs,
+    model: &SessionModel,
+    configs: &wm::World,
+    mut visit: impl FnMut(&str, &[String], Evidence),
+) -> Result<(), CheckError> {
+    let mut record = |command: &str, words: &[String], evidence: Evidence| {
+        if let Some(program) = Program::any_from_words(words) {
+            visit(
+                &program.name,
+                &words[1..],
+                evidence.with_note(format!("Command: {command}")),
+            );
+        }
+    };
+    let record_desktop =
+        |entry: &DesktopEntry, record: &mut dyn FnMut(&str, &[String], Evidence)| {
+            if let Some(exec) = entry.keys.get("Exec") {
+                let command = doctor_core::session::desktop::unescape(&exec.value);
+                record(
+                    &command,
+                    &wm::program_words(&command),
+                    at(&entry.path, Some(exec.line)),
+                );
+            }
+        };
+    for entry in desktop_launches(inputs, model)? {
+        record_desktop(&entry, &mut record);
+    }
+    let config = configs.config(&inputs.fs, model.spec.session);
+    // Only the variable names are needed here; AUTO-002 records the programs.
+    let legacy = legacy_variables(&config, &mut Programs::default());
+    for exec in configured_execs(&config, &legacy) {
+        let words = wm::program_words(&exec.command);
+        if let Some(dex) = dex::Invocation::from_words(&words) {
+            for entry in dex.select(inputs, model)? {
+                record_desktop(&entry, &mut record);
+            }
+        } else {
+            record(
+                &exec.command,
+                &words,
+                at(&exec.origin.path, Some(exec.origin.line)),
+            );
+        }
+    }
+    for binding in &config.bindings {
+        let (keyword, command) = wm::lines::first_word(&binding.command);
+        if keyword.eq_ignore_ascii_case("exec") {
+            record(
+                command,
+                &wm::program_words(command),
+                at(&binding.origin.path, Some(binding.origin.line)),
+            );
+        }
+    }
+    for unit in home_units(inputs)? {
+        // The unit parser already undid the ExecStart quoting and prefixes.
+        let words = wm::without_exec_prefixes(&unit.exec.words);
+        record(
+            &unit_command(&inputs.fs, &unit)?,
+            words,
+            at(&unit.path, Some(unit.exec.line)),
+        );
+    }
+    Ok(())
+}
+
 /// AUTO-002 with its fixes: per session, every program that two or more
 /// mechanisms start. A user's direct exec lines are commented out.
 pub(super) fn fixes(world: &World) -> Result<Vec<Proposal>, CheckError> {
@@ -576,6 +686,36 @@ mod tests {
     const LEGACY: &str = "/usr/share/regolith/common/config.d/90_user-programs";
     const WANTS_SUFFIX: &str = ".config/systemd/user/default.target.wants/badge.service";
     const UNIT: &str = "/etc/systemd/user/badge.service";
+
+    #[test]
+    fn media_commands_include_programs_owned_elsewhere() {
+        let words = ["/usr/bin/pcmanfm".to_owned(), "--desktop".to_owned()];
+        assert!(Program::new(&words[0], &words[1..]).is_none());
+        let program = Program::any_from_words(&words).unwrap();
+        assert_eq!(program.name, "pcmanfm");
+        assert!(program.args.is_empty());
+        assert!(Program::any_from_words(&[]).is_none());
+        assert!(Program::identify(":", &[]).is_none());
+        let launcher = Program::new("/bin/sh", &["app.sh".to_owned()]).unwrap();
+        assert_eq!(launcher.name, "sh");
+        assert_eq!(launcher.args, ["app.sh"]);
+    }
+
+    #[test]
+    fn command_evidence_tolerates_a_unit_disappearing_after_discovery() {
+        let tree = regolith("");
+        let path = join(HOME, ".config/systemd/user/badge.service");
+        tree.file(&path, "[Service]\nExecStart=  -/usr/bin/badge-pulse  \n")
+            .link(&join(HOME, WANTS_SUFFIX), &path);
+        let inputs = Inputs::read(&context(&tree)).unwrap();
+        let units = home_units(&inputs).unwrap();
+        assert_eq!(
+            unit_command(&inputs.fs, &units[0]).unwrap(),
+            "-/usr/bin/badge-pulse"
+        );
+        std::fs::remove_file(tree.path(&path)).unwrap();
+        assert!(unit_command(&inputs.fs, &units[0]).unwrap().is_empty());
+    }
 
     #[test]
     fn home_unit_walk_keeps_system_activation_and_masks_optional() {

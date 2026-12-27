@@ -51,6 +51,9 @@ mod power_keys;
 #[path = "session/recording.rs"]
 mod recording;
 
+#[path = "session/removable_media.rs"]
+mod removable_media;
+
 #[path = "session/start_paths.rs"]
 mod start_paths;
 

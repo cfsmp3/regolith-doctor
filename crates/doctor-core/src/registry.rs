@@ -90,9 +90,15 @@ pub enum CheckError {
 #[derive(Default)]
 pub struct CheckRun {
     models: HashMap<TypeId, Box<dyn Any>>,
+    session: Option<Session>,
 }
 
 impl CheckRun {
+    /// The session explicitly selected for this report, if any.
+    pub fn session(&self) -> Option<Session> {
+        self.session
+    }
+
     /// Loads the model once for this run and returns the saved value
     /// thereafter. The value is mutable, so that a model can fill in parts
     /// that only some checks need the first time one asks for them.
@@ -357,7 +363,10 @@ impl Registry {
         let mut report = Report::default();
         let mut ran = Vec::new();
         let mut findings = Vec::new();
-        let mut run = CheckRun::default();
+        let mut run = CheckRun {
+            session: selection.session,
+            ..CheckRun::default()
+        };
         let installed = installed_sessions(&cx.fs);
         let system = PackageSystem::of(&cx.fs).ok();
         for check in self.iter().filter(|c| selection.matches(&c.info())) {

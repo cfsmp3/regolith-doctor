@@ -46,7 +46,9 @@ const SWAY_ONLY: &[Session] = &[Session::Sway];
 const POWER: &str = "org.gnome.settings-daemon.plugins.power";
 const SCREENSAVER: &str = "org.gnome.desktop.screensaver";
 const LOCKDOWN: &str = "org.gnome.desktop.lockdown";
-const FLASHBACK: &str = "org.gnome.gnome-flashback";
+pub(crate) const FLASHBACK: &str = "org.gnome.gnome-flashback";
+pub(crate) const FLASHBACK_SCHEMA: &str =
+    "/usr/share/glib-2.0/schemas/org.gnome.gnome-flashback.gschema.xml";
 
 /// Regolith's power daemon.
 const POWERD: &str = "regolith-powerd";
@@ -525,28 +527,37 @@ fn dropin_wants(
 /// Whether gnome-flashback's screensaver runs in the X11 session: the
 /// session requires gnome-flashback, its unit is usable, and its
 /// `screensaver` setting is true. `Err` holds the first thing missing.
-fn screensaver(facts: &Facts, info: &SessionInfo) -> Result<Result<(), Evidence>, FsError> {
+pub(crate) fn flashback_component(
+    inputs: &Inputs,
+    info: &SessionInfo,
+) -> Result<Result<(), Evidence>, FsError> {
     if !info.requires(FLASHBACK_COMPONENT) {
         return Ok(Err(Evidence::file(info.session_file).with_note(format!(
             "{FLASHBACK_COMPONENT} is not in the session's RequiredComponents"
         ))));
     }
-    if let Err(unusable) = facts.usable(FLASHBACK_UNIT)? {
-        return Ok(Err(unusable.evidence(FLASHBACK_UNIT)));
+    Ok(
+        units::usable(&inputs.fs, inputs.home.as_deref(), FLASHBACK_UNIT)?
+            .map(|_| ())
+            .map_err(|unusable| unusable.evidence(FLASHBACK_UNIT)),
+    )
+}
+
+fn screensaver(facts: &Facts, info: &SessionInfo) -> Result<Result<(), Evidence>, FsError> {
+    if let Err(evidence) = flashback_component(&facts.inputs, info)? {
+        return Ok(Err(evidence));
     }
     Ok(match facts.flag(info, FLASHBACK, "screensaver") {
         Some((true, _)) => Ok(()),
         Some((false, resolved)) => Err(setting_evidence(&resolved, FLASHBACK, "screensaver")),
-        None => Err(Evidence::file(
-            "/usr/share/glib-2.0/schemas/org.gnome.gnome-flashback.gschema.xml",
-        )
-        .with_note(format!("{FLASHBACK} screensaver is not an installed key"))),
+        None => Err(Evidence::file(FLASHBACK_SCHEMA)
+            .with_note(format!("{FLASHBACK} screensaver is not an installed key"))),
     })
 }
 
 /// Evidence for where an effective value comes from: a database path
 /// alone, or an override or schema file with its line.
-fn setting_evidence(resolved: &Resolved, schema: &str, key: &str) -> Evidence {
+pub(crate) fn setting_evidence(resolved: &Resolved, schema: &str, key: &str) -> Evidence {
     let evidence = Evidence::file(resolved.origin.path())
         .with_note(format!("{schema} {key} = {}", resolved.value.print()));
     match resolved.origin.line() {
