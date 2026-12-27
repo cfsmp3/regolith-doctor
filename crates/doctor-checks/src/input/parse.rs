@@ -267,26 +267,30 @@ fn xorg_file(path: &str, text: &str) -> Vec<Request> {
     requests
 }
 
-pub(super) fn xorg(fs: &RootFs) -> Result<Vec<Request>, CheckError> {
-    let mut requests = Vec::new();
-    let mut read = |path: &str| -> Result<(), CheckError> {
-        if fs.kind(path)? == FileKind::File {
-            if let Some(text) = fs.read_to_string(path)? {
-                requests.extend(xorg_file(path, &text));
-            }
-        }
-        Ok(())
-    };
+pub(crate) fn xorg_sources(fs: &RootFs) -> Result<Vec<String>, CheckError> {
+    let mut paths = Vec::new();
     for dir in ["/usr/share/X11/xorg.conf.d", "/etc/X11/xorg.conf.d"] {
         for file in fs
             .read_dir(dir)?
             .into_iter()
             .filter(|file| file.ends_with(".conf"))
         {
-            read(&format!("{dir}/{file}"))?;
+            paths.push(format!("{dir}/{file}"));
         }
     }
-    read("/etc/X11/xorg.conf")?;
+    paths.push("/etc/X11/xorg.conf".to_owned());
+    Ok(paths)
+}
+
+pub(super) fn xorg(fs: &RootFs) -> Result<Vec<Request>, CheckError> {
+    let mut requests = Vec::new();
+    for path in xorg_sources(fs)? {
+        if fs.kind(&path)? == FileKind::File {
+            if let Some(text) = fs.read_to_string(&path)? {
+                requests.extend(xorg_file(&path, &text));
+            }
+        }
+    }
     Ok(requests)
 }
 

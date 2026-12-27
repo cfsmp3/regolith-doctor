@@ -174,7 +174,7 @@ fn is_remap(command: &str) -> bool {
         .any(|words| base_name(words[0]) == "xmodmap" && remaps(&words[1..]))
 }
 
-fn x11_tools(command: &str) -> BTreeSet<&str> {
+pub(super) fn x11_tools(command: &str) -> BTreeSet<&str> {
     simple_commands(command)
         .into_iter()
         .filter_map(|words| {
@@ -463,29 +463,41 @@ impl Model {
     }
 }
 
+pub(super) fn x11_tool_launches<'a>(
+    model: &'a mut Model,
+    cx: &Context,
+) -> Result<impl Iterator<Item = (&'a Launch, BTreeSet<&'a str>)>, CheckError> {
+    let (commands, auto) = if model.xwayland {
+        if model.autostart.is_none() {
+            model.autostart = Some(autostarts(cx)?);
+        }
+        (
+            model.commands[1].as_slice(),
+            model.autostart.as_ref().expect("autostart read")[1].as_slice(),
+        )
+    } else {
+        (&[][..], &[][..])
+    };
+    Ok(commands.iter().chain(auto).filter_map(|line| {
+        let programs = x11_tools(&line.command);
+        (!programs.is_empty()).then_some((line, programs))
+    }))
+}
+
 pub(super) fn tools(model: &mut Model, cx: &Context) -> Result<Vec<Proposal>, CheckError> {
     if !model.xwayland {
         return Ok(Vec::new());
     }
-    if model.autostart.is_none() {
-        model.autostart = Some(autostarts(cx)?);
-    }
+    let launches = x11_tool_launches(model, cx)?;
     let debian = PackageSystem::of(&cx.fs)? == PackageSystem::Dpkg;
-    let auto = model.autostart.as_ref().expect("autostart read");
-    Ok(model.commands[1]
-        .iter()
-        .chain(&auto[1])
-        .filter_map(|line| {
-            let programs = x11_tools(&line.command);
-            if programs.is_empty() {
-                return None;
-            }
+    Ok(launches
+        .map(|(line, programs)| {
             let advice = if debian && programs.contains("xcape") {
                 "Use sway bindsym for hotkeys. For remapping, consider keyd or interception-tools."
             } else {
                 "Use sway bindsym for hotkeys."
             };
-            Some(RemapCheck::X11Tools.report(
+            RemapCheck::X11Tools.report(
                 Severity::Warning,
                 SWAY,
                 format!(
@@ -494,7 +506,7 @@ pub(super) fn tools(model: &mut Model, cx: &Context) -> Result<Vec<Proposal>, Ch
                 ),
                 vec![line.evidence()],
                 advice,
-            ))
+            )
         })
         .collect())
 }

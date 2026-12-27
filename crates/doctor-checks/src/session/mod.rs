@@ -18,6 +18,7 @@ pub(crate) mod duplicate_autostart;
 mod env_vars;
 #[cfg(test)]
 pub(crate) mod fixture;
+mod gestures;
 mod glx;
 mod gpu;
 mod input;
@@ -135,6 +136,9 @@ macro_rules! session_checks {
             checks.splice(launcher_end..launcher_end, location::checks());
             checks.splice(launcher_end..launcher_end, launcher_pages::checks());
             checks.splice(0..0, autostart::checks());
+            let input_end = checks.iter().position(|check| check.info().id == Synaptics::ID)
+                .expect("touchpad driver check") + 1;
+            checks.splice(input_end..input_end, gestures::checks());
             let refusal = checks.iter().position(|check| check.info().id == EnvironmentOverrides::ID)
                 .expect("session environment check") + 1;
             checks.insert(refusal, Box::new(gpu::NvidiaSway));
@@ -249,7 +253,7 @@ session_checks! {
     InputMethodStart = Kbd 9, BOTH, ReportOnly, "An input method launched by hand interferes with typing", input_methods::manual_starts, modern: true;
     /// KBD-010: the sessions use different layout switch keys.
     LayoutSwitchKeys = Kbd 10, SWAY, ReportOnly, "i3 and sway use different layout switch keys", input_methods::layout_switch_keys, modern: true;
-    /// INPUT-001: synaptics overrides libinput on touchpads. See
+    /// INPUT-001: another Xorg driver overrides libinput on touchpads. See
     /// `docs/checks/INPUT-001.md`.
     Synaptics = Input 1, I3, ReportOnly, "Touchpad settings not applied", input::synaptics;
     /// XWL-001: XWayland startup mode and the GNOME settings service.
@@ -527,6 +531,10 @@ mod tests {
                 "KBD-009",
                 "KBD-010",
                 "INPUT-001",
+                "INPUT-010",
+                "INPUT-011",
+                "INPUT-012",
+                "INPUT-013",
                 "XWL-001",
                 "XWL-002",
                 "XWL-003",

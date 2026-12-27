@@ -19,6 +19,7 @@
 
 mod bars;
 mod commands;
+pub(crate) use commands::modes as command_modes;
 mod dead;
 pub(crate) mod debian;
 mod defaults;

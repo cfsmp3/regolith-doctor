@@ -10,7 +10,8 @@ use crate::session::services::units::{SYSTEM_DIR, system_enablement};
 
 use super::{Marker, Model, PANELS};
 
-const SYSTEM_DIRS: [&str; 3] = [SYSTEM_DIR, "/usr/lib/systemd/system", "/lib/systemd/system"];
+pub(in crate::session) const PACKAGED_SYSTEM_DIRS: [&str; 2] =
+    ["/usr/lib/systemd/system", "/lib/systemd/system"];
 const NETWORK: &str = "NetworkManager.service";
 const BLUETOOTH: &str = "bluetooth.service";
 const PPD: &str = "power-profiles-daemon.service";
@@ -37,7 +38,7 @@ impl SystemUnit {
                 Evidence::file(mask).with_note(format!("{name} is masked")),
             ));
         }
-        for dir in SYSTEM_DIRS {
+        for dir in [SYSTEM_DIR].into_iter().chain(PACKAGED_SYSTEM_DIRS) {
             let path = join(dir, name);
             if fs.kind(&path)? == FileKind::File {
                 return Ok(match system_enablement(fs, name, alias)? {
@@ -49,7 +50,7 @@ impl SystemUnit {
             }
         }
         Ok(Self::Unavailable(
-            Evidence::file(join(SYSTEM_DIRS[1], name))
+            Evidence::file(join(PACKAGED_SYSTEM_DIRS[0], name))
                 .with_note(format!("{name} is not installed")),
         ))
     }

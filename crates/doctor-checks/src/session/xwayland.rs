@@ -145,6 +145,22 @@ fn started_exec(item: &Item) -> Option<(&str, String)> {
 
 /// XWL-002.
 pub(super) fn commands(world: &World) -> Result<Vec<Finding>, CheckError> {
+    Ok(command_findings(world)?
+        .into_iter()
+        .map(|(_, finding)| finding)
+        .collect())
+}
+
+pub(super) fn reports_gesture_program(world: &World, command: &str) -> Result<bool, CheckError> {
+    let Some(program) = wm::xwayland::command_needing_x11(command) else {
+        return Ok(false);
+    };
+    Ok(command_findings(world)?
+        .iter()
+        .any(|(name, _)| *name == wm::base_name(&program)))
+}
+
+fn command_findings(world: &World) -> Result<Vec<(String, Finding)>, CheckError> {
     let Some(model) = world
         .models
         .iter()
@@ -168,7 +184,7 @@ pub(super) fn commands(world: &World) -> Result<Vec<Finding>, CheckError> {
         let program = wm::base_name(&word).to_owned();
         if may_exist(world, word, search)? {
             let place = line.map_or_else(|| path.to_owned(), |line| format!("{path}:{line}"));
-            out.push(finding(
+            let result = finding(
                 XwaylandCommands::ID,
                 Severity::Error,
                 SWAY,
@@ -176,7 +192,8 @@ pub(super) fn commands(world: &World) -> Result<Vec<Finding>, CheckError> {
                 vec![at(path, line)],
                 XwaylandCommands::FIX_CLASS,
                 format!("Review {place} and choose a Wayland command, or enable XWayland."),
-            ));
+            );
+            out.push((program, result));
         }
         Ok(())
     };

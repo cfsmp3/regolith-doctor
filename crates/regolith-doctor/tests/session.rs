@@ -15,6 +15,8 @@ mod battery_warnings;
 mod capture;
 #[path = "session/end_session.rs"]
 mod end_session;
+#[path = "session/gestures.rs"]
+mod gestures;
 #[path = "session/input.rs"]
 mod input;
 #[path = "session/input_devices.rs"]

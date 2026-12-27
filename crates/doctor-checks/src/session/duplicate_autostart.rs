@@ -110,10 +110,25 @@ impl Program {
         let (program, args) = words.split_first()?;
         Self::new(program, args)
     }
+
+    fn gesture(word: &str, args: &[String]) -> Option<Self> {
+        let name = match wm::base_name(word) {
+            name @ ("libinput-gestures" | "touchegg" | "fusuma" | "gebaar" | "lisgd") => name,
+            "libinput-gestures-setup"
+                if args
+                    .first()
+                    .is_some_and(|arg| matches!(arg.as_str(), "start" | "autostart")) =>
+            {
+                "libinput-gestures"
+            }
+            _ => return None,
+        };
+        Self::new(name, args)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Mechanism {
+pub(super) enum Mechanism {
     Autostart,
     Exec,
     Resource,
@@ -140,6 +155,7 @@ struct Starts {
     edits: BTreeMap<(String, u32), FileEdit>,
     user_entries: BTreeSet<String>,
     user_dex: bool,
+    ordered: LaunchEvidence,
 }
 
 impl Starts {
@@ -147,7 +163,10 @@ impl Starts {
         self.mechanisms.insert(mechanism);
         self.evidence
             .entry((evidence.path.clone(), evidence.line))
-            .or_insert(evidence);
+            .or_insert_with(|| {
+                self.ordered.push((mechanism, evidence.clone()));
+                evidence
+            });
     }
 
     fn advice(&self) -> (FixClass, String) {
@@ -184,7 +203,26 @@ impl Starts {
     }
 }
 
-type Programs = BTreeMap<Program, Starts>;
+#[derive(Default)]
+struct Programs {
+    items: BTreeMap<Program, Starts>,
+    gestures: bool,
+}
+
+impl Programs {
+    fn program(&self, word: &str, args: &[String]) -> Option<Program> {
+        if self.gestures {
+            Program::gesture(word, args)
+        } else {
+            Program::new(word, args)
+        }
+    }
+
+    fn command(&self, words: &[String]) -> Option<Program> {
+        let (word, args) = words.split_first()?;
+        self.program(word, args)
+    }
+}
 
 pub(crate) fn desktop_start(entry: &DesktopEntry) -> Option<(Vec<String>, Evidence)> {
     let exec = entry.keys.get("Exec")?;
@@ -205,7 +243,8 @@ fn record_desktop<'a>(
     user_dir: Option<&str>,
 ) -> Option<&'a mut Starts> {
     let (words, evidence) = desktop_start(entry)?;
-    let starts = programs.entry(Program::from_words(&words)?).or_default();
+    let program = programs.command(&words)?;
+    let starts = programs.items.entry(program).or_default();
     starts.record(mechanism, evidence.with_note(mechanism.name()));
     if user_dir.is_some_and(|dir| {
         entry
@@ -234,7 +273,7 @@ fn legacy_variables<'a>(config: &'a Config, programs: &mut Programs) -> BTreeSet
         variables.insert((var.file, var.name.as_str()));
         if let Some(program) = Program::from_words(&wm::program_words(&var.value)) {
             let source = resource.source.as_ref().unwrap_or(&var.origin);
-            programs.entry(program).or_default().record(
+            programs.items.entry(program).or_default().record(
                 Mechanism::Resource,
                 at(&source.path, Some(source.line)).with_note(resource.key.clone()),
             );
@@ -246,12 +285,16 @@ fn legacy_variables<'a>(config: &'a Config, programs: &mut Programs) -> BTreeSet
 fn record_execs(
     world: &World,
     model: &SessionModel,
-    configs: &wm::World,
+    config: &Config,
     programs: &mut Programs,
     user_dir: Option<&str>,
+    in_home: impl Fn(&str) -> bool,
 ) -> Result<(), CheckError> {
-    let config = configs.config(&world.inputs.fs, model.spec.session);
-    let legacy = legacy_variables(&config, programs);
+    let legacy = if programs.gestures {
+        BTreeSet::new()
+    } else {
+        legacy_variables(config, programs)
+    };
     for exec in &config.execs {
         let file = &config.files[exec.file];
         let raw = config.raw(exec.file, exec.line);
@@ -265,7 +308,7 @@ fn record_execs(
             continue;
         }
         let words = wm::program_words(&exec.command);
-        let user = configs.in_home(&file.path)
+        let user = in_home(&file.path)
             && (file.kind == Role::User
                 || (file.kind == Role::Root && config.root.as_ref().is_some_and(|root| root.user)));
         let evidence = at(&exec.origin.path, Some(exec.origin.line));
@@ -276,14 +319,29 @@ fn record_execs(
                     starts.user_dex |= user;
                 }
             }
-        } else if let Some(program) = Program::from_words(&words) {
-            let starts = programs.entry(program).or_default();
+        } else if let Some(program) = programs.command(&words) {
+            let starts = programs.items.entry(program).or_default();
             starts.record(Mechanism::Exec, evidence.with_note(Mechanism::Exec.name()));
             if user {
                 starts
                     .edits
                     .entry((exec.origin.path.clone(), exec.origin.line))
                     .or_insert_with(|| comment_out(file, &file.lines[exec.line]));
+            }
+        }
+    }
+    if programs.gestures {
+        for binding in &config.bindings {
+            let (keyword, command) = wm::lines::first_word(&binding.command);
+            if !keyword.eq_ignore_ascii_case("exec") {
+                continue;
+            }
+            if let Some(program) = programs.command(&wm::program_words(command)) {
+                programs.items.entry(program).or_default().record(
+                    Mechanism::Exec,
+                    at(&binding.origin.path, Some(binding.origin.line))
+                        .with_note("Window manager exec binding"),
+                );
             }
         }
     }
@@ -345,8 +403,8 @@ fn record_units(world: &World, programs: &mut Programs) -> Result<(), CheckError
         world.inputs.home.as_deref(),
         false,
         |words, command, link| {
-            if let Some(program) = Program::from_words(&words) {
-                let starts = programs.entry(program).or_default();
+            if let Some(program) = programs.command(&words) {
+                let starts = programs.items.entry(program).or_default();
                 starts.record(Mechanism::Unit, link.with_note("Enabled user unit"));
                 starts.record(Mechanism::Unit, command.with_note("ExecStart"));
             }
@@ -378,33 +436,70 @@ pub(crate) fn wm_starts(config: &Config, mut record: impl FnMut(Vec<String>, Evi
     }
 }
 
+fn enumerate(
+    world: &World,
+    model: &SessionModel,
+    config: &Config,
+    gestures: bool,
+    in_home: impl Fn(&str) -> bool,
+) -> Result<Programs, CheckError> {
+    let user_dir = world.inputs.in_home(".config/autostart");
+    let mut programs = Programs {
+        gestures,
+        ..Programs::default()
+    };
+    for item in autostart::evaluate(&world.inputs, model)?
+        .into_iter()
+        .filter(autostart::Item::started)
+    {
+        if let Some(entry) = item.winner {
+            record_desktop(
+                &mut programs,
+                &entry,
+                Mechanism::Autostart,
+                user_dir.as_deref(),
+            );
+        }
+    }
+    record_execs(
+        world,
+        model,
+        config,
+        &mut programs,
+        user_dir.as_deref(),
+        in_home,
+    )?;
+    record_units(world, &mut programs)?;
+    Ok(programs)
+}
+
+pub(super) type LaunchEvidence = Vec<(Mechanism, Evidence)>;
+
+pub(super) fn gesture_starts(
+    world: &World,
+    model: &SessionModel,
+    config: &Config,
+) -> Result<BTreeMap<String, LaunchEvidence>, CheckError> {
+    Ok(enumerate(world, model, config, true, |_| false)?
+        .items
+        .into_iter()
+        .map(|(program, starts)| (program.name, starts.ordered))
+        .collect())
+}
+
 /// AUTO-002 with its fixes: per session, every program that two or more
 /// mechanisms start. A user's direct exec lines are commented out.
 pub(super) fn fixes(world: &World) -> Result<Vec<Proposal>, CheckError> {
     let inputs = &world.inputs;
     let configs = wm::World::read(&inputs.fs, inputs.home.as_deref());
-    let user_dir = inputs.in_home(".config/autostart");
     let mut findings = Vec::new();
     for model in &world.models {
-        let mut programs = Programs::new();
-        for item in autostart::evaluate(inputs, model)?
-            .into_iter()
-            .filter(autostart::Item::started)
-        {
-            if let Some(entry) = item.winner {
-                record_desktop(
-                    &mut programs,
-                    &entry,
-                    Mechanism::Autostart,
-                    user_dir.as_deref(),
-                );
-            }
-        }
-        record_execs(world, model, &configs, &mut programs, user_dir.as_deref())?;
-        record_units(world, &mut programs)?;
-        for (program, starts) in programs
-            .into_iter()
-            .filter(|(_, starts)| starts.mechanisms.len() > 1)
+        let config = configs.config(&inputs.fs, model.spec.session);
+        for (program, starts) in
+            enumerate(world, model, &config, false, |path| configs.in_home(path))?
+                .items
+                .into_iter()
+                .filter(|(_, starts)| starts.mechanisms.len() > 1)
         {
             let (class, advice) = starts.advice();
             let mechanisms = starts
@@ -524,6 +619,30 @@ mod tests {
         assert!(matches!(report.repair, Repair::None));
         assert!(report.finding.fixes[0].summary.contains(&desktop));
         assert!(report.finding.fixes[0].summary.contains("Hidden=true"));
+    }
+
+    #[test]
+    fn dedicated_programs_are_ignored_in_legacy_resources() {
+        let tree = regolith("");
+        tree.file(
+            "/etc/regolith/i3/config",
+            "include /usr/share/regolith/common/config.d/*\nexec nm-applet\n",
+        )
+        .file(
+            LEGACY,
+            "set_from_resource $wm.program.1 wm.program.1 :\nexec $wm.program.1\n",
+        )
+        .file(
+            &format!("{HOME}/.config/regolith3/Xresources"),
+            "wm.program.1: nm-applet\n",
+        );
+        let cx = context(&tree);
+        let configs = wm::World::read(&cx.fs, Some(HOME));
+        let config = configs.config(&cx.fs, doctor_core::Session::I3);
+        let mut programs = Programs::default();
+        let variables = legacy_variables(&config, &mut programs);
+        assert_eq!(variables.len(), 1);
+        assert!(programs.items.is_empty());
     }
 
     #[test]

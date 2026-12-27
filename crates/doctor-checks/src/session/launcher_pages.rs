@@ -2,6 +2,7 @@
 
 mod files;
 mod pages;
+pub(super) use units::PACKAGED_SYSTEM_DIRS;
 mod units;
 
 use std::cell::{OnceCell, RefCell};
@@ -1092,6 +1093,10 @@ mod tests {
         assert_eq!(
             findings[0].evidence[2].note.as_deref(),
             Some("NetworkManager.service is not installed")
+        );
+        assert_eq!(
+            findings[0].evidence[2].path.as_deref(),
+            Some("/usr/lib/systemd/system/NetworkManager.service")
         );
         // Installed and wanted units serve their panels.
         system_unit(&tree, "NetworkManager.service");

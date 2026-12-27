@@ -21,7 +21,7 @@ mod idle;
 mod keys;
 mod lid;
 mod logind;
-mod swayidle;
+pub(crate) mod swayidle;
 pub(crate) mod units;
 
 use doctor_core::fix::Proposal;
