@@ -1,5 +1,5 @@
-//! The power checks for idle, sleep, the lid, keys and battery policy
-//! in each Regolith session.
+//! The power checks for idle, sleep, the lid, keys, battery policy and
+//! keep-awake requests in each Regolith session.
 //!
 //! In the i3 session GNOME Settings Daemon's power plugin suspends on idle
 //! (with gnome-flashback's idle monitor), gnome-flashback's screensaver
@@ -18,6 +18,7 @@
 
 mod battery;
 mod idle;
+mod keep_awake;
 mod keys;
 mod lid;
 mod logind;
@@ -73,7 +74,7 @@ const DPKG_STATUS: &str = "/var/lib/dpkg/status";
 const LOCK_SETTING_VERSION: &str = "0.8.0";
 
 macro_rules! power_checks {
-    ($($(#[$doc:meta])* $name:ident = $number:literal, $class:ident, $files:literal, $sessions:ident, $title:literal, $eval:path;)*) => {
+    ($($(#[$doc:meta])* $name:ident = $number:literal, $class:ident, $files:literal, $skip_builtin:literal, $sessions:ident, $title:literal, $eval:path;)*) => {
         $(
             $(#[$doc])*
             #[derive(Debug, Clone, Copy, Default)]
@@ -109,7 +110,7 @@ macro_rules! power_checks {
                         Some(facts) => doctor_core::Judged {
                             findings: $eval(facts)?.into_iter().map(|p| p.finding).collect(),
                             unjudged: facts.unjudged.iter().copied()
-                                .filter(|(session, _)| $sessions.contains(session)).collect(),
+                                .filter(|(session, _)| $skip_builtin && $sessions.contains(session)).collect(),
                         },
                         None => doctor_core::Judged {
                             findings: Vec::new(),
@@ -144,26 +145,34 @@ macro_rules! power_checks {
 
 power_checks! {
     /// PWR-004: idle or sleep handled twice. See `docs/checks/PWR-004.md`.
-    IdleTwice = 4, Guided, true, SESSIONS, "Idle or sleep handled twice, or by a swayidle file that stops or changes Regolith's", idle::pwr004;
+    IdleTwice = 4, Guided, true, true, SESSIONS, "Idle or sleep handled twice, or by a swayidle file that stops or changes Regolith's", idle::pwr004;
     /// PWR-005: idle suspend and the lock before sleep the settings ask
     /// for but nothing does. See `docs/checks/PWR-005.md`.
-    SleepNotDone = 5, ReportOnly, false, SESSIONS, "Idle suspend or the lock before sleep asked for but not done", idle::pwr005;
+    SleepNotDone = 5, ReportOnly, false, true, SESSIONS, "Idle suspend or the lock before sleep asked for but not done", idle::pwr005;
     /// PWR-006: the lid where logind decides. See `docs/checks/PWR-006.md`.
-    LogindLid = 6, ReportOnly, false, SESSIONS, "The lid where logind decides does not sleep, or sleeps while docked", lid::pwr006;
+    LogindLid = 6, ReportOnly, false, true, SESSIONS, "The lid where logind decides does not sleep, or sleeps while docked", lid::pwr006;
     /// PWR-007: a power-key binding that powerd changes.
-    PowerBinding = 7, Guided, true, SWAY_ONLY, "A power-key binding Regolith powerd changes", keys::pwr007;
+    PowerBinding = 7, Guided, true, true, SWAY_ONLY, "A power-key binding Regolith powerd changes", keys::pwr007;
     /// PWR-008: a configured power-button action blocked by system settings.
-    BlockedPowerAction = 8, ReportOnly, false, SESSIONS, "The configured power-button action is blocked", keys::pwr008;
+    BlockedPowerAction = 8, ReportOnly, false, true, SESSIONS, "The configured power-button action is blocked", keys::pwr008;
     /// PWR-009: logind's power and sleep key handling.
-    LogindKeys = 9, ReportOnly, false, SESSIONS, "Logind key settings ignored or a key handled twice", keys::pwr009;
+    LogindKeys = 9, ReportOnly, false, true, SESSIONS, "Logind key settings ignored or a key handled twice", keys::pwr009;
     /// PWR-010: the classic powerd build on a virtual machine.
-    VmShutdown = 10, ReportOnly, false, SWAY_ONLY, "A virtual machine shutdown request runs the power-key action", keys::pwr010;
+    VmShutdown = 10, ReportOnly, false, true, SWAY_ONLY, "A virtual machine shutdown request runs the power-key action", keys::pwr010;
     /// PWR-011: invalid or unavailable UPower policy.
-    BatteryPolicy = 11, ReportOnly, false, SESSIONS, "UPower overrides the configured battery policy", battery::pwr011;
+    BatteryPolicy = 11, ReportOnly, false, true, SESSIONS, "UPower overrides the configured battery policy", battery::pwr011;
     /// PWR-012: a second battery notifier.
-    BatteryWarningsTwice = 12, ReportOnly, false, SESSIONS, "Battery warnings arrive twice", battery::pwr012;
+    BatteryWarningsTwice = 12, ReportOnly, false, true, SESSIONS, "Battery warnings arrive twice", battery::pwr012;
     /// PWR-013: missing battery warnings.
-    BatteryWarningsMissing = 13, ReportOnly, false, SESSIONS, "Battery warnings are missing in a session", battery::pwr013;
+    BatteryWarningsMissing = 13, ReportOnly, false, true, SESSIONS, "Battery warnings are missing in a session", battery::pwr013;
+    /// PWR-014: screen-saver or DPMS settings overridden or ineffective.
+    XsetIdle = 14, ReportOnly, false, false, SESSIONS, "xset screen-saver or DPMS settings the session overrides or cannot hear", keep_awake::pwr014;
+    /// PWR-015: the screensaver proxy cannot receive keep-awake requests.
+    ScreensaverProxy = 15, ReportOnly, false, false, SESSIONS, "Keep-awake requests reach nothing", keep_awake::pwr015;
+    /// PWR-016: a user-started audio inhibitor beside the packaged copy.
+    AudioInhibitorCopy = 16, ReportOnly, false, false, SESSIONS, "A user's own audio idle inhibitor beside the packaged one", keep_awake::pwr016;
+    /// PWR-017: keep-awake rules and tools only one session honours.
+    KeepAwakeParity = 17, ReportOnly, false, false, SESSIONS, "Keep-awake rules and tools that only one session honours", keep_awake::pwr017;
 }
 
 /// One judged session.
@@ -414,54 +423,36 @@ fn gsd_power(facts: &Facts, info: &SessionInfo) -> Result<Result<(), Evidence>, 
 /// The drop-ins of a unit-name folder (`<name>.d`) in the user-unit order:
 /// per file name the first, a link to `/dev/null` masking it, applied in
 /// file name order.
-fn dropins(facts: &Facts, folder: &str) -> Result<Vec<String>, FsError> {
-    let mut by_name: std::collections::BTreeMap<String, Option<String>> =
-        std::collections::BTreeMap::new();
-    for dir in units::dirs(facts.home.as_deref()) {
+fn dropins(fs: &RootFs, home: Option<&str>, folder: &str) -> Result<Vec<(String, bool)>, FsError> {
+    let mut by_name = std::collections::BTreeMap::new();
+    for dir in units::dirs(home) {
         let folder = join(&dir, folder);
-        for name in facts.fs.read_dir(&folder)? {
+        for name in fs.read_dir(&folder)? {
             if !name.ends_with(".conf") || by_name.contains_key(&name) {
                 continue;
             }
             let path = join(&folder, &name);
-            if units::links_to_null(&facts.fs, &path)? {
-                by_name.insert(name, None);
-            } else if facts.fs.kind(&path)? == FileKind::File {
-                by_name.insert(name, Some(path));
+            if units::links_to_null(fs, &path)? {
+                by_name.insert(name, (path, true));
+            } else if fs.kind(&path)? == FileKind::File {
+                by_name.insert(name, (path, false));
             }
         }
     }
-    Ok(by_name.into_values().flatten().collect())
+    Ok(by_name.into_values().collect())
 }
 
 /// Whether the X11 session starts gnome-flashback's idle monitor: a
 /// `Wants=` line of the gnome-session target's drop-ins names it, and its
 /// unit is usable.
 fn idle_monitor(facts: &Facts) -> Result<Result<(), Evidence>, FsError> {
-    let mut wants: Option<(String, u32)> = None;
-    for path in dropins(facts, X11_DROPINS)? {
-        let text = facts.fs.read_to_string(&path)?.unwrap_or_default();
-        let mut section = String::new();
-        for (index, line) in text.lines().enumerate() {
-            let line = line.trim();
-            if line.starts_with('[') && line.ends_with(']') {
-                section = line[1..line.len() - 1].to_owned();
-                continue;
-            }
-            if section != "Unit" {
-                continue;
-            }
-            let Some(value) = line.strip_prefix("Wants=") else {
-                continue;
-            };
-            if value.trim().is_empty() {
-                wants = None;
-            } else if value.split_whitespace().any(|u| u == IDLE_MONITOR_UNIT) {
-                wants = Some((path.clone(), index as u32 + 1));
-            }
-        }
-    }
-    let Some((dropin, line)) = wants else {
+    let wants = dropin_wants(
+        &facts.fs,
+        facts.home.as_deref(),
+        X11_DROPINS,
+        IDLE_MONITOR_UNIT,
+    )?;
+    let Some((dropin, line)) = wants.origin else {
         return Ok(Err(Evidence::file(join(
             units::PACKAGE_DIR,
             &format!("{X11_DROPINS}/session.conf"),
@@ -477,6 +468,58 @@ fn idle_monitor(facts: &Facts) -> Result<Result<(), Evidence>, FsError> {
         ))),
         Err(unusable) => Err(unusable.evidence(IDLE_MONITOR_UNIT)),
     })
+}
+
+struct DropinWants {
+    origin: Option<(String, u32)>,
+    sources: Vec<Evidence>,
+}
+
+fn dropin_wants(
+    fs: &RootFs,
+    home: Option<&str>,
+    folder: &str,
+    unit: &str,
+) -> Result<DropinWants, FsError> {
+    let mut wants = DropinWants {
+        origin: None,
+        sources: Vec::new(),
+    };
+    for (path, masked) in dropins(fs, home, folder)? {
+        if masked {
+            wants
+                .sources
+                .push(Evidence::file(&path).with_note("Drop-in is masked"));
+            continue;
+        }
+        let text = fs.read_to_string(&path)?.unwrap_or_default();
+        wants.sources.push(Evidence::file(&path));
+        let mut section = String::new();
+        for (index, line) in text.lines().enumerate() {
+            let line = line.trim();
+            if line.starts_with('[') && line.ends_with(']') {
+                section = line[1..line.len() - 1].to_owned();
+                continue;
+            }
+            if section != "Unit" {
+                continue;
+            }
+            let Some(value) = line.strip_prefix("Wants=") else {
+                continue;
+            };
+            if value.trim().is_empty() {
+                wants.origin = None;
+                wants.sources.push(
+                    Evidence::file(&path)
+                        .at_line(index as u32 + 1)
+                        .with_note("Empty Wants= resets the dependency list"),
+                );
+            } else if value.split_whitespace().any(|u| u == unit) {
+                wants.origin = Some((path.clone(), index as u32 + 1));
+            }
+        }
+    }
+    Ok(wants)
 }
 
 /// Whether gnome-flashback's screensaver runs in the X11 session: the

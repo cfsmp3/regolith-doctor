@@ -23,6 +23,8 @@ mod input;
 mod input_devices;
 #[path = "session/input_methods.rs"]
 mod input_methods;
+#[path = "session/keep_awake.rs"]
+mod keep_awake;
 #[path = "session/key_remaps.rs"]
 mod key_remaps;
 #[path = "session/launcher_pages.rs"]

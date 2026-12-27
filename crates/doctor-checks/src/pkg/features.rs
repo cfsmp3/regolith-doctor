@@ -654,7 +654,7 @@ pub(crate) fn drop_criteria(command: &str) -> Option<&str> {
 
 /// The text inside one pair of double quotes that holds all of it, or the
 /// text itself.
-fn unquote_whole(text: &str) -> &str {
+pub(crate) fn unquote_whole(text: &str) -> &str {
     if text.len() >= 2 && text.starts_with('"') && text.ends_with('"') {
         let inner = &text[1..text.len() - 1];
         let mut escaped = false;

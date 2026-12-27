@@ -519,7 +519,8 @@ pub fn program_words(command: &str) -> Vec<String> {
     without_exec_prefixes(&words).to_vec()
 }
 
-fn without_exec_prefixes(words: &[String]) -> &[String] {
+/// Removes the launch prefixes from words that have already been split.
+pub fn without_exec_prefixes(words: &[String]) -> &[String] {
     let mut rest = words;
     if rest.first().is_some_and(|w| w == "--no-startup-id") {
         rest = &rest[1..];

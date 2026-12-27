@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use doctor_core::fix::{FileEdit, Proposal};
 use doctor_core::session::autostart;
 use doctor_core::session::desktop::DesktopEntry;
-use doctor_core::session::{SessionModel, dex, join};
+use doctor_core::session::{Inputs, SessionModel, dex, join};
 use doctor_core::wm::{self, Config, Role};
 use doctor_core::{CheckError, Evidence, FixClass, RootFs, Severity};
 
@@ -69,6 +69,8 @@ const OTHER_OWNERS: &[&str] = &[
     "batsignal",
     "poweralertd",
     "i3-battery-popup",
+    // PWR-016
+    "sway-audio-idle-inhibit",
 ];
 
 fn excluded(program: &str) -> bool {
@@ -348,6 +350,20 @@ fn record_execs(
     Ok(())
 }
 
+/// An enabled user unit: its name, the link that enables it, the unit file
+/// the link resolves to, and that file's `ExecStart=` line.
+pub(crate) struct HomeUnit {
+    pub name: String,
+    pub link: String,
+    pub path: String,
+    pub exec: units::ExecStart,
+}
+
+/// The enabled user units of the home, in folder and file name order.
+pub(crate) fn home_units(inputs: &Inputs) -> Result<Vec<HomeUnit>, CheckError> {
+    enabled_units(&inputs.fs, inputs.home.as_deref(), false)
+}
+
 /// Commands and locations of enabled user units.
 pub(crate) fn unit_starts(
     fs: &RootFs,
@@ -355,6 +371,27 @@ pub(crate) fn unit_starts(
     include_system: bool,
     mut record: impl FnMut(Vec<String>, Evidence, Evidence),
 ) -> Result<(), CheckError> {
+    for unit in enabled_units(fs, home, include_system)? {
+        record(
+            unit.exec.words,
+            at(&unit.path, Some(unit.exec.line)),
+            at(&unit.link, None),
+        );
+    }
+    Ok(())
+}
+
+/// The units enabled through a `default.target.wants` or
+/// `graphical-session.target.wants` link in the home's
+/// `.config/systemd/user`; with `include_system`, also in the home's
+/// `.local/share/systemd/user` and the system unit folder, leaving out
+/// masked units.
+fn enabled_units(
+    fs: &RootFs,
+    home: Option<&str>,
+    include_system: bool,
+) -> Result<Vec<HomeUnit>, CheckError> {
+    let mut found = Vec::new();
     let mut dirs = Vec::new();
     if let Some(home) = home {
         dirs.push(join(home, ".config/systemd/user"));
@@ -385,16 +422,17 @@ pub(crate) fn unit_starts(
                     continue;
                 };
                 if let Some(exec) = units::exec_start(&text) {
-                    record(
-                        exec.words,
-                        at(&path.to_string_lossy(), Some(exec.line)),
-                        at(&link, None),
-                    );
+                    found.push(HomeUnit {
+                        name,
+                        link,
+                        path: path.to_string_lossy().into_owned(),
+                        exec,
+                    });
                 }
             }
         }
     }
-    Ok(())
+    Ok(found)
 }
 
 fn record_units(world: &World, programs: &mut Programs) -> Result<(), CheckError> {
@@ -538,6 +576,59 @@ mod tests {
     const LEGACY: &str = "/usr/share/regolith/common/config.d/90_user-programs";
     const WANTS_SUFFIX: &str = ".config/systemd/user/default.target.wants/badge.service";
     const UNIT: &str = "/etc/systemd/user/badge.service";
+
+    #[test]
+    fn home_unit_walk_keeps_system_activation_and_masks_optional() {
+        let tree = regolith("");
+        let home = format!("{HOME}/.config/systemd/user");
+        let local = format!("{HOME}/.local/share/systemd/user");
+        let system = "/etc/systemd/user";
+        let exec = "[Service]\nExecStart=-/usr/bin/badge-pulse\n";
+        for (dir, name) in [
+            (home.as_str(), "badge.service"),
+            (local.as_str(), "local.service"),
+            (system, "system.service"),
+            (system, "masked.service"),
+        ] {
+            let unit = join(dir, name);
+            tree.file(&unit, exec)
+                .link(&join(dir, &format!("default.target.wants/{name}")), &unit);
+        }
+        tree.link(&join(&home, "masked.service"), "/dev/null");
+        let inputs = Inputs::read(&context(&tree)).unwrap();
+        let units = home_units(&inputs).unwrap();
+        assert_eq!(units.len(), 1);
+        let unit = &units[0];
+        assert_eq!(unit.name, "badge.service");
+        assert_eq!(unit.path, join(&home, "badge.service"));
+        assert_eq!(unit.link, join(HOME, WANTS_SUFFIX));
+        assert_eq!(unit.exec.line, 2);
+        let starts = |include_system| {
+            let mut paths = Vec::new();
+            unit_starts(
+                &inputs.fs,
+                Some(HOME),
+                include_system,
+                |words, exec, link| {
+                    assert_eq!(wm::without_exec_prefixes(&words), ["/usr/bin/badge-pulse"]);
+                    assert_eq!(exec.line, Some(2));
+                    assert_eq!(link.line, None);
+                    paths.push(exec.path.unwrap());
+                },
+            )
+            .unwrap();
+            paths
+        };
+        assert_eq!(starts(false), std::slice::from_ref(&unit.path));
+        assert_eq!(
+            starts(true),
+            [
+                unit.path.clone(),
+                join(&local, "local.service"),
+                join(system, "system.service")
+            ],
+        );
+    }
 
     #[test]
     fn sources_are_grouped_by_mechanism_and_only_direct_user_exec_is_guided() {

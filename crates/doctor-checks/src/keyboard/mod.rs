@@ -34,7 +34,7 @@ mod lock;
 mod press;
 pub(crate) mod remap;
 pub(crate) use remap::reports_x11_gesture_program;
-mod sources;
+pub(crate) mod sources;
 
 pub(crate) use bindings::evidence as binding_evidence;
 

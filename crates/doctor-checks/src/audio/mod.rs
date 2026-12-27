@@ -2,7 +2,7 @@
 
 mod client;
 mod model;
-mod units;
+pub(crate) mod units;
 
 use std::collections::BTreeMap;
 use std::path::Path;

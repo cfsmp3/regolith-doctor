@@ -80,7 +80,7 @@ fn battery_checks_can_be_explained_and_require_upower() {
     let (_, report) = tree.json(&["check", "--area", "pwr"]);
     assert_eq!(
         report["checks"],
-        json!((1..=13).map(|n| format!("PWR-{n:03}")).collect::<Vec<_>>())
+        json!((1..=17).map(|n| format!("PWR-{n:03}")).collect::<Vec<_>>())
     );
     tree.program(UPOWER);
     assert_eq!(findings(&tree, "PWR-011", "sway").len(), 3);

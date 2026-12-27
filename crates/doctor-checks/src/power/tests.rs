@@ -667,7 +667,7 @@ fn infos_match_the_docs() {
         ids,
         [
             "PWR-004", "PWR-005", "PWR-006", "PWR-007", "PWR-008", "PWR-009", "PWR-010", "PWR-011",
-            "PWR-012", "PWR-013"
+            "PWR-012", "PWR-013", "PWR-014", "PWR-015", "PWR-016", "PWR-017",
         ]
     );
 }
@@ -675,6 +675,31 @@ fn infos_match_the_docs() {
 #[test]
 fn a_fresh_install_has_nothing_to_report() {
     let tree = fresh();
+    let proxy = "org.gnome.SettingsDaemon.ScreensaverProxy";
+    program(&tree, "/usr/bin/gnome-session");
+    program(&tree, "/usr/libexec/gsd-screensaver-proxy");
+    unit(
+        &tree,
+        &format!("{proxy}.service"),
+        "/usr/libexec/gsd-screensaver-proxy",
+    );
+    tree.file(&format!("{UNITS}/{proxy}.target"), "[Unit]\n");
+    for (session, components) in [
+        (
+            "regolith-x11",
+            "org.gnome.SettingsDaemon.Power;gnome-flashback;regolith-x11;",
+        ),
+        ("regolith-wayland", "regolith-wayland;"),
+    ] {
+        tree.file(
+            &format!("/usr/share/gnome-session/sessions/{session}.session"),
+            format!("[GNOME Session]\nName=Regolith\nRequiredComponents={components}{proxy};\n"),
+        )
+        .file(
+            &format!("{UNITS}/gnome-session@{session}.target.d/50-proxy.conf"),
+            format!("[Unit]\nWants={proxy}.target\n"),
+        );
+    }
     for check in checks() {
         assert_eq!(found(&tree, check.as_ref()), [], "{}", check.info().id);
     }
