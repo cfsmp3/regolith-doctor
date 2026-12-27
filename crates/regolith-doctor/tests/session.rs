@@ -44,6 +44,9 @@ mod nvidia;
 #[path = "session/power_keys.rs"]
 mod power_keys;
 
+#[path = "session/recording.rs"]
+mod recording;
+
 #[path = "session/start_paths.rs"]
 mod start_paths;
 
@@ -266,11 +269,15 @@ impl Tree {
     }
 
     fn doctor(&self, args: &[&str]) -> Output {
+        self.doctor_with_home(HOME, args)
+    }
+
+    fn doctor_with_home(&self, home: &str, args: &[&str]) -> Output {
         Command::new(env!("CARGO_BIN_EXE_regolith-doctor"))
             .arg("--root")
             .arg(&self.0)
             .arg("--home")
-            .arg(HOME)
+            .arg(home)
             .args(args)
             .env_clear()
             // Under a coverage run, the profile file of the instrumented binary.
@@ -280,9 +287,13 @@ impl Tree {
     }
 
     fn json(&self, args: &[&str]) -> (i32, serde_json::Value) {
+        self.json_with_home(HOME, args)
+    }
+
+    fn json_with_home(&self, home: &str, args: &[&str]) -> (i32, serde_json::Value) {
         let mut all = vec!["--json"];
         all.extend_from_slice(args);
-        let out = self.doctor(&all);
+        let out = self.doctor_with_home(home, &all);
         let json = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
             panic!(
                 "{e}: {}{}",

@@ -32,7 +32,7 @@
 mod bindings;
 mod lock;
 mod press;
-mod remap;
+pub(crate) mod remap;
 pub(crate) use remap::reports_x11_gesture_program;
 mod sources;
 

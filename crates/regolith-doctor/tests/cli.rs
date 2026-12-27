@@ -122,6 +122,10 @@ fn clean_system_exits_zero_with_an_empty_report() {
             "CAP-002",
             "CAP-003",
             "CAP-004",
+            "CAP-005",
+            "CAP-006",
+            "CAP-007",
+            "CAP-008",
             "CFG-001",
             "CFG-002",
             "CFG-003",
@@ -380,7 +384,7 @@ fn text_output_names_the_check_and_the_file() {
     assert!(text.contains("ENV-001 error [i3, sway]:"), "{text}");
     assert!(text.contains("at /proc/sys/kernel/arch"), "{text}");
     assert!(
-        text.contains("219 checks run: 1 error, 0 warnings, 0 info"),
+        text.contains("223 checks run: 1 error, 0 warnings, 0 info"),
         "{text}"
     );
 }
@@ -424,13 +428,14 @@ fn apt_checks_can_be_selected_by_id_and_session() {
     // i3-only checks: COMP-001, COMP-003, COMP-004, INPUT-001, INPUT-003,
     // BAR-001, CAP-004, DISP-005, DISP-011, CFG-003 and KBD-007.
     // CAP-001 to CAP-003, DISP-012, MON-001, MON-003 through MON-005 and XWL-003 run in both.
+    // CAP-005 through CAP-008 also run in both.
     // LOOK-006 concerns GNOME.
     // All five AUD checks concern both sessions.
     // DISP-013, DISP-014 and DISP-016 run in both. DISP-015 runs only in i3.
     // BAR-008 is i3-only and BAR-009 is sway-only. BAR-010 and BAR-011 run in both.
     // PWR-011, PWR-012 and PWR-013 run in both sessions.
     // INPUT-010 is i3-only and INPUT-011 is sway-only. INPUT-012 and INPUT-013 run in both.
-    for (session, count) in [("i3", 185), ("sway", 203)] {
+    for (session, count) in [("i3", 189), ("sway", 207)] {
         let out = doctor(&["--json", "check", "--root", root, "--session", session]);
         let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
         assert_eq!(json["checks"].as_array().unwrap().len(), count, "{session}");
@@ -1047,7 +1052,11 @@ fn link_loops_fail_only_the_checks_that_need_the_file() {
             "START-006"
         ]
     );
-    assert_eq!(json["checks"].as_array().unwrap().len(), 219);
+    let checks = json["checks"].as_array().unwrap();
+    assert_eq!(checks.len(), 223);
+    for id in ["CAP-005", "CAP-006", "CAP-007", "CAP-008"] {
+        assert!(checks.iter().any(|check| check == id), "{id}");
+    }
     assert_eq!(json["findings"][0]["id"], "APT-002");
 }
 

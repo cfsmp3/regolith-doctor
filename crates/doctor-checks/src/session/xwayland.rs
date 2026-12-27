@@ -169,7 +169,16 @@ fn command_findings(world: &World) -> Result<Vec<(String, Finding)>, CheckError>
         return Ok(Vec::new());
     };
     let config = config(world, Session::Sway);
-    if Xwayland::read(&config).mode != Mode::Disabled {
+    commands_in(world, model, &config, None)
+}
+
+pub(super) fn commands_in(
+    world: &World,
+    model: &doctor_core::session::SessionModel,
+    config: &Config,
+    items: Option<&[Item]>,
+) -> Result<Vec<(String, Finding)>, CheckError> {
+    if Xwayland::read(config).mode != Mode::Disabled {
         return Ok(Vec::new());
     }
     let mut out = Vec::new();
@@ -226,8 +235,16 @@ fn command_findings(world: &World) -> Result<Vec<(String, Finding)>, CheckError>
         }
     }
     let session_path = model.session_path();
-    for item in doctor_core::session::autostart::evaluate(&world.inputs, model)? {
-        if let Some((path, command)) = started_exec(&item) {
+    let evaluated;
+    let items = match items {
+        Some(items) => items,
+        None => {
+            evaluated = doctor_core::session::autostart::evaluate(&world.inputs, model)?;
+            &evaluated
+        }
+    };
+    for item in items {
+        if let Some((path, command)) = started_exec(item) {
             judge(&command, path, None, session_path.as_deref())?;
         }
     }

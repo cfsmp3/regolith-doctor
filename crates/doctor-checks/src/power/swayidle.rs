@@ -550,42 +550,11 @@ pub(super) fn parse(bytes: &[u8], env: &dyn Fn(&str) -> Var) -> Outcome {
     Outcome::Lines(judged)
 }
 
-/// The account a session runs as, for permission checks.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Account {
-    pub uid: u32,
-    pub gids: Vec<u32>,
-}
+pub(crate) use doctor_core::session::{Account, groups};
 
 /// The passwd entry `name`, with its groups from `/etc/group`.
 pub(crate) fn account(fs: &RootFs, name: &str) -> Result<Option<Account>, FsError> {
-    let passwd = fs.read_to_string("/etc/passwd")?.unwrap_or_default();
-    let Some((uid, gid)) = passwd.lines().find_map(|line| {
-        let fields: Vec<&str> = line.split(':').collect();
-        (fields.len() >= 7 && fields[0] == name)
-            .then(|| Some((fields[2].parse().ok()?, fields[3].parse().ok()?)))
-            .flatten()
-    }) else {
-        return Ok(None);
-    };
-    let mut gids = vec![gid];
-    let group = fs.read_to_string("/etc/group")?.unwrap_or_default();
-    for (_, gid, members) in groups(&group) {
-        if members.split(',').any(|member| member == name) {
-            gids.push(gid);
-        }
-    }
-    Ok(Some(Account { uid, gids }))
-}
-
-pub(crate) fn groups(text: &str) -> impl Iterator<Item = (&str, u32, &str)> {
-    text.lines().filter_map(|line| {
-        let mut fields = line.split(':');
-        let name = fields.next()?;
-        fields.next()?;
-        let gid = fields.next()?.parse().ok()?;
-        Some((name, gid, fields.next()?))
-    })
+    Account::named(fs, name)
 }
 
 /// Whether the session user may read what `path` leads to (links
