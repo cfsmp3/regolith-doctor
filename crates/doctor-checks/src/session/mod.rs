@@ -14,7 +14,7 @@ mod capture_folders;
 mod compositor;
 mod cotenants;
 mod dm;
-mod duplicate_autostart;
+pub(crate) mod duplicate_autostart;
 mod env_vars;
 #[cfg(test)]
 pub(crate) mod fixture;
@@ -26,7 +26,7 @@ mod launch;
 mod launcher_pages;
 mod location;
 mod notification_queue;
-mod notify;
+pub(crate) mod notify;
 mod nvidia;
 mod portals;
 mod screencast;

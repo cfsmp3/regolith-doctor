@@ -7,10 +7,11 @@ use doctor_core::session::autostart;
 use doctor_core::session::desktop::DesktopEntry;
 use doctor_core::session::{SessionModel, dex, join};
 use doctor_core::wm::{self, Config, Role};
-use doctor_core::{CheckError, Evidence, FixClass, Severity};
+use doctor_core::{CheckError, Evidence, FixClass, RootFs, Severity};
 
 use super::autostart::AutostartCheck;
 use super::{World, at, compositor, cotenants, ses, xwayland};
+use crate::pkg::features::{drop_criteria, split_commands};
 use crate::power::units;
 use crate::wm::{comment_out, proposal};
 
@@ -61,6 +62,13 @@ const OTHER_OWNERS: &[&str] = &[
     "xscreensaver",
     "light-locker",
     "swayidle",
+    // PWR-012
+    "xfce4-power-manager",
+    "mate-power-manager",
+    "cbatticon",
+    "batsignal",
+    "poweralertd",
+    "i3-battery-popup",
 ];
 
 fn excluded(program: &str) -> bool {
@@ -178,24 +186,27 @@ impl Starts {
 
 type Programs = BTreeMap<Program, Starts>;
 
+pub(crate) fn desktop_start(entry: &DesktopEntry) -> Option<(Vec<String>, Evidence)> {
+    let exec = entry.keys.get("Exec")?;
+    let mut words = vec![entry.program()?];
+    words.extend(
+        wm::lines::split_args(&exec.value)
+            .into_iter()
+            .skip(1)
+            .map(|arg| wm::lines::strip_quotes(&arg).to_owned()),
+    );
+    Some((words, at(&entry.path, Some(exec.line))))
+}
+
 fn record_desktop<'a>(
     programs: &'a mut Programs,
     entry: &DesktopEntry,
     mechanism: Mechanism,
     user_dir: Option<&str>,
 ) -> Option<&'a mut Starts> {
-    let exec = entry.keys.get("Exec")?;
-    let word = entry.program()?;
-    let args = wm::lines::split_args(&exec.value)
-        .into_iter()
-        .skip(1)
-        .map(|arg| wm::lines::strip_quotes(&arg).to_owned())
-        .collect::<Vec<_>>();
-    let starts = programs.entry(Program::new(&word, &args)?).or_default();
-    starts.record(
-        mechanism,
-        at(&entry.path, Some(exec.line)).with_note(mechanism.name()),
-    );
+    let (words, evidence) = desktop_start(entry)?;
+    let starts = programs.entry(Program::from_words(&words)?).or_default();
+    starts.record(mechanism, evidence.with_note(mechanism.name()));
     if user_dir.is_some_and(|dir| {
         entry
             .path
@@ -279,42 +290,92 @@ fn record_execs(
     Ok(())
 }
 
-fn record_units(world: &World, programs: &mut Programs) -> Result<(), CheckError> {
-    let Some(dir) = world.inputs.in_home(".config/systemd/user") else {
-        return Ok(());
-    };
-    let fs = &world.inputs.fs;
-    for target in ["default.target.wants", "graphical-session.target.wants"] {
-        let wants = join(&dir, target);
-        for name in fs.read_dir(&wants)? {
-            let link = join(&wants, &name);
-            if !fs.is_link(&link)? {
-                continue;
+/// Commands and locations of enabled user units.
+pub(crate) fn unit_starts(
+    fs: &RootFs,
+    home: Option<&str>,
+    include_system: bool,
+    mut record: impl FnMut(Vec<String>, Evidence, Evidence),
+) -> Result<(), CheckError> {
+    let mut dirs = Vec::new();
+    if let Some(home) = home {
+        dirs.push(join(home, ".config/systemd/user"));
+        if include_system {
+            dirs.push(join(home, ".local/share/systemd/user"));
+        }
+    }
+    if include_system {
+        dirs.push(units::SYSTEM_DIRS[0].to_owned());
+    }
+    for dir in dirs {
+        for target in ["default.target.wants", "graphical-session.target.wants"] {
+            let wants = join(&dir, target);
+            for name in fs.read_dir(&wants)? {
+                let link = join(&wants, &name);
+                if !fs.is_link(&link)? {
+                    continue;
+                }
+                if include_system
+                    && (units::links_to_null(fs, &link)? || units::mask(fs, home, &name)?.is_some())
+                {
+                    continue;
+                }
+                let Some(path) = fs.canonical(&link)? else {
+                    continue;
+                };
+                let Some(text) = fs.read_to_string(&path)? else {
+                    continue;
+                };
+                if let Some(exec) = units::exec_start(&text) {
+                    record(
+                        exec.words,
+                        at(&path.to_string_lossy(), Some(exec.line)),
+                        at(&link, None),
+                    );
+                }
             }
-            let Some(path) = fs.canonical(&link)? else {
-                continue;
-            };
-            let Some(text) = fs.read_to_string(&path)? else {
-                continue;
-            };
-            let Some(exec) = units::exec_start(&text) else {
-                continue;
-            };
-            let Some(program) = Program::from_words(&exec.words) else {
-                continue;
-            };
-            let starts = programs.entry(program).or_default();
-            starts.record(
-                Mechanism::Unit,
-                at(&link, None).with_note("Enabled user unit"),
-            );
-            starts.record(
-                Mechanism::Unit,
-                at(&path.to_string_lossy(), Some(exec.line)).with_note("ExecStart"),
-            );
         }
     }
     Ok(())
+}
+
+fn record_units(world: &World, programs: &mut Programs) -> Result<(), CheckError> {
+    unit_starts(
+        &world.inputs.fs,
+        world.inputs.home.as_deref(),
+        false,
+        |words, command, link| {
+            if let Some(program) = Program::from_words(&words) {
+                let starts = programs.entry(program).or_default();
+                starts.record(Mechanism::Unit, link.with_note("Enabled user unit"));
+                starts.record(Mechanism::Unit, command.with_note("ExecStart"));
+            }
+        },
+    )
+}
+
+/// Direct exec lines and commands invoked by window-manager bindings.
+pub(crate) fn wm_starts(config: &Config, mut record: impl FnMut(Vec<String>, Evidence)) {
+    for exec in &config.execs {
+        record(
+            wm::program_words(&exec.command),
+            at(&exec.origin.path, Some(exec.origin.line)),
+        );
+    }
+    for binding in &config.bindings {
+        for part in split_commands(&binding.command) {
+            if let Some((verb, command)) =
+                drop_criteria(part.trim()).and_then(|s| s.split_once(char::is_whitespace))
+            {
+                if matches!(verb, "exec" | "exec_always") {
+                    record(
+                        wm::program_words(command),
+                        at(&binding.origin.path, Some(binding.origin.line)),
+                    );
+                }
+            }
+        }
+    }
 }
 
 /// AUTO-002 with its fixes: per session, every program that two or more

@@ -95,6 +95,16 @@ pub(crate) fn find(fs: &RootFs, home: Option<&str>, name: &str) -> Result<Unit, 
     find_in(fs, &dirs(home), name)
 }
 
+/// The first mask for a unit name across user and system locations.
+pub(crate) fn mask(fs: &RootFs, home: Option<&str>, name: &str) -> Result<Option<String>, FsError> {
+    for dir in session_dirs(home) {
+        if let Some(Unit::Masked(path)) = entry(fs, &join(&dir, name))? {
+            return Ok(Some(path));
+        }
+    }
+    Ok(None)
+}
+
 fn find_in(fs: &RootFs, dirs: &[String], name: &str) -> Result<Unit, FsError> {
     for dir in dirs {
         if let Some(unit) = entry(fs, &join(dir, name))? {

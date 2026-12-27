@@ -1,5 +1,5 @@
-//! The power checks: who handles idle, sleep, the lid and the power and
-//! sleep keys in each Regolith session (PWR-004 through PWR-010).
+//! The power checks for idle, sleep, the lid, keys and battery policy
+//! in each Regolith session.
 //!
 //! In the i3 session GNOME Settings Daemon's power plugin suspends on idle
 //! (with gnome-flashback's idle monitor), gnome-flashback's screensaver
@@ -16,6 +16,7 @@
 //! drop-ins these checks read, so it is left unjudged with
 //! `needs-3.2-session`.
 
+mod battery;
 mod idle;
 mod keys;
 mod lid;
@@ -157,6 +158,12 @@ power_checks! {
     LogindKeys = 9, ReportOnly, false, SESSIONS, "Logind key settings ignored or a key handled twice", keys::pwr009;
     /// PWR-010: the classic powerd build on a virtual machine.
     VmShutdown = 10, ReportOnly, false, SWAY_ONLY, "A virtual machine shutdown request runs the power-key action", keys::pwr010;
+    /// PWR-011: invalid or unavailable UPower policy.
+    BatteryPolicy = 11, ReportOnly, false, SESSIONS, "UPower overrides the configured battery policy", battery::pwr011;
+    /// PWR-012: a second battery notifier.
+    BatteryWarningsTwice = 12, ReportOnly, false, SESSIONS, "Battery warnings arrive twice", battery::pwr012;
+    /// PWR-013: missing battery warnings.
+    BatteryWarningsMissing = 13, ReportOnly, false, SESSIONS, "Battery warnings are missing in a session", battery::pwr013;
 }
 
 /// One judged session.
@@ -176,11 +183,14 @@ struct Facts {
     pub settings: Settings,
     /// The judged sessions, i3 first.
     pub judged: Vec<Judged>,
+    /// Whether the installed i3 session requires its power plugin.
+    x11_requires_power: bool,
     /// The installed sessions left unjudged, with the reason.
     pub unjudged: Vec<(Session, &'static str)>,
     /// The session user, when the passwd database names it.
     pub account: Option<Account>,
     keys: keys::Inputs,
+    battery: battery::Cache,
 }
 
 impl Facts {
@@ -199,6 +209,9 @@ impl Facts {
         let settings = Settings::load(&cx.fs, home.as_deref())?;
         let mut judged = Vec::new();
         let mut unjudged = Vec::new();
+        let x11_requires_power = installed
+            .iter()
+            .any(|info| info.session == Session::I3 && info.requires(GSD_POWER));
         for info in installed {
             let Some(spec) = Spec::of(info.session) else {
                 continue;
@@ -220,9 +233,11 @@ impl Facts {
             inputs,
             settings,
             judged,
+            x11_requires_power,
             unjudged,
             account,
             keys: keys::Inputs::default(),
+            battery: battery::Cache::default(),
         }))
     }
 
