@@ -22,12 +22,17 @@ use super::{
 const POWER_BUTTON: &str = "power-button-action";
 const END_SESSION_DIALOG: &str = "end-session-dialog";
 const MEDIA_KEYS: &str = "org.gnome.SettingsDaemon.MediaKeys";
-const POWERD_BINARY: &str = "/usr/bin/regolith-powerd";
+pub(super) const POWERD_BINARY: &str = "/usr/bin/regolith-powerd";
 const POWERD_MARKER: &str = "nop regolith-powerd power-key";
 const MACHINE_INFO: &str = "/etc/machine-info";
 const POWER_KEY: &str = "XF86PowerOff";
 
 type Assignments = BTreeMap<&'static str, Assignment>;
+
+pub(super) fn has_marker(bytes: &[u8], marker: &str) -> bool {
+    let marker = marker.as_bytes();
+    bytes.windows(marker.len()).any(|window| window == marker)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Build {
@@ -37,8 +42,7 @@ enum Build {
 
 impl Build {
     fn from_bytes(bytes: &[u8]) -> Self {
-        let marker = POWERD_MARKER.as_bytes();
-        if bytes.windows(marker.len()).any(|window| window == marker) {
+        if has_marker(bytes, POWERD_MARKER) {
             Self::Current
         } else {
             Self::Classic
@@ -57,23 +61,26 @@ impl Build {
 /// Inputs read on demand for the selected key checks in a single run.
 #[derive(Default)]
 pub(super) struct Inputs {
-    build: OnceCell<Result<Build, String>>,
+    binary: OnceCell<Result<Vec<u8>, String>>,
     powerd: OnceCell<Result<bool, String>>,
     chassis: OnceCell<Result<Option<u32>, String>>,
     sway: OnceCell<(World, Config)>,
 }
 
 impl Inputs {
-    fn build(&self, fs: &RootFs) -> Result<Build, CheckError> {
-        self.build
+    pub(super) fn binary(&self, fs: &RootFs) -> Result<&[u8], CheckError> {
+        self.binary
             .get_or_init(|| {
                 fs.read(POWERD_BINARY)
-                    .map(|bytes| Build::from_bytes(bytes.as_deref().unwrap_or_default()))
+                    .map(Option::unwrap_or_default)
                     .map_err(|err| err.to_string())
             })
-            .as_ref()
-            .copied()
+            .as_deref()
             .map_err(|err| CheckError::Other(err.clone()))
+    }
+
+    fn build(&self, fs: &RootFs) -> Result<Build, CheckError> {
+        Ok(Build::from_bytes(self.binary(fs)?))
     }
 
     fn powerd(&self, facts: &Facts) -> Result<bool, CheckError> {
@@ -370,7 +377,7 @@ pub(super) fn pwr007(facts: &Facts) -> Result<Vec<Proposal>, CheckError> {
     Ok(out)
 }
 
-fn sleep_boolean(value: &str) -> Option<bool> {
+pub(super) fn sleep_boolean(value: &str) -> Option<bool> {
     match value {
         "yes" | "true" | "on" | "1" => Some(true),
         "no" | "false" | "off" | "0" => Some(false),
@@ -670,6 +677,19 @@ mod tests {
             Build::Classic
         );
         assert_eq!(Build::from_bytes(&[]), Build::Classic);
+    }
+
+    #[test]
+    fn powerd_build_and_consumers_share_the_same_binary_read() {
+        let tree = TempTree::new();
+        let fs = RootFs::new(tree.root()).unwrap();
+        let inputs = Inputs::default();
+        let markers = format!("\0{POWERD_MARKER}\0Battery warnings unavailable");
+        tree.file(POWERD_BINARY, &markers);
+        assert_eq!(inputs.binary(&fs).unwrap(), markers.as_bytes());
+        tree.file(POWERD_BINARY, "another build");
+        assert_eq!(inputs.build(&fs).unwrap(), Build::Current);
+        assert_eq!(Inputs::default().build(&fs).unwrap(), Build::Classic);
     }
 
     #[test]

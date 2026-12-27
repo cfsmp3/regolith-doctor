@@ -666,7 +666,8 @@ fn infos_match_the_docs() {
     assert_eq!(
         ids,
         [
-            "PWR-004", "PWR-005", "PWR-006", "PWR-007", "PWR-008", "PWR-009", "PWR-010"
+            "PWR-004", "PWR-005", "PWR-006", "PWR-007", "PWR-008", "PWR-009", "PWR-010", "PWR-011",
+            "PWR-012", "PWR-013"
         ]
     );
 }

@@ -32,7 +32,26 @@ pub type Groups = BTreeMap<String, BTreeMap<String, Entry>>;
 
 /// Parses a keyfile; `None` when it has a syntax error.
 pub fn parse(text: &str) -> Option<Groups> {
-    let mut groups: Groups = BTreeMap::new();
+    parse_with(text, |group: &mut BTreeMap<_, _>, key, entry| {
+        group.insert(key, entry);
+    })
+}
+
+/// A keyfile's groups with every assignment in file order.
+pub type GroupEntries = BTreeMap<String, Vec<(String, Entry)>>;
+
+/// Parses a keyfile and keeps every assignment in its group's file order.
+pub fn parse_entries(text: &str) -> Option<GroupEntries> {
+    parse_with(text, |group: &mut Vec<_>, key, entry| {
+        group.push((key, entry))
+    })
+}
+
+fn parse_with<T: Default>(
+    text: &str,
+    insert: impl Fn(&mut T, String, Entry),
+) -> Option<BTreeMap<String, T>> {
+    let mut groups: BTreeMap<String, T> = BTreeMap::new();
     let mut current: Option<String> = None;
     for (index, raw) in text.split('\n').enumerate() {
         let raw = raw.strip_suffix('\r').unwrap_or(raw);
@@ -58,7 +77,8 @@ pub fn parse(text: &str) -> Option<Groups> {
             return None;
         }
         let group = current.as_ref()?;
-        groups.get_mut(group).expect("current group").insert(
+        insert(
+            groups.get_mut(group).expect("current group"),
             key.to_owned(),
             Entry {
                 value: value.to_owned(),
@@ -115,6 +135,14 @@ mod tests {
         assert_eq!(groups["a"]["k"].line, 9);
         assert_eq!(groups["a"]["k2"].value, "x\\ny");
         assert_eq!(groups["b"]["z"].value, "1");
+        let entries = parse_entries(text).unwrap();
+        assert_eq!(
+            entries["a"]
+                .iter()
+                .map(|(key, entry)| (key.as_str(), entry.value.as_str(), entry.line))
+                .collect::<Vec<_>>(),
+            [("k", "'v'   ", 4), ("k2", "x\\ny", 5), ("k", "2", 9)]
+        );
     }
 
     #[test]

@@ -9,6 +9,8 @@ use std::process::{Command, Output};
 mod audio;
 #[path = "session/autostart.rs"]
 mod autostart;
+#[path = "session/battery_warnings.rs"]
+mod battery_warnings;
 #[path = "session/capture.rs"]
 mod capture;
 #[path = "session/end_session.rs"]
@@ -467,6 +469,9 @@ fn check_reports_checks_that_need_the_newer_session_layout() {
         "PWR-008",
         "PWR-009",
         "PWR-010",
+        "PWR-011",
+        "PWR-012",
+        "PWR-013",
         "SES-004",
         "SES-009",
         "SES-013",

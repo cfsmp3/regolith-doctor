@@ -6,9 +6,10 @@ use doctor_core::i3status_rs::Outcome;
 use doctor_core::installed::{InstalledSet, PackageSystem};
 use doctor_core::resources::Resources;
 use doctor_core::session::notification_chain::{
-    Chain, Daemon, FLASHBACK_KEY, FLASHBACK_SCHEMA, Owner, Source, settings_layers,
+    Chain, Daemon, FLASHBACK_KEY, FLASHBACK_SCHEMA, Owner, SessionChain, Source, settings_layers,
 };
 use doctor_core::session::notify::ROFICATION;
+use doctor_core::session::{Inputs, dbus::Service};
 use doctor_core::{CheckError, Evidence, Finding, FixClass, Session, Severity};
 
 use super::compositor::hide;
@@ -31,6 +32,40 @@ pub(super) fn daemon(world: &World) -> Result<Vec<Finding>, CheckError> {
 enum Conflict<'a> {
     Started(&'a Daemon),
     Service(&'a doctor_core::session::dbus::Service),
+}
+
+fn competing_daemons(session: &SessionChain) -> impl Iterator<Item = &Daemon> {
+    session
+        .started
+        .iter()
+        .filter(|daemon| daemon.name != ROFICATION && !matches!(daemon.source, Source::Partial))
+}
+
+fn competing_services(chain: &Chain) -> impl Iterator<Item = &Service> {
+    chain.services.iter().filter(|service| {
+        service.program.as_deref().map(doctor_core::wm::base_name) != Some(ROFICATION)
+    })
+}
+
+/// Sessions with a notification ownership or compatibility finding.
+pub(crate) fn deferred(inputs: &Inputs, chain: &Chain) -> Result<Vec<Session>, CheckError> {
+    let mut sessions: Vec<_> = chain
+        .sessions
+        .iter()
+        .filter(|session| {
+            session.owner() == Owner::None
+                || (session.starts_rofication()
+                    && (competing_daemons(session).next().is_some()
+                        || competing_services(chain).next().is_some()))
+        })
+        .map(|session| session.session)
+        .collect();
+    sessions.extend(
+        compatibility_in(inputs, chain)?
+            .into_iter()
+            .flat_map(|finding| finding.sessions),
+    );
+    Ok(sessions)
 }
 
 fn warning(sessions: &[Session], name: &str, evidence: &Evidence) -> Finding {
@@ -98,10 +133,7 @@ pub(super) fn daemon_fixes(world: &World) -> Result<Vec<Proposal>, CheckError> {
         if !session.starts_rofication() {
             continue;
         }
-        for daemon in session.started.iter().filter(|d| d.name != ROFICATION) {
-            if matches!(daemon.source, Source::Partial) {
-                continue;
-            }
+        for daemon in competing_daemons(session) {
             let line = if matches!(daemon.source, Source::Autostart(_)) {
                 None
             } else {
@@ -113,14 +145,12 @@ pub(super) fn daemon_fixes(world: &World) -> Result<Vec<Proposal>, CheckError> {
                 Conflict::Started(daemon),
             );
         }
-        for service in &chain.services {
-            if service.program.as_deref().map(doctor_core::wm::base_name) != Some(ROFICATION) {
-                conflicts.add(
-                    (service.path.as_str(), Some(service.line)),
-                    session.session,
-                    Conflict::Service(service),
-                );
-            }
+        for service in competing_services(&chain) {
+            conflicts.add(
+                (service.path.as_str(), Some(service.line)),
+                session.session,
+                Conflict::Service(service),
+            );
         }
     }
     let mut out = Vec::new();
@@ -224,8 +254,11 @@ fn works(name: &str, session: Session, xwayland_disabled: bool, old: bool) -> bo
 }
 
 pub(super) fn compatibility(world: &World) -> Result<Vec<Finding>, CheckError> {
-    let inputs = &world.inputs;
-    let chain = Chain::read(inputs, &world.models)?;
+    let chain = Chain::read(&world.inputs, &world.models)?;
+    compatibility_in(&world.inputs, &chain)
+}
+
+fn compatibility_in(inputs: &Inputs, chain: &Chain) -> Result<Vec<Finding>, CheckError> {
     let packages = InstalledSet::new(&inputs.packages);
     let files = packages.files(&inputs.fs, |p| first_wayland_version(p.name()).is_some())?;
     let mut broken = Grouped::new();
