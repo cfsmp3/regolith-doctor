@@ -1,6 +1,6 @@
 //! Where keyboard changes come from and which session keeps them.
 
-mod launches;
+pub(crate) mod launches;
 mod localed;
 mod user_xkb;
 

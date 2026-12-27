@@ -254,6 +254,63 @@ pub fn read_passwd(fs: &RootFs) -> Result<Vec<User>, FsError> {
         .collect())
 }
 
+/// A local account's numeric identity and groups.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Account {
+    /// The account's user ID.
+    pub uid: u32,
+    /// Primary and supplementary groups.
+    pub gids: Vec<u32>,
+}
+
+impl Account {
+    /// Look up a local account by its login name.
+    pub fn named(fs: &RootFs, name: &str) -> Result<Option<Self>, FsError> {
+        Self::read(fs, |login, _| login == name)
+    }
+
+    /// Look up a local account by its numeric user ID.
+    pub fn with_uid(fs: &RootFs, uid: u32) -> Result<Option<Self>, FsError> {
+        Self::read(fs, |_, candidate| candidate == uid)
+    }
+
+    fn read(fs: &RootFs, matches: impl Fn(&str, u32) -> bool) -> Result<Option<Self>, FsError> {
+        let passwd = fs.read_to_string("/etc/passwd")?.unwrap_or_default();
+        let Some((name, uid, gid)) = passwd.lines().find_map(|line| {
+            let fields: Vec<&str> = line.split(':').collect();
+            if fields.len() < 7 {
+                return None;
+            }
+            let uid = fields[2].parse().ok()?;
+            if !matches(fields[0], uid) {
+                return None;
+            }
+            Some((fields[0], uid, fields[3].parse().ok()?))
+        }) else {
+            return Ok(None);
+        };
+        let mut gids = vec![gid];
+        let group = fs.read_to_string("/etc/group")?.unwrap_or_default();
+        for (_, gid, members) in groups(&group) {
+            if members.split(',').any(|member| member == name) {
+                gids.push(gid);
+            }
+        }
+        Ok(Some(Self { uid, gids }))
+    }
+}
+
+/// Read the name, numeric ID and member list of each valid group entry.
+pub fn groups(text: &str) -> impl Iterator<Item = (&str, u32, &str)> {
+    text.lines().filter_map(|line| {
+        let mut fields = line.split(':');
+        let name = fields.next()?;
+        fields.next()?;
+        let gid = fields.next()?.parse().ok()?;
+        Some((name, gid, fields.next()?))
+    })
+}
+
 /// The script that starts an X11 session, which decides the profiles it
 /// reads and what it adds to the XDG directory lists.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

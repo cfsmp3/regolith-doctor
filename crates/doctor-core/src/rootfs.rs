@@ -256,12 +256,23 @@ impl RootFs {
     /// What the path resolves to, with its permission bits and
     /// modification time. `None` when the path leads nowhere.
     pub fn stat(&self, path: impl AsRef<Path>) -> Result<Option<Stat>, FsError> {
+        Ok(self.stat_with_owner(path)?.map(|(stat, _, _)| stat))
+    }
+
+    /// The followed file's stat, numeric owner and numeric group.
+    pub fn stat_with_owner(
+        &self,
+        path: impl AsRef<Path>,
+    ) -> Result<Option<(Stat, u32, u32)>, FsError> {
         let path = path.as_ref();
         let parts = caller_parts(path)?;
-        Ok(self.resolve(path, parts)?.map(|r| Stat {
-            kind: kind_of(Some(&r)),
-            mode: r.meta.permissions().mode() & 0o7777,
-            modified: r.meta.modified().ok(),
+        Ok(self.resolve(path, parts)?.map(|r| {
+            let stat = Stat {
+                kind: kind_of(Some(&r)),
+                mode: r.meta.permissions().mode() & 0o7777,
+                modified: r.meta.modified().ok(),
+            };
+            (stat, r.meta.uid(), r.meta.gid())
         }))
     }
 
@@ -818,6 +829,19 @@ mod tests {
             fs.owner_uid("/desktop/settings").unwrap()
         );
         assert_eq!(fs.owner_uid("/desktop/missing").unwrap(), None);
+    }
+
+    #[test]
+    fn stat_with_owner_returns_the_link_targets_identity() {
+        let tree = TempTree::new();
+        tree.dir("/srv/media/clips")
+            .link("/srv/user/Clips", "/srv/media/clips");
+        let fs = RootFs::new(tree.root()).unwrap();
+        let target = tree.path("/srv/media/clips").metadata().unwrap();
+        let (stat, uid, gid) = fs.stat_with_owner("/srv/user/Clips").unwrap().unwrap();
+        assert_eq!((uid, gid), (target.uid(), target.gid()));
+        assert_eq!(stat.kind, FileKind::Dir);
+        assert_eq!(stat.mode, target.mode() & 0o7777);
     }
 
     #[test]

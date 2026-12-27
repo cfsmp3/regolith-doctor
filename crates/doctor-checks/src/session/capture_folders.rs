@@ -177,10 +177,8 @@ fn valid_sway(folder: Folder, old: bool) -> Option<Folder> {
     Some(folder)
 }
 
-fn glib_value(line: &str) -> Option<&str> {
-    let tail = line
-        .trim_start_matches([' ', '\t'])
-        .strip_prefix(PICTURES)?;
+pub(super) fn glib_value<'a>(line: &'a str, key: &str) -> Option<&'a str> {
+    let tail = line.trim_start_matches([' ', '\t']).strip_prefix(key)?;
     let tail = tail.trim_start_matches([' ', '\t']).strip_prefix('=')?;
     let raw = tail.trim_start_matches([' ', '\t']).strip_prefix('"')?;
     let (value, _) = raw.rsplit_once('"')?;
@@ -200,7 +198,7 @@ fn i3_folder(
     let mut folder = Folder::home(home);
     if let Some(text) = fs.read_to_string(&file)? {
         for (line, text) in text.lines().enumerate() {
-            let Some(raw) = glib_value(text) else {
+            let Some(raw) = glib_value(text, PICTURES) else {
                 continue;
             };
             if raw == "/"

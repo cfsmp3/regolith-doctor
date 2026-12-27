@@ -14,10 +14,10 @@ use super::{I3, INPUT_SOURCES, Model, OPTIONS, RemapCheck, SWAY, checked, in_hom
 use crate::desktop::at;
 use crate::keyboard::sources::{X_START_FILES, first_column};
 
-pub(super) struct Launch {
-    path: String,
-    line: u32,
-    command: String,
+pub(crate) struct Launch {
+    pub(crate) path: String,
+    pub(crate) line: u32,
+    pub(crate) command: String,
 }
 
 impl Launch {
@@ -26,7 +26,7 @@ impl Launch {
     }
 }
 
-pub(super) fn wm(config: &Config, home: Option<&str>) -> Vec<Launch> {
+pub(crate) fn wm(config: &Config, home: Option<&str>) -> Vec<Launch> {
     let root_user = config.root.as_ref().is_some_and(|root| root.user);
     let mut seen = BTreeSet::new();
     let mut out = Vec::new();
@@ -70,24 +70,19 @@ fn autostarts(cx: &Context) -> Result<[Vec<Launch>; 2], CheckError> {
         }
         let launches = &mut all[usize::from(session.spec.session == Session::Sway)];
         for item in autostart::evaluate(&input, &session)? {
-            if !item.started() {
-                continue;
-            }
-            let Some(entry) = item.winner else {
-                continue;
-            };
-            let (Some(exec), Some(command)) = (entry.keys.get("Exec"), entry.keys.string("Exec"))
-            else {
-                continue;
-            };
-            launches.push(Launch {
-                path: entry.path,
-                line: exec.line,
-                command,
-            });
+            launches.extend(autostart_launch(&item));
         }
     }
     Ok(all)
+}
+
+pub(crate) fn autostart_launch(item: &autostart::Item) -> Option<Launch> {
+    let entry = item.winner.as_ref().filter(|_| item.started())?;
+    Some(Launch {
+        path: entry.path.clone(),
+        line: entry.keys.get("Exec")?.line,
+        command: entry.keys.string("Exec")?,
+    })
 }
 
 pub(super) struct Login {
@@ -174,7 +169,7 @@ fn is_remap(command: &str) -> bool {
         .any(|words| base_name(words[0]) == "xmodmap" && remaps(&words[1..]))
 }
 
-pub(super) fn x11_tools(command: &str) -> BTreeSet<&str> {
+pub(crate) fn x11_tools(command: &str) -> BTreeSet<&str> {
     simple_commands(command)
         .into_iter()
         .filter_map(|words| {

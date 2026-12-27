@@ -48,6 +48,10 @@ docs![
     "CAP-002",
     "CAP-003",
     "CAP-004",
+    "CAP-005",
+    "CAP-006",
+    "CAP-007",
+    "CAP-008",
     "CFG-001",
     "CFG-002",
     "CFG-003",
@@ -322,6 +326,6 @@ mod tests {
         sorted.sort_unstable();
         sorted.dedup();
         assert_eq!(ids, sorted);
-        assert_eq!(ids.len(), 220);
+        assert_eq!(ids.len(), 224);
     }
 }

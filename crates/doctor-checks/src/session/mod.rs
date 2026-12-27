@@ -30,6 +30,7 @@ mod notification_queue;
 pub(crate) mod notify;
 mod nvidia;
 mod portals;
+mod recording;
 mod screencast;
 pub(crate) mod services;
 mod ses;
@@ -131,6 +132,9 @@ macro_rules! session_checks {
         /// location checks, which do too, follow the launcher checks.
         pub fn checks() -> Vec<Box<dyn Check>> {
             let mut checks: Vec<Box<dyn Check>> = vec![$(Box::new($name)),*];
+            let capture_end = checks.iter().position(|check| check.info().id == CaptureService::ID)
+                .expect("capture service check") + 1;
+            checks.splice(capture_end..capture_end, recording::checks());
             let launcher_end = checks.iter().position(|check| check.info().id == TerminalPaths::ID)
                 .expect("terminal launcher check") + 1;
             checks.splice(launcher_end..launcher_end, location::checks());
@@ -484,6 +488,10 @@ mod tests {
                 "CAP-002",
                 "CAP-003",
                 "CAP-004",
+                "CAP-005",
+                "CAP-006",
+                "CAP-007",
+                "CAP-008",
                 "SES-001",
                 "SES-002",
                 "SES-003",

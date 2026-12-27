@@ -132,15 +132,17 @@ fn check_text_lists_only_the_capture_checks_that_ran() {
     for (args, expected) in [
         (
             ["check"].as_slice(),
-            Some("CAP-001, CAP-002, CAP-003, CAP-004, PORT-005"),
+            Some(
+                "CAP-001, CAP-002, CAP-003, CAP-004, CAP-005, CAP-006, CAP-007, CAP-008, PORT-005",
+            ),
         ),
         (
             ["check", "--session", "i3"].as_slice(),
-            Some("CAP-001, CAP-002, CAP-003, CAP-004"),
+            Some("CAP-001, CAP-002, CAP-003, CAP-004, CAP-005, CAP-006, CAP-007, CAP-008"),
         ),
         (
             ["check", "--session", "sway"].as_slice(),
-            Some("CAP-001, CAP-002, CAP-003, PORT-005"),
+            Some("CAP-001, CAP-002, CAP-003, CAP-005, CAP-006, CAP-007, CAP-008, PORT-005"),
         ),
         (["check", "--area", "apt"].as_slice(), None),
         (["report", "--session", "both"].as_slice(), None),
