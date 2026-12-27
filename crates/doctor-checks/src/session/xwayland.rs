@@ -49,7 +49,7 @@ fn installed(world: &World, session: Session) -> bool {
         .any(|model| model.spec.session == session)
 }
 
-fn config(world: &World, session: Session) -> Config {
+pub(super) fn config(world: &World, session: Session) -> Config {
     let fs = &world.inputs.fs;
     wm::World::read(fs, world.inputs.home.as_deref()).config(fs, session)
 }
@@ -182,10 +182,10 @@ pub(super) fn commands_in(
         return Ok(Vec::new());
     }
     let mut out = Vec::new();
-    let mut judge = |command: &str,
-                     path: &str,
-                     line: Option<u32>,
-                     search: Option<&[String]>|
+    let judge = |command: &str,
+                 path: &str,
+                 line: Option<u32>,
+                 search: Option<&[String]>|
      -> Result<(), CheckError> {
         let Some(word) = wm::xwayland::command_needing_x11(command) else {
             return Ok(());
@@ -206,6 +206,20 @@ pub(super) fn commands_in(
         }
         Ok(())
     };
+    visit_startup(world, model, config, items, judge)?;
+    Ok(out)
+}
+
+/// Visits the commands sway starts and the paths each launch uses: startup
+/// lines, exec bindings and the autostart entries that start (`items`, or
+/// the session's own when absent).
+pub(super) fn visit_startup(
+    world: &World,
+    model: &doctor_core::session::SessionModel,
+    config: &Config,
+    items: Option<&[Item]>,
+    mut visit: impl FnMut(&str, &str, Option<u32>, Option<&[String]>) -> Result<(), CheckError>,
+) -> Result<(), CheckError> {
     let wm_path = model.wm_path();
     for startup in &config.startup {
         let file = &config.files[startup.file];
@@ -213,7 +227,7 @@ pub(super) fn commands_in(
             continue;
         }
         let origin = config.origin(startup.file, startup.line);
-        judge(
+        visit(
             &startup.command,
             &origin.path,
             Some(origin.line),
@@ -226,7 +240,7 @@ pub(super) fn commands_in(
         if (file.folder.is_none() || !polkit_partial(&file.entry))
             && keyword.eq_ignore_ascii_case("exec")
         {
-            judge(
+            visit(
                 command,
                 &binding.origin.path,
                 Some(binding.origin.line),
@@ -245,10 +259,10 @@ pub(super) fn commands_in(
     };
     for item in items {
         if let Some((path, command)) = started_exec(item) {
-            judge(&command, path, None, session_path.as_deref())?;
+            visit(&command, path, None, session_path.as_deref())?;
         }
     }
-    Ok(out)
+    Ok(())
 }
 
 fn manager(

@@ -380,6 +380,8 @@ pub struct Statement {
     pub in_block: bool,
     /// Whether it opens a block.
     pub opens: bool,
+    /// The enclosing header's index in `Config::statements`.
+    pub block_header: Option<usize>,
     /// The variables the window manager replaces in it, as indexes into
     /// [`Config::variables`] (the definition in force where it is read), in
     /// the order they first replace. The name a `set` or
@@ -1143,7 +1145,7 @@ impl Walker<'_> {
         let significant: Vec<usize> = (0..lines.len())
             .filter(|&i| !lines[i].comment && !lines[i].is_blank())
             .collect();
-        let mut stack: Vec<Block> = Vec::new();
+        let mut stack: Vec<(Block, usize)> = Vec::new();
         let mut skip_brace = false;
         for (pos, &index) in significant.iter().enumerate() {
             let raw = lines[index].text.trim();
@@ -1183,6 +1185,7 @@ impl Walker<'_> {
             {
                 self.startup.push((file, index));
             }
+            let statement = self.config.statements.len();
             self.config.statements.push(Statement {
                 file,
                 line: index,
@@ -1191,15 +1194,16 @@ impl Walker<'_> {
                 substitutions,
                 in_block: !top,
                 opens,
+                block_header: stack.last().map(|&(_, header)| header),
                 uses,
             });
             if opens {
                 skip_brace = brace_next;
                 let opener = text.trim_end_matches('{').trim_end().to_owned();
-                stack.push(self.open_block(file, index, &opener, top));
+                stack.push((self.open_block(file, index, &opener, top), statement));
                 continue;
             }
-            match stack.last().cloned() {
+            match stack.last().map(|(block, _)| block.clone()) {
                 None => self.directive(file, index, &keyword, rest, &text, "default"),
                 Some(Block::Mode(mode)) if stack.len() == 1 => {
                     if keyword.starts_with("bind") {

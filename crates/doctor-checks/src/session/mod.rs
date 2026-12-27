@@ -23,6 +23,7 @@ mod glx;
 mod gpu;
 mod input;
 pub(crate) mod input_methods;
+mod keyboard_capture;
 mod launch;
 mod launcher_pages;
 mod location;
@@ -146,6 +147,7 @@ macro_rules! session_checks {
             let refusal = checks.iter().position(|check| check.info().id == EnvironmentOverrides::ID)
                 .expect("session environment check") + 1;
             checks.insert(refusal, Box::new(gpu::NvidiaSway));
+            checks.extend(keyboard_capture::checks());
             checks.extend(gpu::checks());
             checks
         }
@@ -547,6 +549,9 @@ mod tests {
                 "XWL-002",
                 "XWL-003",
                 "XWL-004",
+                "XWL-005",
+                "XWL-006",
+                "XWL-007",
                 "GPU-001",
                 "GPU-002",
                 "GPU-003",

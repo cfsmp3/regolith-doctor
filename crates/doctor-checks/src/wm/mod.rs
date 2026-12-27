@@ -262,31 +262,33 @@ pub(crate) fn combo(binding: &Binding) -> String {
     format!("{} {keys}{mode}", binding.kind.as_str())
 }
 
-const SWAY_BINARY: &str = "/usr/bin/sway";
+pub(crate) const SWAY_BINARY: &str = "/usr/bin/sway";
 const SWAY_MANUAL: &str = "/usr/share/man/man5/sway.5.gz";
 
 #[derive(Clone, Copy)]
-enum SwayCapability {
+pub(crate) enum SwayCapability {
     NoneOff,
     DragStyles,
     NumLock,
     Primary,
     Mirror,
     ClickedWindow,
+    XwaylandKeyboardGrab,
 }
 
 /// The source and exact bytes each capability leaves in an installed build.
-const SWAY_MARKERS: [(&str, &[u8]); 6] = [
+const SWAY_MARKERS: [(&str, &[u8]); 7] = [
     (SWAY_BINARY, b"contains the key none, nothing to do"),
     (SWAY_BINARY, b"tiling_drag swap_modifier"),
     (SWAY_BINARY, b"Setting locked modifiers of %s to 0x%x"),
     (SWAY_BINARY, b"Expected 'output <name> primary on|off'"),
     (SWAY_BINARY, b"Invalid mirror source '%s'."),
     (SWAY_MANUAL, b"as if their command started with criteria"),
+    (SWAY_BINARY, b"zwp_xwayland_keyboard_grab_manager_v1"),
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Marker {
+pub(crate) enum Marker {
     Present,
     Missing(&'static str),
     NoBinary,
@@ -309,20 +311,20 @@ impl Marker {
     }
 }
 
-struct SwayBuild<'a> {
+pub(crate) struct SwayBuild<'a> {
     fs: &'a doctor_core::RootFs,
     binary: Option<Vec<u8>>,
 }
 
 impl<'a> SwayBuild<'a> {
-    fn read(fs: &'a doctor_core::RootFs) -> Self {
+    pub(crate) fn read(fs: &'a doctor_core::RootFs) -> Self {
         Self {
             fs,
             binary: fs.read(SWAY_BINARY).ok().flatten(),
         }
     }
 
-    fn marker(&self, capability: SwayCapability) -> Marker {
+    pub(crate) fn marker(&self, capability: SwayCapability) -> Marker {
         let Some(binary) = &self.binary else {
             return Marker::NoBinary;
         };
