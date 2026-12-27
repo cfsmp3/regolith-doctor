@@ -11,15 +11,15 @@
 
 ## What it detects
 
-Touchpad settings have no effect in the i3 session because the X server's synaptics driver, not libinput, drives the touchpad.
+Touchpad settings have no effect in the i3 session when synaptics or evdev takes the touchpad from libinput. With `regolith-i3-touchpad-gestures` installed, the warning also explains why i3 swipes fail.
 
 ## How it is detected
 
-The doctor works from its model of each Regolith session that is installed (see the session model in [architecture](../architecture.md) and the `session` command in [cli](../cli.md)); with no Regolith session package installed it reports nothing. One finding per cause names every session it affects. When `xserver-xorg-input-synaptics` is installed, the doctor reads the `*.conf` files of `/usr/share/X11/xorg.conf.d` in name order. The last `InputClass` section that matches touchpads (`MatchIsTouchpad "on"`) and sets a `Driver` decides; when that driver is `synaptics` (`70-synaptics.conf` sorting after `40-libinput.conf`) it is one warning at its `Driver` line.
+The check requires an i3 session and an installed synaptics or evdev driver package. It reads the `*.conf` files in `/usr/share/X11/xorg.conf.d`, then those in `/etc/X11/xorg.conf.d`, each in bytewise name order. It reads `/etc/X11/xorg.conf` last. The last `InputClass` with a true `MatchIsTouchpad` and a `Driver` decides which driver handles the touchpad. A warning points to the winning `Driver` line.
 
 ## Fix
 
-Remove `xserver-xorg-input-synaptics` unless you rely on synaptics settings. Report-only: nothing is changed.
+Review the winning section and remove the driver package if it is no longer needed. The doctor reports the configuration and leaves the files intact.
 
 ## Sources
 

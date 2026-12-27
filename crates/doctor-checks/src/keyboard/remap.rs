@@ -46,6 +46,19 @@ pub(crate) fn checks() -> Vec<Box<dyn Check>> {
         .collect()
 }
 
+pub(crate) fn reports_x11_gesture_program(
+    command: &str,
+    cx: &Context,
+    run: &mut CheckRun,
+) -> Result<bool, CheckError> {
+    let programs = launches::x11_tools(command);
+    if programs.is_empty() {
+        return Ok(false);
+    }
+    let model = run.model(|| Model::read(cx))?;
+    Ok(launches::x11_tool_launches(model, cx)?.any(|(_, tools)| !programs.is_disjoint(&tools)))
+}
+
 impl RemapCheck {
     fn id(self) -> CheckId {
         CheckId::new(Area::Kbd, self as u16)

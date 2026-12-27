@@ -552,13 +552,13 @@ pub(super) fn parse(bytes: &[u8], env: &dyn Fn(&str) -> Var) -> Outcome {
 
 /// The account a session runs as, for permission checks.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct Account {
+pub(crate) struct Account {
     pub uid: u32,
     pub gids: Vec<u32>,
 }
 
 /// The passwd entry `name`, with its groups from `/etc/group`.
-pub(super) fn account(fs: &RootFs, name: &str) -> Result<Option<Account>, FsError> {
+pub(crate) fn account(fs: &RootFs, name: &str) -> Result<Option<Account>, FsError> {
     let passwd = fs.read_to_string("/etc/passwd")?.unwrap_or_default();
     let Some((uid, gid)) = passwd.lines().find_map(|line| {
         let fields: Vec<&str> = line.split(':').collect();
@@ -570,15 +570,22 @@ pub(super) fn account(fs: &RootFs, name: &str) -> Result<Option<Account>, FsErro
     };
     let mut gids = vec![gid];
     let group = fs.read_to_string("/etc/group")?.unwrap_or_default();
-    for line in group.lines() {
-        let fields: Vec<&str> = line.split(':').collect();
-        if fields.len() >= 4 && fields[3].split(',').any(|m| m == name) {
-            if let Ok(g) = fields[2].parse() {
-                gids.push(g);
-            }
+    for (_, gid, members) in groups(&group) {
+        if members.split(',').any(|member| member == name) {
+            gids.push(gid);
         }
     }
     Ok(Some(Account { uid, gids }))
+}
+
+pub(crate) fn groups(text: &str) -> impl Iterator<Item = (&str, u32, &str)> {
+    text.lines().filter_map(|line| {
+        let mut fields = line.split(':');
+        let name = fields.next()?;
+        fields.next()?;
+        let gid = fields.next()?.parse().ok()?;
+        Some((name, gid, fields.next()?))
+    })
 }
 
 /// Whether the session user may read what `path` leads to (links

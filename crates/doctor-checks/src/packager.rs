@@ -11,6 +11,7 @@ const FEDORA_NAMES: &[(&str, &str)] = &[
     ("i3-wm", "i3"),
     ("libglib2.0-bin", "glib2"),
     ("mate-polkit-bin", "mate-polkit"),
+    ("xserver-xorg-input-evdev", "xorg-x11-drv-evdev"),
     (
         "xserver-xorg-input-synaptics",
         "xorg-x11-drv-synaptics-legacy",

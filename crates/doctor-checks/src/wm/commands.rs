@@ -39,7 +39,7 @@ use crate::wm_view::key_resolves;
 /// The modes a sway configuration defines besides `default`: its
 /// top-level `mode … {` blocks, empty ones included, and the modes its
 /// bindings are in.
-pub(super) fn modes(config: &Config) -> Vec<String> {
+pub(crate) fn modes(config: &Config) -> Vec<String> {
     let blocks = config
         .statements
         .iter()

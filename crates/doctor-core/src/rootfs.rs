@@ -176,6 +176,15 @@ impl RootFs {
         Ok(kind_of(self.resolve(path, parts)?.as_ref()))
     }
 
+    /// The numeric owner of the file or directory the path resolves to.
+    pub fn owner_uid(&self, path: impl AsRef<Path>) -> Result<Option<u32>, FsError> {
+        let path = path.as_ref();
+        let parts = caller_parts(path)?;
+        Ok(self
+            .resolve(path, parts)?
+            .map(|resolved| resolved.meta.uid()))
+    }
+
     /// Whether something (of any kind) exists at the path.
     pub fn exists(&self, path: impl AsRef<Path>) -> Result<bool, FsError> {
         Ok(self.kind(path)? != FileKind::Missing)
@@ -792,6 +801,23 @@ mod tests {
         assert!(fs.is_link("/etc/gone").unwrap());
         assert!(!fs.is_link("/bin/tool").unwrap());
         assert!(!fs.is_link("/missing/x").unwrap());
+    }
+
+    #[test]
+    fn owner_uid_reads_files_and_directories_through_rooted_links() {
+        let tree = TempTree::new();
+        tree.file("root/desktop/settings", "");
+        tree.link("root/current", "/desktop/settings");
+        let fs = RootFs::new(tree.path("root")).unwrap();
+        for path in ["/desktop", "/desktop/settings"] {
+            let metadata = std::fs::metadata(tree.path(&format!("root{path}"))).unwrap();
+            assert_eq!(fs.owner_uid(path).unwrap(), Some(metadata.uid()));
+        }
+        assert_eq!(
+            fs.owner_uid("/current").unwrap(),
+            fs.owner_uid("/desktop/settings").unwrap()
+        );
+        assert_eq!(fs.owner_uid("/desktop/missing").unwrap(), None);
     }
 
     #[test]

@@ -190,6 +190,10 @@ fn clean_system_exits_zero_with_an_empty_report() {
             "INPUT-007",
             "INPUT-008",
             "INPUT-009",
+            "INPUT-010",
+            "INPUT-011",
+            "INPUT-012",
+            "INPUT-013",
             "KBD-001",
             "KBD-002",
             "KBD-003",
@@ -376,7 +380,7 @@ fn text_output_names_the_check_and_the_file() {
     assert!(text.contains("ENV-001 error [i3, sway]:"), "{text}");
     assert!(text.contains("at /proc/sys/kernel/arch"), "{text}");
     assert!(
-        text.contains("215 checks run: 1 error, 0 warnings, 0 info"),
+        text.contains("219 checks run: 1 error, 0 warnings, 0 info"),
         "{text}"
     );
 }
@@ -425,7 +429,8 @@ fn apt_checks_can_be_selected_by_id_and_session() {
     // DISP-013, DISP-014 and DISP-016 run in both. DISP-015 runs only in i3.
     // BAR-008 is i3-only and BAR-009 is sway-only. BAR-010 and BAR-011 run in both.
     // PWR-011, PWR-012 and PWR-013 run in both sessions.
-    for (session, count) in [("i3", 182), ("sway", 200)] {
+    // INPUT-010 is i3-only and INPUT-011 is sway-only. INPUT-012 and INPUT-013 run in both.
+    for (session, count) in [("i3", 185), ("sway", 203)] {
         let out = doctor(&["--json", "check", "--root", root, "--session", session]);
         let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
         assert_eq!(json["checks"].as_array().unwrap().len(), count, "{session}");
@@ -760,6 +765,24 @@ fn explain_covers_every_autostart_check() {
 }
 
 #[test]
+fn explain_covers_every_touchpad_gesture_check() {
+    for id in ["INPUT-010", "INPUT-011", "INPUT-012", "INPUT-013"] {
+        let out = doctor(&["--json", "explain", id]);
+        assert_eq!(out.status.code(), Some(0), "{id}");
+        let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(json["id"], id);
+        assert_eq!(json["implemented"], true, "{id}");
+
+        let out = doctor(&["explain", id]);
+        assert_eq!(out.status.code(), Some(0), "{id}");
+        let page = String::from_utf8(out.stdout).unwrap();
+        let title = json["title"].as_str().unwrap();
+        assert!(page.starts_with(&format!("# {id}: {title}\n")), "{id}");
+        assert!(page.contains("| Status | implemented |"), "{id}");
+    }
+}
+
+#[test]
 fn explain_covers_every_key_remapping_check() {
     for id in ["KBD-011", "KBD-012", "KBD-013", "KBD-014", "KBD-015"] {
         let out = doctor(&["--json", "explain", id]);
@@ -963,6 +986,10 @@ fn link_loops_fail_only_the_checks_that_need_the_file() {
             "GPU-003",
             "GPU-004",
             "INPUT-001",
+            "INPUT-010",
+            "INPUT-011",
+            "INPUT-012",
+            "INPUT-013",
             "KBD-005",
             "KBD-006",
             "KBD-007",
@@ -1020,7 +1047,7 @@ fn link_loops_fail_only_the_checks_that_need_the_file() {
             "START-006"
         ]
     );
-    assert_eq!(json["checks"].as_array().unwrap().len(), 215);
+    assert_eq!(json["checks"].as_array().unwrap().len(), 219);
     assert_eq!(json["findings"][0]["id"], "APT-002");
 }
 

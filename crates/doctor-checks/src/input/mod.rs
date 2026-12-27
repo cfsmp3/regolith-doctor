@@ -13,7 +13,7 @@
 pub(crate) mod devices;
 pub(crate) mod gate;
 mod mirror;
-mod parse;
+pub(crate) mod parse;
 
 use std::collections::{BTreeMap, BTreeSet};
 
