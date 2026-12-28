@@ -11,6 +11,8 @@ mod audio;
 mod autostart;
 #[path = "session/battery_warnings.rs"]
 mod battery_warnings;
+#[path = "session/brightness.rs"]
+mod brightness;
 #[path = "session/capture.rs"]
 mod capture;
 #[path = "session/default_apps.rs"]

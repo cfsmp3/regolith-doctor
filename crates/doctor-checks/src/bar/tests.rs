@@ -1885,3 +1885,16 @@ fn bars_no_bar_block_runs_are_not_judged() {
         [vec![Session::I3], vec![Session::Sway]]
     );
 }
+
+#[test]
+fn brightness_block_requires_the_loaded_i3_bar() {
+    let tree = tree();
+    i3(&tree);
+    let block = format!("{SHIPPED_CONF_D}/80_brightness");
+    tree.file(&block, "[brightness]\ninterval=2\n");
+    let cx = cx(&tree);
+    assert_eq!(super::brightness_block(&cx).unwrap(), Some(block));
+
+    tree.file("/etc/regolith/i3/config", "font pango:monospace 10\n");
+    assert_eq!(super::brightness_block(&cx).unwrap(), None);
+}

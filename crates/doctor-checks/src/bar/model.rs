@@ -4,9 +4,9 @@ use std::collections::BTreeMap;
 
 use doctor_core::fix::{Edit, FileEdit, Proposal, Repair};
 use doctor_core::i3status_rs::{StatusConfig, fragments};
-use doctor_core::i3xrocks::{self, Bar, is_leftover};
+use doctor_core::i3xrocks::{self, Bar, Outcome, is_leftover};
 use doctor_core::rootfs::FileKind;
-use doctor_core::{CheckError, Evidence, FixClass, RootFs, Session, Severity};
+use doctor_core::{CheckError, Context, Evidence, FixClass, RootFs, Session, Severity};
 
 use super::{
     BarFragments, BarParity, BarReturns, BarTime, I3, I3_STATUS_COMMAND, SWAY, files, program,
@@ -139,6 +139,22 @@ impl Model {
         }
         Ok(result)
     }
+}
+
+/// The active brightness blocklet in the i3 bar's effective folder model.
+pub(crate) fn brightness_block(cx: &Context) -> Result<Option<String>, CheckError> {
+    let mut desktop = Desktop::load(cx)?;
+    Ok(read_i3(&mut desktop)?.and_then(|model| {
+        if model.bar.fatal {
+            return None;
+        }
+        model
+            .bar
+            .files
+            .into_iter()
+            .find(|file| file.name == "80_brightness" && file.outcome == Outcome::Loaded)
+            .map(|file| file.path)
+    }))
 }
 
 fn read_i3(desktop: &mut Desktop<'_>) -> Result<Option<X11>, CheckError> {

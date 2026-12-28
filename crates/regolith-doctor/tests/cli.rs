@@ -294,6 +294,10 @@ fn clean_system_exits_zero_with_an_empty_report() {
             "PWR-015",
             "PWR-016",
             "PWR-017",
+            "PWR-018",
+            "PWR-019",
+            "PWR-020",
+            "PWR-021",
             "SES-001",
             "SES-002",
             "SES-003",
@@ -407,7 +411,7 @@ fn text_output_names_the_check_and_the_file() {
     assert!(text.contains("ENV-001 error [i3, sway]:"), "{text}");
     assert!(text.contains("at /proc/sys/kernel/arch"), "{text}");
     assert!(
-        text.contains("246 checks run: 1 error, 0 warnings, 0 info"),
+        text.contains("250 checks run: 1 error, 0 warnings, 0 info"),
         "{text}"
     );
 }
@@ -457,12 +461,12 @@ fn apt_checks_can_be_selected_by_id_and_session() {
     // All five AUD checks concern both sessions.
     // DISP-013, DISP-014 and DISP-016 run in both. DISP-015 runs only in i3.
     // BAR-008 is i3-only and BAR-009 is sway-only. BAR-010 and BAR-011 run in both.
-    // PWR-011 through PWR-017 run in both sessions.
+    // PWR-011 through PWR-021 run in both sessions.
     // INPUT-010 is i3-only and INPUT-011 is sway-only. INPUT-012 and INPUT-013 run in both.
     // LOOK-009 is sway-only. LOOK-010 through LOOK-012 run in both.
     // All four MEDIA checks and LNCH-010 through LNCH-013 run in both sessions.
     // CFG-025 through CFG-028 run in both sessions.
-    for (session, count) in [("i3", 208), ("sway", 230)] {
+    for (session, count) in [("i3", 212), ("sway", 234)] {
         let out = doctor(&["--json", "check", "--root", root, "--session", session]);
         let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
         assert_eq!(json["checks"].as_array().unwrap().len(), count, "{session}");
@@ -1127,7 +1131,7 @@ fn link_loops_fail_only_the_checks_that_need_the_file() {
         ]
     );
     let checks = json["checks"].as_array().unwrap();
-    assert_eq!(checks.len(), 246);
+    assert_eq!(checks.len(), 250);
     for id in ["CAP-005", "CAP-006", "CAP-007", "CAP-008"] {
         assert!(checks.iter().any(|check| check == id), "{id}");
     }

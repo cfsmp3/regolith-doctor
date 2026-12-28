@@ -3,6 +3,8 @@
 mod launches;
 mod outputs;
 
+pub(crate) use outputs::sensor_available;
+
 use std::cell::OnceCell;
 use std::collections::BTreeMap;
 

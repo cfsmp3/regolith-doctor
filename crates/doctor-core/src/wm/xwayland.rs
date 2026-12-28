@@ -129,14 +129,19 @@ enum ShellToken<'a> {
 }
 
 // Shell control operators separate words even without surrounding spaces.
-fn shell_tokens(command: &str) -> Vec<ShellToken<'_>> {
+fn shell_tokens(command: &str, commas: bool) -> Vec<ShellToken<'_>> {
     let mut tokens = Vec::new();
     let mut start = None;
     let mut quote = None;
     let mut chars = command.char_indices();
     while let Some((index, c)) = chars.next() {
         match (quote, c) {
-            (None, ' ' | '\t' | '\n' | ';' | '&' | '|' | '(' | ')' | '<' | '>') => {
+            (None, c)
+                if matches!(
+                    c,
+                    ' ' | '\t' | '\n' | ';' | '&' | '|' | '(' | ')' | '<' | '>'
+                ) || (commas && c == ',') =>
+            {
                 if let Some(start) = start.take() {
                     tokens.push(ShellToken::Word(&command[start..index]));
                 }
@@ -165,7 +170,7 @@ fn shell_tokens(command: &str) -> Vec<ShellToken<'_>> {
 }
 
 fn shell_words(command: &str) -> Vec<&str> {
-    shell_tokens(command)
+    shell_tokens(command, false)
         .into_iter()
         .filter_map(|token| match token {
             ShellToken::Word(word) => Some(word),
@@ -177,6 +182,16 @@ fn shell_words(command: &str) -> Vec<&str> {
 /// The program and arguments of each simple command, with shell launch
 /// prefixes and assignments removed. Quoted operators stay in their word.
 pub fn simple_commands(command: &str) -> Vec<Vec<&str>> {
+    split_simple_commands(command, false)
+}
+
+/// As in [simple_commands], with the WM command-list comma as another
+/// separator. Quoted commas and commas in comments are kept in context.
+pub fn simple_commands_with_commas(command: &str) -> Vec<Vec<&str>> {
+    split_simple_commands(command, true)
+}
+
+fn split_simple_commands(command: &str, commas: bool) -> Vec<Vec<&str>> {
     fn finish<'a>(words: &mut Vec<&'a str>, commands: &mut Vec<Vec<&'a str>>) {
         let prefix = words
             .iter()
@@ -194,7 +209,7 @@ pub fn simple_commands(command: &str) -> Vec<Vec<&str>> {
     let mut words = Vec::new();
     let mut redirect = false;
     let mut comment = false;
-    for token in shell_tokens(command) {
+    for token in shell_tokens(command, commas) {
         match token {
             ShellToken::Operator('\n') => {
                 finish(&mut words, &mut commands);
@@ -422,4 +437,19 @@ mod tests {
         assert!(!env_forces_x11("env agent --ozone-platform=x11"));
         assert!(!x11_assignment("GDK_BACKEND"));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn wm_commas_preserve_quoted_words_and_strip_redirect_targets() {
+    let line =
+        r#"echo "a,b", /usr/bin/xrandr --brightness 0.5 > brightness.log && echo done # xrandr"#;
+    assert_eq!(
+        simple_commands_with_commas(line),
+        [
+            vec!["echo", "a,b"],
+            vec!["/usr/bin/xrandr", "--brightness", "0.5"],
+            vec!["echo", "done"],
+        ],
+    );
 }
