@@ -322,6 +322,25 @@ fn readers<'w>(
     out
 }
 
+/// Media-key settings with an effective accelerator, by session.
+pub(crate) fn media_bindings(world: &World<'_>) -> Result<[BTreeSet<String>; 2], CheckError> {
+    let packages = Packages::load(world.cx)?;
+    let mut result = [BTreeSet::new(), BTreeSet::new()];
+    for session in world.installed() {
+        let sway = session.session == Session::Sway;
+        for reader in readers(world, session, &packages) {
+            if reader.schema.id == MEDIA_KEYS
+                && entries(&reader.resolved.value)
+                    .iter()
+                    .any(|(_, text)| taken(text, sway).is_some())
+            {
+                result[usize::from(sway)].insert(reader.key.name.clone());
+            }
+        }
+    }
+    Ok(result)
+}
+
 /// The custom keybindings the effective `custom-keybindings` list names,
 /// each read at its own path; for sway only those whose `binding` and
 /// `command` are both set, as regolith-inputd mirrors them.

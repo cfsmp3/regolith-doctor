@@ -13,6 +13,8 @@ mod capture;
 mod capture_folders;
 mod compositor;
 mod cotenants;
+mod default_app_lookup;
+mod default_apps;
 mod dm;
 pub(crate) mod duplicate_autostart;
 mod env_vars;
@@ -136,10 +138,12 @@ macro_rules! session_checks {
             let capture_end = checks.iter().position(|check| check.info().id == CaptureService::ID)
                 .expect("capture service check") + 1;
             checks.splice(capture_end..capture_end, recording::checks());
-            let launcher_end = checks.iter().position(|check| check.info().id == TerminalPaths::ID)
-                .expect("terminal launcher check") + 1;
+            let launcher_end = checks.iter().position(|check| check.info().id == XdgInputs::ID)
+                .expect("xdg-utils inputs check") + 1;
             checks.splice(launcher_end..launcher_end, location::checks());
-            checks.splice(launcher_end..launcher_end, launcher_pages::checks());
+            let terminal_end = checks.iter().position(|check| check.info().id == TerminalPaths::ID)
+                .expect("terminal launcher check") + 1;
+            checks.splice(terminal_end..terminal_end, launcher_pages::checks());
             checks.splice(0..0, autostart::checks());
             let input_end = checks.iter().position(|check| check.info().id == Synaptics::ID)
                 .expect("touchpad driver check") + 1;
@@ -217,6 +221,14 @@ session_checks! {
     /// that open nothing, a window that cannot appear, or no new window.
     /// See `docs/checks/LNCH-005.md`.
     TerminalPaths = Lnch 5, BOTH, Guided, "A terminal launch path opens nothing, a window that cannot appear, or no new window", terminal::run, modern: true, fixes: terminal::fixes;
+    /// LNCH-010: the browser shortcut cannot launch its predicted application.
+    BrowserShortcut = Lnch 10, BOTH, ReportOnly, "The browser shortcut opens nothing", default_apps::browser;
+    /// LNCH-011: session-specific defaults and shared overrides of Settings.
+    DefaultAppParity = Lnch 11, BOTH, ReportOnly, "A session default differs or masks a Settings choice", default_apps::defaults;
+    /// LNCH-012: different application launch outcomes for a media key.
+    MediaKeyParity = Lnch 12, BOTH, ReportOnly, "A media key opens different applications across sessions", default_apps::media_keys;
+    /// LNCH-013: environment, helpers and mode behind xdg-utils.
+    XdgInputs = Lnch 13, BOTH, ReportOnly, "Hidden inputs to xdg-utils change how applications open", default_apps::xdg_inputs;
     /// COMP-001: picom's GLX backend where the renderer of screen 0
     /// cannot carry it. See `docs/checks/COMP-001.md`.
     GlxCompositor = Comp 1, I3, Guided, "GLX compositor on a machine where it misbehaves", glx::run, modern: true, fixes: glx::fixes;
@@ -519,6 +531,10 @@ mod tests {
                 "LNCH-007",
                 "LNCH-008",
                 "LNCH-009",
+                "LNCH-010",
+                "LNCH-011",
+                "LNCH-012",
+                "LNCH-013",
                 "LOC-001",
                 "LOC-002",
                 "LOC-003",
