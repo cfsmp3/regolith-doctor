@@ -149,6 +149,10 @@ fn clean_system_exits_zero_with_an_empty_report() {
             "CFG-022",
             "CFG-023",
             "CFG-024",
+            "CFG-025",
+            "CFG-026",
+            "CFG-027",
+            "CFG-028",
             "COMP-001",
             "COMP-002",
             "COMP-003",
@@ -403,7 +407,7 @@ fn text_output_names_the_check_and_the_file() {
     assert!(text.contains("ENV-001 error [i3, sway]:"), "{text}");
     assert!(text.contains("at /proc/sys/kernel/arch"), "{text}");
     assert!(
-        text.contains("242 checks run: 1 error, 0 warnings, 0 info"),
+        text.contains("246 checks run: 1 error, 0 warnings, 0 info"),
         "{text}"
     );
 }
@@ -457,7 +461,8 @@ fn apt_checks_can_be_selected_by_id_and_session() {
     // INPUT-010 is i3-only and INPUT-011 is sway-only. INPUT-012 and INPUT-013 run in both.
     // LOOK-009 is sway-only. LOOK-010 through LOOK-012 run in both.
     // All four MEDIA checks and LNCH-010 through LNCH-013 run in both sessions.
-    for (session, count) in [("i3", 204), ("sway", 226)] {
+    // CFG-025 through CFG-028 run in both sessions.
+    for (session, count) in [("i3", 208), ("sway", 230)] {
         let out = doctor(&["--json", "check", "--root", root, "--session", session]);
         let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
         assert_eq!(json["checks"].as_array().unwrap().len(), count, "{session}");
@@ -707,6 +712,45 @@ fn stock_roots_have_no_sway_build_findings() {
         assert_eq!(out.status.code(), Some(0), "{root:?}: {out:?}");
         let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
         assert_eq!(doc["findings"], serde_json::json!([]), "{root:?}: {doc}");
+    }
+}
+
+#[test]
+fn workspace_app_name_checks_are_listed_and_explained() {
+    let ids = ["CFG-025", "CFG-026", "CFG-027", "CFG-028"];
+    let root = fixture("ubuntu-noble");
+    let out = doctor(&[
+        "--json",
+        "check",
+        "--root",
+        root.to_str().unwrap(),
+        "--area",
+        "cfg",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let checks = report["checks"].as_array().unwrap();
+    assert_eq!(checks.len(), 27, "{report}");
+    assert!(
+        checks
+            .iter()
+            .all(|id| id.as_str().unwrap().starts_with("CFG-"))
+    );
+    let previous = checks.iter().position(|id| id == "CFG-024").unwrap();
+    assert_eq!(checks[previous + 1..], ids);
+
+    for id in ids {
+        let out = doctor(&["explain", id]);
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        let page = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../docs/checks")
+            .join(format!("{id}.md"));
+        assert_eq!(out.stdout, std::fs::read(page).unwrap(), "{id}");
+        let out = doctor(&["--json", "explain", id]);
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(doc["id"], id);
+        assert_eq!(doc["implemented"], true);
     }
 }
 
@@ -1083,7 +1127,7 @@ fn link_loops_fail_only_the_checks_that_need_the_file() {
         ]
     );
     let checks = json["checks"].as_array().unwrap();
-    assert_eq!(checks.len(), 242);
+    assert_eq!(checks.len(), 246);
     for id in ["CAP-005", "CAP-006", "CAP-007", "CAP-008"] {
         assert!(checks.iter().any(|check| check == id), "{id}");
     }

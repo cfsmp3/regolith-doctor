@@ -17,6 +17,7 @@
 //! move into the `disabled/` sibling of its `config.d` folder, which
 //! nothing loads, and lines are changed by edits.
 
+pub(crate) mod app_names;
 mod bars;
 mod commands;
 pub(crate) use commands::modes as command_modes;
@@ -160,6 +161,18 @@ wm_checks! {
     DragOff = Cfg 23, ReportOnly, SWAY, false, "Sway reads an i3 tiling drag style as off", sway_build::drag_off;
     /// CFG-024: home directives that require a patched sway build.
     NeedsSwayPatch = Cfg 24, ReportOnly, SWAY, false, "Sway rejects a directive this build does not support", sway_build::needs_patch;
+    /// CFG-025: workspace targets by exact name that stop matching once
+    /// workspace names show their programs. See `docs/checks/CFG-025.md`.
+    StrandedTargets = Cfg 25, ReportOnly, BOTH, false, "A workspace target stops matching once workspace names show their programs", app_names::stranded_targets;
+    /// CFG-026: a workspace label key one session never displays. See
+    /// `docs/checks/CFG-026.md`.
+    LabelIdentity = Cfg 26, ReportOnly, BOTH, false, "A workspace label key one session never displays", app_names::label_identity;
+    /// CFG-027: workspace app names requested but never shown. See
+    /// `docs/checks/CFG-027.md`.
+    AppNamesUnshown = Cfg 27, ReportOnly, BOTH, false, "Workspace app names are requested but never shown", app_names::unshown;
+    /// CFG-028: another program renames workspaces next to childe. See
+    /// `docs/checks/CFG-028.md`.
+    SecondRenamer = Cfg 28, ReportOnly, BOTH, false, "Another program renames workspaces too", app_names::second_renamer;
     /// KBD-004: literal modifiers against swapped modifier resources. See
     /// `docs/checks/KBD-004.md`.
     LiteralModifiers = Kbd 4, ReportOnly, BOTH, false, "Swapped modifiers break user bindings", keys::literal_modifiers;

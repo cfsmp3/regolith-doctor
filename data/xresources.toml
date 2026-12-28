@@ -119,6 +119,17 @@ new = ["wm.program.lock_i3", "wm.program.lock_sway"]
 release = "2025-08"
 source = "regolith-wm-config fe8b80d (2025-08-14)"
 
+# Families of keys a program reads under one prefix. A key that starts with
+# `prefix` (and has more after it) is known only where `program` exists and
+# holds the bytes `marker`; elsewhere the family's keys stay unknown.
+# childe builds with the --workspace-names option label each window from
+# wm.workspace.icon.<key>, <key> the window's lowercased app_id or class.
+[[program_families]]
+prefix = "wm.workspace.icon."
+program = "/usr/bin/childe"
+marker = "workspace-names"
+source = "childe --workspace-names, started by the wm.workspace.app_names opt-in"
+
 # Program keys whose value a program passes on as it stands, so it must have
 # the program's own form. regolith-init-term-profile writes these three to
 # the GNOME Terminal profile with `dconf write`, which takes GVariant text:

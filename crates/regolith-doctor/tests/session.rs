@@ -62,6 +62,9 @@ mod start_paths;
 #[path = "session/window_rules.rs"]
 mod window_rules;
 
+#[path = "session/workspace_app_names.rs"]
+mod workspace_app_names;
+
 #[path = "session/xwayland.rs"]
 mod xwayland;
 
