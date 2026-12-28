@@ -13,6 +13,8 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 /// their codes, so sorting by `Area` sorts like the text form.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Area {
+    /// Accessibility settings and assistive programs.
+    A11y,
     /// Apt sources and keys.
     Apt,
     /// Audio servers and clients.
@@ -71,7 +73,8 @@ pub enum Area {
 
 impl Area {
     /// Every area, in sort order.
-    pub const ALL: [Area; 27] = [
+    pub const ALL: [Area; 28] = [
+        Area::A11y,
         Area::Apt,
         Area::Aud,
         Area::Auto,
@@ -104,6 +107,7 @@ impl Area {
     /// The upper-case code used in identifiers, such as `"ENV"`.
     pub const fn code(self) -> &'static str {
         match self {
+            Area::A11y => "A11Y",
             Area::Apt => "APT",
             Area::Aud => "AUD",
             Area::Auto => "AUTO",
