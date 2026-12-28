@@ -113,7 +113,7 @@ const PRIMARY_MARKER: &[u8] = b"Expected 'output <name> primary on|off'";
 
 /// An X driver's naming scheme.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Scheme {
+pub(crate) enum Scheme {
     Modesetting,
     Amdgpu,
     Radeon,
@@ -219,7 +219,7 @@ pub(super) fn x_scheme(word: &str) -> Option<Scheme> {
 
 /// The driver of a log line's screen tag (`modeset(0)`, `AMDGPU(G1)`), the
 /// earliest in the line.
-pub(super) fn screen_tag(line: &str) -> Option<Scheme> {
+pub(crate) fn screen_tag(line: &str) -> Option<Scheme> {
     let mut best: Option<(usize, Scheme)> = None;
     for (tag, scheme) in TAGS {
         for (at, _) in line.match_indices(tag) {

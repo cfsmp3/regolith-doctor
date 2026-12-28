@@ -5,13 +5,13 @@ use std::collections::BTreeSet;
 use doctor_core::installed::InstalledSet;
 use doctor_core::kanshi::{Kanshi, Reading, Setting};
 use doctor_core::resources::Resources;
-use doctor_core::session::join;
 use doctor_core::session::settings::Layers;
+use doctor_core::session::{Inputs, join};
 use doctor_core::wm::Config;
 use doctor_core::wm::lines::{split_args, strip_quotes};
 use doctor_core::wm::xwayland::{Mode, Xwayland};
 use doctor_core::{
-    Area, CheckError, CheckId, Context, Evidence, FileKind, Finding, Session, Severity,
+    Area, CheckError, CheckId, Context, Evidence, FileKind, Finding, FsError, Session, Severity,
 };
 
 use crate::desktop::{at, expand_home};
@@ -209,12 +209,16 @@ fn displayd_blocker(
     }
 }
 
+/// Whether the sensor proxy is installed and its system unit is not masked.
+pub(crate) fn sensor_available(inputs: &Inputs) -> Result<bool, FsError> {
+    Ok(inputs.is_installed(SENSOR) && !units::links_to_null(&inputs.fs, SENSOR_UNIT)?)
+}
+
 pub(super) fn rotation(cx: &Context, model: &Monitor) -> Result<Vec<Finding>, CheckError> {
     if model.session(Session::Sway).is_none() {
         return Ok(Vec::new());
     }
-    if !model.inputs(cx)?.is_installed(SENSOR)
-        || units::links_to_null(&cx.fs, SENSOR_UNIT)?
+    if !sensor_available(model.inputs(cx)?)?
         || model.setting(
             cx,
             Session::Sway,

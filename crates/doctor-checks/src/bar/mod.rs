@@ -26,6 +26,8 @@ mod devices;
 mod doctor;
 mod files;
 mod model;
+
+pub(crate) use model::brightness_block;
 pub mod program;
 mod programs;
 pub(crate) mod scripts;

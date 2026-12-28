@@ -17,6 +17,7 @@
 //! `needs-3.2-session`.
 
 mod battery;
+mod brightness;
 mod idle;
 mod keep_awake;
 mod keys;
@@ -175,6 +176,14 @@ power_checks! {
     AudioInhibitorCopy = 16, ReportOnly, false, false, SESSIONS, "A user's own audio idle inhibitor beside the packaged one", keep_awake::pwr016;
     /// PWR-017: keep-awake rules and tools only one session honours.
     KeepAwakeParity = 17, ReportOnly, false, false, SESSIONS, "Keep-awake rules and tools that only one session honours", keep_awake::pwr017;
+    /// PWR-018: no writer for the session's brightness settings.
+    BrightnessSettings = 18, ReportOnly, false, false, SESSIONS, "No component acts on the screen brightness settings", brightness::pwr018;
+    /// PWR-019: the sessions choose different backlights.
+    BrightnessChooser = 19, ReportOnly, false, false, SESSIONS, "The two sessions drive different backlights", brightness::pwr019;
+    /// PWR-020: ineffective brightness keys or controls.
+    BrightnessControls = 20, ReportOnly, false, false, SESSIONS, "Brightness keys and controls with no effect", brightness::pwr020;
+    /// PWR-021: a step that can take a raw panel to zero.
+    BrightnessBlanking = 21, ReportOnly, false, false, SESSIONS, "A brightness step that can blank the panel", brightness::pwr021;
 }
 
 /// One judged session.
@@ -187,6 +196,7 @@ struct Judged {
 
 /// Everything one run of a check reads.
 struct Facts {
+    context: Context,
     pub fs: RootFs,
     /// The home directory inside the root, if there is one.
     pub home: Option<String>,
@@ -239,6 +249,7 @@ impl Facts {
             None => None,
         };
         Ok(Some(Facts {
+            context: cx.clone(),
             fs: cx.fs.clone(),
             home,
             inputs,
