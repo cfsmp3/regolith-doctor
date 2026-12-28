@@ -505,6 +505,42 @@ pub struct Xresources {
     /// Program keys whose value the program passes on as it stands, with
     /// the form it must have.
     pub program_types: BTreeMap<String, ProgramType>,
+    /// Families of keys a program reads under one prefix, known only where
+    /// the installed program holds its marker.
+    pub program_families: Vec<ProgramFamily>,
+}
+
+/// Keys a program reads under one prefix.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProgramFamily {
+    /// The start of every key of the family.
+    pub prefix: String,
+    /// The program file, as a path inside the root.
+    pub program: String,
+    /// The bytes the program holds when it reads the family.
+    pub marker: String,
+    /// What reads the keys.
+    pub source: String,
+}
+
+impl ProgramFamily {
+    /// Whether `key` belongs to the family: the prefix and something after
+    /// it.
+    pub fn covers(&self, key: &str) -> bool {
+        key.strip_prefix(&self.prefix)
+            .is_some_and(|rest| !rest.is_empty())
+    }
+
+    /// Whether the program installed under `fs` holds the marker; an
+    /// absent or unreadable file does not.
+    pub fn installed(&self, fs: &doctor_core::RootFs) -> bool {
+        let marker = self.marker.as_bytes();
+        fs.read(&self.program)
+            .ok()
+            .flatten()
+            .is_some_and(|bytes| bytes.windows(marker.len()).any(|w| w == marker))
+    }
 }
 
 /// The form a program key's value must have.
@@ -1197,6 +1233,24 @@ mod tests {
             Some("fonts-nerd-font-bitstreamverasansmono")
         );
         assert_eq!(f.package_for("Source Code Pro"), None);
+    }
+
+    #[test]
+    fn program_families_need_their_marker() {
+        let families = &xresources().program_families;
+        assert_eq!(families.len(), 1);
+        let icons = &families[0];
+        assert_eq!(icons.prefix, "wm.workspace.icon.");
+        assert!(icons.covers("wm.workspace.icon.foot"));
+        assert!(!icons.covers("wm.workspace.icon."));
+        assert!(!icons.covers("wm.workspace.icons.foot"));
+        let tree = doctor_core::testutil::TempTree::new();
+        let fs = doctor_core::RootFs::new(tree.root()).unwrap();
+        assert!(!icons.installed(&fs));
+        tree.file(&icons.program, "#!/bin/sh\n# legacy\n");
+        assert!(!icons.installed(&fs));
+        tree.file(&icons.program, "#!/bin/sh\n# workspace-names\n");
+        assert!(icons.installed(&fs));
     }
 
     #[test]

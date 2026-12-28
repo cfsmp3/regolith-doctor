@@ -30,6 +30,8 @@ A key is known when the installed configuration reads it with `set_from_resource
 
 When exactly one key that something reads is at the smallest edit distance (Levenshtein, in characters) from the unknown key, and that distance is at most 2, the finding suggests it. For an old name with one new name, the distance is also taken from the new name, so the suggestion fixes the prefix and the spelling in one rename. Old names of the rename table are never suggested.
 
+Every `wm.workspace.icon.<key>` key is also known when `/usr/bin/childe` holds the 15 bytes `workspace-names` (the table's `program_families`, gated on that marker and never on a version), and a `wm.workspace.app_names` line that [CFG-027](CFG-027.md) reports as `no-marker` is left to that check.
+
 `regolith.experimental.ibus` is also known when the installed inputd binary carries this key as its IBus opt-in marker. This entry is specific to XRES-001 and does not change its suggestions for other keys.
 
 ## Fix

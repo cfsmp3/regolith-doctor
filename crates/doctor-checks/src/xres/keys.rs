@@ -24,7 +24,7 @@ use crate::bar::scripts::{self, BlockletKeys};
 use crate::data::{self, ProgramType, Rename};
 use crate::offer::{Offer, Offered};
 use crate::session::input_methods::{IBUS_RESOURCE, has_ibus_opt_in};
-use crate::wm::debian;
+use crate::wm::{app_names, debian};
 
 /// First components of the keys XRES-001 judges.
 const JUDGED: &[&[u8]] = &[
@@ -47,6 +47,9 @@ pub(super) struct Known {
     /// The catalogue of both sessions, every key a present look defines
     /// and the keys programs read.
     readable: BTreeSet<String>,
+    /// The key families of the doctor's table whose program is installed
+    /// with its marker.
+    families: Vec<&'static data::ProgramFamily>,
 }
 
 impl Known {
@@ -76,7 +79,17 @@ impl Known {
                 }
             }
         }
-        Known { readable }
+        let families = data::xresources()
+            .program_families
+            .iter()
+            .filter(|family| family.installed(&cx.fs))
+            .collect();
+        Known { readable, families }
+    }
+
+    /// Whether `key` belongs to a key family an installed program reads.
+    fn in_family(&self, key: &str) -> bool {
+        self.families.iter().any(|family| family.covers(key))
     }
 
     /// Whether `key` is known: readable, or an old name of the rename
@@ -247,6 +260,7 @@ pub(super) fn unknown(cx: &Context) -> Result<Vec<Proposal>, CheckError> {
     let inputd_reads_ibus =
         defs.iter().any(|d| plain_key(d) == Some(IBUS_RESOURCE)) && has_ibus_opt_in(&cx.fs)?;
     let offer: OnceCell<Offer> = OnceCell::new();
+    let no_marker: OnceCell<Vec<(String, u32)>> = OnceCell::new();
     let mut proposals = Vec::new();
     for def in &defs {
         let Some(key) = plain_key(def) else {
@@ -259,7 +273,19 @@ pub(super) fn unknown(cx: &Context) -> Result<Vec<Proposal>, CheckError> {
         } else {
             continue;
         };
-        if sessions.is_empty() || known.contains(key) || (inputd_reads_ibus && key == IBUS_RESOURCE)
+        if sessions.is_empty()
+            || known.contains(key)
+            || known.in_family(key)
+            || (inputd_reads_ibus && key == IBUS_RESOURCE)
+        {
+            continue;
+        }
+        // CFG-027 reports the app-names definition no partial can read.
+        if key == app_names::OPTION
+            && no_marker
+                .get_or_init(|| app_names::no_marker_definitions(cx))
+                .iter()
+                .any(|(path, line)| *path == def.path && *line == def.line)
         {
             continue;
         }
@@ -839,6 +865,10 @@ pub(super) fn wrong_type(cx: &Context) -> Result<Vec<Proposal>, CheckError> {
             let Some(key) = plain_key(def) else {
                 continue;
             };
+            // CFG-027 judges the app-names opt-in's values.
+            if key == app_names::OPTION {
+                continue;
+            }
             let value = text(&def.value);
             if value.is_empty() {
                 if *session == Session::I3 {
@@ -1226,6 +1256,62 @@ mod tests {
                 )
             })
             .collect()
+    }
+
+    #[test]
+    fn workspace_icon_keys_need_a_childe_that_reads_them() {
+        let tree = judged_tree(
+            false,
+            "wm.workspace.icon.foot: term\nwm.workspace.icons.foot: typo\n",
+        );
+        let keys = || {
+            unknown_fixes(&tree)
+                .into_iter()
+                .map(|(key, _)| key)
+                .collect::<Vec<_>>()
+        };
+        tree.file("/usr/bin/childe", "#!/bin/sh\n# legacy\n");
+        let old = keys();
+        assert_eq!(old.len(), 2, "{old:?}");
+        assert!(old.iter().any(|key| key.contains("wm.workspace.icon.foot")));
+        tree.file("/usr/bin/childe", "#!/bin/sh\n# --workspace-names\n");
+        let marked = keys();
+        assert_eq!(marked.len(), 1, "{marked:?}");
+        assert!(marked[0].contains("wm.workspace.icons.foot"));
+    }
+
+    #[test]
+    fn workspace_app_names_are_judged_by_cfg_027() {
+        let tree = judged_tree(false, "wm.workspace.app_names: yes\n");
+        tree.file(
+            "/var/lib/dpkg/status",
+            "Package: regolith-session-common\nStatus: install ok installed\nArchitecture: all\nVersion: 1\n\n\
+             Package: regolith-session-flashback\nStatus: install ok installed\nArchitecture: all\nVersion: 1\n\n",
+        );
+        let mut cx = Context::new(RootFs::new(tree.root()).unwrap());
+        cx.home = Some("/home/user".into());
+        let keys = || unknown_fixes(&tree);
+        let resources = "/home/user/.config/regolith3/Xresources";
+        let config = "/etc/regolith/i3/config";
+        tree.file(config, "# older workspace bindings\n");
+        assert!(keys().is_empty());
+        tree.file(resources, "wm.workspace.app_names: no\n");
+        assert_eq!(keys().len(), 1);
+        tree.file(
+            config,
+            "set_from_resource $names wm.workspace.app_names no\nset_from_resource $flag wm.workspace.test_flag no\n",
+        )
+        .file(
+            resources,
+            "wm.workspace.app_names: 1\nwm.workspace.test_flag: 1\n",
+        );
+        let rows = run_wrong_type(&cx).unwrap();
+        assert!(!rows.is_empty());
+        assert!(
+            rows.iter()
+                .all(|row| row.message.contains("wm.workspace.test_flag")),
+            "{rows:?}"
+        );
     }
 
     #[test]

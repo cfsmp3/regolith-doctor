@@ -88,7 +88,7 @@ const SPECIAL: [&str; 6] = [
 
 /// How a target reaches its workspace.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Reach {
+pub(super) enum Reach {
     /// By name.
     Name,
     /// By number (`number <T>`).
@@ -97,7 +97,7 @@ enum Reach {
 
 /// The shape a target came in, for the advice.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Form {
+pub(super) enum Form {
     /// `assign <criteria> … <T>`.
     Assign,
     /// `workspace … <T>`, a command.
@@ -112,8 +112,8 @@ enum Form {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Target {
     pub(super) text: String,
-    reach: Reach,
-    form: Form,
+    pub(super) reach: Reach,
+    pub(super) form: Form,
 }
 
 /// What can be wrong with a target.
@@ -139,7 +139,7 @@ impl Kind {
 /// The number of a workspace name by `wm`'s rule, as text: i3 reads the
 /// leading integer (blanks before it skipped), sway compares the leading
 /// digits as written.
-fn number(target: &str, wm: Wm) -> Option<String> {
+pub(super) fn number(target: &str, wm: Wm) -> Option<String> {
     let text = match wm {
         Wm::I3 => target.trim_start_matches([' ', '\t', '\n']),
         Wm::Sway => target,
@@ -508,7 +508,7 @@ pub(super) fn for_window_commands(rest: &str, wm: Wm) -> Option<String> {
 }
 
 /// The name of each workspace number, with the binding that set it.
-fn workspace_names(config: &Config, wm: Wm) -> HashMap<String, (String, usize)> {
+pub(super) fn workspace_names(config: &Config, wm: Wm) -> HashMap<String, (String, usize)> {
     let mut names: HashMap<String, (String, usize)> = HashMap::new();
     for (at, binding) in config.bindings.iter().enumerate() {
         if binding.mode != "default" {
@@ -644,16 +644,16 @@ pub(super) fn output_target(text: &str, wm: Wm) -> Option<Target> {
 }
 
 /// One judged line: its file and line, and the targets it holds.
-struct Judged {
-    file: usize,
-    line: usize,
-    targets: Vec<Target>,
+pub(super) struct Judged {
+    pub(super) file: usize,
+    pub(super) line: usize,
+    pub(super) targets: Vec<Target>,
     /// The line's text after variable replacement, for directives.
     directive: Option<String>,
 }
 
 /// The user's lines with workspace targets, in reading order.
-fn judged(config: &Config, wm: Wm) -> Vec<Judged> {
+pub(super) fn judged(config: &Config, wm: Wm) -> Vec<Judged> {
     let check_file = |file: &doctor_core::wm::File| {
         is_home(config, file)
             || file.kind == doctor_core::wm::Role::Root
