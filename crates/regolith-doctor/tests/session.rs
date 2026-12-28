@@ -5,6 +5,8 @@ use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::PathBuf;
 use std::process::{Command, Output};
 
+#[path = "session/accessibility.rs"]
+mod accessibility;
 #[path = "session/audio.rs"]
 mod audio;
 #[path = "session/autostart.rs"]
@@ -452,6 +454,7 @@ fn check_reports_checks_that_need_the_newer_session_layout() {
         .map(|entry| entry["id"].as_str().unwrap())
         .collect();
     let expected = [
+        "A11Y-005",
         "AUTO-001",
         "AUTO-002",
         "AUTO-003",

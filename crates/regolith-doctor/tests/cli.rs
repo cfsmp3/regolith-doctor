@@ -26,6 +26,25 @@ fn check_json(root: &str) -> (i32, serde_json::Value) {
 }
 
 #[test]
+fn accessibility_checks_are_all_available_through_explain() {
+    for (id, title) in [
+        ("A11Y-001", "Typing aids without an effect"),
+        ("A11Y-002", "Typing-aid lines replaced by regolith-inputd"),
+        ("A11Y-003", "Pointing aids without an effect"),
+        ("A11Y-004", "Large Text ignored by sway's titles and bar"),
+        ("A11Y-005", "Assistive programs unavailable or blocked"),
+    ] {
+        let out = doctor(&["--json", "explain", id]);
+        assert!(out.status.success(), "{out:?}");
+        let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(doc["id"], id);
+        assert_eq!(doc["title"], title);
+        assert_eq!(doc["implemented"], true);
+        assert!(doc["text"].as_str().unwrap().contains("## Sources"));
+    }
+}
+
+#[test]
 fn package_checks_include_older_regolith_builds_and_obsolete_packages() {
     use doctor_core::testutil::TempTree;
 
@@ -88,6 +107,11 @@ fn clean_system_exits_zero_with_an_empty_report() {
     assert_eq!(
         json["checks"],
         serde_json::json!(vec![
+            "A11Y-001",
+            "A11Y-002",
+            "A11Y-003",
+            "A11Y-004",
+            "A11Y-005",
             "APT-001",
             "APT-002",
             "APT-003",
@@ -411,7 +435,7 @@ fn text_output_names_the_check_and_the_file() {
     assert!(text.contains("ENV-001 error [i3, sway]:"), "{text}");
     assert!(text.contains("at /proc/sys/kernel/arch"), "{text}");
     assert!(
-        text.contains("250 checks run: 1 error, 0 warnings, 0 info"),
+        text.contains("255 checks run: 1 error, 0 warnings, 0 info"),
         "{text}"
     );
 }
@@ -466,7 +490,8 @@ fn apt_checks_can_be_selected_by_id_and_session() {
     // LOOK-009 is sway-only. LOOK-010 through LOOK-012 run in both.
     // All four MEDIA checks and LNCH-010 through LNCH-013 run in both sessions.
     // CFG-025 through CFG-028 run in both sessions.
-    for (session, count) in [("i3", 212), ("sway", 234)] {
+    // A11Y adds three checks in i3 and five in sway.
+    for (session, count) in [("i3", 215), ("sway", 239)] {
         let out = doctor(&["--json", "check", "--root", root, "--session", session]);
         let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
         assert_eq!(json["checks"].as_array().unwrap().len(), count, "{session}");
@@ -1131,7 +1156,7 @@ fn link_loops_fail_only_the_checks_that_need_the_file() {
         ]
     );
     let checks = json["checks"].as_array().unwrap();
-    assert_eq!(checks.len(), 250);
+    assert_eq!(checks.len(), 255);
     for id in ["CAP-005", "CAP-006", "CAP-007", "CAP-008"] {
         assert!(checks.iter().any(|check| check == id), "{id}");
     }

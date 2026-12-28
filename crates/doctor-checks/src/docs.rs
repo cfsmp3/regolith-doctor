@@ -14,6 +14,11 @@ macro_rules! docs {
 }
 
 docs![
+    "A11Y-001",
+    "A11Y-002",
+    "A11Y-003",
+    "A11Y-004",
+    "A11Y-005",
     "APT-001",
     "APT-002",
     "APT-003",
@@ -353,6 +358,6 @@ mod tests {
         sorted.sort_unstable();
         sorted.dedup();
         assert_eq!(ids, sorted);
-        assert_eq!(ids.len(), 251);
+        assert_eq!(ids.len(), 256);
     }
 }

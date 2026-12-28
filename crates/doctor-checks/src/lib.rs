@@ -10,6 +10,7 @@
 //! loaded once per check run; [`bar`] and [`keyboard`] also give the `bar`
 //! and `keyboard` commands what they show.
 
+mod a11y;
 pub mod apt;
 mod audio;
 pub mod bar;
@@ -49,8 +50,9 @@ use doctor_core::Registry;
 pub fn registry() -> Registry {
     let mut registry = Registry::new();
     registry.register(Box::new(env::UnsupportedPlatform));
-    for check in apt::checks()
+    for check in a11y::checks()
         .into_iter()
+        .chain(apt::checks())
         .chain(audio::checks())
         .chain(dnf::checks())
         .chain(pkg::checks())
