@@ -275,7 +275,7 @@ fn gpu_entries_need_switcheroo_on_two_card_machines() {
 }
 
 #[test]
-fn launcher_area_runs_the_nine_launcher_checks() {
+fn launcher_area_runs_the_thirteen_launcher_checks() {
     let tree = Tree::new("launcher-area");
     let (_, report) = tree.json(&["check", "--area", "lnch"]);
     assert!(report.get("failures").is_none(), "{report}");
@@ -283,10 +283,10 @@ fn launcher_area_runs_the_nine_launcher_checks() {
         report["checks"],
         json!([
             "LNCH-001", "LNCH-002", "LNCH-003", "LNCH-004", "LNCH-005", "LNCH-006", "LNCH-007",
-            "LNCH-008", "LNCH-009",
+            "LNCH-008", "LNCH-009", "LNCH-010", "LNCH-011", "LNCH-012", "LNCH-013",
         ])
     );
-    // The four new checks share one run when selected together, and
+    // The four page checks share one run when selected together, and
     // stay silent on this tree: it binds no named page but apps, and
     // its ilia carries no page markers.
     let (code, report) = tree.json(&[

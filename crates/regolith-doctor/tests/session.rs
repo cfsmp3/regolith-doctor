@@ -13,6 +13,8 @@ mod autostart;
 mod battery_warnings;
 #[path = "session/capture.rs"]
 mod capture;
+#[path = "session/default_apps.rs"]
+mod default_apps;
 #[path = "session/end_session.rs"]
 mod end_session;
 #[path = "session/gestures.rs"]
@@ -572,6 +574,7 @@ fn check_keeps_the_modern_session_findings_on_a_mixed_root() {
 #[test]
 fn a_healthy_tree_reports_nothing_and_needs_no_fix() {
     let tree = Tree::new("healthy");
+    tree.program("/usr/bin/dbus-send");
     tree.with_input_mirrors();
     tree.with_archive();
     assert_eq!(tree.findings(), []);
@@ -967,6 +970,7 @@ fn ses002_leaves_a_toolkit_move_to_a_builtin_session_manual() {
 #[test]
 fn a_wayland_value_in_environment_d_moves_to_the_sway_file() {
     let tree = Tree::new("move");
+    tree.program("/usr/bin/dbus-send");
     tree.with_input_mirrors();
     tree.with_archive();
     let conf = "/home/user/.config/environment.d/50-mess.conf";
@@ -1024,6 +1028,7 @@ fn a_wayland_value_in_environment_d_moves_to_the_sway_file() {
 #[test]
 fn an_identity_variable_in_environment_d_has_no_effect_and_its_line_goes() {
     let tree = Tree::new("identity");
+    tree.program("/usr/bin/dbus-send");
     tree.with_input_mirrors();
     let conf = "/home/user/.config/environment.d/10-desk.conf";
     tree.file(conf, "XDG_CURRENT_DESKTOP=GNOME\n");
@@ -1287,6 +1292,7 @@ fn an_export_folder_fix_names_each_profile_once() {
 #[test]
 fn a_path_only_bashrc_adds_reaches_the_session_through_profile() {
     let tree = Tree::new("path");
+    tree.program("/usr/bin/dbus-send");
     tree.with_input_mirrors();
     tree.file("/home/user/.bashrc", "export PATH=\"$HOME/tools:$PATH\"\n")
         .program("/home/user/tools/mytool")
@@ -1357,7 +1363,7 @@ fn a_path_entry_the_doctor_may_not_look_into_fails_no_check() {
             .as_array()
             .unwrap()
             .iter()
-            .filter(|f| f["id"].as_str().unwrap().starts_with("LNCH"))
+            .filter(|f| matches!(f["id"].as_str(), Some("LNCH-001" | "LNCH-002")))
             .map(|f| {
                 (
                     f["id"].as_str().unwrap().to_owned(),
@@ -1382,6 +1388,7 @@ fn a_path_entry_the_doctor_may_not_look_into_fails_no_check() {
 #[test]
 fn a_compositor_from_autostart_is_hidden_for_the_user() {
     let tree = Tree::new("compositor");
+    tree.program("/usr/bin/dbus-send");
     tree.with_input_mirrors();
     tree.with_archive();
     tree.remove("/etc/xdg/xdg-regolith-x11/autostart/picom.desktop");
@@ -1678,6 +1685,7 @@ fn state_linked_into_a_git_directory_or_a_plain_folder() {
 #[test]
 fn every_identity_line_of_the_users_environment_d_goes_in_one_run() {
     let tree = Tree::new("identity-twice");
+    tree.program("/usr/bin/dbus-send");
     tree.with_input_mirrors();
     let first = "/home/user/.config/environment.d/10-tools.conf";
     let second = "/home/user/.config/environment.d/20-desk.conf";
@@ -1724,6 +1732,7 @@ fn every_identity_line_of_the_users_environment_d_goes_in_one_run() {
 #[test]
 fn a_hidden_toolkit_line_moves_with_the_one_that_hides_it() {
     let tree = Tree::new("toolkit-twice");
+    tree.program("/usr/bin/dbus-send");
     tree.with_input_mirrors();
     let first = "/home/user/.config/environment.d/10-x.conf";
     let second = "/home/user/.config/environment.d/20-w.conf";
@@ -1799,6 +1808,7 @@ fn a_linked_environment_d_is_named_as_the_user_knows_it() {
 #[test]
 fn a_sway_only_system_names_only_sway() {
     let tree = Tree::new("sway-only");
+    tree.program("/usr/bin/dbus-send");
     tree.file(
         "/var/lib/dpkg/status",
         "Package: regolith-session-sway\nStatus: install ok installed\nArchitecture: amd64\nVersion: 1.0-1regolith-resolute\n\n",
@@ -2693,6 +2703,7 @@ fn a_backend_without_a_bus_name_and_a_users_file_with_nothing_after_it() {
 #[test]
 fn moz_enable_wayland_breaks_only_the_i3_session() {
     let tree = Tree::new("moz-wayland");
+    tree.program("/usr/bin/dbus-send");
     tree.with_input_mirrors();
     let conf = "/home/user/.config/environment.d/50-firefox.conf";
     tree.file(conf, "MOZ_ENABLE_WAYLAND=1\n");

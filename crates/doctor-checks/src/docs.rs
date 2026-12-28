@@ -149,6 +149,10 @@ docs![
     "LNCH-007",
     "LNCH-008",
     "LNCH-009",
+    "LNCH-010",
+    "LNCH-011",
+    "LNCH-012",
+    "LNCH-013",
     "LOC-001",
     "LOC-002",
     "LOC-003",
@@ -341,6 +345,6 @@ mod tests {
         sorted.sort_unstable();
         sorted.dedup();
         assert_eq!(ids, sorted);
-        assert_eq!(ids.len(), 239);
+        assert_eq!(ids.len(), 243);
     }
 }

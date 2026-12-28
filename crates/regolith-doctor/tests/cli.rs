@@ -222,6 +222,10 @@ fn clean_system_exits_zero_with_an_empty_report() {
             "LNCH-007",
             "LNCH-008",
             "LNCH-009",
+            "LNCH-010",
+            "LNCH-011",
+            "LNCH-012",
+            "LNCH-013",
             "LOC-001",
             "LOC-002",
             "LOC-003",
@@ -399,7 +403,7 @@ fn text_output_names_the_check_and_the_file() {
     assert!(text.contains("ENV-001 error [i3, sway]:"), "{text}");
     assert!(text.contains("at /proc/sys/kernel/arch"), "{text}");
     assert!(
-        text.contains("238 checks run: 1 error, 0 warnings, 0 info"),
+        text.contains("242 checks run: 1 error, 0 warnings, 0 info"),
         "{text}"
     );
 }
@@ -452,8 +456,8 @@ fn apt_checks_can_be_selected_by_id_and_session() {
     // PWR-011 through PWR-017 run in both sessions.
     // INPUT-010 is i3-only and INPUT-011 is sway-only. INPUT-012 and INPUT-013 run in both.
     // LOOK-009 is sway-only. LOOK-010 through LOOK-012 run in both.
-    // All four MEDIA checks run in both sessions.
-    for (session, count) in [("i3", 200), ("sway", 222)] {
+    // All four MEDIA checks and LNCH-010 through LNCH-013 run in both sessions.
+    for (session, count) in [("i3", 204), ("sway", 226)] {
         let out = doctor(&["--json", "check", "--root", root, "--session", session]);
         let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
         assert_eq!(json["checks"].as_array().unwrap().len(), count, "{session}");
@@ -1024,6 +1028,10 @@ fn link_loops_fail_only_the_checks_that_need_the_file() {
             "LNCH-003",
             "LNCH-004",
             "LNCH-005",
+            "LNCH-010",
+            "LNCH-011",
+            "LNCH-012",
+            "LNCH-013",
             "LOC-001",
             "LOC-002",
             "LOC-003",
@@ -1075,7 +1083,7 @@ fn link_loops_fail_only_the_checks_that_need_the_file() {
         ]
     );
     let checks = json["checks"].as_array().unwrap();
-    assert_eq!(checks.len(), 238);
+    assert_eq!(checks.len(), 242);
     for id in ["CAP-005", "CAP-006", "CAP-007", "CAP-008"] {
         assert!(checks.iter().any(|check| check == id), "{id}");
     }
