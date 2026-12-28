@@ -197,6 +197,10 @@ fn clean_system_exits_zero_with_an_empty_report() {
             "DISP-014",
             "DISP-015",
             "DISP-016",
+            "DISP-017",
+            "DISP-018",
+            "DISP-019",
+            "DISP-020",
             "DNF-001",
             "DNF-002",
             "DNF-003",
@@ -435,7 +439,7 @@ fn text_output_names_the_check_and_the_file() {
     assert!(text.contains("ENV-001 error [i3, sway]:"), "{text}");
     assert!(text.contains("at /proc/sys/kernel/arch"), "{text}");
     assert!(
-        text.contains("255 checks run: 1 error, 0 warnings, 0 info"),
+        text.contains("259 checks run: 1 error, 0 warnings, 0 info"),
         "{text}"
     );
 }
@@ -476,7 +480,7 @@ fn apt_checks_can_be_selected_by_id_and_session() {
     // Sway-only checks: SES-003, SES-017, PWR-001, PWR-007, PWR-010, DISP-001,
     // DISP-007 through DISP-010, BAR-006, BAR-007, INPUT-002, KBD-008,
     // KBD-010, EXIT-002, MON-002, PORT-005, XWL-001, XWL-002, XWL-004 through XWL-007
-    // and CFG-021 through CFG-024.
+    // and CFG-021 through CFG-024. DISP-018 through DISP-020 also run only in sway.
     // i3-only checks: COMP-001, COMP-003, COMP-004, INPUT-001, INPUT-003,
     // BAR-001, CAP-004, DISP-005, DISP-011, CFG-003 and KBD-007.
     // CAP-001 to CAP-003, DISP-012, MON-001, MON-003 through MON-005 and XWL-003 run in both.
@@ -484,6 +488,7 @@ fn apt_checks_can_be_selected_by_id_and_session() {
     // LOOK-006 concerns GNOME.
     // All five AUD checks concern both sessions.
     // DISP-013, DISP-014 and DISP-016 run in both. DISP-015 runs only in i3.
+    // DISP-017 runs in both.
     // BAR-008 is i3-only and BAR-009 is sway-only. BAR-010 and BAR-011 run in both.
     // PWR-011 through PWR-021 run in both sessions.
     // INPUT-010 is i3-only and INPUT-011 is sway-only. INPUT-012 and INPUT-013 run in both.
@@ -491,7 +496,7 @@ fn apt_checks_can_be_selected_by_id_and_session() {
     // All four MEDIA checks and LNCH-010 through LNCH-013 run in both sessions.
     // CFG-025 through CFG-028 run in both sessions.
     // A11Y adds three checks in i3 and five in sway.
-    for (session, count) in [("i3", 215), ("sway", 239)] {
+    for (session, count) in [("i3", 216), ("sway", 243)] {
         let out = doctor(&["--json", "check", "--root", root, "--session", session]);
         let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
         assert_eq!(json["checks"].as_array().unwrap().len(), count, "{session}");
@@ -536,6 +541,55 @@ fn workspace_output_checks_are_documented_and_selectable_by_session() {
                 &[]
             } else {
                 &[id]
+            };
+            assert_eq!(
+                report["checks"],
+                serde_json::json!(expected),
+                "{id} {session}"
+            );
+            assert_eq!(report["findings"], serde_json::json!([]));
+        }
+    }
+}
+
+#[test]
+fn monitor_split_checks_are_documented_and_selectable_by_session() {
+    let root = doctor_core::testutil::TempTree::new();
+    root.file(
+        "/usr/share/xsessions/regolith-x11.desktop",
+        "[Desktop Entry]\nName=Regolith on X11\n",
+    )
+    .file(
+        "/usr/share/wayland-sessions/regolith-wayland.desktop",
+        "[Desktop Entry]\nName=Regolith on Wayland\n",
+    )
+    .dir("/home/user");
+    for id in ["DISP-017", "DISP-018", "DISP-019", "DISP-020"] {
+        let out = doctor(&["explain", id]);
+        assert_eq!(out.status.code(), Some(0), "{id}: {out:?}");
+        let page = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../docs/checks")
+            .join(format!("{id}.md"));
+        assert_eq!(out.stdout, std::fs::read(page).unwrap(), "{id}");
+        for session in ["i3", "sway"] {
+            let out = doctor(&[
+                "--json",
+                "check",
+                "--root",
+                root.root().to_str().unwrap(),
+                "--home",
+                "/home/user",
+                "--session",
+                session,
+                "--id",
+                id,
+            ]);
+            assert_eq!(out.status.code(), Some(0), "{id} {session}: {out:?}");
+            let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+            let expected: &[&str] = if id == "DISP-017" || session == "sway" {
+                &[id]
+            } else {
+                &[]
             };
             assert_eq!(
                 report["checks"],
@@ -1156,7 +1210,7 @@ fn link_loops_fail_only_the_checks_that_need_the_file() {
         ]
     );
     let checks = json["checks"].as_array().unwrap();
-    assert_eq!(checks.len(), 255);
+    assert_eq!(checks.len(), 259);
     for id in ["CAP-005", "CAP-006", "CAP-007", "CAP-008"] {
         assert!(checks.iter().any(|check| check == id), "{id}");
     }

@@ -582,6 +582,8 @@ fn profile_outputs_set_what_their_last_state_directive_allows() {
         criterion: "DP-1".into(),
         flexible: false,
         settings,
+        mode: None,
+        transform: None,
     };
     assert!(sets(&output(vec![Setting::Mode])).is_empty());
     assert_eq!(

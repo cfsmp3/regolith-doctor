@@ -408,6 +408,12 @@ pub struct ProfileOutput {
     /// The parameters it carries, in the order written (inline, then its
     /// block).
     pub settings: Vec<Setting>,
+    /// The value of its last `mode` parameter, as written (`--custom`
+    /// dropped); `None` when it sets no mode.
+    pub mode: Option<String>,
+    /// The value of its last `transform` parameter; `None` when it sets
+    /// none.
+    pub transform: Option<String>,
 }
 
 /// A profile, with its outputs in file order.
@@ -803,6 +809,8 @@ impl Reader<'_> {
                         criterion: lossy(criterion),
                         flexible: c_str(&child.name) == b"...output",
                         settings: output.settings,
+                        mode: output.mode,
+                        transform: output.transform,
                     });
                 }
                 b"exec" => {
@@ -983,6 +991,9 @@ struct Output {
     /// The parameters set, in the order written.
     settings: Vec<Setting>,
     scales: Vec<String>,
+    /// The last mode and transform values.
+    mode: Option<String>,
+    transform: Option<String>,
 }
 
 /// Reads an output directive's parameters, inline and in its block.
@@ -1042,6 +1053,7 @@ fn parameter(
                     return Err(gate.parameter("mode preferred", KanshiVersion::V1_9));
                 }
                 out.settings.push(Setting::Mode);
+                out.mode = Some(lossy(value));
                 return Ok(1);
             }
             if value == b"--custom" {
@@ -1050,6 +1062,7 @@ fn parameter(
                 };
                 return if is_mode(mode) {
                     out.settings.push(Setting::Mode);
+                    out.mode = Some(lossy(mode));
                     Ok(2)
                 } else {
                     Err(format!("invalid mode '{}'", lossy(mode)))
@@ -1076,8 +1089,11 @@ fn parameter(
     };
     if valid {
         out.settings.push(setting);
-        if setting == Setting::Scale {
-            out.scales.push(lossy(value));
+        match setting {
+            Setting::Scale => out.scales.push(lossy(value)),
+            Setting::Mode => out.mode = Some(lossy(value)),
+            Setting::Transform => out.transform = Some(lossy(value)),
+            _ => {}
         }
         Ok(1)
     } else {

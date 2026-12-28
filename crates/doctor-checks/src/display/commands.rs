@@ -174,6 +174,81 @@ fn user_file(config: &Config, file: usize) -> bool {
         || (file.kind == Role::Root && config.root.as_ref().is_some_and(|r| r.user))
 }
 
+/// Where a command line of a session comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Source {
+    /// An `exec` or `exec_always` line of a home file.
+    Exec,
+    /// An `exec` binding of a home file.
+    Binding,
+    /// A line of `~/.xprofile` or `~/.xsessionrc` (i3 only).
+    StartFile,
+}
+
+/// A command a session starts from the user's files.
+#[derive(Debug, Clone)]
+pub(crate) struct CommandLine {
+    /// The line as written: the exec line's command, the binding's whole
+    /// command list, or the start file's line.
+    pub written: String,
+    /// The program words of the command it runs, as the window manager
+    /// model's normalisation leaves them.
+    pub words: Vec<String>,
+    /// The file.
+    pub path: String,
+    /// The line.
+    pub line: u32,
+    /// Where it comes from.
+    pub source: Source,
+}
+
+/// The commands DISP-012 reads for `session`, in its order: the
+/// `exec`/`exec_always` lines and the `exec` bindings of the home files of
+/// `config`, then, for i3 with a home, the first-column lines of the X
+/// start files.
+pub(crate) fn command_lines(
+    fs: &RootFs,
+    home: Option<&str>,
+    config: &Config,
+    session: Session,
+) -> Result<Vec<CommandLine>, FsError> {
+    let mut out = Vec::new();
+    for exec in config.execs.iter().filter(|e| user_file(config, e.file)) {
+        let command = exec.command.trim();
+        out.push(CommandLine {
+            written: command.to_owned(),
+            words: words(command),
+            path: exec.origin.path.clone(),
+            line: exec.origin.line,
+            source: Source::Exec,
+        });
+    }
+    for binding in config.bindings.iter().filter(|b| user_file(config, b.file)) {
+        let Some(exec) = binding_exec(&binding.command) else {
+            continue;
+        };
+        out.push(CommandLine {
+            written: binding.command.trim().to_owned(),
+            words: words(&exec),
+            path: binding.origin.path.clone(),
+            line: binding.origin.line,
+            source: Source::Binding,
+        });
+    }
+    if let (Session::I3, Some(home)) = (session, home) {
+        x_start_lines(fs, home, |path, index, line| {
+            out.push(CommandLine {
+                written: line.to_owned(),
+                words: words(line),
+                path: path.to_owned(),
+                line: index,
+                source: Source::StartFile,
+            });
+        })?;
+    }
+    Ok(out)
+}
+
 fn message(session: Session, command: &str) -> (String, &'static str) {
     match session {
         Session::Sway => (
@@ -222,39 +297,17 @@ pub(super) fn xrandr(desktop: &mut Desktop<'_>) -> Result<Vec<Proposal>, CheckEr
             )));
         };
         let config = world.config(fs, session);
-        for exec in config.execs.iter().filter(|e| user_file(&config, e.file)) {
-            let command = exec.command.trim();
-            if let Some(kind) = judge(&words(command), &home) {
-                push(kind, command, &exec.origin.path, exec.origin.line, false);
-            }
-        }
-        for binding in config
-            .bindings
-            .iter()
-            .filter(|b| user_file(&config, b.file))
-        {
-            let Some(exec) = binding_exec(&binding.command) else {
-                continue;
-            };
-            if let Some(kind) = judge(&words(&exec), &home) {
-                let command = binding.command.trim();
+        for command in command_lines(fs, Some(&home), &config, session)? {
+            if let Some(kind) = judge(&command.words, &home) {
                 push(
                     kind,
-                    command,
-                    &binding.origin.path,
-                    binding.origin.line,
-                    true,
+                    &command.written,
+                    &command.path,
+                    command.line,
+                    command.source == Source::Binding,
                 );
             }
         }
-        if session != Session::I3 {
-            continue;
-        }
-        x_start_lines(fs, &home, |path, index, line| {
-            if let Some(kind) = judge(&words(line), &home) {
-                push(kind, line, path, index, false);
-            }
-        })?;
     }
     Ok(out)
 }

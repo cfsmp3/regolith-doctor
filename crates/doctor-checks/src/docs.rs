@@ -105,6 +105,10 @@ docs![
     "DISP-014",
     "DISP-015",
     "DISP-016",
+    "DISP-017",
+    "DISP-018",
+    "DISP-019",
+    "DISP-020",
     "DNF-001",
     "DNF-002",
     "DNF-003",
@@ -358,6 +362,6 @@ mod tests {
         sorted.sort_unstable();
         sorted.dedup();
         assert_eq!(ids, sorted);
-        assert_eq!(ids.len(), 256);
+        assert_eq!(ids.len(), 260);
     }
 }
