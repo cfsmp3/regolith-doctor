@@ -292,6 +292,42 @@ pub fn exec_program(exec: &str) -> Option<String> {
     (!word.is_empty()).then_some(word)
 }
 
+/// The program word of a shell-quoted application command. An incomplete
+/// escape or quote anywhere in the command makes the entry unloadable.
+pub(super) fn command_program(command: &str) -> Option<String> {
+    let mut chars = command.trim_start().chars().peekable();
+    let mut program = String::new();
+    let mut quote = None;
+    let mut first = true;
+    while let Some(c) = chars.next() {
+        match (quote, c) {
+            (Some(end), c) if c == end => quote = None,
+            (None, '"' | '\'') => quote = Some(c),
+            (None, '\\') => {
+                let escaped = chars.next()?;
+                if first && escaped != '\n' {
+                    program.push(escaped);
+                }
+            }
+            (Some('"'), '\\') => {
+                let escaped = chars.next()?;
+                if first {
+                    if !matches!(escaped, '"' | '\\' | '\n' | '$' | '`') {
+                        program.push('\\');
+                    }
+                    if escaped != '\n' {
+                        program.push(escaped);
+                    }
+                }
+            }
+            (None, c) if c.is_ascii_whitespace() => first = false,
+            (_, c) if first => program.push(c),
+            _ => {}
+        }
+    }
+    (quote.is_none() && !program.is_empty()).then_some(program)
+}
+
 /// Whether this desktop command invokes gnome-session for Regolith Wayland.
 pub(super) fn runs_gnome_wayland(exec: &str) -> bool {
     let mut chars = exec.chars().peekable();
@@ -317,6 +353,25 @@ pub(super) fn runs_gnome_wayland(exec: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn command_program_requires_complete_quoting_through_the_last_argument() {
+        for (exec, program) in [
+            (r#"  "/usr/bin/file browser" "%f""#, "/usr/bin/file browser"),
+            (r#"'/usr/bin/file browser' %f"#, "/usr/bin/file browser"),
+            (r#"/usr/bin/file\ browser %f"#, "/usr/bin/file browser"),
+            (r#""file\"browser" %F"#, "file\"browser"),
+            (r#""file\q" %F"#, "file\\q"),
+            (r#"file "%f\q""#, "file"),
+            ("file\\\nbrowser --folder", "filebrowser"),
+            ("\"file\\\nbrowser\" --folder", "filebrowser"),
+        ] {
+            assert_eq!(command_program(exec).as_deref(), Some(program), "{exec:?}");
+        }
+        for exec in ["", r#""""#, "run 'file", "run file\\", "run \"file\\"] {
+            assert_eq!(command_program(exec), None, "{exec:?}");
+        }
+    }
 
     #[test]
     fn builtin_wayland_exec_names_the_gnome_session() {

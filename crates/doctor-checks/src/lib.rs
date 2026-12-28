@@ -25,6 +25,7 @@ mod input;
 pub mod keyboard;
 pub mod live;
 pub mod look;
+mod media;
 mod mon;
 mod offer;
 mod packager;
@@ -57,6 +58,7 @@ pub fn registry() -> Registry {
         .chain(power::checks())
         .chain(exit::checks())
         .chain(look::checks())
+        .chain(media::checks())
         .chain(mon::checks())
         .chain(session::checks())
         .chain(input::checks())

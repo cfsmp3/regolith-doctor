@@ -17,6 +17,10 @@ Two or more different startup mechanisms launch the same program in a Regolith s
 
 The doctor compares session autostart, loaded window-manager commands, the legacy program resources, enabled home user units, and the desktop entries an explicit dex autostart command selects. Each mechanism counts once. Programs with their own checks and known single-instance programs are excluded. AUD-002 owns PulseAudio startup warnings, and INPUT-009 checks device configuration commands from `xinput` and `xsetwacom`. PWR-016 owns `sway-audio-idle-inhibit`. All contributing locations appear in the warning. The check skips builtin startup layouts.
 
+Removable-media automounters `udiskie`, `devmon` and `pcmanfm` belong to
+[MEDIA-003](MEDIA-003.md). That check reports programs whose startup
+arguments enable automounting.
+
 ## Fix
 
 A guided edit can comment out the user's direct window-manager launch of the program. With other sources, review the evidence and decide which launch to disable. A desktop file in the user's autostart folder can be disabled by setting `Hidden=true`. The doctor leaves dex invocations and desktop files untouched.
