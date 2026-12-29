@@ -121,6 +121,8 @@ pub(super) struct Judged {
     pub line: u32,
     /// What it is.
     pub keyword: Keyword,
+    /// The statically known command and optional resume command on the line.
+    pub commands: Vec<String>,
 }
 
 /// What a file does to Regolith's swayidle.
@@ -512,9 +514,16 @@ pub(super) fn parse(bytes: &[u8], env: &dyn Fn(&str) -> Var) -> Outcome {
                     None => true,
                 };
                 if fires {
+                    let resume = words.get(3).and_then(Option::as_deref) == Some("resume");
+                    let commands = words[2]
+                        .iter()
+                        .chain(words.get(4).and_then(Option::as_ref).filter(|_| resume))
+                        .cloned()
+                        .collect();
                     judged.push(Judged {
                         line: number,
                         keyword,
+                        commands,
                     });
                 }
             }
@@ -525,6 +534,7 @@ pub(super) fn parse(bytes: &[u8], env: &dyn Fn(&str) -> Var) -> Outcome {
                 judged.push(Judged {
                     line: number,
                     keyword,
+                    commands: words[1].iter().cloned().collect(),
                 });
             }
             Keyword::Idlehint => {
@@ -543,6 +553,7 @@ pub(super) fn parse(bytes: &[u8], env: &dyn Fn(&str) -> Var) -> Outcome {
                 judged.push(Judged {
                     line: number,
                     keyword,
+                    commands: Vec::new(),
                 });
             }
         }

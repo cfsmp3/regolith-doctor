@@ -668,7 +668,7 @@ fn infos_match_the_docs() {
         [
             "PWR-004", "PWR-005", "PWR-006", "PWR-007", "PWR-008", "PWR-009", "PWR-010", "PWR-011",
             "PWR-012", "PWR-013", "PWR-014", "PWR-015", "PWR-016", "PWR-017", "PWR-018", "PWR-019",
-            "PWR-020", "PWR-021",
+            "PWR-020", "PWR-021", "PWR-022", "PWR-023", "PWR-024", "PWR-025",
         ]
     );
 }

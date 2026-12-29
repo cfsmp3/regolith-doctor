@@ -29,6 +29,35 @@ pub(super) fn number(text: &str) -> Option<u64> {
     text.trim().parse().ok()
 }
 
+/// An LED for which the driver exposes a usable maximum.
+pub(in crate::power) struct Led {
+    pub name: String,
+    pub path: String,
+    pub max: u64,
+}
+
+fn led_names(fs: &RootFs) -> Result<Vec<String>, FsError> {
+    fs.read_dir(LEDS)
+}
+
+impl Led {
+    pub fn read_all(fs: &RootFs) -> Result<Vec<Self>, FsError> {
+        Ok(led_names(fs)?
+            .into_iter()
+            .filter_map(|name| {
+                let path = join(LEDS, &name);
+                let text = fs.read_to_string(join(&path, "max_brightness")).ok()??;
+                let max = number(&text)?;
+                Some(Self { name, path, max })
+            })
+            .collect())
+    }
+
+    pub fn evidence(&self) -> Evidence {
+        Evidence::file(&self.path).with_note(format!("{} (max {})", self.name, self.max))
+    }
+}
+
 fn connector(name: &str) -> Option<&str> {
     let (card, connector) = name.strip_prefix("card")?.split_once('-')?;
     (!card.is_empty() && card.bytes().all(|byte| byte.is_ascii_digit()) && !connector.is_empty())
@@ -121,7 +150,7 @@ impl Devices {
         }
         Ok(Self {
             backlights,
-            leds: fs.read_dir(LEDS)?,
+            leds: led_names(fs)?,
         })
     }
 
@@ -197,7 +226,7 @@ fn components(path: &Path) -> impl Iterator<Item = &[u8]> {
         .map(|part| part.as_os_str().as_encoded_bytes())
 }
 
-pub(super) fn writable<'a>(
+pub(in crate::power) fn writable<'a>(
     fs: &RootFs,
     account: &Account,
     paths: impl IntoIterator<Item = &'a str>,
@@ -250,6 +279,28 @@ mod tests {
         assert_eq!(devices.light(None)[0].max, 200);
         assert_eq!(devices.light(Some("zero"))[0].max, 0);
         assert!(devices.light(Some("missing")).is_empty());
+    }
+
+    #[test]
+    fn led_inventory_reads_valid_maxima_through_sysfs_links() {
+        let tree = TempTree::new();
+        tree.file("/sys/devices/keyboard/max_brightness", " 12\n")
+            .link("/sys/class/leds/kbd", "/sys/devices/keyboard")
+            .file("/sys/class/leds/invalid/max_brightness", "high")
+            .dir("/sys/class/leds/missing")
+            .link("/sys/class/leds/loop/max_brightness", "max_brightness");
+        let fs = RootFs::new(tree.root()).unwrap();
+        let leds = Led::read_all(&fs).unwrap();
+        assert_eq!(leds.len(), 1);
+        assert_eq!(leds[0].name, "kbd");
+        assert_eq!(leds[0].max, 12);
+        assert_eq!(
+            leds[0].evidence(),
+            Evidence::file("/sys/class/leds/kbd").with_note("kbd (max 12)")
+        );
+        assert!(fs.read("/sys/class/leds/loop/max_brightness").is_err());
+        assert_eq!(number("0"), Some(0));
+        assert_eq!(number("-1"), None);
     }
 
     #[test]

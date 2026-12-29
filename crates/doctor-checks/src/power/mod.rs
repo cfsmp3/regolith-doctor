@@ -20,6 +20,7 @@ mod battery;
 mod brightness;
 mod idle;
 mod keep_awake;
+mod keyboard;
 mod keys;
 mod lid;
 mod logind;
@@ -184,6 +185,14 @@ power_checks! {
     BrightnessControls = 20, ReportOnly, false, false, SESSIONS, "Brightness keys and controls with no effect", brightness::pwr020;
     /// PWR-021: a step that can take a raw panel to zero.
     BrightnessBlanking = 21, ReportOnly, false, false, SESSIONS, "A brightness step that can blank the panel", brightness::pwr021;
+    /// PWR-022: a keyboard-light key cannot control the LED.
+    KeyboardLightKeys = 22, Guided, false, false, SESSIONS, "Keyboard backlight keys that cannot control the light", keyboard::pwr022;
+    /// PWR-023: UPower cannot offer all keyboard LEDs independently.
+    KeyboardLightDevices = 23, ReportOnly, false, false, SESSIONS, "Keyboard backlights that UPower omits or combines", keyboard::pwr023;
+    /// PWR-024: keyboard-light services that differ between sessions.
+    KeyboardLightService = 24, ReportOnly, false, false, SESSIONS, "Keyboard backlight behavior that differs between sessions", keyboard::pwr024;
+    /// PWR-025: another writer alongside the session daemon.
+    KeyboardLightWriters = 25, ReportOnly, false, false, SESSIONS, "A configured writer competes with the keyboard backlight daemon", keyboard::pwr025;
 }
 
 /// One judged session.

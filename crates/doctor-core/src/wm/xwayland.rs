@@ -182,17 +182,36 @@ fn shell_words(command: &str) -> Vec<&str> {
 /// The program and arguments of each simple command, with shell launch
 /// prefixes and assignments removed. Quoted operators stay in their word.
 pub fn simple_commands(command: &str) -> Vec<Vec<&str>> {
-    split_simple_commands(command, false)
+    simple_invocations(command, false)
+        .into_iter()
+        .map(|invocation| invocation.words)
+        .collect()
 }
 
 /// As in [simple_commands], with the WM command-list comma as another
 /// separator. Quoted commas and commas in comments are kept in context.
 pub fn simple_commands_with_commas(command: &str) -> Vec<Vec<&str>> {
-    split_simple_commands(command, true)
+    simple_invocations(command, true)
+        .into_iter()
+        .map(|invocation| invocation.words)
+        .collect()
 }
 
-fn split_simple_commands(command: &str, commas: bool) -> Vec<Vec<&str>> {
-    fn finish<'a>(words: &mut Vec<&'a str>, commands: &mut Vec<Vec<&'a str>>) {
+/// One statically identifiable shell command and its output redirects.
+pub struct Invocation<'a> {
+    /// The program followed by its arguments.
+    pub words: Vec<&'a str>,
+    /// The filenames redirected to by this invocation.
+    pub outputs: Vec<&'a str>,
+}
+
+/// Reads simple commands, retaining output paths for callers that inspect writes.
+pub fn simple_invocations(command: &str, commas: bool) -> Vec<Invocation<'_>> {
+    fn finish<'a>(
+        words: &mut Vec<&'a str>,
+        outputs: &mut Vec<&'a str>,
+        commands: &mut Vec<Invocation<'a>>,
+    ) {
         let prefix = words
             .iter()
             .take_while(|word| {
@@ -200,35 +219,44 @@ fn split_simple_commands(command: &str, commas: bool) -> Vec<Vec<&str>> {
             })
             .count();
         if prefix < words.len() {
-            commands.push(words[prefix..].to_vec());
+            commands.push(Invocation {
+                words: words[prefix..].to_vec(),
+                outputs: std::mem::take(outputs),
+            });
         }
         words.clear();
+        outputs.clear();
     }
 
     let mut commands = Vec::new();
     let mut words = Vec::new();
-    let mut redirect = false;
+    let mut outputs = Vec::new();
+    let mut redirect = None;
     let mut comment = false;
     for token in shell_tokens(command, commas) {
         match token {
             ShellToken::Operator('\n') => {
-                finish(&mut words, &mut commands);
+                finish(&mut words, &mut outputs, &mut commands);
                 comment = false;
-                redirect = false;
+                redirect = None;
             }
             _ if comment => {}
             ShellToken::Word(word) if word.starts_with('#') => comment = true,
-            ShellToken::Word(_) if redirect => redirect = false,
+            ShellToken::Word(word) if redirect.is_some() => {
+                if redirect.take() == Some('>') {
+                    outputs.push(strip_quotes(word));
+                }
+            }
             ShellToken::Word(word) => words.push(strip_quotes(word)),
-            ShellToken::Operator('<' | '>') => redirect = true,
-            ShellToken::Operator('&') if redirect => {}
+            ShellToken::Operator(op @ ('<' | '>')) => redirect = Some(op),
+            ShellToken::Operator('&') if redirect.is_some() => redirect = Some('&'),
             ShellToken::Operator(_) => {
-                finish(&mut words, &mut commands);
-                redirect = false;
+                finish(&mut words, &mut outputs, &mut commands);
+                redirect = None;
             }
         }
     }
-    finish(&mut words, &mut commands);
+    finish(&mut words, &mut outputs, &mut commands);
     commands
 }
 
@@ -295,6 +323,37 @@ mod tests {
     use super::*;
     use crate::testutil::TempTree;
     use crate::{RootFs, Session, wm::World};
+
+    #[test]
+    fn shell_invocations_keep_output_paths_and_hide_redirect_operands() {
+        let led = "/sys/class/leds/tpacpi::kbd_backlight/brightness";
+        let command = format!(
+            "exec env MODE=test echo 'a,b;>c' > '{led}' 2>&1 < input # ignore > fake\nprintf '%s' 1 >> '{led}' | tee copy > log"
+        );
+        let words = vec![
+            vec!["echo", "a,b;>c", "2"],
+            vec!["printf", "%s", "1"],
+            vec!["tee", "copy"],
+        ];
+        for commas in [false, true] {
+            let calls = simple_invocations(&command, commas);
+            assert_eq!(
+                calls.iter().map(|call| &call.words).collect::<Vec<_>>(),
+                words.iter().collect::<Vec<_>>()
+            );
+            assert_eq!(calls[0].outputs, [led]);
+            assert_eq!(calls[1].outputs, [led]);
+            assert_eq!(calls[2].outputs, ["log"]);
+        }
+        assert_eq!(simple_commands(&command), words);
+        assert_eq!(simple_commands_with_commas(&command), words);
+        let calls = simple_invocations("echo one > first, exec echo two > second", true);
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].words, ["echo", "one"]);
+        assert_eq!(calls[0].outputs, ["first"]);
+        assert_eq!(calls[1].words, ["echo", "two"]);
+        assert_eq!(calls[1].outputs, ["second"]);
+    }
 
     #[test]
     fn parses_mode_words() {

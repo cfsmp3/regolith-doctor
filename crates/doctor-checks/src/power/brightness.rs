@@ -1,7 +1,7 @@
 //! Brightness settings, backlight selection and configured controls.
 
-mod commands;
-mod devices;
+pub(super) mod commands;
+pub(super) mod devices;
 
 use std::collections::BTreeSet;
 
@@ -59,7 +59,7 @@ fn marked(facts: &Facts, file: &str, needle: &str) -> Result<bool, CheckError> {
     Ok(marker(&facts.fs, file, needle.as_bytes())? == Some(true))
 }
 
-fn marker_evidence(path: &str, needle: &str, present: bool) -> Evidence {
+pub(super) fn marker_evidence(path: &str, needle: &str, present: bool) -> Evidence {
     let state = if present {
         "contains"
     } else {
@@ -79,7 +79,7 @@ fn x11_ready(facts: &Facts, judged: &Judged) -> Result<bool, FsError> {
         && installed(facts, FLASHBACK)?)
 }
 
-fn light_is_setuid_root(facts: &Facts) -> Result<bool, FsError> {
+pub(super) fn light_is_setuid_root(facts: &Facts) -> Result<bool, FsError> {
     Ok(facts
         .fs
         .stat_with_owner(LIGHT)?
