@@ -25,6 +25,20 @@ fn missing_service(services: &[Service], backend: &Backend) -> bool {
         .is_some_and(|bus| !services.iter().any(|s| &s.name == bus))
 }
 
+/// Whether PORT-001 reports an interface's line: no configuration line
+/// serves the interface and every backend the files name for it is absent.
+pub(super) fn listed_but_absent(portals: &Portals, iface: &str) -> bool {
+    let Some(choice) = portals.choices.get(iface) else {
+        return false;
+    };
+    !matches!(choice.via, Via::Config(..))
+        && !choice.named.is_empty()
+        && choice
+            .named
+            .iter()
+            .all(|(n, _, _)| !portals.backends.contains_key(n))
+}
+
 /// Regolith's desktop-specific configuration files.
 const REGOLITH_CONFIGS: [&str; 2] = ["regolith-portals.conf", "regolith-wayland-portals.conf"];
 
@@ -97,13 +111,7 @@ pub(super) fn backends(world: &World) -> Result<Vec<Finding>, CheckError> {
                     },
                 );
             }
-            let served = matches!(choice.via, Via::Config(..));
-            let all_absent = !choice.named.is_empty()
-                && choice
-                    .named
-                    .iter()
-                    .all(|(n, _, _)| !portals.backends.contains_key(n));
-            if !served && all_absent {
+            if listed_but_absent(&portals, iface) {
                 let (_, path, line) = &choice.named[0];
                 let listed: Vec<&str> = choice.named.iter().map(|(n, _, _)| n.as_str()).collect();
                 let outcome = match choice.backend() {
@@ -554,6 +562,28 @@ mod tests {
     }
 
     const REGOLITH_PORTAL: &str = "/usr/share/xdg-desktop-portal/portals/regolith.portal";
+
+    #[test]
+    fn only_interfaces_with_named_but_missing_backends_are_reported() {
+        let tree = regolith("");
+        let conf = "/usr/share/xdg-desktop-portal/regolith-portals.conf";
+        tree.file(
+            conf,
+            "[preferred]\ndefault=gtk\norg.freedesktop.impl.portal.Secret=gnome-keyring\n",
+        );
+        let world = World::read(&fixture::context(&tree)).unwrap();
+        let model = world
+            .models
+            .iter()
+            .find(|m| m.spec.session == Session::I3)
+            .unwrap();
+        let portals = portal::evaluate(&world.inputs, model).unwrap();
+        assert!(listed_but_absent(&portals, "Secret"));
+        assert!(!listed_but_absent(&portals, "NotAnInterface"));
+        backend(&tree, "gnome-keyring", "Secret", None);
+        let portals = portal::evaluate(&world.inputs, model).unwrap();
+        assert!(!listed_but_absent(&portals, "Secret"));
+    }
 
     /// The retired Regolith backend, shipped by its package.
     fn with_regolith_backend(tree: &TempTree, extra_status: &str) {

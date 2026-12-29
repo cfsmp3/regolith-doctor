@@ -346,6 +346,29 @@ fn night_light_reports_the_effective_settings_layer_and_rpm_version() {
 }
 
 #[test]
+fn login_keyring_advice_requires_an_installed_provider() {
+    let tree = keyring_tree();
+    assert!(
+        run(&LoginKeyring, &tree)[0]
+            .message
+            .contains("pam_gnome_keyring.so")
+    );
+    std::fs::remove_file(tree.path(SECRETS)).unwrap();
+    assert!(run(&LoginKeyring, &tree).is_empty());
+    tree.file(OO7, "[Service]\nExecStart=/usr/bin/oo7-daemon\n");
+    assert!(run(&LoginKeyring, &tree)[0].message.contains("pam_oo7.so"));
+    tree.file(
+        SECRETS,
+        "[D-BUS Service]\nName=org.freedesktop.secrets\nExec=/usr/bin/gnome-keyring-daemon\n",
+    );
+    assert!(
+        run(&LoginKeyring, &tree)[0]
+            .message
+            .contains("pam_gnome_keyring.so")
+    );
+}
+
+#[test]
 fn keyring_advice_uses_the_provider_selected_by_dbus() {
     let tree = keyring_tree();
     let override_path = "/home/user/.local/share/dbus-1/services/org.freedesktop.secrets.service";

@@ -121,6 +121,10 @@ docs![
     "EXIT-003",
     "EXIT-004",
     "EXIT-005",
+    "FLAT-001",
+    "FLAT-002",
+    "FLAT-003",
+    "FLAT-004",
     "GPU-001",
     "GPU-002",
     "GPU-003",
@@ -362,6 +366,6 @@ mod tests {
         sorted.sort_unstable();
         sorted.dedup();
         assert_eq!(ids, sorted);
-        assert_eq!(ids.len(), 260);
+        assert_eq!(ids.len(), 264);
     }
 }

@@ -19,6 +19,87 @@ pub(crate) fn run(world: &World) -> Result<Vec<Finding>, CheckError> {
     Ok(findings(fixes(world)?))
 }
 
+/// What decides which provider answers `org.freedesktop.secrets` on the
+/// host: the first activation file for the name in the D-Bus directories,
+/// a gnome-keyring activation file anywhere in them, and whether the
+/// oo7-daemon unit is installed.
+struct Decision {
+    service: Option<dbus::Service>,
+    activates: Option<Provider>,
+    gnome: bool,
+    oo7_installed: bool,
+}
+
+impl Decision {
+    fn read(world: &World, units: &Resolver) -> Result<Decision, CheckError> {
+        let inputs = &world.inputs;
+        let oo7_installed = units.entry_present(OO7)?;
+        let dirs = dbus::dirs(inputs);
+        let services = dbus::services(inputs)?;
+        let service = dirs
+            .iter()
+            .find_map(|dir| {
+                services.iter().find(|service| {
+                    service.name == SECRETS
+                        && service
+                            .path
+                            .rsplit_once('/')
+                            .is_some_and(|(parent, _)| parent == dir)
+                })
+            })
+            .cloned();
+        let activates = service.as_ref().and_then(provider);
+        let gnome = activates == Some(Provider::GnomeKeyring) || gnome_activation(world, &dirs)?;
+        Ok(Decision {
+            service,
+            activates,
+            gnome,
+            oo7_installed,
+        })
+    }
+
+    /// The provider that answers; `None` when neither is there.
+    fn chosen(&self) -> Option<Provider> {
+        match (self.gnome, self.oo7_installed) {
+            (false, false) => None,
+            (true, true) => Some(self.activates.unwrap_or(Provider::GnomeKeyring)),
+            (true, false) => Some(Provider::GnomeKeyring),
+            (false, true) => Some(Provider::Oo7),
+        }
+    }
+}
+
+/// The host's Secret Service provider, as SES-018 decides it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct HostProvider {
+    /// Whether it is oo7-daemon (else gnome-keyring-daemon).
+    pub oo7: bool,
+    /// The provider's program name.
+    pub name: &'static str,
+    /// The activation file that names it, when there is one.
+    pub activation: Option<Evidence>,
+}
+
+/// The provider that answers `org.freedesktop.secrets` on the host:
+/// gnome-keyring-daemon or oo7-daemon; `None` when neither is there.
+pub(crate) fn host_provider(world: &World) -> Result<Option<HostProvider>, CheckError> {
+    let inputs = &world.inputs;
+    let units = Resolver::new(&inputs.fs, inputs.home.as_deref());
+    let decision = Decision::read(world, &units)?;
+    Ok(decision.chosen().map(|chosen| {
+        let oo7 = chosen == Provider::Oo7;
+        HostProvider {
+            oo7,
+            name: if oo7 {
+                "oo7-daemon"
+            } else {
+                "gnome-keyring-daemon"
+            },
+            activation: decision.service.as_ref().map(activation_evidence),
+        }
+    }))
+}
+
 pub(crate) fn fixes(world: &World) -> Result<Vec<Proposal>, CheckError> {
     let inputs = &world.inputs;
     let fs = &inputs.fs;
@@ -26,34 +107,23 @@ pub(crate) fn fixes(world: &World) -> Result<Vec<Proposal>, CheckError> {
         return Ok(Vec::new());
     };
     let units = Resolver::new(fs, inputs.home.as_deref());
-    let oo7_installed = units.entry_present(OO7)?;
-    let dirs = dbus::dirs(inputs);
-    let services = dbus::services(inputs)?;
-    let service = dirs.iter().find_map(|dir| {
-        services.iter().find(|service| {
-            service.name == SECRETS
-                && service
-                    .path
-                    .rsplit_once('/')
-                    .is_some_and(|(parent, _)| parent == dir)
-        })
-    });
-    let activates = service.and_then(provider);
-    let gnome = activates == Some(Provider::GnomeKeyring) || gnome_activation(world, &dirs)?;
-    if !gnome && !oo7_installed {
+    let decision = Decision::read(world, &units)?;
+    let Some(chosen) = decision.chosen() else {
         return Ok(Vec::new());
-    }
+    };
+    let Decision {
+        service,
+        activates,
+        oo7_installed,
+        ..
+    } = &decision;
+    let service = service.as_ref();
 
     let stack = Stack::read(fs, login)?;
     if stack.gnome.is_some() {
         return Ok(Vec::new());
     }
     let Some(unlock) = stack.oo7 else {
-        let chosen = match (gnome, oo7_installed) {
-            (true, true) => activates.unwrap_or(Provider::GnomeKeyring),
-            (true, false) => Provider::GnomeKeyring,
-            (false, _) => Provider::Oo7,
-        };
         let sessions: Vec<_> = world.models.iter().map(|m| m.spec.session).collect();
         let mut f = Finding::new(
             LoginKeyring::ID, Severity::Warning,
@@ -68,10 +138,10 @@ pub(crate) fn fixes(world: &World) -> Result<Vec<Proposal>, CheckError> {
         return Ok(vec![Proposal::manual(f)]);
     };
 
-    let Some(service) = service.filter(|_| activates == Some(Provider::GnomeKeyring)) else {
+    let Some(service) = service.filter(|_| *activates == Some(Provider::GnomeKeyring)) else {
         return Ok(Vec::new());
     };
-    if !oo7_installed {
+    if !*oo7_installed {
         return Ok(Vec::new());
     }
     let unusable = units.unusable(OO7)?;

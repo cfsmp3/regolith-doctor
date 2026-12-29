@@ -63,6 +63,12 @@
 //! - [`session`]: how each Regolith session is assembled: its layered
 //!   environment, autostart entries, application list, portal backends,
 //!   notification owners and crash reports.
+//! - [`flatpak`]: Flatpak installations read as files: deployments, how a
+//!   `flatpak run` command resolves, and an application's layered
+//!   permissions.
+//! - [`snap`]: strictly confined snaps read as files: which ones have a
+//!   desktop export and a current revision, and what their mount profile
+//!   binds into them.
 //! - [`probe`]: what the running session answers (window manager IPC,
 //!   the session bus, the X11 resource database, the journal), live or
 //!   replayed from a snapshot, and the actions the doctor performs in it.
@@ -101,6 +107,7 @@ pub mod dpkg;
 pub mod edit;
 pub mod finding;
 pub mod fix;
+pub mod flatpak;
 pub mod fonts;
 pub mod gsettings;
 pub mod gvariant;
@@ -131,6 +138,7 @@ pub mod rpmdb;
 pub mod rpmdep;
 pub mod session;
 pub mod sha256;
+pub mod snap;
 pub mod sources;
 pub mod spawn;
 pub mod sqlite;
