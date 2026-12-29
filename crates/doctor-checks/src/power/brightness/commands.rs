@@ -3,10 +3,11 @@
 use std::collections::BTreeMap;
 
 use doctor_core::wm::lines::first_word;
-use doctor_core::wm::xwayland::{simple_commands, simple_commands_with_commas};
+use doctor_core::wm::xwayland::{simple_commands, simple_invocations};
 use doctor_core::wm::{Config, Origin, without_exec_prefixes};
 use doctor_core::{Evidence, FileKind, FsError, RootFs, Session};
 
+use super::super::keyboard::keyboard_name;
 use crate::pkg::features::{drop_criteria, split_commands, unquote_whole};
 
 #[derive(Clone, Copy)]
@@ -60,8 +61,15 @@ fn lightctl(arg: &str) -> Option<Command<'_>> {
     Some(Command::Lightctl { down })
 }
 
-fn light(args: &[String]) -> Option<Tool<'_>> {
+struct LightArgs<'a> {
+    target: Option<&'a str>,
+    selector: Option<&'a str>,
+    lowers_to_zero: bool,
+}
+
+fn light_args(args: &[String]) -> Option<LightArgs<'_>> {
     let mut target = None;
+    let mut selector = None;
     let mut writes = false;
     let mut lowers_to_zero = false;
     let mut args = args.iter().map(String::as_str);
@@ -69,7 +77,8 @@ fn light(args: &[String]) -> Option<Tool<'_>> {
         match arg {
             "-s" | "-d" => {
                 let value = args.next()?;
-                target = Some(value.strip_prefix("sysfs/backlight/").unwrap_or(value));
+                target = Some(value);
+                selector = (arg == "-s").then_some(value);
             }
             "-S" | "-A" | "-U" => {
                 let number = args.next()?.parse::<f64>().ok()?;
@@ -80,14 +89,39 @@ fn light(args: &[String]) -> Option<Tool<'_>> {
             _ => {}
         }
     }
-    writes.then_some(Tool::Light {
+    writes.then_some(LightArgs {
         target,
+        selector,
         lowers_to_zero,
     })
 }
 
+pub(in crate::power) fn light_led(args: &[String]) -> Option<&str> {
+    light_args(args)?.selector?.strip_prefix("sysfs/leds/")
+}
+
+fn light(args: &[String]) -> Option<Tool<'_>> {
+    let light = light_args(args)?;
+    if light
+        .selector
+        .and_then(|path| path.strip_prefix("sysfs/leds/"))
+        .is_some_and(keyboard_name)
+    {
+        return None;
+    }
+    Some(Tool::Light {
+        target: light
+            .target
+            .map(|value| value.strip_prefix("sysfs/backlight/").unwrap_or(value)),
+        lowers_to_zero: light.lowers_to_zero,
+    })
+}
+
 fn brightnessctl(args: &[String]) -> Option<Tool<'_>> {
-    let (backlight_only, minimum, value) = brightnessctl_args(args)?;
+    let (backlight_only, minimum, value, device) = brightnessctl_args(args)?;
+    if device.is_some_and(keyboard_name) {
+        return None;
+    }
     let zero = value.parse::<u64>() == Ok(0);
     let decrement = value
         .strip_suffix("%-")
@@ -98,27 +132,38 @@ fn brightnessctl(args: &[String]) -> Option<Tool<'_>> {
     })
 }
 
-fn brightnessctl_args(args: &[String]) -> Option<(bool, bool, &str)> {
+pub(in crate::power) fn brightnessctl_args(
+    args: &[String],
+) -> Option<(bool, bool, &str, Option<&str>)> {
+    fn unquote_device(value: &str) -> &str {
+        value
+            .strip_prefix('\'')
+            .and_then(|value| value.strip_suffix('\''))
+            .unwrap_or_else(|| unquote_whole(value))
+    }
+
     let mut backlight_only = false;
     let mut minimum = false;
     let mut value = None;
+    let mut device = None;
     let mut args = args.iter().map(String::as_str);
     while let Some(arg) = args.next() {
         match arg {
             "-c" | "--class" => backlight_only = args.next()? == "backlight",
-            "-d" | "--device" => {
-                args.next()?;
-            }
+            "-d" | "--device" => device = Some(unquote_device(args.next()?)),
             "-n" | "--min-value" => minimum = true,
             "set" | "s" => value = Some(args.next()?),
             "restore" | "r" => value = Some(""),
             "-h" | "--help" | "-l" | "--list" => return None,
             arg if arg.starts_with("--class=") => backlight_only = arg == "--class=backlight",
+            arg if arg.starts_with("--device=") => {
+                device = arg.strip_prefix("--device=").map(unquote_device);
+            }
             arg if arg.starts_with("-n") || arg.starts_with("--min-value=") => minimum = true,
             _ => {}
         }
     }
-    Some((backlight_only, minimum, value?))
+    Some((backlight_only, minimum, value?, device))
 }
 
 /// A visible minimum protects the wrapper only when every visible
@@ -136,7 +181,7 @@ pub(super) fn wrapper_minimum(fs: &RootFs, path: &str) -> Result<bool, FsError> 
             continue;
         };
         let args: Vec<_> = args.iter().map(|word| (*word).to_owned()).collect();
-        if let Some((_, minimum, _)) = brightnessctl_args(&args) {
+        if let Some((_, minimum, _, _)) = brightnessctl_args(&args) {
             if !minimum {
                 return Ok(false);
             }
@@ -160,7 +205,36 @@ fn recognized<'a>(program: &str, args: &'a [String]) -> Option<Command<'a>> {
 
 pub(super) struct Line {
     pub origin: Origin,
-    commands: Vec<Vec<String>>,
+    commands: Vec<Invocation>,
+}
+
+pub(in crate::power) struct Invocation {
+    pub words: Vec<String>,
+    pub outputs: Vec<String>,
+}
+
+/// Parse the shell fragment after a WM exec, retaining redirects.
+pub(in crate::power) fn invocations(command: &str) -> Vec<Invocation> {
+    simple_invocations(unquote_whole(command.trim()), true)
+        .into_iter()
+        .filter_map(|invocation| {
+            let words: Vec<_> = invocation.words.into_iter().map(str::to_owned).collect();
+            let words = without_exec_prefixes(&words);
+            (!words.is_empty()).then(|| Invocation {
+                words: words.to_vec(),
+                outputs: invocation.outputs.into_iter().map(str::to_owned).collect(),
+            })
+        })
+        .collect()
+}
+
+/// The shell fragments of every exec in a binding's WM command list.
+pub(in crate::power) fn binding_execs(command: &str) -> impl Iterator<Item = &str> {
+    split_commands(command).into_iter().filter_map(|part| {
+        let part = drop_criteria(part.trim())?;
+        let (keyword, command) = first_word(part);
+        keyword.eq_ignore_ascii_case("exec").then_some(command)
+    })
 }
 
 impl Line {
@@ -169,8 +243,8 @@ impl Line {
     }
 
     pub fn commands(&self) -> impl Iterator<Item = Command<'_>> {
-        self.commands.iter().filter_map(|words| {
-            let (program, args) = words.split_first()?;
+        self.commands.iter().filter_map(|invocation| {
+            let (program, args) = invocation.words.split_first()?;
             recognized(program, args)
         })
     }
@@ -179,17 +253,7 @@ impl Line {
 pub(super) fn lines(config: &Config) -> Vec<Line> {
     let mut lines = BTreeMap::<(String, u32), Line>::new();
     let mut record = |origin: &Origin, command: &str| {
-        let (word, rest) = first_word(command);
-        let command = if word == "--no-startup-id" {
-            rest
-        } else {
-            command
-        };
-        for words in simple_commands_with_commas(unquote_whole(command.trim())) {
-            let words: Vec<_> = words.into_iter().map(str::to_owned).collect();
-            // The same launch-prefix pass used by wm::program_words, after
-            // simple_commands has already kept shell quoting and redirects.
-            let words = without_exec_prefixes(&words);
+        for invocation in invocations(command) {
             let key = (origin.path.clone(), origin.line);
             lines
                 .entry(key)
@@ -198,18 +262,12 @@ pub(super) fn lines(config: &Config) -> Vec<Line> {
                     commands: Vec::new(),
                 })
                 .commands
-                .push(words.to_vec());
+                .push(invocation);
         }
     };
     for binding in &config.bindings {
-        for part in split_commands(&binding.command) {
-            let Some(part) = drop_criteria(part.trim()) else {
-                continue;
-            };
-            let (keyword, command) = first_word(part);
-            if keyword.eq_ignore_ascii_case("exec") {
-                record(&binding.origin, command);
-            }
+        for command in binding_execs(&binding.command) {
+            record(&binding.origin, command);
         }
     }
     if config.session == Session::I3 {
@@ -259,6 +317,11 @@ mod tests {
             ("-q -U 5", Some((None, true))),
             ("-d panel -S 10", Some((Some("panel"), false))),
             ("-s sysfs/backlight/panel -S 0", Some((Some("panel"), true))),
+            ("-s sysfs/leds/tpacpi::kbd_backlight -S 0", None),
+            (
+                "-s sysfs/leds/input0::capslock -S 0",
+                Some((Some("sysfs/leds/input0::capslock"), true)),
+            ),
         ] {
             let args = command
                 .split_whitespace()
@@ -283,6 +346,10 @@ mod tests {
             ("-l", None),
             ("get", None),
             ("--class=backlight --device panel s 0", Some((true, true))),
+            ("--device=intel_backlight set 0", Some((false, true))),
+            ("-d tpacpi::kbd_backlight set 0", None),
+            ("--device tpacpi::kbd_backlight set 0", None),
+            ("--device=tpacpi::kbd_backlight set 0", None),
             ("--class backlight -d panel -n s 15%-", Some((true, false))),
             ("--min-value=2 --class=leds set 0", Some((false, false))),
             ("--min-value set 20%-", Some((false, false))),

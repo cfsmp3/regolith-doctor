@@ -33,15 +33,15 @@ fn disabled_path(dir: &str) -> String {
 }
 
 /// A second idle program a session starts.
-struct Extra {
+pub(super) struct Extra {
     /// Its program's base name.
     program: String,
     /// The `exec` statement, or the autostart entry's `Exec` line.
-    evidence: Evidence,
+    pub evidence: Evidence,
     /// Its words, the program first.
-    words: Vec<String>,
+    pub words: Vec<String>,
     /// The environment scope it starts in.
-    scope: Scope,
+    pub scope: Scope,
 }
 
 impl Extra {
@@ -59,7 +59,7 @@ impl Extra {
 /// The idle programs among `programs` that a session starts: from the
 /// effective `exec`/`exec_always` statements of its window manager
 /// configuration, and from the autostart entries that start.
-fn extras(
+pub(super) fn extras(
     facts: &Facts,
     world: &wm::World,
     judged: &Judged,
@@ -105,9 +105,9 @@ fn extras(
 }
 
 /// The swayidle file Regolith's swayidle reads, and what it does.
-struct SwayFile {
-    path: String,
-    outcome: Outcome,
+pub(super) struct SwayFile {
+    pub path: String,
+    pub outcome: Outcome,
     /// Every readable file of the search order in the home.
     home_files: Vec<String>,
     /// Whether the file itself is in the home.
@@ -136,7 +136,7 @@ struct Analysis {
 
 /// The search order for a swayidle started in a scope of the session,
 /// when the run has a home and the scope's `XDG_CONFIG_HOME` is known.
-fn search(facts: &Facts, judged: &Judged, scope: Scope) -> Option<Search> {
+pub(super) fn search(facts: &Facts, judged: &Judged, scope: Scope) -> Option<Search> {
     let home = facts.home.as_deref()?;
     let vars = judged.model.env.scope(scope);
     Search::new(home, swayidle::lookup(vars, "XDG_CONFIG_HOME"))
@@ -144,7 +144,7 @@ fn search(facts: &Facts, judged: &Judged, scope: Scope) -> Option<Search> {
 
 /// Reads a file the session user may read; `None` when the doctor itself
 /// may not.
-fn read_file(facts: &Facts, path: &str) -> Result<Option<Vec<u8>>, FsError> {
+pub(super) fn read_file(facts: &Facts, path: &str) -> Result<Option<Vec<u8>>, FsError> {
     match facts.fs.read(path) {
         Ok(bytes) => Ok(bytes),
         Err(FsError::Io { source, .. })
@@ -156,7 +156,7 @@ fn read_file(facts: &Facts, path: &str) -> Result<Option<Vec<u8>>, FsError> {
     }
 }
 
-fn sway_file(facts: &Facts, judged: &Judged) -> Result<Option<SwayFile>, FsError> {
+pub(super) fn sway_file(facts: &Facts, judged: &Judged) -> Result<Option<SwayFile>, FsError> {
     let (Some(home), Some(search)) = (facts.home.as_deref(), search(facts, judged, Scope::Session))
     else {
         return Ok(None);
@@ -738,6 +738,41 @@ fn sway(facts: &Facts, judged: &Judged, view: &SwayView, out: &mut Vec<Proposal>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn idle_reader_distinguishes_missing_files_from_virtual_root_errors() {
+        use std::fs::{Permissions, read, set_permissions};
+        use std::os::unix::fs::PermissionsExt;
+
+        use doctor_core::{Context, RootFs};
+
+        use crate::session::fixture::{context, regolith};
+
+        let tree = regolith("");
+        tree.file(
+            "/home/user/.config/swayidle/config",
+            "timeout 15 'swaylock'\n",
+        )
+        .link("/broken", "/broken")
+        .file("/unreadable", "timeout 15 'swaylock'\n");
+        let path = tree.path("/unreadable");
+        set_permissions(&path, Permissions::from_mode(0o000)).unwrap();
+        let facts = Facts::gather(&context(&tree)).unwrap().unwrap();
+        let judged = facts.session(Session::Sway).unwrap();
+        let file = sway_file(&facts, judged).unwrap().unwrap();
+        assert_eq!(file.path, "/home/user/.config/swayidle/config");
+        assert!(file.in_home);
+        assert!(matches!(file.outcome, Outcome::Lines(lines) if lines[0].line == 1));
+        assert_eq!(read_file(&facts, "/absent").unwrap(), None);
+        assert!(read_file(&facts, "/broken").is_err());
+        assert_eq!(read_file(&facts, "/unreadable").unwrap(), read(path).ok());
+
+        let cx = Context::new(RootFs::new(tree.root()).unwrap());
+        let facts = Facts::gather(&cx).unwrap().unwrap();
+        let judged = facts.session(Session::Sway).unwrap();
+        assert!(search(&facts, judged, Scope::Session).is_none());
+        assert!(sway_file(&facts, judged).unwrap().is_none());
+    }
 
     #[test]
     fn idle_timeout_accepts_integer_values_without_overflow_or_string_coercion() {

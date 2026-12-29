@@ -135,7 +135,7 @@ fn brightness_checks_explain_and_stay_quiet_on_builtin_sessions() {
     let (_, report) = modern.json(&["check", "--area", "pwr"]);
     assert_eq!(
         report["checks"],
-        json!((1..=21).map(|n| format!("PWR-{n:03}")).collect::<Vec<_>>())
+        json!((1..=25).map(|n| format!("PWR-{n:03}")).collect::<Vec<_>>())
     );
 
     for version in ["3.0.0", "3.1.0"] {
