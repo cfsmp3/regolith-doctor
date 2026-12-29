@@ -11,6 +11,7 @@ mod insecure;
 mod keyring;
 mod keys;
 mod origin;
+mod preferences;
 mod repair;
 mod series;
 mod system;
@@ -43,7 +44,7 @@ pub fn is_regolith_uri(uri: &str) -> bool {
 const SESSIONS: &[Session] = &[Session::I3, Session::Sway];
 
 macro_rules! apt_checks {
-    ($($(#[$doc:meta])* $name:ident = $number:literal, $class:ident, $title:literal, $run:path $(, fixes: $fixes:path)?;)*) => {
+    ($($(#[$doc:meta])* $name:ident = $number:literal, $class:ident, $title:literal, $run:path $(, fixes: $fixes:path)? $(, order: $keeps_order:literal)?;)*) => {
         $(
             $(#[$doc])*
             #[derive(Debug, Clone, Copy, Default)]
@@ -73,6 +74,12 @@ macro_rules! apt_checks {
                 fn run(&self, cx: &Context) -> Result<Vec<Finding>, CheckError> {
                     $run(cx)
                 }
+
+                $(
+                    fn keeps_order(&self) -> bool {
+                        $keeps_order
+                    }
+                )?
 
                 $(
                     fn has_file_fixes(&self) -> bool {
@@ -127,6 +134,14 @@ apt_checks! {
     /// APT-011: Ubuntu's universe component is not enabled, while Regolith
     /// needs packages from it. See `docs/checks/APT-011.md`.
     Universe = 11, Guided, "Ubuntu's universe component is not enabled", universe::run;
+    /// APT-012: a preference changes a candidate to another archive.
+    PreferredOtherArchive = 12, ReportOnly, "An apt preference selects a package from another archive", preferences::redirected;
+    /// APT-013: an archive has a pin that permits downgrades.
+    DowngradePin = 13, Guided, "An apt pin permits package downgrades", preferences::downgrades, fixes: preferences::downgrade_fixes;
+    /// APT-014: an apt preference is invalid, ignored or ineffective.
+    InvalidPreference = 14, ReportOnly, "Apt preferences stop apt or have no effect", preferences::invalid;
+    /// APT-015: no enabled archive offers an installed Regolith package.
+    UnofferedBuild = 15, ReportOnly, "No enabled apt source offers an installed Regolith package", preferences::unoffered, order: true;
 }
 
 /// The findings of a list of proposals.
@@ -393,14 +408,17 @@ mod tests {
     }
 
     #[test]
-    fn eleven_checks_with_the_documented_classes() {
+    fn fifteen_checks_with_the_documented_classes() {
         let ids: Vec<(String, FixClass)> = checks()
             .iter()
             .map(|c| (c.info().id.to_string(), c.info().fix_class))
             .collect();
-        assert_eq!(ids.len(), 11);
+        assert_eq!(ids.len(), 15);
         for (id, class) in ids {
-            let report_only = id == "APT-004" || id == "APT-008";
+            let report_only = matches!(
+                id.as_str(),
+                "APT-004" | "APT-008" | "APT-012" | "APT-014" | "APT-015"
+            );
             assert_eq!(class == FixClass::ReportOnly, report_only, "{id}");
         }
     }

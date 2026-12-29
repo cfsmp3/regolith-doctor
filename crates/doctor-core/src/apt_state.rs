@@ -53,6 +53,15 @@ pub fn list_path(uri: &str, suite: &str, component: &str, arch: &str) -> String 
     format!("{LISTS_DIR}/{}", uri_to_file_name(&index))
 }
 
+/// Paths of the signed and unsigned release headers, in preference order.
+pub fn release_paths(uri: &str, suite: &str) -> [String; 2] {
+    let base = uri.strip_suffix('/').unwrap_or(uri);
+    ["InRelease", "Release"].map(|name| {
+        let index = format!("{base}/dists/{suite}/{name}");
+        format!("{LISTS_DIR}/{}", uri_to_file_name(&index))
+    })
+}
+
 /// apt's `URItoFileName`.
 fn uri_to_file_name(uri: &str) -> String {
     let rest = uri.split_once("://").map_or(uri, |(_, rest)| rest);

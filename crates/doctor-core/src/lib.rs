@@ -96,7 +96,12 @@
 //! Only the fix engine writes files, and only inside the root.
 
 pub mod accel;
+pub mod apt_candidate;
 pub mod apt_conf;
+pub mod apt_pin;
+pub mod apt_preferences;
+mod apt_regex;
+pub mod apt_release;
 pub mod apt_state;
 pub mod archive;
 pub mod atomic;

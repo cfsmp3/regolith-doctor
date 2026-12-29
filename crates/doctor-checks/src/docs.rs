@@ -30,6 +30,10 @@ docs![
     "APT-009",
     "APT-010",
     "APT-011",
+    "APT-012",
+    "APT-013",
+    "APT-014",
+    "APT-015",
     "AUD-001",
     "AUD-002",
     "AUD-003",
@@ -370,6 +374,6 @@ mod tests {
         sorted.sort_unstable();
         sorted.dedup();
         assert_eq!(ids, sorted);
-        assert_eq!(ids.len(), 268);
+        assert_eq!(ids.len(), 272);
     }
 }

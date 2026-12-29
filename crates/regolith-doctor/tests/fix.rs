@@ -164,6 +164,65 @@ fn a_dry_run_prints_a_patch_and_writes_nothing() {
 }
 
 #[test]
+fn a_regolith_switch_pin_can_be_disabled_and_restored_byte_for_byte() {
+    use doctor_core::apt_state::{list_path, release_paths};
+
+    let tree = Tree::ubuntu("downgrade-pin");
+    let uri = format!("{ARCHIVE}/ubuntu/stable");
+    let switch = "/etc/apt/preferences.d/regolith-switch.pref";
+    let disabled = "/etc/apt/preferences.d/regolith-switch.pref.disabled";
+    let custom = "/etc/apt/preferences.d/99custom.pref";
+    let pin = b"# Preserve this comment\r\nPackage: *\r\nPin: release o=Regolith\r\nPin-Priority: 1001\r\n";
+    tree.file(LIST, signed_entry("resolute"))
+        .file(&release_paths(&uri, "resolute")[1], "Origin: Regolith\n")
+        .file(
+            &list_path(&uri, "resolute", "v3.4", "amd64"),
+            "Package: regolith-desktop\nVersion: 1\n",
+        )
+        .file(switch, pin);
+    let before = tree.snapshot();
+    let dry_run = ["fix", "--dry-run", "--id", "APT-013"];
+    let out = tree.doctor(&dry_run, "");
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert_eq!(
+        stdout(&out),
+        format!(
+            "diff --git a{switch} b{disabled}\nsimilarity index 100%\nrename from {}\nrename to {}\n",
+            switch.trim_start_matches('/'),
+            disabled.trim_start_matches('/')
+        )
+    );
+    assert_eq!(tree.snapshot(), before);
+    assert!(!tree.has_state());
+
+    let out = tree.doctor(&["fix", "--yes", "--id", "APT-013"], "");
+    assert!(out.status.success(), "{out:?}");
+    assert!(!tree.host(switch).exists());
+    assert_eq!(std::fs::read(tree.host(disabled)).unwrap(), pin);
+    assert_eq!(tree.json(&dry_run).0, 0);
+    assert_eq!(tree.json(&["undo"]).0, 0);
+    assert_eq!(tree.snapshot(), before);
+
+    std::fs::rename(tree.host(switch), tree.host(custom)).unwrap();
+    let before = tree.snapshot();
+    let out = tree.doctor(&dry_run, "");
+    assert_eq!((out.status.code(), stdout(&out).as_str()), (Some(1), ""));
+    let (_, plan) = tree.json(&dry_run);
+    assert_eq!(plan["changes"], serde_json::json!([]));
+    let manual = plan["manual"].as_array().unwrap();
+    assert_eq!(manual.len(), 1, "{plan}");
+    assert_eq!(manual[0]["id"], "APT-013");
+    assert_eq!(manual[0]["path"], custom);
+    let text = stderr(&out);
+    assert_eq!(text.lines().count(), 1, "{text}");
+    assert!(
+        text.starts_with(&format!("manual APT-013 {custom}:3 ")),
+        "{text}"
+    );
+    assert_eq!(tree.snapshot(), before);
+}
+
+#[test]
 fn masking_a_returned_bar_block_creates_an_empty_file_and_can_be_undone() {
     let tree = Tree::ubuntu("bar-mask");
     let user = "/home/user/.config/regolith3/i3xrocks/conf.d";

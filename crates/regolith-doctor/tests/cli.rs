@@ -123,6 +123,10 @@ fn clean_system_exits_zero_with_an_empty_report() {
             "APT-009",
             "APT-010",
             "APT-011",
+            "APT-012",
+            "APT-013",
+            "APT-014",
+            "APT-015",
             "AUD-001",
             "AUD-002",
             "AUD-003",
@@ -447,7 +451,7 @@ fn text_output_names_the_check_and_the_file() {
     assert!(text.contains("ENV-001 error [i3, sway]:"), "{text}");
     assert!(text.contains("at /proc/sys/kernel/arch"), "{text}");
     assert!(
-        text.contains("267 checks run: 1 error, 0 warnings, 0 info"),
+        text.contains("271 checks run: 1 error, 0 warnings, 0 info"),
         "{text}"
     );
 }
@@ -460,7 +464,7 @@ fn area_filter_runs_only_that_area() {
     assert!(
         String::from_utf8(out.stdout)
             .unwrap()
-            .contains("11 checks run: 0 errors, 0 warnings, 0 info")
+            .contains("15 checks run: 0 errors, 0 warnings, 0 info")
     );
     let out = doctor(&["check", "--root", root.to_str().unwrap(), "--area", "env"]);
     assert_eq!(out.status.code(), Some(2));
@@ -505,7 +509,8 @@ fn apt_checks_can_be_selected_by_id_and_session() {
     // CFG-025 through CFG-028 run in both sessions.
     // A11Y adds three checks in i3 and five in sway.
     // FLAT-001 through FLAT-004 run in both sessions.
-    for (session, count) in [("i3", 224), ("sway", 251)] {
+    // APT-012 through APT-015 run in both sessions.
+    for (session, count) in [("i3", 228), ("sway", 255)] {
         let out = doctor(&["--json", "check", "--root", root, "--session", session]);
         let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
         assert_eq!(json["checks"].as_array().unwrap().len(), count, "{session}");
@@ -650,6 +655,38 @@ fn flatpak_checks_are_documented_and_selectable_by_session() {
         let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
         assert_eq!(report["checks"], serde_json::json!(ids), "{session:?}");
         assert_eq!(report["findings"], serde_json::json!([]), "{session:?}");
+    }
+}
+
+#[test]
+fn apt_preference_checks_are_documented_and_selectable_by_session() {
+    let ids = ["APT-012", "APT-013", "APT-014", "APT-015"];
+    for id in ids {
+        let out = doctor(&["explain", id]);
+        assert!(out.status.success(), "{id}: {out:?}");
+        let page = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../docs/checks")
+            .join(format!("{id}.md"));
+        assert_eq!(out.stdout, std::fs::read(page).unwrap(), "{id}");
+    }
+    let root = fixture("ubuntu-noble");
+    let root = root.to_str().unwrap();
+    for session in [None, Some("i3"), Some("sway")] {
+        let mut args = vec!["--json", "check", "--root", root, "--area", "apt"];
+        if let Some(session) = session {
+            args.extend(["--session", session]);
+        }
+        let out = doctor(&args);
+        assert!(out.status.success(), "{session:?}: {out:?}");
+        let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        let checks = report["checks"].as_array().unwrap();
+        assert_eq!(checks.len(), 15, "{session:?}: {report}");
+        assert_eq!(
+            checks[11..],
+            serde_json::json!(ids).as_array().unwrap()[..],
+            "{session:?}: {report}"
+        );
+        assert_eq!(report["findings"], serde_json::json!([]));
     }
 }
 
@@ -936,7 +973,7 @@ fn explain_json_has_title_and_status() {
 
 #[test]
 fn explain_covers_every_apt_check() {
-    for n in 1..=11 {
+    for n in 1..=15 {
         let id = format!("APT-{n:03}");
         let out = doctor(&["explain", &id.to_lowercase()]);
         assert_eq!(out.status.code(), Some(0), "{id}");
@@ -1077,6 +1114,339 @@ impl Drop for Tree {
 
 const ARCHIVE: &str = "https://archive.regolith-desktop.com";
 
+mod apt_preferences {
+    use super::doctor;
+    use doctor_core::apt_state::{list_path, release_paths};
+    use doctor_core::testutil::TempTree;
+    use serde_json::Value;
+
+    const STATUS: &str = "/var/lib/dpkg/status";
+    const REGOLITH: &str = "https://archive.regolith-desktop.com/ubuntu/stable";
+    const DISTRO: &str = "https://archive.ubuntu.com/ubuntu";
+    const APT_CONF: &str = "/etc/apt/apt.conf.d/90release";
+    const PREFS: &str = "/etc/apt/preferences";
+    const REGOLITH_LIST: &str = "Package: panel\nVersion: 2\n\nPackage: helper\nVersion: 1\n";
+    const DISTRO_LIST: &str = "Package: panel\nVersion: 1\n";
+    const INDEPENDENT_PINS: &str = "Package: panel\nPin: version 1\nPin-Priority: 700\n\nPackage: helper\nPin: release o=Regolith\nPin-Priority: 1000\n";
+
+    fn root(packages: &[(&str, &str)]) -> TempTree {
+        let tree = TempTree::new();
+        let mut status = String::new();
+        for (name, version) in std::iter::once(("dpkg", "1.23.7")).chain(packages.iter().copied()) {
+            use std::fmt::Write as _;
+            writeln!(
+                status,
+                "Package: {name}\nStatus: install ok installed\nArchitecture: amd64\nVersion: {version}\n"
+            )
+            .unwrap();
+        }
+        tree.file("/etc/os-release", "ID=ubuntu\nVERSION_CODENAME=resolute\n")
+            .file(STATUS, status)
+            .file("/etc/apt/sources.list", format!("deb {REGOLITH} resolute v3.5\n"))
+            .file(
+                "/etc/apt/sources.list.d/ubuntu.sources",
+                format!("Types: deb\nURIs: {DISTRO}\nSuites: resolute-updates\nComponents: main\n"),
+            )
+            .file(
+                &release_paths(REGOLITH, "resolute")[0],
+                "-----BEGIN PGP SIGNED MESSAGE-----\nHash: SHA256\n\nOrigin: Regolith\nSuite: resolute\nCodename: resolute\n-----BEGIN PGP SIGNATURE-----\n",
+            )
+            .file(
+                &release_paths(DISTRO, "resolute-updates")[1],
+                "Origin: Ubuntu\nSuite: resolute-updates\nCodename: resolute\n",
+            )
+            .dir("/home/user");
+        tree
+    }
+
+    fn lists(tree: &TempTree, regolith: &str, distro: &str) {
+        tree.file(&list_path(REGOLITH, "resolute", "v3.5", "amd64"), regolith)
+            .file(
+                &list_path(DISTRO, "resolute-updates", "main", "amd64"),
+                distro,
+            );
+    }
+
+    fn check(tree: &TempTree) -> Value {
+        let out = doctor(&[
+            "--json",
+            "check",
+            "--root",
+            tree.root().to_str().unwrap(),
+            "--home",
+            "/home/user",
+        ]);
+        let report: Value =
+            serde_json::from_slice(&out.stdout).unwrap_or_else(|error| panic!("{error}: {out:?}"));
+        assert!(report.get("failures").is_none(), "{report}");
+        report
+    }
+
+    fn findings<'a>(report: &'a Value, id: &str) -> Vec<&'a Value> {
+        report["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|row| row["id"] == id)
+            .collect()
+    }
+
+    fn notes<'a>(rows: &[&'a Value]) -> Vec<&'a str> {
+        rows.iter()
+            .map(|row| row["evidence"][0]["note"].as_str().unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn apt_preferences_report_what_redirected_the_candidate() {
+        let tree = root(&[]);
+        lists(
+            &tree,
+            "Package: panel\nVersion: 2\n",
+            "Package: panel\nVersion: 1\n",
+        );
+        for (pin, default, kind, path, line) in [
+            (
+                "Package: panel\nPin: version 1\nPin-Priority: 700\n",
+                "",
+                "package-pin",
+                PREFS,
+                2,
+            ),
+            (
+                "",
+                "APT::Default-Release \"resolute-updates\";\n",
+                "default-release",
+                APT_CONF,
+                1,
+            ),
+            (
+                "Package: *\nPin: origin archive.regolith-desktop.com\nPin-Priority: 400\n",
+                "",
+                "pin-lower",
+                PREFS,
+                2,
+            ),
+            (
+                "Package: *\nPin: release o=Ubuntu\nPin-Priority: 700\n",
+                "",
+                "pin-lower",
+                PREFS,
+                2,
+            ),
+        ] {
+            tree.file(PREFS, pin).file(APT_CONF, default);
+            let report = check(&tree);
+            let rows = findings(&report, "APT-012");
+            assert_eq!(
+                notes(&rows),
+                [format!("{kind} panel 1 {DISTRO} resolute-updates 2")]
+            );
+            assert_eq!(rows[0]["severity"], "warning");
+            assert_eq!(rows[0]["evidence"][0]["path"], path);
+            assert_eq!(rows[0]["evidence"][0]["line"], line);
+        }
+        tree.file(PREFS, "Package: panel\nPin: version 2\nPin-Priority: 700\n")
+            .file(APT_CONF, "");
+        assert!(findings(&check(&tree), "APT-012").is_empty());
+    }
+
+    #[test]
+    fn apt_downgrade_pins_report_each_archive_and_affected_package() {
+        let tree = root(&[
+            ("regolith-powerd", "3-1regolith-resolute"),
+            ("trawld", "3-1regolith-resolute"),
+        ]);
+        lists(
+            &tree,
+            "Package: regolith-powerd\nVersion: 2\n\nPackage: trawld\nVersion: 2\n",
+            "Package: regolith-powerd\nVersion: 1\n\nPackage: trawld\nVersion: 1\n",
+        );
+        let regolith_pin = "Package: *\nPin: release o=Regolith\nPin-Priority: 1000\n";
+        let switch = "/etc/apt/preferences.d/regolith-switch.pref";
+        tree.file(switch, regolith_pin);
+        let report = check(&tree);
+        let rows = findings(&report, "APT-013");
+        assert_eq!(
+            notes(&rows),
+            [
+                "regolith-origin regolith-powerd 3-1regolith-resolute 2 trawld 3-1regolith-resolute 2"
+            ]
+        );
+        assert_eq!(rows[0]["evidence"][0]["path"], switch);
+        assert!(findings(&report, "APT-012").is_empty());
+
+        tree.file(switch, "").file(PREFS, regolith_pin);
+        let report = check(&tree);
+        let rows = findings(&report, "APT-013");
+        assert_eq!(
+            notes(&rows),
+            [
+                "regolith-origin regolith-powerd 3-1regolith-resolute 2 trawld 3-1regolith-resolute 2"
+            ]
+        );
+        assert_eq!(rows[0]["evidence"][0]["path"], PREFS);
+
+        tree.file(
+            PREFS,
+            "Package: *\nPin: release o=Ubuntu\nPin-Priority: 1001\n",
+        );
+        let report = check(&tree);
+        assert_eq!(
+            notes(&findings(&report, "APT-013")),
+            ["other-origin regolith-powerd 3-1regolith-resolute 1 trawld 3-1regolith-resolute 1"]
+        );
+
+        for pin in [
+            "Package: *\nPin: release o=Ubuntu\nPin-Priority: 999\n",
+            "Package: absent\nPin: release o=Ubuntu\nPin-Priority: 1001\n\nPackage: *\nPin: release o=Ubuntu\nPin-Priority: 500\n",
+        ] {
+            tree.file(PREFS, pin);
+            assert!(findings(&check(&tree), "APT-013").is_empty());
+        }
+    }
+
+    #[test]
+    fn apt_invalid_preferences_report_the_first_rejection_per_file() {
+        let tree = root(&[]);
+        lists(&tree, REGOLITH_LIST, DISTRO_LIST);
+        let invalid = [
+            ("missing", "", 1),
+            ("empty", "Pin-Priority:\n", 3),
+            ("zero", "Pin-Priority: 0\n", 3),
+            ("out-of-range", "Pin-Priority: 32768\n", 3),
+            ("never-named", "Pin-Priority: never\n", 3),
+        ];
+        tree.file(PREFS, INDEPENDENT_PINS);
+        let report = check(&tree);
+        assert_eq!(findings(&report, "APT-012").len(), 1);
+        assert_eq!(findings(&report, "APT-013").len(), 1);
+        assert!(findings(&report, "APT-014").is_empty());
+        for (reason, priority, _) in invalid {
+            tree.file(
+                &format!("/etc/apt/preferences.d/{reason}.pref"),
+                format!("Package: panel\nPin: release o=Ubuntu\n{priority}\nPackage: panel\nPin: version 1\nPin-Priority: 0\n"),
+            );
+        }
+        let report = check(&tree);
+        assert!(findings(&report, "APT-012").is_empty());
+        assert!(findings(&report, "APT-013").is_empty());
+        let rows = findings(&report, "APT-014");
+        assert_eq!(rows.len(), invalid.len(), "{report}");
+        for (reason, _, line) in invalid {
+            let path = format!("/etc/apt/preferences.d/{reason}.pref");
+            let row = rows
+                .iter()
+                .find(|row| row["evidence"][0]["path"] == path)
+                .unwrap();
+            assert_eq!(row["severity"], "error");
+            assert_eq!(row["evidence"][0]["line"], line);
+            assert_eq!(row["evidence"][0]["note"], format!("bad-priority {reason}"));
+        }
+    }
+
+    #[test]
+    fn apt_invalid_preferences_report_unusable_defaults_and_ignored_fragments() {
+        let tree = root(&[]);
+        lists(&tree, REGOLITH_LIST, DISTRO_LIST);
+        tree.file(APT_CONF, "APT::Default-Release \"questing\";\n")
+            .file(PREFS, INDEPENDENT_PINS)
+            .file("/etc/apt/preferences.d/no-match.pref", "Package: missing-panel\nPin: origin archive.regolith-desktop.com\nPin-Priority: 700\n");
+        for name in [
+            "invalid.conf",
+            "bad+name.pref",
+            "backup.pref~",
+            "pin.pref.disabled",
+        ] {
+            tree.file(
+                &format!("/etc/apt/preferences.d/{name}"),
+                "Package: *\nPin: version *\nPin-Priority: 0\n",
+            );
+        }
+        let report = check(&tree);
+        assert!(findings(&report, "APT-012").is_empty());
+        assert!(findings(&report, "APT-013").is_empty());
+        let rows = findings(&report, "APT-014");
+        assert_eq!(rows.len(), 4, "{rows:?}");
+        for (path, note, severity) in [
+            (APT_CONF, "bad-default-release questing", "error"),
+            (
+                "/etc/apt/preferences.d/bad+name.pref",
+                "ignored-file",
+                "warning",
+            ),
+            (
+                "/etc/apt/preferences.d/invalid.conf",
+                "ignored-file",
+                "warning",
+            ),
+            (
+                "/etc/apt/preferences.d/no-match.pref",
+                "no-match",
+                "warning",
+            ),
+        ] {
+            let row = rows
+                .iter()
+                .find(|row| row["evidence"][0]["path"] == path)
+                .unwrap();
+            assert_eq!(row["severity"], severity);
+            assert_eq!(row["evidence"][0]["note"], note);
+        }
+        tree.file(APT_CONF, "APT::Default-Release \"now\";\n");
+        for name in ["invalid.conf", "bad+name.pref", "no-match.pref"] {
+            std::fs::remove_file(tree.path(&format!("/etc/apt/preferences.d/{name}"))).unwrap();
+        }
+        let report = check(&tree);
+        assert_eq!(findings(&report, "APT-012").len(), 1);
+        assert_eq!(findings(&report, "APT-013").len(), 1);
+        assert!(findings(&report, "APT-014").is_empty());
+    }
+
+    #[test]
+    fn apt_unoffered_builds_are_ordered_and_leave_mixed_and_obsolete_builds_to_pkg() {
+        let tree = root(&[
+            ("regolith-session-sway", "1-1regolith-resolute"),
+            ("i3-gaps-wm", "1-1regolith"),
+            ("regolith-desktop", "1-1regolith-resolute"),
+            ("ilia", "1-1regolith-noble"),
+            ("trawld", "1-1regolith-resolute"),
+            ("regolith-powerd", "1-1regolith-resolute"),
+        ]);
+        let regolith = "Package: another-package\nVersion: 1\n";
+        tree.file(&list_path(REGOLITH, "resolute", "v3.5", "amd64"), regolith);
+        assert!(findings(&check(&tree), "APT-015").is_empty());
+        lists(&tree, regolith, "Package: regolith-powerd\nVersion: 2\n");
+        let report = check(&tree);
+        let rows = findings(&report, "APT-015");
+        assert_eq!(
+            notes(&rows),
+            [
+                "session-not-offered regolith-desktop 1-1regolith-resolute",
+                "session-not-offered regolith-session-sway 1-1regolith-resolute",
+                "not-offered trawld 1-1regolith-resolute",
+            ]
+        );
+        for (row, severity) in rows.iter().zip(["warning", "warning", "info"]) {
+            assert_eq!(row["severity"], severity);
+            assert_eq!(row["evidence"][0]["path"], STATUS);
+        }
+        let mixed = findings(&report, "PKG-001");
+        assert_eq!(mixed.len(), 1, "{mixed:?}");
+        assert_eq!(mixed[0]["evidence"][0]["package"], "ilia");
+        let obsolete = findings(&report, "PKG-010");
+        assert_eq!(obsolete.len(), 1, "{obsolete:?}");
+        assert_eq!(obsolete[0]["evidence"][0]["path"], STATUS);
+        assert_eq!(obsolete[0]["evidence"][0]["line"], 11);
+        assert!(
+            obsolete[0]["message"]
+                .as_str()
+                .unwrap()
+                .starts_with("i3-gaps-wm is a package from an old Regolith release")
+        );
+    }
+}
+
 fn tuples(json: &serde_json::Value) -> Vec<(String, String, String, u64)> {
     json["findings"]
         .as_array()
@@ -1173,6 +1543,7 @@ fn link_loops_fail_only_the_checks_that_need_the_file() {
             "APT-005",
             "APT-009",
             "APT-011",
+            "APT-015",
             "AUD-001",
             "AUD-002",
             "AUD-003",
@@ -1266,7 +1637,7 @@ fn link_loops_fail_only_the_checks_that_need_the_file() {
         ]
     );
     let checks = json["checks"].as_array().unwrap();
-    assert_eq!(checks.len(), 267);
+    assert_eq!(checks.len(), 271);
     for id in ["CAP-005", "CAP-006", "CAP-007", "CAP-008"] {
         assert!(checks.iter().any(|check| check == id), "{id}");
     }

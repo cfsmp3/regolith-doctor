@@ -198,6 +198,23 @@ pub fn is_regolith(package: &dpkg::Package) -> bool {
         || tables::obsolete(&package.name).is_some()
 }
 
+/// Names PKG-001 or PKG-010 take precedence on for the given package state.
+pub(crate) fn reported_builds<'a>(
+    packages: &'a [dpkg::Package],
+    expected: Option<&str>,
+) -> BTreeSet<&'a str> {
+    let current = expected.is_some_and(|expected| mixed::has_current(packages, expected));
+    packages
+        .iter()
+        .filter(|package| {
+            tables::obsolete(&package.name).is_some()
+                || expected
+                    .is_some_and(|expected| mixed::classify(package, expected, current).is_some())
+        })
+        .map(|package| package.name.as_str())
+        .collect()
+}
+
 /// Whether an rpm package is a Regolith package: the Regolith COPR built
 /// it, by its vendor, the rule of the rpm counterparts of the checks.
 pub fn is_regolith_rpm(package: &RpmPackage) -> bool {
