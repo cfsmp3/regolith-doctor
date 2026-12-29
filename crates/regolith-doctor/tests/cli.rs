@@ -213,6 +213,10 @@ fn clean_system_exits_zero_with_an_empty_report() {
             "EXIT-003",
             "EXIT-004",
             "EXIT-005",
+            "FLAT-001",
+            "FLAT-002",
+            "FLAT-003",
+            "FLAT-004",
             "GPU-001",
             "GPU-002",
             "GPU-003",
@@ -439,7 +443,7 @@ fn text_output_names_the_check_and_the_file() {
     assert!(text.contains("ENV-001 error [i3, sway]:"), "{text}");
     assert!(text.contains("at /proc/sys/kernel/arch"), "{text}");
     assert!(
-        text.contains("259 checks run: 1 error, 0 warnings, 0 info"),
+        text.contains("263 checks run: 1 error, 0 warnings, 0 info"),
         "{text}"
     );
 }
@@ -496,7 +500,8 @@ fn apt_checks_can_be_selected_by_id_and_session() {
     // All four MEDIA checks and LNCH-010 through LNCH-013 run in both sessions.
     // CFG-025 through CFG-028 run in both sessions.
     // A11Y adds three checks in i3 and five in sway.
-    for (session, count) in [("i3", 216), ("sway", 243)] {
+    // FLAT-001 through FLAT-004 run in both sessions.
+    for (session, count) in [("i3", 220), ("sway", 247)] {
         let out = doctor(&["--json", "check", "--root", root, "--session", session]);
         let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
         assert_eq!(json["checks"].as_array().unwrap().len(), count, "{session}");
@@ -598,6 +603,49 @@ fn monitor_split_checks_are_documented_and_selectable_by_session() {
             );
             assert_eq!(report["findings"], serde_json::json!([]));
         }
+    }
+}
+
+#[test]
+fn flatpak_checks_are_documented_and_selectable_by_session() {
+    let root = doctor_core::testutil::TempTree::new();
+    root.file(
+        "/usr/share/xsessions/regolith-x11.desktop",
+        "[Desktop Entry]\nName=Regolith on X11\n",
+    )
+    .file(
+        "/usr/share/wayland-sessions/regolith-wayland.desktop",
+        "[Desktop Entry]\nName=Regolith on Wayland\n",
+    )
+    .dir("/home/user");
+    let ids = ["FLAT-001", "FLAT-002", "FLAT-003", "FLAT-004"];
+    for id in ids {
+        let out = doctor(&["explain", id]);
+        assert_eq!(out.status.code(), Some(0), "{id}: {out:?}");
+        let page = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../docs/checks")
+            .join(format!("{id}.md"));
+        assert_eq!(out.stdout, std::fs::read(page).unwrap(), "{id}");
+    }
+    for session in [None, Some("i3"), Some("sway")] {
+        let mut args = vec![
+            "--json",
+            "check",
+            "--root",
+            root.root().to_str().unwrap(),
+            "--home",
+            "/home/user",
+            "--area",
+            "flat",
+        ];
+        if let Some(session) = session {
+            args.extend(["--session", session]);
+        }
+        let out = doctor(&args);
+        assert_eq!(out.status.code(), Some(0), "{session:?}: {out:?}");
+        let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(report["checks"], serde_json::json!(ids), "{session:?}");
+        assert_eq!(report["findings"], serde_json::json!([]), "{session:?}");
     }
 }
 
@@ -1135,6 +1183,10 @@ fn link_loops_fail_only_the_checks_that_need_the_file() {
             "COMP-001",
             "COMP-002",
             "COMP-003",
+            "FLAT-001",
+            "FLAT-002",
+            "FLAT-003",
+            "FLAT-004",
             "GPU-001",
             "GPU-002",
             "GPU-003",
@@ -1210,7 +1262,7 @@ fn link_loops_fail_only_the_checks_that_need_the_file() {
         ]
     );
     let checks = json["checks"].as_array().unwrap();
-    assert_eq!(checks.len(), 259);
+    assert_eq!(checks.len(), 263);
     for id in ["CAP-005", "CAP-006", "CAP-007", "CAP-008"] {
         assert!(checks.iter().any(|check| check == id), "{id}");
     }

@@ -15,7 +15,7 @@ use super::{
 };
 
 /// GTK themes built into GTK 3.
-const BUILT_IN: &[&str] = &["Adwaita", "HighContrast", "HighContrastInverse"];
+pub(crate) const BUILT_IN: &[&str] = &["Adwaita", "HighContrast", "HighContrastInverse"];
 
 /// The kinds of theme a key names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -83,6 +83,26 @@ impl<'a> Themes<'a> {
             Kind::Icon => self.any_file(&self.icon_dirs, &format!("{name}/index.theme")),
             Kind::Cursor => self.cursor(name, &mut BTreeSet::new()),
         }
+    }
+
+    /// The theme's directory in each search directory of its kind that
+    /// has one, in search order.
+    pub(crate) fn theme_dirs(&self, kind: Kind, name: &str) -> Result<Vec<String>, CheckError> {
+        if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\0']) {
+            return Ok(Vec::new());
+        }
+        let dirs = match kind {
+            Kind::Gtk => &self.gtk_dirs,
+            Kind::Icon | Kind::Cursor => &self.icon_dirs,
+        };
+        let mut out = Vec::new();
+        for dir in dirs {
+            let path = format!("{dir}/{name}");
+            if self.fs.kind(&path)? == FileKind::Dir {
+                out.push(path);
+            }
+        }
+        Ok(out)
     }
 
     fn any_file(&self, dirs: &[String], rel: &str) -> Result<bool, CheckError> {
@@ -290,6 +310,34 @@ pub(crate) fn evaluate_dark(world: &mut World<'_>) -> Result<Vec<Proposal>, Chec
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn theme_directories_follow_search_order_and_require_a_single_component() {
+        let tree = doctor_core::testutil::TempTree::new();
+        tree.dir("/home/user/.themes/Garden")
+            .dir("/usr/share/themes/Garden")
+            .dir("/home/user/.icons/Garden")
+            .file("/usr/local/share/icons/Garden", "a file")
+            .dir("/usr/share/icons/Garden");
+        let fs = RootFs::new(tree.root()).unwrap();
+        let themes = Themes::new(&fs, Some("/home/user"));
+        for name in ["", ".", "..", "nested/Garden", "Garden\0"] {
+            assert!(
+                themes.theme_dirs(Kind::Gtk, name).unwrap().is_empty(),
+                "{name:?}"
+            );
+        }
+        assert_eq!(
+            themes.theme_dirs(Kind::Gtk, "Garden").unwrap(),
+            ["/home/user/.themes/Garden", "/usr/share/themes/Garden"]
+        );
+        for kind in [Kind::Icon, Kind::Cursor] {
+            assert_eq!(
+                themes.theme_dirs(kind, "Garden").unwrap(),
+                ["/home/user/.icons/Garden", "/usr/share/icons/Garden"]
+            );
+        }
+    }
 
     #[test]
     fn dark_names_and_inherits() {

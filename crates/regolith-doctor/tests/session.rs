@@ -21,6 +21,8 @@ mod capture;
 mod default_apps;
 #[path = "session/end_session.rs"]
 mod end_session;
+#[path = "session/flatpak.rs"]
+mod flatpak;
 #[path = "session/gestures.rs"]
 mod gestures;
 #[path = "session/input.rs"]

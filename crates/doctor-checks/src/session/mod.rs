@@ -20,6 +20,7 @@ pub(crate) mod duplicate_autostart;
 mod env_vars;
 #[cfg(test)]
 pub(crate) mod fixture;
+mod flatpak;
 mod gestures;
 mod glx;
 mod gpu;
@@ -282,6 +283,18 @@ session_checks! {
     SecondXsettings = Xwl 3, BOTH, Auto, "A second XSETTINGS manager starts", xwayland::managers, modern: true, gate: xwayland::has_installed_session, fixes: xwayland::manager_fixes;
     /// XWL-004: application resources unreachable from XWayland.
     XwaylandResources = Xwl 4, SWAY, ReportOnly, "X11 applications in sway miss application resources", xwayland::resources, gate: xwayland::has_installed_session;
+    /// FLAT-001: a Flatpak application a session starts is not installed
+    /// where the start looks. See `docs/checks/FLAT-001.md`.
+    FlatpakStarts = Flat 1, BOTH, ReportOnly, "A Flatpak application the session starts is not installed where it looks", flatpak::starts;
+    /// FLAT-002: a Flatpak application cannot open a window. See
+    /// `docs/checks/FLAT-002.md`.
+    FlatpakDisplay = Flat 2, BOTH, ReportOnly, "A Flatpak application cannot open a window in the session", flatpak::display;
+    /// FLAT-003: the session's themes do not reach the sandbox. See
+    /// `docs/checks/FLAT-003.md`.
+    FlatpakLook = Flat 3, BOTH, ReportOnly, "The session's theme is not visible inside a Flatpak sandbox", flatpak::look;
+    /// FLAT-004: where Flatpak applications keep their secrets. See
+    /// `docs/checks/FLAT-004.md`.
+    FlatpakSecrets = Flat 4, BOTH, ReportOnly, "Flatpak applications have no secret store, or a different one than the host", flatpak::secrets;
 }
 
 /// The model of every session that exists, read once per check run.
@@ -565,6 +578,10 @@ mod tests {
                 "XWL-002",
                 "XWL-003",
                 "XWL-004",
+                "FLAT-001",
+                "FLAT-002",
+                "FLAT-003",
+                "FLAT-004",
                 "XWL-005",
                 "XWL-006",
                 "XWL-007",
