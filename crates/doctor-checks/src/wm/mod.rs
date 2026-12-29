@@ -35,6 +35,7 @@ mod names;
 pub(crate) mod outputs;
 mod rules;
 mod sway_build;
+pub(crate) use sway_build::arguments as statement_arguments;
 pub(crate) mod workspaces;
 
 use std::path::Path;
@@ -287,10 +288,12 @@ pub(crate) enum SwayCapability {
     Mirror,
     ClickedWindow,
     XwaylandKeyboardGrab,
+    /// `output <name> split …` (patch 50): the refusal of `output * split`.
+    Split,
 }
 
 /// The source and exact bytes each capability leaves in an installed build.
-const SWAY_MARKERS: [(&str, &[u8]); 7] = [
+const SWAY_MARKERS: [(&str, &[u8]); 8] = [
     (SWAY_BINARY, b"contains the key none, nothing to do"),
     (SWAY_BINARY, b"tiling_drag swap_modifier"),
     (SWAY_BINARY, b"Setting locked modifiers of %s to 0x%x"),
@@ -298,6 +301,7 @@ const SWAY_MARKERS: [(&str, &[u8]); 7] = [
     (SWAY_BINARY, b"Invalid mirror source '%s'."),
     (SWAY_MANUAL, b"as if their command started with criteria"),
     (SWAY_BINARY, b"zwp_xwayland_keyboard_grab_manager_v1"),
+    (SWAY_BINARY, b"Cannot split all outputs."),
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -309,7 +313,9 @@ pub(crate) enum Marker {
 }
 
 impl Marker {
-    fn absence(self) -> Option<Evidence> {
+    /// The build evidence of a missing capability: the binary with its
+    /// note; `None` when the capability is there or cannot be told.
+    pub(crate) fn absence(self) -> Option<Evidence> {
         match self {
             Self::Missing(path) => Some(
                 Evidence::file(path)

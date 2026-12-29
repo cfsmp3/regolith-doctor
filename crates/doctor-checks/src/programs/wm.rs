@@ -11,6 +11,7 @@ use doctor_core::wm::validate::{self as wmv, Kind, Message, Status, Validation};
 use doctor_core::{Check, CheckId, Context, Evidence, Finding, FixClass, Session};
 
 use super::WmRejects;
+use crate::display::SplitRefused;
 use crate::wm::{DuplicateBinding, Leftovers, NeedsSwayPatch, NeverRead, UndefinedVariable};
 
 /// Validates `sessions`, i3 first, as the user: each installed session's
@@ -19,7 +20,8 @@ use crate::wm::{DuplicateBinding, Leftovers, NeedsSwayPatch, NeverRead, Undefine
 /// reported by CFG-001, CFG-004, CFG-007 or CFG-014 when that check has a
 /// finding for the same session whose first evidence is the message's file
 /// and line (the file alone for directories and unreadable files).
-/// CFG-024 owns its sway parse errors at the judged file and line.
+/// CFG-024 owns its sway parse errors at the judged file and line, and
+/// DISP-018 the parse errors of the split, mirror and part lines it judges.
 pub fn validate(cx: &Context, sessions: &[Session]) -> Result<Vec<Validation>, RunError> {
     let home = cx.home.as_deref().and_then(Path::to_str);
     let world = World::read(&cx.fs, home);
@@ -53,12 +55,13 @@ fn mark(cx: &Context, results: &mut [Validation]) {
 
 /// The findings of the static checks a message can coincide with.
 fn static_findings(cx: &Context) -> Vec<Finding> {
-    let checks: [&dyn Check; 5] = [
+    let checks: [&dyn Check; 6] = [
         &DuplicateBinding,
         &NeverRead,
         &UndefinedVariable,
         &Leftovers,
         &NeedsSwayPatch,
+        &SplitRefused,
     ];
     checks
         .iter()
@@ -84,6 +87,12 @@ fn reported_by(statics: &[Finding], session: Session, message: &Message) -> Opti
                 }
                 // CFG-024 names its kind before the judged line.
                 f.evidence.get(1)
+            } else if f.id == SplitRefused::ID {
+                if message.kind != Kind::ParseError {
+                    return false;
+                }
+                // DISP-018's first evidence is the judged line with its kind.
+                f.evidence.first()
             } else {
                 f.evidence.first()
             };
@@ -544,5 +553,40 @@ Version: 1
         assert_eq!(findings.len(), 2);
         assert_eq!(findings[0].finding.evidence[0].line, Some(2));
         assert_eq!(findings[1].finding.evidence[0].line, Some(3));
+    }
+
+    #[test]
+    fn disp_018_owns_the_parse_errors_of_the_split_lines_it_judges() {
+        let t = tree("", "");
+        let path = "/home/u/.config/regolith3/sway/config";
+        t.file("/usr/bin/sway", "Cannot split all outputs.")
+            .file(
+                "/usr/share/wayland-sessions/regolith-wayland.desktop",
+                "[Desktop Entry]\nName=Regolith on Wayland\n",
+            )
+            .file(
+                path,
+                "output * split Tile 100x100+0+0\noutput DP-2 split Tile 100x100+0+0\n",
+            );
+        let mut cx = Context::new(RootFs::new(t.root()).unwrap());
+        cx.home = Some("/home/u".into());
+        let mut results = vec![validation(
+            Session::Sway,
+            Status::Checked,
+            vec![
+                message(
+                    Kind::ParseError,
+                    Some(path),
+                    Some(1),
+                    "Cannot split all outputs.",
+                ),
+                message(Kind::Duplicate, Some(path), Some(1), "not a parse error"),
+                message(Kind::ParseError, Some(path), Some(2), "accepted line"),
+            ],
+        )];
+        mark(&cx, &mut results);
+        assert_eq!(results[0].messages[0].reported_by, Some(SplitRefused::ID));
+        assert_eq!(results[0].messages[1].reported_by, None);
+        assert_eq!(results[0].messages[2].reported_by, None);
     }
 }

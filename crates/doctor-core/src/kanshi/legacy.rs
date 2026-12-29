@@ -457,6 +457,8 @@ impl Reader<'_> {
                 criterion: lossy(&criterion),
                 flexible: false,
                 settings: output.settings,
+                mode: output.mode,
+                transform: output.transform,
             },
             output.scales,
         ))
@@ -573,8 +575,11 @@ fn legacy_output_words(lexer: &mut Lexer<'_>, gate: Gate<'_>) -> Result<(Vec<u8>
             return Err(format!("invalid {} '{}'", lossy(&name), lossy(&word)));
         }
         output.settings.push(setting);
-        if setting == Setting::Scale {
-            output.scales.push(lossy(&word));
+        match setting {
+            Setting::Scale => output.scales.push(lossy(&word)),
+            Setting::Mode => output.mode = Some(lossy(&word)),
+            Setting::Transform => output.transform = Some(lossy(&word)),
+            _ => {}
         }
     }
 }

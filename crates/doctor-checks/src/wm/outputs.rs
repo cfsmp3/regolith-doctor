@@ -319,6 +319,15 @@ impl XLog {
 /// sway's outputs as the kernel lists them: each `card<k>-<name>` entry of
 /// `/sys/class/drm`, without its `card<k>-`.
 fn connectors(fs: &RootFs) -> Vec<String> {
+    connector_entries(fs)
+        .into_iter()
+        .map(|(_, name)| name)
+        .collect()
+}
+
+/// The `card<k>-<name>` entries of `/sys/class/drm`, each as its path and
+/// the connector name without `card<k>-`.
+pub(crate) fn connector_entries(fs: &RootFs) -> Vec<(String, String)> {
     fs.read_dir(DRM)
         .unwrap_or_default()
         .into_iter()
@@ -326,7 +335,7 @@ fn connectors(fs: &RootFs) -> Vec<String> {
             let rest = entry.strip_prefix("card")?;
             let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
             let name = rest[digits..].strip_prefix('-')?;
-            (digits > 0 && !name.is_empty()).then(|| name.to_owned())
+            (digits > 0 && !name.is_empty()).then(|| (format!("{DRM}/{entry}"), name.to_owned()))
         })
         .collect()
 }
@@ -417,23 +426,23 @@ pub(super) fn command_outputs(command: &str, wm: Wm) -> Option<Vec<String>> {
 }
 
 /// A line of a home file that holds output words.
-struct OutputLine {
+pub(crate) struct OutputLine {
     /// The file's path.
-    path: String,
+    pub(crate) path: String,
     /// The line's number in it.
-    number: u32,
+    pub(crate) number: u32,
     /// The output words, in order.
-    words: Vec<String>,
+    pub(crate) words: Vec<String>,
 }
 
 impl OutputLine {
-    fn here(&self) -> String {
+    pub(crate) fn here(&self) -> String {
         format!("{}:{}", self.path, self.number)
     }
 
     /// The words that may name an output: not a direction, position or
     /// wildcard, and not `primary` or `nonprimary`. Each once, in order.
-    fn names(&self) -> Vec<&str> {
+    pub(crate) fn names(&self) -> Vec<&str> {
         let mut out: Vec<&str> = Vec::new();
         for word in &self.words {
             let special = NOT_NAMES
@@ -452,14 +461,45 @@ impl OutputLine {
     }
 
     /// The line as evidence, its note the kind.
-    fn evidence(&self, kind: &str) -> Evidence {
+    pub(crate) fn evidence(&self, kind: &str) -> Evidence {
         at(&self.path, Some(self.number), kind)
     }
 }
 
+/// The `output` lines inside the `bar { }` blocks of the session's home
+/// files, in reading order, each with its words read as the session reads
+/// a directive's words (a bar may hold several `output` lines).
+pub(crate) fn bar_output_lines(config: &Config) -> Vec<OutputLine> {
+    let wm = Wm::of(config.session);
+    config
+        .statements
+        .iter()
+        .filter(|s| s.in_block && !s.opens && s.keyword == "output")
+        .filter(|s| is_home(config, &config.files[s.file]))
+        .filter(|s| {
+            s.block_header
+                .and_then(|header| config.statements.get(header))
+                .is_some_and(|header| header.keyword == "bar")
+        })
+        .map(|s| {
+            let rest = first_word(&s.text).1;
+            let words = match wm {
+                Wm::I3 => i3_words(rest),
+                Wm::Sway => sway_words(rest),
+            };
+            let origin = config.origin(s.file, s.line);
+            OutputLine {
+                path: origin.path,
+                number: origin.line,
+                words,
+            }
+        })
+        .collect()
+}
+
 /// The lines of the session's home files that hold output words, in
 /// reading order.
-fn output_lines(config: &Config) -> Vec<OutputLine> {
+pub(crate) fn output_lines(config: &Config) -> Vec<OutputLine> {
     let wm = Wm::of(config.session);
     let mut found: Vec<(usize, usize, Vec<String>)> = Vec::new();
     for statement in &config.statements {
@@ -559,6 +599,11 @@ pub(crate) fn foreign_names(desktop: &mut Desktop<'_>) -> Result<Vec<Proposal>, 
         if lines.is_empty() {
             continue;
         }
+        // A word naming one of the session's own areas (an X11 area of i3,
+        // a split part of sway) is the user's own name, never judged.
+        let areas =
+            crate::display::split::own_area_names(&cx.fs, desktop.home(), &config, session)?;
+        let own = |word: &&str| areas.iter().any(|area| area.eq_ignore_ascii_case(word));
         let log = log
             .get_or_insert_with(|| XLog::read(&cx.fs, desktop.home()))
             .as_ref();
@@ -566,7 +611,7 @@ pub(crate) fn foreign_names(desktop: &mut Desktop<'_>) -> Result<Vec<Proposal>, 
             Session::Sway => {
                 let drm = connectors(&cx.fs);
                 for line in &lines {
-                    let names = line.names();
+                    let names: Vec<&str> = line.names().into_iter().filter(|w| !own(w)).collect();
                     let foreign: Vec<(&str, Scheme)> = names
                         .iter()
                         .filter(|w| !sway_shaped(w))
@@ -601,7 +646,7 @@ pub(crate) fn foreign_names(desktop: &mut Desktop<'_>) -> Result<Vec<Proposal>, 
                     let missing: Vec<&str> = line
                         .names()
                         .into_iter()
-                        .filter(|w| sway_shaped(w) && !log.lists(w))
+                        .filter(|w| !own(w) && sway_shaped(w) && !log.lists(w))
                         .collect();
                     if missing.is_empty() || reported.has(session, line) {
                         continue;
@@ -1167,6 +1212,37 @@ mod tests {
             assert_eq!(got[1].1, format!("{COMMON}:1 x11-name"));
             // The first word looks like Intel. Prefer the driver in the log.
             assert!(got[1].2.contains("modesetting") && !got[1].2.contains("intel"));
+        }
+
+        #[test]
+        fn same_session_areas_are_valid_even_when_their_names_look_foreign() {
+            let t = tree();
+            let i3 = "/home/user/.config/regolith3/i3/config.d/57_docking";
+            t.file(
+                "/home/user/.local/share/xorg/Xorg.0.log",
+                "[  1.0] (II) modeset(4): Output HDMI-2 connected\n",
+            )
+            .file(i3, "workspace Desk output hdmi-a-1\n")
+            .file(SWAY, "workspace Desk output hdmi-1\n");
+            let got = found(&t, &ForeignOutputNames);
+            assert_eq!(got.len(), 2, "{got:?}");
+            assert_eq!(got[0].1, format!("{i3}:1 wayland-name"));
+            assert_eq!(got[1].1, format!("{SWAY}:1 x11-name"));
+
+            t.file(
+                "/home/user/.xprofile",
+                "xrandr --setmonitor HDMI-A-1 auto HDMI-2\n",
+            )
+            .file(
+                SWAY,
+                "output HDMI-A-1 split HDMI-1 100x100+0+0\nworkspace Desk output hdmi-1\n",
+            );
+            assert!(found(&t, &ForeignOutputNames).is_empty());
+            t.file(
+                SWAY,
+                "output HDMI-A-1 split HDMI-1 bad\nworkspace Desk output hdmi-1\n",
+            );
+            assert!(found(&t, &ForeignOutputNames).is_empty());
         }
 
         #[test]

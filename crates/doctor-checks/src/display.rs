@@ -42,10 +42,17 @@
 //! workspace and output lines, are registered here and judged in
 //! [`crate::wm::outputs`] and [`crate::wm::memory`]; all four are
 //! report-only.
+//!
+//! DISP-017 to DISP-020 ([`split`]) judge how each session divides one
+//! monitor into areas: the i3 session's `xrandr --setmonitor` areas
+//! against the sway session's `output … split` parts, the split lines
+//! sway refuses or never applies, and the tools that cannot see the parts.
+//! All four are report-only.
 
 pub(crate) mod commands;
 pub(crate) mod layouts;
 pub(crate) mod monitors;
+pub(crate) mod split;
 
 use doctor_core::dpkg::filter::has_wildcard;
 use doctor_core::fix::{Edit, FileEdit, Proposal, Repair};
@@ -100,6 +107,18 @@ desktop_checks! {
     /// DISP-016: two assignment lines for one workspace. See
     /// `docs/checks/DISP-016.md`.
     RepeatedAssignments = Disp 16, ReportOnly, BOTH, files: false, commands: false, "Two workspace-to-output lines for one workspace", crate::wm::outputs::repeated_assignments;
+    /// DISP-017: a monitor divided in one session only, or under settings
+    /// that defeat the division. See `docs/checks/DISP-017.md`.
+    DivisionParity = Disp 17, ReportOnly, BOTH, files: false, commands: false, "A monitor is divided in one session only, or the division is defeated", split::parity;
+    /// DISP-018: `output … split` lines the installed sway refuses. See
+    /// `docs/checks/DISP-018.md`.
+    SplitRefused = Disp 18, ReportOnly, SWAY, files: false, commands: false, "Output split lines the installed sway refuses", split::refused;
+    /// DISP-019: a split sway accepts that never takes effect. See
+    /// `docs/checks/DISP-019.md`.
+    SplitDormant = Disp 19, ReportOnly, SWAY, files: false, commands: false, "An accepted output split never takes effect", split::dormant;
+    /// DISP-020: display tools and commands that cannot see split parts.
+    /// See `docs/checks/DISP-020.md`.
+    SplitClients = Disp 20, ReportOnly, SWAY, files: false, commands: false, "Display tools and commands cannot see the parts of a split output", split::clients;
 }
 
 /// The installed kanshi, as the package database records it.

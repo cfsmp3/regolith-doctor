@@ -453,6 +453,61 @@ fn sway_parameters(words: &[String], found: &mut Vec<Parameter>) {
     parse_sway_parameters(words, found, false, |_| {});
 }
 
+/// The subcommands of the words after `output NAME` (or of a line of its
+/// block), as the parameter readers step through them: for each, its
+/// index in `words` and how many of the following words it takes (which
+/// may run past the end). A word no reader knows takes none, so the next
+/// word is read as a subcommand again.
+pub(crate) fn sway_subcommands<S: AsRef<str>>(words: &[S], monitor: bool) -> Vec<(usize, usize)> {
+    let mut steps = Vec::new();
+    let mut i = 0;
+    while i < words.len() {
+        let word = words[i].as_ref().to_ascii_lowercase();
+        let rest = &words[i + 1..];
+        let at = |k: usize| rest.get(k).map(AsRef::as_ref);
+        let taken = match word.as_str() {
+            "color_profile" if monitor => 1 + usize::from(at(0) == Some("icc")),
+            "mode" | "resolution" | "res" => {
+                let custom = usize::from(at(0) == Some("--custom"));
+                match at(custom) {
+                    Some(size) if size.contains('x') => custom + 1,
+                    Some(_) => custom + 2,
+                    None => custom,
+                }
+            }
+            "position" | "pos" => {
+                if at(0).is_some_and(|w| w.contains(',')) {
+                    1
+                } else {
+                    2
+                }
+            }
+            "transform" => 1 + usize::from(matches!(at(1), Some("clockwise" | "anticlockwise"))),
+            "enable" | "disable" => 0,
+            "bg" | "background" => match at(1) {
+                Some("solid_color") => 2,
+                _ => 2 + usize::from(at(2).is_some_and(|w| w.starts_with('#'))),
+            },
+            "scale" | "adaptive_sync" | "scale_filter" | "subpixel" | "dpms" | "power"
+            | "max_render_time" | "render_bit_depth" | "allow_tearing" | "hdr" => 1,
+            _ => 0,
+        };
+        steps.push((i, taken));
+        i += 1 + taken;
+    }
+    steps
+}
+
+/// The index of the `split` subcommand among the words after
+/// `output NAME`, when the statement has one; the words after it are the
+/// split's.
+pub(crate) fn split_index<S: AsRef<str>>(words: &[S]) -> Option<usize> {
+    sway_subcommands(words, false)
+        .into_iter()
+        .map(|(i, _)| i)
+        .find(|&i| words[i].as_ref().eq_ignore_ascii_case("split"))
+}
+
 fn parse_sway_parameters(
     words: &[String],
     found: &mut Vec<Parameter>,
@@ -464,63 +519,22 @@ fn parse_sway_parameters(
             found.push(parameter);
         }
     };
-    let mut i = 0;
-    while i < words.len() {
-        let word = words[i].to_ascii_lowercase();
-        let rest = &words[i + 1..];
-        let taken = match word.as_str() {
-            "color_profile" if monitor => {
-                add(Parameter::ColorProfile);
-                1 + usize::from(rest.first().is_some_and(|w| w == "icc"))
-            }
-            "mode" | "resolution" | "res" => {
-                add(Parameter::Mode);
-                let custom = usize::from(rest.first().is_some_and(|w| w == "--custom"));
-                match rest.get(custom) {
-                    Some(size) if size.contains('x') => custom + 1,
-                    Some(_) => custom + 2,
-                    None => custom,
-                }
-            }
-            "position" | "pos" => {
-                add(Parameter::Position);
-                if rest.first().is_some_and(|w| w.contains(',')) {
-                    1
-                } else {
-                    2
-                }
-            }
+    for (i, _) in sway_subcommands(words, monitor) {
+        match words[i].to_ascii_lowercase().as_str() {
+            "color_profile" if monitor => add(Parameter::ColorProfile),
+            "mode" | "resolution" | "res" => add(Parameter::Mode),
+            "position" | "pos" => add(Parameter::Position),
             "scale" => {
                 add(Parameter::Scale);
-                if let Some(value) = rest.first() {
+                if let Some(value) = words.get(i + 1) {
                     scale(value);
                 }
-                1
             }
-            "transform" => {
-                add(Parameter::Transform);
-                1 + usize::from(
-                    rest.get(1)
-                        .is_some_and(|w| w == "clockwise" || w == "anticlockwise"),
-                )
-            }
-            "adaptive_sync" => {
-                add(Parameter::AdaptiveSync);
-                1
-            }
-            "enable" | "disable" => {
-                add(Parameter::OnOff);
-                0
-            }
-            "bg" | "background" => match rest.get(1).map(String::as_str) {
-                Some("solid_color") => 2,
-                _ => 2 + usize::from(rest.get(2).is_some_and(|w| w.starts_with('#'))),
-            },
-            "scale_filter" | "subpixel" | "dpms" | "power" | "max_render_time"
-            | "render_bit_depth" | "allow_tearing" | "hdr" => 1,
-            _ => 0,
-        };
-        i += 1 + taken;
+            "transform" => add(Parameter::Transform),
+            "adaptive_sync" => add(Parameter::AdaptiveSync),
+            "enable" | "disable" => add(Parameter::OnOff),
+            _ => {}
+        }
     }
 }
 
@@ -615,26 +629,52 @@ fn hook_in_place(world: &World, fs: &RootFs, config: &Config) -> bool {
     selection.in_force.iter().any(|f| f.path == RELOAD_HOOK)
 }
 
-/// DISP-010: user sway output lines kanshi writes over.
-pub(super) fn overridden(desktop: &mut Desktop<'_>) -> Result<Vec<Proposal>, CheckError> {
+/// The kanshi profile outputs DISP-010 holds against the sway
+/// configuration, with that configuration.
+pub(crate) struct Candidates {
+    /// The sway session's configuration.
+    pub config: Config,
+    /// The profile outputs that count, in reading order, each with its
+    /// criterion (`$alias` resolved).
+    pub outputs: Vec<(String, ProfileOutput)>,
+}
+
+impl Candidates {
+    /// The candidates whose criterion is exactly `name` and which set the
+    /// output's mode, as DISP-010 reads what a profile output sets.
+    pub(crate) fn setting_mode<'c>(&'c self, name: &str) -> Vec<&'c ProfileOutput> {
+        self.outputs
+            .iter()
+            .filter(|(criterion, output)| {
+                criterion == name && sets(output).contains(&Parameter::Mode)
+            })
+            .map(|(_, output)| output)
+            .collect()
+    }
+}
+
+/// DISP-010's view of the session's kanshi: its run gate (DISP-001's
+/// gate, Regolith's kanshi unit a real unit file, the shipped reload hook
+/// in force, a configuration the installed kanshi accepts), then the
+/// fixed entries of profiles nothing shadows whose criterion is neither
+/// the standalone `*` nor glob-bearing nor a global output's name.
+/// `None` when the gate is not met.
+pub(crate) fn kanshi_candidates(desktop: &Desktop<'_>) -> Result<Option<Candidates>, CheckError> {
     let Some(setup) = gated(desktop)? else {
-        return Ok(Vec::new());
+        return Ok(None);
     };
     let fs = &desktop.cx.fs;
     let world = World::read(fs, Some(&setup.home));
     let config = world.config(fs, Session::Sway);
     if !hook_in_place(&world, fs, &config) {
-        return Ok(Vec::new());
+        return Ok(None);
     }
     let Some((kanshi, level)) = accepted(desktop, &setup)? else {
-        return Ok(Vec::new());
+        return Ok(None);
     };
     let analysis = Analysis::new(&kanshi, level);
     let rules = analysis.rules;
-    // The profile outputs that count, in reading order: fixed entries of
-    // profiles nothing shadows, whose criterion is neither the
-    // standalone `*` nor glob-bearing, and no global output names.
-    let mut candidates: Vec<(String, &ProfileOutput)> = Vec::new();
+    let mut outputs: Vec<(String, ProfileOutput)> = Vec::new();
     for (index, profile) in analysis.kanshi.profiles.iter().enumerate() {
         if analysis.shadowed_by[index].is_some() {
             continue;
@@ -652,9 +692,21 @@ pub(super) fn overridden(desktop: &mut Desktop<'_>) -> Result<Vec<Proposal>, Che
             {
                 continue;
             }
-            candidates.push((criterion.clone(), output));
+            outputs.push((criterion.clone(), output.clone()));
         }
     }
+    Ok(Some(Candidates { config, outputs }))
+}
+
+/// DISP-010: user sway output lines kanshi writes over.
+pub(super) fn overridden(desktop: &mut Desktop<'_>) -> Result<Vec<Proposal>, CheckError> {
+    let Some(Candidates {
+        config,
+        outputs: candidates,
+    }) = kanshi_candidates(desktop)?
+    else {
+        return Ok(Vec::new());
+    };
     let mut out = Vec::new();
     for line in sway_lines(&config) {
         if line.name == "*" || line.parameters.is_empty() {
@@ -671,7 +723,7 @@ pub(super) fn overridden(desktop: &mut Desktop<'_>) -> Result<Vec<Proposal>, Che
                 .copied()
                 .filter(|p| set.contains(p))
                 .collect();
-            (!overlap.is_empty()).then_some((*output, overlap))
+            (!overlap.is_empty()).then_some((output, overlap))
         });
         let Some((output, overlap)) = found else {
             continue;

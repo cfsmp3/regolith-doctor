@@ -9,7 +9,9 @@ use doctor_core::wm::lines::{first_word, split_arg_ranges, strip_quotes};
 use doctor_core::wm::{Binding, Config, Statement};
 use doctor_core::{CheckId, Context, Evidence, Finding, FixClass, Session, Severity};
 
-use super::SwayCapability::{ClickedWindow as Clicked, DragStyles, Mirror, NumLock, Primary};
+use super::SwayCapability::{
+    ClickedWindow as Clicked, DragStyles, Mirror, NumLock, Primary, Split,
+};
 use super::commands::evidence;
 use super::{
     ClickedWindow, DragOff, Facts, NeedsSwayPatch, NumLockBindings, SWAY, SwayBuild,
@@ -208,7 +210,9 @@ pub(super) fn drag_off(cx: &Context, facts: &Facts) -> Vec<Proposal> {
         .collect()
 }
 
-fn arguments(statement: &Statement) -> Vec<&str> {
+/// The words of a statement after its keyword, as sway splits them, quotes
+/// undone.
+pub(crate) fn arguments(statement: &Statement) -> Vec<&str> {
     let text = first_word(&statement.text).1;
     split_arg_ranges(text)
         .into_iter()
@@ -218,6 +222,11 @@ fn arguments(statement: &Statement) -> Vec<&str> {
 
 fn refusal(keyword: &str, arguments: &[&str]) -> Option<(SwayCapability, &'static str)> {
     match (keyword, arguments) {
+        // Any output, `*` included, and `split off` too: a build without
+        // the subcommand rejects the word itself.
+        ("output", [_, rest @ ..]) if crate::display::layouts::split_index(rest).is_some() => {
+            Some((Split, "Invalid output subcommand: split."))
+        }
         ("tiling_drag", [first, second])
             if (first.eq_ignore_ascii_case("modifier")
                 && second.eq_ignore_ascii_case("titlebar"))
@@ -264,6 +273,7 @@ pub(super) fn needs_patch(cx: &Context, facts: &Facts) -> Vec<Proposal> {
     let drag = build.marker(DragStyles).absence();
     let primary = build.marker(Primary).absence();
     let mirror = build.marker(Mirror).absence();
+    let split = build.marker(Split).absence();
     let mut seen = HashSet::new();
     directives(config)
         .filter(|s| matches!(s.keyword.as_str(), "tiling_drag" | "output"))
@@ -273,17 +283,22 @@ pub(super) fn needs_patch(cx: &Context, facts: &Facts) -> Vec<Proposal> {
                 DragStyles => &drag,
                 Primary => &primary,
                 Mirror => &mirror,
+                Split => &split,
                 _ => return None,
             };
-            Some((s, marker.clone()?, refusal))
+            let why = match capability {
+                Split => ": the `split` output subcommand comes only with sway-regolith's patch 50",
+                _ => "",
+            };
+            Some((s, marker.clone()?, refusal, why))
         })
-        .filter(|(s, _, _)| seen.insert(config.origin(s.file, s.line)))
-        .map(|(s, marker, refusal)| {
+        .filter(|(s, _, _, _)| seen.insert(config.origin(s.file, s.line)))
+        .map(|(s, marker, refusal, why)| {
             Proposal::manual(report(
                 NeedsSwayPatch::ID,
                 "needs-patch",
                 format!(
-                    "This sway build rejects `{}` while loading the configuration",
+                    "This sway build rejects `{}` while loading the configuration{why}",
                     s.text
                 ),
                 config,
@@ -324,6 +339,7 @@ mod tests {
             Primary,
             Mirror,
             Clicked,
+            Split,
         ];
         let tree = TempTree::new();
         let fs = RootFs::new(tree.root()).unwrap();
@@ -356,8 +372,9 @@ mod tests {
                 assert_eq!(build.marker(capability), expected);
             }
         }
-        let all: Vec<u8> = SWAY_MARKERS[..5]
+        let all: Vec<u8> = SWAY_MARKERS
             .iter()
+            .filter(|(file, _)| *file == SWAY_BINARY)
             .flat_map(|(_, marker)| *marker)
             .copied()
             .collect();
@@ -724,6 +741,48 @@ mod tests {
         assert_eq!(
             evidence_positions(&changed_only),
             evidence_positions(&found[0].evidence[1..3])
+        );
+    }
+
+    #[test]
+    fn split_lines_need_the_split_marker() {
+        let tree = sway_tree(
+            "output DP-3 split Tile 100x100+0+0\n\
+             output * split\n\
+             output DP-4 split off\n\
+             output DP-5 mode 1920x1080 split Left 960x1080+0+0 Right 960x1080+960+0\n\
+             output DP-6 mode 1920x1080\n\
+             output DP-7 mirror DP-8\n",
+        );
+        let all: Vec<u8> = [Mirror, Split]
+            .iter()
+            .flat_map(|c| SWAY_MARKERS[*c as usize].1)
+            .copied()
+            .collect();
+        tree.file(SWAY_BINARY, all);
+        assert!(NeedsSwayPatch.run(&context(&tree)).unwrap().is_empty());
+        tree.file(SWAY_BINARY, SWAY_MARKERS[Mirror as usize].1);
+        let refused = NeedsSwayPatch.run(&context(&tree)).unwrap();
+        assert_eq!(lines(&refused), [1, 2, 3, 4]);
+        for finding in &refused {
+            assert_eq!(finding.severity, Severity::Error);
+            assert_eq!(finding.evidence[0].note.as_deref(), Some("needs-patch"));
+            assert_eq!(
+                finding.evidence[2].note.as_deref(),
+                Some("The capability marker is missing from /usr/bin/sway.")
+            );
+            assert_eq!(
+                finding.evidence[3].note.as_deref(),
+                Some("Invalid output subcommand: split.")
+            );
+            assert!(finding.message.contains("patch 50"), "{}", finding.message);
+        }
+        std::fs::remove_file(tree.path(SWAY_BINARY)).unwrap();
+        let refused = NeedsSwayPatch.run(&context(&tree)).unwrap();
+        assert_eq!(lines(&refused), [1, 2, 3, 4, 6]);
+        assert_eq!(
+            refused[0].evidence[2].note.as_deref(),
+            Some("/usr/bin/sway is absent or unreadable.")
         );
     }
 }

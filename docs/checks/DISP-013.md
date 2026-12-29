@@ -47,6 +47,8 @@ The message of `x11-name` names one scheme: `modesetting`, `amdgpu`, `radeon`, `
 
 The X server's log is the newest regular file `Xorg.<n>.log` by modification time in `~/.local/share/xorg`, then `/var/log` (as [COMP-001](COMP-001.md) finds it). For i3, it gives the names on its `Output <name> connected`, `Output <name> disconnected`, `Output <name> has no monitor section`, `Output <name> using monitor section …` and `EDID for output <name>` lines, under any screen tag and either timestamp shape. Without a log, or with a log holding none of these lines (the proprietary NVIDIA driver shows its names only in `Setting mode "<name>: …"` lines), the i3 session is not judged by this check.
 
+A word that is the session's own name for an area of a divided monitor, compared without case, is the user's choice and never judged: in i3 the RandR monitors that survive the session's `xrandr --setmonitor` and `--delmonitor` commands, in sway the parts of every `output … split` line (see [DISP-017](DISP-017.md)).
+
 Words matching neither scheme (output identifiers with blanks, misspellings) are left alone, and so is a line that [DISP-003](DISP-003.md) reports for the same session in the same run (with a running session or `--snapshot`).
 
 ## Fix
