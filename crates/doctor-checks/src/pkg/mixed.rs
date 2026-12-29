@@ -1,7 +1,7 @@
 //! PKG-001: installed Regolith packages built for another codename than
 //! the one the system's Regolith entries should name.
 
-use doctor_core::{CheckError, Context, Finding, Severity};
+use doctor_core::{CheckError, Context, Finding, Severity, dpkg::Package};
 
 use super::{
     MixedReleases, at_stanza, bare_build, finding, of_package, read_status, regolith_codename,
@@ -9,31 +9,44 @@ use super::{
 };
 use crate::apt::System;
 
+pub(super) fn has_current(packages: &[Package], expected: &str) -> bool {
+    packages
+        .iter()
+        .any(|p| p.is_present() && regolith_codename(p) == Some(expected))
+}
+
+pub(super) fn classify<'a>(package: &'a Package, expected: &str, current: bool) -> Option<&'a str> {
+    if !package.is_present() {
+        return None;
+    }
+    match regolith_codename(package) {
+        Some(codename) if codename != expected => Some(codename),
+        None if current && bare_build(package) && tables::obsolete(&package.name).is_none() => {
+            Some("older-build")
+        }
+        _ => None,
+    }
+}
+
 pub(super) fn run(cx: &Context) -> Result<Vec<Finding>, CheckError> {
     let packages = read_status(cx)?;
     let system = System::read(cx)?;
     let Some(expected) = system.and_then(|s| s.expected) else {
         return Ok(Vec::new());
     };
-    let current = packages
-        .iter()
-        .any(|p| p.is_present() && regolith_codename(p) == Some(expected.as_str()));
+    let current = has_current(&packages, &expected);
     let mut findings = Vec::new();
-    for package in packages.iter().filter(|p| p.is_present()) {
+    for package in &packages {
+        let Some(note) = classify(package, &expected, current) else {
+            continue;
+        };
         let name = &package.name;
         let version = package.recorded_version().unwrap_or_default();
-        let (message, note) = match regolith_codename(package) {
-            Some(codename) if codename != expected => (
-                format!(
-                    "{name} {version} was built for {codename}, but this system's Regolith packages should be built for {expected}"
-                ),
-                codename,
+        let message = match regolith_codename(package) {
+            Some(codename) => format!(
+                "{name} {version} was built for {codename}, but this system's Regolith packages should be built for {expected}"
             ),
-            None if current && bare_build(package) && tables::obsolete(name).is_none() => (
-                format!("{name} {version} was built for an older Regolith release"),
-                "older-build",
-            ),
-            _ => continue,
+            None => format!("{name} {version} was built for an older Regolith release"),
         };
         findings.push(finding(
             MixedReleases::ID,
