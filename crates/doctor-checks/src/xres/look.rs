@@ -823,7 +823,7 @@ const PATH_KEYS: &[PathKey] = &[
 /// path `/home/<name>/...` whose `<name>` is not `user` lies in
 /// `/home/<name>`. `None` for a home directly under `/`, whose siblings
 /// are system folders, not homes.
-fn other_home(home: &str, path: &str) -> Option<String> {
+pub(super) fn other_home(home: &str, path: &str) -> Option<String> {
     let (parent, _) = home.rsplit_once('/')?;
     if parent.is_empty() {
         return None;

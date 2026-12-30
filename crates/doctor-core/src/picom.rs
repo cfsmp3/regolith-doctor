@@ -1,23 +1,18 @@
-//! picom's configuration file, read the way picom 11 and 12 read it on
-//! Debian and Ubuntu: libconfig 1.7's grammar with the options picom sets.
+//! Picom's libconfig grammar and build-specific file-reading behavior.
 //!
-//! - **Settings.** Only top-level settings are kept, by exact name; one
-//!   inside a group is another setting. A name set again replaces the
-//!   earlier setting (picom allows overrides), so the last one in reading
-//!   order wins, with its file and line.
+//! - **Settings.** Top-level and group members have separate namespaces.
+//!   Arrays and lists retain their entries. The last occurrence of a name
+//!   wins unless the build uses libconfig 1.5, which refuses duplicates.
 //! - **Values.** `true` and `false` in any letter case are booleans; a bare
 //!   word that is neither is a syntax error. Adjacent strings join into
 //!   one. `=` and `:` both assign, the `;` or `,` after a setting may be
 //!   left out, comments are `#`, `//` and `/* … */`, and a carriage return
 //!   is blank space.
-//! - **`@include "file"`** at the start of a line reads that file in
-//!   place. The file is searched as picom searches it: an absolute path as
-//!   given when it exists, then relative to the directory of the real path
-//!   of the configuration file (for nested includes too), then under
-//!   `picom/include/` of the user configuration directory and of each
-//!   system configuration directory. An include that cannot be found or
-//!   read, nesting deeper than libconfig allows, and any syntax error make
-//!   the whole file unreadable: picom then refuses to start.
+//! - **Includes.** An include at the start of a line expands in place.
+//!   A relative search starts beside the including file after resolving
+//!   links. Builds that require a backend also search XDG picom include
+//!   directories. Libconfig 1.5 refuses absolute includes. Read, depth
+//!   and syntax failures invalidate the configuration.
 //! - **Without `--config`** picom looks for `picom.conf`,
 //!   `picom/picom.conf`, `compton.conf` and `compton/compton.conf` in the
 //!   user configuration directory, then for `~/.compton.conf`, then for
@@ -29,6 +24,8 @@ use crate::rootfs::{FileKind, RootFs};
 
 /// How deep `@include` may nest, as libconfig allows.
 pub const MAX_INCLUDE_DEPTH: usize = 10;
+
+const MAX_VALUE_DEPTH: usize = 128;
 
 /// The names picom looks for in a configuration directory, in order.
 pub const CONFIG_NAMES: [&str; 4] = [
@@ -47,19 +44,21 @@ pub const LEGACY_NAME: &str = ".compton.conf";
 pub enum Value {
     /// `true` or `false`.
     Bool(bool),
-    /// An integer or a floating-point number.
-    Number,
+    /// An integer.
+    Integer,
+    /// A floating-point number.
+    Float,
     /// A string, adjacent pieces joined.
     String(String),
     /// A group, `{ … }`.
-    Group,
+    Group(Config),
     /// An array, `[ … ]`.
-    Array,
+    Array(Vec<Setting>),
     /// A list, `( … )`.
-    List,
+    List(Vec<Setting>),
 }
 
-/// A top-level setting and where it is.
+/// A setting or an element and where it is.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Setting {
     /// Its value.
@@ -69,6 +68,8 @@ pub struct Setting {
     pub path: String,
     /// The line of its name.
     pub line: u32,
+    /// Its position among the tokens, including expanded includes.
+    pub order: usize,
 }
 
 /// The top-level settings of a configuration file, each the last one of
@@ -76,12 +77,25 @@ pub struct Setting {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Config {
     settings: BTreeMap<String, Setting>,
+    files: Vec<String>,
 }
 
 impl Config {
     /// The setting of exactly this name, whatever it holds.
     pub fn setting(&self, name: &str) -> Option<&Setting> {
         self.settings.get(name)
+    }
+
+    /// The winning names and values, in reading order.
+    pub fn ordered(&self) -> Vec<(&str, &Setting)> {
+        let mut settings: Vec<_> = self.settings.iter().map(|(k, v)| (k.as_str(), v)).collect();
+        settings.sort_unstable_by_key(|(_, setting)| setting.order);
+        settings
+    }
+
+    /// The files read, in order of first mention.
+    pub fn files(&self) -> &[String] {
+        &self.files
     }
 
     /// The string a setting holds; `None` when it is absent or holds
@@ -118,6 +132,16 @@ pub enum ReadError {
         /// The line.
         line: u32,
         /// What is wrong.
+        message: String,
+    },
+    /// An input that libconfig 1.5 refuses.
+    #[error("{path}:{line}: {message}")]
+    Libconfig15 {
+        /// The file.
+        path: String,
+        /// The line.
+        line: u32,
+        /// The refusal.
         message: String,
     },
     /// An include that cannot be found or read.
@@ -193,21 +217,46 @@ fn opens(fs: &RootFs, path: &str) -> bool {
     }
 }
 
-/// Reads the configuration file `path` (absolute, inside the root).
+/// Configuration-reading behavior of the installed picom.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReadProfile {
+    /// Search the XDG picom include directories.
+    pub xdg_includes: bool,
+    /// Refuse repeated names and absolute includes.
+    pub libconfig_15: bool,
+}
+
+/// Reads with the original doctor configuration defaults.
 pub fn read(fs: &RootFs, path: &str, dirs: &Dirs) -> Result<Config, ReadError> {
+    read_with_profile(
+        fs,
+        path,
+        dirs,
+        ReadProfile {
+            xdg_includes: true,
+            libconfig_15: false,
+        },
+    )
+}
+
+/// Reads the configuration file `path` (absolute, inside the root).
+pub fn read_with_profile(
+    fs: &RootFs,
+    path: &str,
+    dirs: &Dirs,
+    profile: ReadProfile,
+) -> Result<Config, ReadError> {
+    if fs.kind(path).ok() != Some(FileKind::File) {
+        return Err(ReadError::Open(path.to_owned()));
+    }
     let bytes = match fs.read(path) {
         Ok(Some(bytes)) => bytes,
         _ => return Err(ReadError::Open(path.to_owned())),
     };
-    let include_dir = fs
-        .canonical(path)
-        .ok()
-        .flatten()
-        .and_then(|p| p.parent().map(|d| d.to_string_lossy().into_owned()));
     let mut lexer = Lexer {
         fs,
         dirs,
-        include_dir,
+        profile,
         paths: Vec::new(),
         tokens: Vec::new(),
     };
@@ -216,7 +265,7 @@ pub fn read(fs: &RootFs, path: &str, dirs: &Dirs) -> Result<Config, ReadError> {
         paths: &lexer.paths,
         tokens: &lexer.tokens,
         at: 0,
-        settings: BTreeMap::new(),
+        profile,
     }
     .run()
 }
@@ -249,8 +298,7 @@ struct Token {
 struct Lexer<'a> {
     fs: &'a RootFs,
     dirs: &'a Dirs,
-    /// The directory of the configuration file's real path.
-    include_dir: Option<String>,
+    profile: ReadProfile,
     paths: Vec<String>,
     tokens: Vec<Token>,
 }
@@ -305,7 +353,10 @@ impl Lexer<'_> {
                         }
                         at += 1;
                     }
-                    at = (at + 2).min(bytes.len());
+                    if at == bytes.len() {
+                        return Err(syntax(line, "unterminated comment"));
+                    }
+                    at += 2;
                     line_start = false;
                     continue;
                 }
@@ -381,14 +432,24 @@ impl Lexer<'_> {
             line,
             file: name.to_owned(),
         };
-        if depth + 1 >= MAX_INCLUDE_DEPTH {
+        if depth >= MAX_INCLUDE_DEPTH {
             return Err(ReadError::Syntax {
                 path: from.to_owned(),
                 line,
                 message: "include file nesting too deep".to_owned(),
             });
         }
-        let path = self.locate(name).ok_or_else(error)?;
+        if self.profile.libconfig_15 && name.starts_with('/') {
+            return Err(ReadError::Libconfig15 {
+                path: from.to_owned(),
+                line,
+                message: "absolute include paths are unsupported by libconfig 1.5".to_owned(),
+            });
+        }
+        let path = self.locate(from, name).ok_or_else(error)?;
+        if self.fs.kind(&path).ok() != Some(FileKind::File) {
+            return Err(error());
+        }
         let bytes = match self.fs.read(&path) {
             Ok(Some(bytes)) => bytes,
             _ => return Err(error()),
@@ -397,7 +458,7 @@ impl Lexer<'_> {
     }
 
     /// Where picom finds an included file, as its real path.
-    fn locate(&self, name: &str) -> Option<String> {
+    fn locate(&self, from: &str, name: &str) -> Option<String> {
         if name.is_empty() {
             return None;
         }
@@ -405,14 +466,18 @@ impl Lexer<'_> {
         if name.starts_with('/') {
             candidates.push(name.to_owned());
         }
-        if let Some(dir) = self.include_dir.as_deref().filter(|d| !d.is_empty()) {
-            candidates.push(format!("{dir}/{name}"));
+        if let Some(real) = self.fs.canonical(from).ok().flatten() {
+            if let Some(dir) = real.parent() {
+                candidates.push(format!("{}/{name}", dir.display()));
+            }
         }
-        if let Some(home) = &self.dirs.config_home {
-            candidates.push(format!("{home}/picom/include/{name}"));
-        }
-        for dir in &self.dirs.config_dirs {
-            candidates.push(format!("{dir}/picom/include/{name}"));
+        if self.profile.xdg_includes {
+            if let Some(home) = &self.dirs.config_home {
+                candidates.push(format!("{home}/picom/include/{name}"));
+            }
+            for dir in &self.dirs.config_dirs {
+                candidates.push(format!("{dir}/picom/include/{name}"));
+            }
         }
         candidates.into_iter().find_map(|path| {
             if !matches!(self.fs.exists(&path), Ok(true)) {
@@ -568,17 +633,41 @@ struct Parser<'a> {
     paths: &'a [String],
     tokens: &'a [Token],
     at: usize,
-    settings: BTreeMap<String, Setting>,
+    profile: ReadProfile,
 }
 
 impl Parser<'_> {
     fn run(mut self) -> Result<Config, ReadError> {
-        while self.at < self.tokens.len() {
-            self.setting(true)?;
+        let mut config = self.group(None, 0)?;
+        for path in self.paths {
+            if !config.files.contains(path) {
+                config.files.push(path.clone());
+            }
         }
-        Ok(Config {
-            settings: self.settings,
-        })
+        Ok(config)
+    }
+
+    fn group(&mut self, closing: Option<u8>, depth: usize) -> Result<Config, ReadError> {
+        let mut config = Config::default();
+        loop {
+            match (closing, self.peek()) {
+                (None, None) => return Ok(config),
+                (Some(end), Some(Tok::Close(actual))) if end == *actual => {
+                    self.at += 1;
+                    return Ok(config);
+                }
+                _ => {}
+            }
+            let (name, setting) = self.setting(depth)?;
+            if self.profile.libconfig_15 && config.settings.contains_key(&name) {
+                return Err(ReadError::Libconfig15 {
+                    path: setting.path,
+                    line: setting.line,
+                    message: format!("duplicate setting name {name}"),
+                });
+            }
+            config.settings.insert(name, setting);
+        }
     }
 
     fn error(&self) -> ReadError {
@@ -602,7 +691,8 @@ impl Parser<'_> {
     }
 
     /// `name = value` with an optional `;` or `,`.
-    fn setting(&mut self, top: bool) -> Result<(), ReadError> {
+    fn setting(&mut self, depth: usize) -> Result<(String, Setting), ReadError> {
+        let order = self.at;
         let Some(Token {
             tok: Tok::Name(name),
             file,
@@ -616,31 +706,44 @@ impl Parser<'_> {
             return Err(self.error());
         }
         self.at += 1;
-        let value = self.value()?;
+        let value = self.value(depth)?;
         if matches!(self.peek(), Some(Tok::Semicolon | Tok::Comma)) {
             self.at += 1;
         }
-        if top {
-            self.settings.insert(
-                name,
-                Setting {
-                    value,
-                    path: self.paths[file].clone(),
-                    line,
-                },
-            );
-        }
-        Ok(())
+        Ok((
+            name,
+            Setting {
+                value,
+                path: self.paths[file].clone(),
+                line,
+                order,
+            },
+        ))
     }
 
-    fn value(&mut self) -> Result<Value, ReadError> {
+    fn element(&mut self, depth: usize) -> Result<Setting, ReadError> {
+        let order = self.at;
+        let token = self.tokens.get(order).ok_or_else(|| self.error())?;
+        Ok(Setting {
+            value: self.value(depth)?,
+            path: self.paths[token.file].clone(),
+            line: token.line,
+            order,
+        })
+    }
+
+    fn value(&mut self, depth: usize) -> Result<Value, ReadError> {
+        if depth >= MAX_VALUE_DEPTH {
+            return Err(self.error());
+        }
         let Some(tok) = self.peek().cloned() else {
             return Err(self.error());
         };
         self.at += 1;
         match tok {
             Tok::Bool(b) => Ok(Value::Bool(b)),
-            Tok::Integer | Tok::Float => Ok(Value::Number),
+            Tok::Integer => Ok(Value::Integer),
+            Tok::Float => Ok(Value::Float),
             Tok::Str(first) => {
                 let mut s = first;
                 while let Some(Tok::Str(more)) = self.peek() {
@@ -649,67 +752,45 @@ impl Parser<'_> {
                 }
                 Ok(Value::String(s))
             }
-            Tok::Open(b'{') => {
-                while self.peek() != Some(&Tok::Close(b'}')) {
-                    self.setting(false)?;
-                }
-                self.at += 1;
-                Ok(Value::Group)
-            }
-            Tok::Open(b'[') => {
-                let mut class = None;
-                if self.peek() == Some(&Tok::Close(b']')) {
-                    self.at += 1;
-                    return Ok(Value::Array);
-                }
-                loop {
-                    let scalar = match self.value()? {
-                        Value::Bool(_) => Scalar::Bool,
-                        Value::String(_) => Scalar::String,
-                        Value::Number => match self.tokens[self.at - 1].tok {
-                            Tok::Float => Scalar::Float,
-                            _ => Scalar::Integer,
-                        },
-                        _ => {
-                            self.at -= 1;
-                            return Err(self.error());
-                        }
-                    };
-                    if class.is_some_and(|c| c != scalar) {
-                        self.at -= 1;
-                        return Err(self.error());
-                    }
-                    class = Some(scalar);
-                    match self.peek() {
-                        Some(Tok::Comma) => self.at += 1,
-                        Some(Tok::Close(b']')) => {
-                            self.at += 1;
-                            return Ok(Value::Array);
-                        }
-                        _ => return Err(self.error()),
-                    }
-                }
-            }
-            Tok::Open(b'(') => {
-                if self.peek() == Some(&Tok::Close(b')')) {
-                    self.at += 1;
-                    return Ok(Value::List);
-                }
-                loop {
-                    self.value()?;
-                    match self.peek() {
-                        Some(Tok::Comma) => self.at += 1,
-                        Some(Tok::Close(b')')) => {
-                            self.at += 1;
-                            return Ok(Value::List);
-                        }
-                        _ => return Err(self.error()),
-                    }
-                }
-            }
+            Tok::Open(b'{') => self.group(Some(b'}'), depth + 1).map(Value::Group),
+            Tok::Open(b'[') => self.sequence(b']', depth + 1).map(Value::Array),
+            Tok::Open(b'(') => self.sequence(b')', depth + 1).map(Value::List),
             _ => {
                 self.at -= 1;
                 Err(self.error())
+            }
+        }
+    }
+    fn sequence(&mut self, close: u8, depth: usize) -> Result<Vec<Setting>, ReadError> {
+        let mut elements = Vec::new();
+        if self.peek() == Some(&Tok::Close(close)) {
+            self.at += 1;
+            return Ok(elements);
+        }
+        let mut class = None;
+        loop {
+            let element = self.element(depth)?;
+            if close == b']' {
+                let scalar = match element.value {
+                    Value::Bool(_) => Scalar::Bool,
+                    Value::String(_) => Scalar::String,
+                    Value::Integer => Scalar::Integer,
+                    Value::Float => Scalar::Float,
+                    _ => return Err(self.error()),
+                };
+                if class.is_some_and(|c| c != scalar) {
+                    return Err(self.error());
+                }
+                class = Some(scalar);
+            }
+            elements.push(element);
+            match self.peek() {
+                Some(Tok::Comma) => self.at += 1,
+                Some(Tok::Close(end)) if *end == close => {
+                    self.at += 1;
+                    return Ok(elements);
+                }
+                _ => return Err(self.error()),
             }
         }
     }
@@ -747,10 +828,19 @@ mod tests {
             "empty = []; list = (); backend = \"glx\";"
         ))
         .unwrap();
-        assert_eq!(config.setting("scale").unwrap().value, Value::Array);
-        assert_eq!(config.setting("bits").unwrap().value, Value::Number);
-        assert_eq!(config.setting("empty").unwrap().value, Value::Array);
-        assert_eq!(config.setting("list").unwrap().value, Value::List);
+        assert!(matches!(
+            config.setting("scale").unwrap().value,
+            Value::Array(_)
+        ));
+        assert_eq!(config.setting("bits").unwrap().value, Value::Integer);
+        assert!(matches!(
+            config.setting("empty").unwrap().value,
+            Value::Array(_)
+        ));
+        assert!(matches!(
+            config.setting("list").unwrap().value,
+            Value::List(_)
+        ));
         assert_eq!(config.string("backend"), Some("glx"));
         for invalid in [
             "a =",
@@ -830,12 +920,18 @@ mod tests {
         assert_eq!(config.boolean("b"), Some(false));
         assert_eq!(config.boolean("c"), None);
         assert_eq!(config.boolean("d"), None);
-        assert_eq!(config.setting("c").unwrap().value, Value::Number);
-        assert_eq!(config.setting("f").unwrap().value, Value::Number);
+        assert_eq!(config.setting("c").unwrap().value, Value::Integer);
+        assert_eq!(config.setting("f").unwrap().value, Value::Float);
         let config = parse("a = [1, 2]; b = (\"x\", { c = 1; }, [true]); g = {};").unwrap();
-        assert_eq!(config.setting("a").unwrap().value, Value::Array);
-        assert_eq!(config.setting("b").unwrap().value, Value::List);
-        assert_eq!(config.setting("g").unwrap().value, Value::Group);
+        assert!(matches!(
+            config.setting("a").unwrap().value,
+            Value::Array(_)
+        ));
+        assert!(matches!(config.setting("b").unwrap().value, Value::List(_)));
+        assert!(matches!(
+            config.setting("g").unwrap().value,
+            Value::Group(_)
+        ));
     }
 
     #[test]
@@ -845,7 +941,7 @@ mod tests {
         assert_eq!(config.string("backend"), Some("glx"));
         assert_eq!(config.setting("backend").unwrap().line, 4);
         assert_eq!(backend("backend = \"glx\","), Some("glx".into()));
-        assert_eq!(parse("").unwrap(), Config::default());
+        assert!(parse("").unwrap().ordered().is_empty());
     }
 
     #[test]
@@ -893,10 +989,10 @@ mod tests {
         );
         assert_eq!(config.boolean("vsync"), Some(false));
         assert_eq!(config.setting("vsync").unwrap().path, "/etc/p/config");
-        // A nested include resolves from the configuration's directory.
+        // A nested include resolves from its own real directory.
         assert_eq!(
             config.setting("fence").unwrap().path,
-            "/etc/real/three.conf"
+            "/etc/real/sub/three.conf"
         );
     }
 
@@ -944,6 +1040,161 @@ mod tests {
             read(&fs, "/etc/p/none", &dirs()),
             Err(ReadError::Open(_))
         ));
+    }
+
+    #[test]
+    fn keeps_group_array_and_list_contents_at_their_source_lines() {
+        let config = parse("blur: {\n method = \"box\";\n};\na = [\n \"x\"\n];\nrules = (\n { match = \"focused\"; }\n);").unwrap();
+        let Value::Group(blur) = &config.setting("blur").unwrap().value else {
+            panic!("blur group")
+        };
+        assert_eq!(blur.string("method"), Some("box"));
+        assert_eq!(blur.setting("method").unwrap().line, 2);
+        let Value::Array(array) = &config.setting("a").unwrap().value else {
+            panic!("array")
+        };
+        assert_eq!(array[0].line, 5);
+        let Value::List(rules) = &config.setting("rules").unwrap().value else {
+            panic!("rules list")
+        };
+        let Value::Group(rule) = &rules[0].value else {
+            panic!("rule group")
+        };
+        assert_eq!(rule.string("match"), Some("focused"));
+        assert_eq!(rule.setting("match").unwrap().line, 8);
+    }
+
+    #[test]
+    fn includes_keep_first_read_file_order_and_last_setting_order() {
+        let tree = TempTree::new();
+        tree.file(
+            "/cfg/main",
+            "z = 1;\na = 2;\n@include \"part\"\nz = 3;\n@include \"alias\"\n",
+        )
+        .file("/cfg/part", "m = 1.5;\n")
+        .link("/cfg/alias", "part");
+        let fs = RootFs::new(tree.root()).unwrap();
+        let config = read(&fs, "/cfg/main", &dirs()).unwrap();
+        assert_eq!(config.files(), ["/cfg/main", "/cfg/part"]);
+        let ordered = config.ordered();
+        assert_eq!(
+            ordered.iter().map(|(name, _)| *name).collect::<Vec<_>>(),
+            ["a", "z", "m"]
+        );
+        assert!(
+            ordered
+                .windows(2)
+                .all(|pair| pair[0].1.order < pair[1].1.order)
+        );
+        assert_eq!(config.setting("z").unwrap().line, 4);
+        assert_eq!(config.setting("m").unwrap().value, Value::Float);
+    }
+
+    #[test]
+    fn reports_the_include_that_exceeds_the_depth_limit() {
+        let tree = TempTree::new();
+        for depth in 0..MAX_INCLUDE_DEPTH {
+            tree.file(
+                &format!("/cfg/{depth}"),
+                format!("@include \"{}\"\n", depth + 1),
+            );
+        }
+        let last = format!("/cfg/{MAX_INCLUDE_DEPTH}");
+        tree.file(&last, "shadow = true;\n");
+        let fs = RootFs::new(tree.root()).unwrap();
+        let config = read(&fs, "/cfg/0", &dirs()).unwrap();
+        assert_eq!(config.files().len(), MAX_INCLUDE_DEPTH + 1);
+        assert_eq!(config.boolean("shadow"), Some(true));
+        tree.file(&last, "@include \"too-deep\"\n")
+            .file("/cfg/too-deep", "shadow = false;\n");
+        assert_eq!(
+            read(&fs, "/cfg/0", &dirs()),
+            Err(ReadError::Syntax {
+                path: last,
+                line: 1,
+                message: "include file nesting too deep".to_owned(),
+            })
+        );
+    }
+
+    #[test]
+    fn bounds_nested_values_and_reports_unterminated_comments() {
+        let within = format!(
+            "a = {}1{};",
+            "(".repeat(MAX_VALUE_DEPTH - 1),
+            ")".repeat(MAX_VALUE_DEPTH - 1)
+        );
+        assert!(parse(&within).is_ok());
+        let beyond = format!(
+            "a = {}1{};",
+            "(".repeat(MAX_VALUE_DEPTH),
+            ")".repeat(MAX_VALUE_DEPTH)
+        );
+        assert!(matches!(
+            parse(&beyond),
+            Err(ReadError::Syntax { line: 1, .. })
+        ));
+        assert!(matches!(
+            parse("backend = \"glx\";\n/* open\n"),
+            Err(ReadError::Syntax { line: 3, message, .. }) if message == "unterminated comment"
+        ));
+    }
+
+    #[test]
+    fn old_libconfig_refuses_duplicates_and_absolute_includes() {
+        let tree = TempTree::new();
+        tree.file("/cfg/main", "shadow = true;\n@include \"part\"\n")
+            .file("/cfg/part", "shadow = false;\n")
+            .file("/cfg/absolute", "@include \"/cfg/part\"\n")
+            .file("/cfg/xdg", "@include \"xdg.conf\"\n")
+            .file("/home/user/.config/picom/include/xdg.conf", "vsync = true;");
+        let fs = RootFs::new(tree.root()).unwrap();
+        let old = ReadProfile {
+            xdg_includes: false,
+            libconfig_15: true,
+        };
+        assert!(matches!(read_with_profile(&fs, "/cfg/main", &dirs(), old),
+            Err(ReadError::Libconfig15 {path, line: 1, ..}) if path == "/cfg/part"));
+        assert!(matches!(
+            read_with_profile(&fs, "/cfg/absolute", &dirs(), old),
+            Err(ReadError::Libconfig15 { line: 1, .. })
+        ));
+        assert!(matches!(
+            read_with_profile(&fs, "/cfg/xdg", &dirs(), old),
+            Err(ReadError::Include { line: 1, .. })
+        ));
+        assert_eq!(
+            read(&fs, "/cfg/main", &dirs()).unwrap().boolean("shadow"),
+            Some(false)
+        );
+        assert_eq!(
+            read(&fs, "/cfg/xdg", &dirs()).unwrap().boolean("vsync"),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn a_file_beyond_the_read_limit_reports_its_calling_location() {
+        let tree = TempTree::new();
+        tree.file("/cfg/main", "shadow = true;\n@include \"large.conf\"\n");
+        std::fs::File::create(tree.path("/cfg/large.conf"))
+            .unwrap()
+            .set_len(crate::rootfs::MAX_FILE_SIZE + 1)
+            .unwrap();
+        let fs = RootFs::new(tree.root()).unwrap();
+        let system_dirs = Dirs::new(None, None, None);
+        assert_eq!(
+            read(&fs, "/cfg/large.conf", &system_dirs),
+            Err(ReadError::Open("/cfg/large.conf".to_owned()))
+        );
+        assert_eq!(
+            read(&fs, "/cfg/main", &system_dirs),
+            Err(ReadError::Include {
+                path: "/cfg/main".to_owned(),
+                line: 2,
+                file: "large.conf".to_owned(),
+            })
+        );
     }
 
     #[test]

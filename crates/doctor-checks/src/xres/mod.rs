@@ -10,6 +10,10 @@
 mod files;
 mod keys;
 mod look;
+
+pub(crate) fn other_home(home: &str, path: &str) -> Option<String> {
+    look::other_home(home, path)
+}
 mod mangled;
 mod workspaces;
 

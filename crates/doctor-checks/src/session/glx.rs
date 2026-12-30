@@ -16,10 +16,11 @@
 //!   resource `regolith.compositor.picom.config` (default
 //!   `/etc/regolith/picom/config`); a direct start reads its `--config`
 //!   file or the one picom's own search finds, with the window manager's
-//!   `XDG_CONFIG_HOME` and `XDG_CONFIG_DIRS` ([`picom`]). A file picom
+//!   `XDG_CONFIG_HOME` and `XDG_CONFIG_DIRS` ([doctor_core::picom]). A file picom
 //!   cannot read stops the start: nothing is judged.
 //! - **Backend.** A direct `--backend` wins over the file, the file's
-//!   `backend` over the default `xrender`; only a `glx` backend is judged.
+//!   `backend` over `xrender`, the default only on builds that do not
+//!   require a backend. Only `glx` is judged here.
 //! - **Fallback.** An init start of `regolith-compositor-picom-glx` 1.4.1
 //!   or later switches to xrender on a software renderer unless the
 //!   resource `regolith.compositor.picom.software_fallback` is other than
@@ -35,39 +36,26 @@
 use std::cmp::Ordering;
 use std::time::SystemTime;
 
-use doctor_core::dpkg;
 use doctor_core::fix::{Edit, FileEdit, Proposal, Repair};
 use doctor_core::installed::PackageSystem;
-use doctor_core::picom::{self, Dirs};
-use doctor_core::session::env::Scope;
+use doctor_core::registry::CheckRun;
 use doctor_core::version::Version;
-use doctor_core::wm::{self, Exec};
-use doctor_core::xres::session::{self as xsession, Resolved};
+use doctor_core::wm::Exec;
 use doctor_core::{CheckError, Evidence, FileKind, Finding, FixClass, RootFs, Session, Severity};
 
+use super::picom_start::{Cli, Kind, Model, PACKAGE, Start, USER_CONFIG};
+#[cfg(test)]
+use super::picom_start::{SYSTEM_CONFIG, starts};
 use super::ses::nvidia_loaded;
 use super::{GlxCompositor, World, at, finding};
-use crate::compositor_exec::{INIT, exec_programs};
 #[cfg(test)]
-use crate::compositor_exec::{Word, simple_commands};
-
-/// The compositor package whose init starts picom.
-const PACKAGE: &str = "regolith-compositor-picom-glx";
+use crate::compositor_exec::{INIT, Word, simple_commands};
 
 /// The first version of [`PACKAGE`] with the software fallback.
 const FALLBACK_SINCE: &str = "1.4.1";
 
-/// The resource naming the configuration the init reads.
-const CONFIG_KEY: &str = "regolith.compositor.picom.config";
-
 /// The resource that keeps the software fallback on.
 const FALLBACK_KEY: &str = "regolith.compositor.picom.software_fallback";
-
-/// The configuration the init reads by default.
-const SYSTEM_CONFIG: &str = "/etc/regolith/picom/config";
-
-/// The user's own configuration, relative to the home.
-const USER_CONFIG: &str = ".config/regolith3/picom/config";
 
 /// Where a rootless X server keeps its log, relative to the home.
 const HOME_LOGS: &str = ".local/share/xorg";
@@ -130,64 +118,6 @@ const XRENDER_LINES: &str = "backend = \"xrender\";\nuse-damage = false;\n";
 /// The line that turns the X Sync fence on.
 const FENCE_LINES: &str = "xrender-sync-fence = true;\n";
 
-/// How a start runs picom.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum Kind {
-    /// Through Regolith's init.
-    Init,
-    /// Directly, with these arguments.
-    Direct(Vec<String>),
-}
-
-/// The compositor starts of an exec line's command.
-fn starts(command: &str, picom_glx: bool) -> Vec<Kind> {
-    exec_programs(command)
-        .into_iter()
-        .filter_map(|(program, args)| match program.as_str() {
-            INIT if picom_glx => Some(Kind::Init),
-            _ if wm::base_name(&program) == "picom" => Some(Kind::Direct(args)),
-            _ => None,
-        })
-        .collect()
-}
-
-/// What a direct start's command line sets.
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
-struct Cli {
-    config: Option<String>,
-    backend: Option<String>,
-    fence: bool,
-}
-
-impl Cli {
-    /// Reads picom's options from its arguments; the last of a repeated
-    /// option counts, and `--` ends the options.
-    fn parse(args: &[String]) -> Cli {
-        let mut cli = Cli::default();
-        let mut args = args.iter();
-        while let Some(arg) = args.next() {
-            if arg == "--" {
-                break;
-            } else if arg == "--xrender-sync-fence" {
-                cli.fence = true;
-            } else if let Some(value) = arg.strip_prefix("--config=") {
-                cli.config = Some(value.to_owned());
-            } else if let Some(value) = arg.strip_prefix("--backend=") {
-                cli.backend = Some(value.to_owned());
-            } else if arg == "--config" {
-                if let Some(value) = args.next() {
-                    cli.config = Some(value.clone());
-                }
-            } else if arg == "--backend" {
-                if let Some(value) = args.next() {
-                    cli.backend = Some(value.clone());
-                }
-            }
-        }
-        cli
-    }
-}
-
 /// The renderer of screen 0, with the evidence that decides it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Renderer {
@@ -215,11 +145,7 @@ struct NoFallback {
 /// Everything one check run reads once.
 struct Machine<'a> {
     world: &'a World,
-    wm: wm::World,
-    resolved: Resolved,
-    dirs: Dirs,
-    /// The status stanza of [`PACKAGE`] when it is on the system.
-    picom_glx: Option<&'a dpkg::Package>,
+    model: &'a Model,
     renderer: Option<Renderer>,
     vm: Option<Option<Vm>>,
 }
@@ -232,59 +158,33 @@ enum Cause {
 }
 
 /// COMP-001.
-pub(super) fn run(world: &World) -> Result<Vec<Finding>, CheckError> {
-    Ok(fixes(world)?.into_iter().map(|p| p.finding).collect())
+pub(super) fn run(world: &World, run: &mut CheckRun) -> Result<Vec<Finding>, CheckError> {
+    let model = run.model(|| Model::read(world))?;
+    Ok(proposals(world, model.as_ref())?
+        .into_iter()
+        .map(|p| p.finding)
+        .collect())
 }
 
 /// COMP-001 with its fixes.
 pub(super) fn fixes(world: &World) -> Result<Vec<Proposal>, CheckError> {
-    if world.inputs.system != PackageSystem::Dpkg {
-        return Ok(Vec::new());
-    }
-    let Some(model) = world.models.iter().find(|m| m.spec.session == Session::I3) else {
+    proposals(world, Model::read(world)?.as_ref())
+}
+
+fn proposals(world: &World, model: Option<&Model>) -> Result<Vec<Proposal>, CheckError> {
+    let Some(model) = model else {
         return Ok(Vec::new());
     };
-    let fs = &world.inputs.fs;
-    let home = world.inputs.home.as_deref();
-    let wm = wm::World::read(fs, home);
-    let resolved = xsession::resolve(fs, wm.home(), Session::I3);
-    let env = |name: &str| {
-        model
-            .env
-            .scope(Scope::WindowManager)
-            .get(name)
-            .and_then(|v| v.value.text())
-            .map(str::to_owned)
-    };
-    let dirs = Dirs::new(
-        home,
-        env("XDG_CONFIG_HOME").as_deref(),
-        env("XDG_CONFIG_DIRS").as_deref(),
-    );
-    let picom_glx = world
-        .inputs
-        .packages
-        .iter()
-        .find(|p| p.name == PACKAGE && p.is_present());
-    let config = wm.config(fs, Session::I3);
     let mut machine = Machine {
         world,
-        wm,
-        resolved,
-        dirs,
-        picom_glx,
+        model,
         renderer: None,
         vm: None,
     };
     let mut out = Vec::new();
-    for exec in &config.execs {
-        for kind in starts(&exec.command, picom_glx.is_some()) {
-            if kind == Kind::Init && fs.canonical(INIT)?.is_none() {
-                continue;
-            }
-            if let Some(proposal) = machine.judge(exec, &kind)? {
-                out.push(proposal);
-            }
+    for start in &model.starts {
+        if let Some(proposal) = machine.judge(start)? {
+            out.push(proposal);
         }
     }
     Ok(out)
@@ -297,46 +197,6 @@ impl Machine<'_> {
 
     fn home(&self) -> Option<&str> {
         self.world.inputs.home.as_deref()
-    }
-
-    /// A resource's resolved value and the line that sets it.
-    fn resource(&self, key: &str) -> Option<(String, Evidence)> {
-        let entry = self.resolved.lookup(key.as_bytes())?;
-        let def = &entry.definition;
-        Some((
-            String::from_utf8_lossy(&def.value).trim().to_owned(),
-            at(&def.path, Some(def.line)),
-        ))
-    }
-
-    /// The configuration a start reads: `Some(None)` for picom's defaults,
-    /// `None` when picom cannot read the file named.
-    fn config_path(&self, kind: &Kind, cli: &Cli) -> Option<Option<String>> {
-        let fs = self.fs();
-        match kind {
-            Kind::Init => {
-                let own = self
-                    .world
-                    .inputs
-                    .in_home(USER_CONFIG)
-                    .filter(|p| fs.kind(p).ok() == Some(FileKind::File));
-                Some(Some(own.unwrap_or_else(|| {
-                    self.resource(CONFIG_KEY)
-                        .map_or_else(|| SYSTEM_CONFIG.to_owned(), |(value, _)| value)
-                })))
-            }
-            Kind::Direct(_) => match &cli.config {
-                Some(path) => Some(Some(path.clone())),
-                None => Some(picom::find(fs, self.home(), &self.dirs)),
-            },
-        }
-    }
-
-    /// Whether a path, links followed, lies in the home.
-    fn real_in_home(&self, path: &str) -> Option<String> {
-        let real = self.fs().canonical(path).ok().flatten()?;
-        let real = real.to_string_lossy().into_owned();
-        self.wm.in_home(&real).then_some(real)
     }
 
     fn renderer(&mut self) -> Result<Renderer, CheckError> {
@@ -404,17 +264,20 @@ impl Machine<'_> {
             });
         }
         // An init start counts only while the package is on the system.
-        let package = self.picom_glx?;
+        let package = self.model.packages.provider.as_ref()?;
         let version = package.recorded_version().unwrap_or_default();
         let new_enough = match (Version::parse(version), Version::parse(FALLBACK_SINCE)) {
             (Ok(v), Ok(since)) => v >= since,
             _ => false,
         };
         if !new_enough {
-            let mut evidence = Evidence::file(dpkg::STATUS)
-                .at_line(package.line)
-                .with_note(version);
-            evidence.package = Some(PACKAGE.to_owned());
+            let evidence = match self.world.inputs.system {
+                PackageSystem::Dpkg => self.model.packages.evidence(package, version),
+                PackageSystem::Rpm => self
+                    .model
+                    .packages
+                    .evidence(package, format!("{PACKAGE} {version}")),
+            };
             return Some(NoFallback {
                 evidence: Some(evidence),
                 why: format!(
@@ -422,7 +285,7 @@ impl Machine<'_> {
                 ),
             });
         }
-        match self.resource(FALLBACK_KEY) {
+        match self.model.resource(FALLBACK_KEY) {
             Some((value, _)) if value == "true" => None,
             None => None,
             Some((value, evidence)) => Some(NoFallback {
@@ -434,26 +297,22 @@ impl Machine<'_> {
 
     /// The finding and fix for one start, if it is a GL start the
     /// renderer cannot carry.
-    fn judge(&mut self, exec: &Exec, kind: &Kind) -> Result<Option<Proposal>, CheckError> {
-        let cli = match kind {
-            Kind::Direct(args) => Cli::parse(args),
-            Kind::Init => Cli::default(),
-        };
-        let Some(path) = self.config_path(kind, &cli) else {
+    fn judge(&mut self, start: &Start) -> Result<Option<Proposal>, CheckError> {
+        let (exec, kind, cli, path) = (&start.exec, &start.kind, &start.cli, &start.path);
+        let Ok(config) = self.model.config(start) else {
             return Ok(None);
-        };
-        let config = match &path {
-            None => picom::Config::default(),
-            Some(path) if !path.starts_with('/') => return Ok(None),
-            Some(path) => match picom::read(self.fs(), path, &self.dirs) {
-                Ok(config) => config,
-                Err(_) => return Ok(None),
-            },
         };
         let (backend, backend_setting) = match &cli.backend {
             Some(backend) => (backend.clone(), None),
             None => match config.string("backend") {
                 Some(backend) => (backend.to_owned(), config.setting("backend")),
+                None if self
+                    .model
+                    .profile
+                    .is_some_and(|profile| profile.requires_backend) =>
+                {
+                    return Ok(None);
+                }
                 None => ("xrender".to_owned(), None),
             },
         };
@@ -471,8 +330,7 @@ impl Machine<'_> {
             },
             _ => return Ok(None),
         };
-        let start = at(&exec.origin.path, Some(exec.origin.line));
-        let mut evidence = vec![start];
+        let mut evidence = vec![start.origin()];
         if let Some(setting) = backend_setting {
             evidence.push(at(&setting.path, Some(setting.line)));
         }
@@ -529,7 +387,7 @@ impl Machine<'_> {
         let (repair, instruction) = self.repair(
             exec,
             kind,
-            &cli,
+            cli,
             path.as_deref(),
             backend_setting.is_some(),
             lines,
@@ -570,7 +428,7 @@ impl Machine<'_> {
     ) -> (Repair, String) {
         let quoted = shown(lines);
         if let (true, Some(path)) = (from_file, path) {
-            if self.real_in_home(path).is_some()
+            if self.model.real_in_home(self.fs(), path).is_some()
                 && self.fs().kind(path).ok() == Some(FileKind::File)
             {
                 return (
@@ -609,7 +467,11 @@ impl Machine<'_> {
             || {
                 format!(
                     "a configuration picom reads, such as {}/picom.conf",
-                    self.dirs.config_home.as_deref().unwrap_or("~/.config")
+                    self.model
+                        .dirs
+                        .config_home
+                        .as_deref()
+                        .unwrap_or("~/.config")
                 )
             },
             |p| p.to_owned(),

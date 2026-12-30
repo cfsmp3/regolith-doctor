@@ -55,6 +55,9 @@ mod notifications;
 #[path = "session/nvidia.rs"]
 mod nvidia;
 
+#[path = "session/picom_versions.rs"]
+mod picom_versions;
+
 #[path = "session/power_keys.rs"]
 mod power_keys;
 
@@ -464,6 +467,10 @@ fn check_reports_checks_that_need_the_newer_session_layout() {
         "AUTO-003",
         "COMP-001",
         "COMP-002",
+        "COMP-005",
+        "COMP-006",
+        "COMP-007",
+        "COMP-008",
         "INPUT-002",
         "INPUT-005",
         "INPUT-006",
