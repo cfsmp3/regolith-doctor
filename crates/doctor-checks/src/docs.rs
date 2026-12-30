@@ -93,6 +93,10 @@ docs![
     "COMP-002",
     "COMP-003",
     "COMP-004",
+    "COMP-005",
+    "COMP-006",
+    "COMP-007",
+    "COMP-008",
     "DISP-001",
     "DISP-002",
     "DISP-003",
@@ -374,6 +378,6 @@ mod tests {
         sorted.sort_unstable();
         sorted.dedup();
         assert_eq!(ids, sorted);
-        assert_eq!(ids.len(), 272);
+        assert_eq!(ids.len(), 276);
     }
 }

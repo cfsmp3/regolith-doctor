@@ -185,6 +185,10 @@ fn clean_system_exits_zero_with_an_empty_report() {
             "COMP-002",
             "COMP-003",
             "COMP-004",
+            "COMP-005",
+            "COMP-006",
+            "COMP-007",
+            "COMP-008",
             "DISP-001",
             "DISP-002",
             "DISP-003",
@@ -451,7 +455,7 @@ fn text_output_names_the_check_and_the_file() {
     assert!(text.contains("ENV-001 error [i3, sway]:"), "{text}");
     assert!(text.contains("at /proc/sys/kernel/arch"), "{text}");
     assert!(
-        text.contains("271 checks run: 1 error, 0 warnings, 0 info"),
+        text.contains("275 checks run: 1 error, 0 warnings, 0 info"),
         "{text}"
     );
 }
@@ -493,7 +497,7 @@ fn apt_checks_can_be_selected_by_id_and_session() {
     // DISP-007 through DISP-010, BAR-006, BAR-007, INPUT-002, KBD-008,
     // KBD-010, EXIT-002, MON-002, PORT-005, XWL-001, XWL-002, XWL-004 through XWL-007
     // and CFG-021 through CFG-024. DISP-018 through DISP-020 also run only in sway.
-    // i3-only checks: COMP-001, COMP-003, COMP-004, INPUT-001, INPUT-003,
+    // i3-only checks: COMP-001, COMP-003 through COMP-008, INPUT-001, INPUT-003,
     // BAR-001, CAP-004, DISP-005, DISP-011, CFG-003 and KBD-007.
     // CAP-001 to CAP-003, DISP-012, MON-001, MON-003 through MON-005 and XWL-003 run in both.
     // CAP-005 through CAP-008 also run in both.
@@ -510,7 +514,7 @@ fn apt_checks_can_be_selected_by_id_and_session() {
     // A11Y adds three checks in i3 and five in sway.
     // FLAT-001 through FLAT-004 run in both sessions.
     // APT-012 through APT-015 run in both sessions.
-    for (session, count) in [("i3", 228), ("sway", 255)] {
+    for (session, count) in [("i3", 232), ("sway", 255)] {
         let out = doctor(&["--json", "check", "--root", root, "--session", session]);
         let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
         assert_eq!(json["checks"].as_array().unwrap().len(), count, "{session}");
@@ -745,6 +749,42 @@ fn layered_bar_checks_are_documented_and_selectable_by_session() {
             );
             assert_eq!(report["findings"], serde_json::json!([]), "{id} {session}");
         }
+    }
+}
+
+#[test]
+fn picom_version_checks_are_documented_and_selectable_by_area_and_session() {
+    let root = fixture("ubuntu-noble");
+    let root = root.to_str().unwrap();
+    let ids = ["COMP-005", "COMP-006", "COMP-007", "COMP-008"];
+    for id in ids {
+        let explained = doctor(&["explain", id]);
+        assert!(explained.status.success(), "{id}: {explained:?}");
+        let page = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../docs/checks")
+            .join(format!("{id}.md"));
+        assert_eq!(explained.stdout, std::fs::read(page).unwrap(), "{id}");
+    }
+    for (filters, count, expected) in [
+        (&["--area", "comp"][..], Some(8), &ids[..]),
+        (&["--session", "i3"][..], None, &ids[..]),
+        (&["--session", "sway"][..], None, &[][..]),
+    ] {
+        let mut args = vec!["--json", "check", "--root", root];
+        args.extend_from_slice(filters);
+        let out = doctor(&args);
+        assert!(out.status.success(), "{filters:?}: {out:?}");
+        let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        let checks = report["checks"].as_array().unwrap();
+        if let Some(count) = count {
+            assert_eq!(checks.len(), count, "{filters:?}");
+        }
+        let picom_ids: Vec<_> = checks
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .filter(|id| ids.contains(id))
+            .collect();
+        assert_eq!(picom_ids, expected, "{filters:?}");
     }
 }
 
@@ -1558,6 +1598,10 @@ fn link_loops_fail_only_the_checks_that_need_the_file() {
             "COMP-001",
             "COMP-002",
             "COMP-003",
+            "COMP-005",
+            "COMP-006",
+            "COMP-007",
+            "COMP-008",
             "FLAT-001",
             "FLAT-002",
             "FLAT-003",
@@ -1637,7 +1681,7 @@ fn link_loops_fail_only_the_checks_that_need_the_file() {
         ]
     );
     let checks = json["checks"].as_array().unwrap();
-    assert_eq!(checks.len(), 271);
+    assert_eq!(checks.len(), 275);
     for id in ["CAP-005", "CAP-006", "CAP-007", "CAP-008"] {
         assert!(checks.iter().any(|check| check == id), "{id}");
     }

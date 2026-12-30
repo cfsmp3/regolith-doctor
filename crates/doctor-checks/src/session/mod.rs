@@ -33,6 +33,8 @@ mod location;
 mod notification_queue;
 pub(crate) mod notify;
 mod nvidia;
+mod picom_checks;
+mod picom_start;
 mod portals;
 mod recording;
 mod screencast;
@@ -46,6 +48,7 @@ use std::collections::BTreeMap;
 pub(crate) use glx::newest_log;
 
 use doctor_core::fix::Proposal;
+use doctor_core::registry::CheckRun;
 use doctor_core::report::Skipped;
 use doctor_core::session::autostart as model_autostart;
 use doctor_core::session::{Inputs, SessionModel};
@@ -59,9 +62,11 @@ const I3: &[Session] = &[Session::I3];
 const SWAY: &[Session] = &[Session::Sway];
 
 macro_rules! session_checks {
+    (@run $run:path, $world:expr, $state:expr) => { $run($world) };
+    (@run $run:path, $world:expr, $state:expr, shared) => { $run($world, $state) };
     (@modern) => { false };
     (@modern true) => { true };
-    ($($(#[$doc:meta])* $name:ident = $area:ident $number:literal, $sessions:ident, $class:ident, $title:literal, $run:path $(, modern: $modern:tt)? $(, gate: $gate:path)? $(, fixes: $fixes:path)?;)*) => {
+    ($($(#[$doc:meta])* $name:ident = $area:ident $number:literal, $sessions:ident, $class:ident, $title:literal, $run:path $(, using $shared:ident)? $(, modern: $modern:tt)? $(, gate: $gate:path)? $(, fixes: $fixes:path)?;)*) => {
         $(
             $(#[$doc])*
             #[derive(Debug, Clone, Copy, Default)]
@@ -100,6 +105,10 @@ macro_rules! session_checks {
                 }
 
                 fn judge(&self, cx: &Context) -> Result<Judged, CheckError> {
+                    self.judge_in(cx, &mut CheckRun::default())
+                }
+
+                fn judge_in(&self, cx: &Context, _state: &mut CheckRun) -> Result<Judged, CheckError> {
                     let Some(mut world) = Self::world(cx)? else {
                         return Ok(Judged::default());
                     };
@@ -107,7 +116,7 @@ macro_rules! session_checks {
                     let findings = if world.models.is_empty() {
                         Vec::new()
                     } else {
-                        $run(&world)?
+                        session_checks!(@run $run, &world, _state $(, $shared)?)?
                     };
                     Ok(Judged { findings, unjudged })
                 }
@@ -232,13 +241,21 @@ session_checks! {
     XdgInputs = Lnch 13, BOTH, ReportOnly, "Hidden inputs to xdg-utils change how applications open", default_apps::xdg_inputs;
     /// COMP-001: picom's GLX backend where the renderer of screen 0
     /// cannot carry it. See `docs/checks/COMP-001.md`.
-    GlxCompositor = Comp 1, I3, Guided, "GLX compositor on a machine where it misbehaves", glx::run, modern: true, fixes: glx::fixes;
+    GlxCompositor = Comp 1, I3, Guided, "GLX compositor on a machine where it misbehaves", glx::run, using shared, modern: true, fixes: glx::fixes;
     /// COMP-002: a second compositor in autostart. See
     /// `docs/checks/COMP-002.md`.
     SecondCompositor = Comp 2, BOTH, Auto, "A second compositor starts from the distribution's autostart", compositor::second, modern: true, fixes: compositor::second_fixes;
     /// COMP-003: compositor configuration where it is not read. See
     /// `docs/checks/COMP-003.md`.
     CompositorConfig = Comp 3, I3, ReportOnly, "User compositor config is stale or in a place that is not read", compositor::config;
+    /// COMP-005: picom refuses its startup configuration.
+    PicomStart = Comp 5, I3, ReportOnly, "Picom refuses to start with its configuration", picom_checks::startup, using shared, modern: true;
+    /// COMP-006: picom aborts at screen lock.
+    PicomLock = Comp 6, I3, ReportOnly, "Picom aborts when the screen locks", picom_checks::lock, using shared, modern: true;
+    /// COMP-007: installed picom does not honour an option as written.
+    PicomOptions = Comp 7, I3, ReportOnly, "Picom ignores or warns about configuration options", picom_checks::options, using shared, modern: true;
+    /// COMP-008: home configuration behaves differently on another build.
+    PicomPortability = Comp 8, I3, ReportOnly, "Picom configuration differs across Regolith targets", picom_checks::portability, using shared, modern: true;
     /// NOTIF-001: another notification daemon, or none. See
     /// `docs/checks/NOTIF-001.md`.
     NotificationDaemon = Notif 1, BOTH, Guided, "Another notification daemon takes the notifications", notify::daemon, modern: true, fixes: notify::daemon_fixes;
@@ -555,6 +572,10 @@ mod tests {
                 "COMP-001",
                 "COMP-002",
                 "COMP-003",
+                "COMP-005",
+                "COMP-006",
+                "COMP-007",
+                "COMP-008",
                 "NOTIF-001",
                 "NOTIF-003",
                 "NOTIF-004",
