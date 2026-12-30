@@ -24,6 +24,8 @@ From files in the home directory (see [the settings model](../architecture.md#gs
 
 Sessions with the same finding share it. Comparing the loaded `Xft.dpi` with the scales the monitors need is a matter for the running session; see DISP-005.
 
+[DISP-021](DISP-021.md) covers recorded text factors that still apply in sway, and [DISP-024](DISP-024.md) compares display scales across sessions.
+
 ## Fix
 
 The doctor reports which value takes effect. Report-only: nothing is changed.

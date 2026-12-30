@@ -48,10 +48,17 @@
 //! against the sway session's `output … split` parts, the split lines
 //! sway refuses or never applies, and the tools that cannot see the parts.
 //! All four are report-only.
+//!
+//! DISP-021 to DISP-024 ([`scaling`]) judge display scaling chosen for one
+//! session that reaches the other: a text factor derived for the X11
+//! session, an `Xft.dpi` XWayland inherits, toolkit scale variables both
+//! sessions read, and display scales only one session applies. All four
+//! are report-only.
 
 pub(crate) mod commands;
 pub(crate) mod layouts;
 pub(crate) mod monitors;
+pub(crate) mod scaling;
 pub(crate) mod split;
 
 use doctor_core::dpkg::filter::has_wildcard;
@@ -119,6 +126,18 @@ desktop_checks! {
     /// DISP-020: display tools and commands that cannot see split parts.
     /// See `docs/checks/DISP-020.md`.
     SplitClients = Disp 20, ReportOnly, SWAY, files: false, commands: false, "Display tools and commands cannot see the parts of a split output", split::clients;
+    /// DISP-021: a text factor tuned for i3 enlarges sway too. See
+    /// `docs/checks/DISP-021.md`.
+    ScalingTextFactor = Disp 21, ReportOnly, SWAY, files: false, commands: false, "A text scaling factor derived for the X11 session enlarges sway too", scaling::text_factor;
+    /// DISP-022: X11 applications in sway inherit a DPI pinned for i3. See
+    /// `docs/checks/DISP-022.md`.
+    ScalingDoubled = Disp 22, ReportOnly, SWAY, files: false, commands: false, "X11 applications in sway inherit an Xft.dpi pinned for the X11 session", scaling::doubled, keeps_order: true;
+    /// DISP-023: toolkit scale variables both sessions read. See
+    /// `docs/checks/DISP-023.md`.
+    ScalingToolkit = Disp 23, ReportOnly, BOTH, files: false, commands: false, "Toolkit scale variables set where both sessions read them", scaling::toolkit;
+    /// DISP-024: a display scale only one session applies. See
+    /// `docs/checks/DISP-024.md`.
+    ScalingOneSession = Disp 24, ReportOnly, BOTH, files: false, commands: false, "A display scale that only one session applies", scaling::one_session, keeps_order: true;
 }
 
 /// The installed kanshi, as the package database records it.

@@ -770,6 +770,89 @@ fn rules_of(recorded: Option<&str>, system: PackageSystem) -> Rules {
     if older { Rules::V352 } else { Rules::V358 }
 }
 
+/// A logical monitor's `<scale>` for one connector, as GNOME Flashback
+/// reads a configuration of a `monitors.xml`.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ConnectorScale {
+    /// The file.
+    pub path: String,
+    /// The line of the `<logicalmonitor>`.
+    pub line: u32,
+    /// The connector of one of its monitors.
+    pub connector: String,
+    /// Its scale (1 when it names none).
+    pub scale: f32,
+}
+
+/// The X11 session's saved monitor configurations: every `monitors.xml`
+/// that exists, in DISP-011's stores (the user's file first, then each
+/// `XDG_CONFIG_DIRS` entry's), with each logical monitor's scale per
+/// connector, read by DISP-011's parser under the installed GNOME
+/// Flashback's rules. Empty without an i3 session.
+pub(crate) struct SavedScales {
+    /// The files that exist, in store order.
+    pub files: Vec<String>,
+    /// The scales, in store and file order.
+    pub scales: Vec<ConnectorScale>,
+}
+
+pub(crate) fn saved_scales(desktop: &Desktop<'_>) -> Result<SavedScales, CheckError> {
+    let mut saved = SavedScales {
+        files: Vec::new(),
+        scales: Vec::new(),
+    };
+    if !desktop.installed(Session::I3) {
+        return Ok(saved);
+    }
+    let fs = &desktop.cx.fs;
+    let recorded = desktop
+        .set()?
+        .packages()
+        .iter()
+        .find(|p| !p.foreign && p.name() == "gnome-flashback" && p.stanza.is_installed())
+        .and_then(|package| package.stanza.version.clone());
+    let rules = rules_of(recorded.as_deref(), PackageSystem::of(fs)?);
+    let inputs = Inputs::read(desktop.cx)?;
+    let Some(model) = session_model(&inputs, Session::I3)? else {
+        return Ok(saved);
+    };
+    let mut paths: Vec<String> = Vec::new();
+    if let Some(dir) = config_home(&model, Scope::Session, desktop.home()) {
+        paths.push(join(&dir, "monitors.xml"));
+    }
+    paths.extend(
+        model
+            .session_dirs("XDG_CONFIG_DIRS", DEFAULT_CONFIG_DIRS)
+            .iter()
+            .map(|dir| join(dir, "monitors.xml")),
+    );
+    for path in paths {
+        if saved.files.contains(&path) {
+            continue;
+        }
+        let Some(text) = file_text(fs, &path)? else {
+            continue;
+        };
+        saved.files.push(path.clone());
+        let Ok(root) = markup::parse(&text) else {
+            continue;
+        };
+        let _ = read(&root, rules, |config, _| {
+            for logical in &config.logical {
+                for monitor in &logical.monitors {
+                    saved.scales.push(ConnectorScale {
+                        path: path.clone(),
+                        line: logical.line,
+                        connector: monitor.spec.connector.clone(),
+                        scale: logical.scale,
+                    });
+                }
+            }
+        });
+    }
+    Ok(saved)
+}
+
 /// DISP-011.
 pub(super) fn refused(desktop: &mut Desktop<'_>) -> Result<Vec<Proposal>, CheckError> {
     if !desktop.installed(Session::I3) {

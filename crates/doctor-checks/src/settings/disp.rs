@@ -7,7 +7,27 @@ use doctor_core::{CheckError, Evidence, FixClass, Session, Severity};
 use super::{INTERFACE, Scaling, World, finding, merge, note};
 
 /// Where the session records the text scaling it derived from `Xft.dpi`.
-const RECORDED: &str = ".local/state/regolith/xft-dpi-text-scaling-factor";
+pub(crate) const RECORDED: &str = ".local/state/regolith/xft-dpi-text-scaling-factor";
+
+/// The recorded text scaling factor of a home: the record file's path,
+/// and its number when the file holds one (finite).
+pub(crate) fn recorded_factor(
+    cx: &doctor_core::Context,
+    home: &str,
+) -> Result<(String, Option<f64>), CheckError> {
+    let path = format!("{home}/{RECORDED}");
+    let recorded = cx
+        .fs
+        .read_to_string(&path)?
+        .and_then(|text| text.trim().parse::<f64>().ok())
+        .filter(|v| v.is_finite());
+    Ok((path, recorded))
+}
+
+/// Whether a factor and the recorded one disagree, beyond the tolerance.
+pub(crate) fn disagrees(value: f64, recorded: f64) -> bool {
+    (value - recorded).powi(2) >= 1e-12
+}
 
 /// mutter's experimental-features key, read from the user's database as
 /// it stands (mutter's schema need not be installed).
@@ -42,13 +62,7 @@ pub(super) fn evaluate(world: &mut World<'_>) -> Result<Vec<Proposal>, CheckErro
         return Ok(Vec::new());
     };
     let mut proposals = Vec::new();
-    let recorded_path = format!("{home}/{RECORDED}");
-    let recorded: Option<f64> = world
-        .cx
-        .fs
-        .read_to_string(&recorded_path)?
-        .and_then(|text| text.trim().parse::<f64>().ok())
-        .filter(|v| v.is_finite());
+    let (recorded_path, recorded) = recorded_factor(world.cx, &home)?;
     for key_name in ["text-scaling-factor", "scaling-factor"] {
         let Some((schema, key)) = world.key(INTERFACE, key_name) else {
             continue;
@@ -63,7 +77,7 @@ pub(super) fn evaluate(world: &mut World<'_>) -> Result<Vec<Proposal>, CheckErro
                     World::from_user(&resolved),
                     resolved.value.as_f64(),
                 ) {
-                    if (value - recorded).powi(2) >= 1e-12 {
+                    if disagrees(value, recorded) {
                         proposals.push(report(
                             Severity::Warning,
                             session.session,

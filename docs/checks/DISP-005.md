@@ -26,6 +26,8 @@ The evidence is the screen probe, then the resources probe, and when the session
 
 Only the X11 session is judged: sway computes a scale for each output and its bar follows the output it is drawn on, so nothing there depends on which monitor was measured first.
 
+[DISP-024](DISP-024.md) compares the display scales saved for the two sessions and reports X11 window blur from fractional or mixed scales in sway.
+
 ## Fix
 
 The doctor names the monitors and their scales. Pinning `Xft.dpi` in `~/.config/regolith3/Xresources` (96 per unit of scale) makes the bar's scale the same at every login. Report-only: nothing is changed.

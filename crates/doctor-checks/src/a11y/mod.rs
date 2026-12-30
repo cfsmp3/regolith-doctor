@@ -393,6 +393,23 @@ fn pointing(cx: &Context, facts: &Facts) -> Result<Vec<Proposal>, CheckError> {
     Ok(proposals)
 }
 
+/// Whether sway's titles and bar follow Large Text: the shipped partial is
+/// present, or regolith-inputd carries the follower's marker. `carries`
+/// reads a binary for a marker.
+fn follower(
+    cx: &Context,
+    carries: impl Fn(Binary, &str) -> Result<bool, CheckError>,
+) -> Result<bool, CheckError> {
+    Ok(cx.fs.exists(TEXT_PARTIAL)? || carries(Binary::Inputd, TEXT_MARKER)?)
+}
+
+/// A11Y-004's Large Text follower test, for the checks that name what the
+/// follower scales (DISP-021).
+pub(crate) fn text_follower(cx: &Context) -> Result<bool, CheckError> {
+    let binaries = Binaries::default();
+    follower(cx, |binary, marker| binaries.carries(cx, binary, marker))
+}
+
 fn large_text(cx: &Context, facts: &Facts) -> Result<Vec<Proposal>, CheckError> {
     let Some(info) = facts.session(Session::Sway) else {
         return Ok(Vec::new());
@@ -401,7 +418,7 @@ fn large_text(cx: &Context, facts: &Facts) -> Result<Vec<Proposal>, CheckError> 
     let Some(scale) = factor.value().as_f64().filter(|scale| *scale > 1.0) else {
         return Ok(Vec::new());
     };
-    if cx.fs.exists(TEXT_PARTIAL)? || facts.carries(cx, Binary::Inputd, TEXT_MARKER)? {
+    if follower(cx, |binary, marker| facts.carries(cx, binary, marker))? {
         return Ok(Vec::new());
     }
     let mut message = format!(

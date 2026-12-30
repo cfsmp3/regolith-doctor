@@ -12,7 +12,7 @@
 //! with the command that undoes each one.
 
 pub(crate) mod cursor;
-mod disp;
+pub(crate) mod disp;
 pub(crate) mod grabs;
 mod kbd;
 pub(crate) use grabs::binding_accel;
@@ -31,6 +31,8 @@ use doctor_core::{
     Area, Check, CheckError, CheckId, CheckInfo, Context, Evidence, Finding, FixClass, Session,
     Severity,
 };
+
+use crate::desktop::Desktop;
 
 /// Sessions every check of this module concerns.
 const SESSIONS: &[Session] = &[Session::I3, Session::Sway];
@@ -175,6 +177,18 @@ impl<'a> World<'a> {
             settings,
             sessions: sessions(&cx.fs)?,
             home,
+            packages: None,
+        })
+    }
+
+    /// The same model over a desktop context's GSettings model, for the
+    /// display checks that judge resolved settings (DISP-021, DISP-024).
+    pub(crate) fn of_desktop(desktop: &mut Desktop<'a>) -> Result<World<'a>, CheckError> {
+        Ok(World {
+            cx: desktop.cx,
+            settings: desktop.take_settings()?,
+            sessions: desktop.sessions.clone(),
+            home: desktop.home.clone(),
             packages: None,
         })
     }

@@ -459,6 +459,7 @@ impl Reader<'_> {
                 settings: output.settings,
                 mode: output.mode,
                 transform: output.transform,
+                scale: output.scales.last().cloned(),
             },
             output.scales,
         ))
