@@ -35,6 +35,13 @@ const HANDOVER: &[&str] = &[
 const OTHER_OWNERS: &[&str] = &[
     // AUD-002
     "pulseaudio",
+    // BAR-012
+    "waybar",
+    "polybar",
+    "yambar",
+    "lemonbar",
+    "eww",
+    "ironbar",
     // INPUT-009
     "xinput",
     "xsetwacom",
@@ -377,6 +384,68 @@ pub(crate) struct HomeUnit {
     pub exec: units::ExecStart,
 }
 
+fn enabled_unit(
+    fs: &RootFs,
+    name: String,
+    link: String,
+    reject_conditions: bool,
+) -> Result<Option<HomeUnit>, CheckError> {
+    let Some(path) = fs.canonical(&link)? else {
+        return Ok(None);
+    };
+    let path = path.to_string_lossy().into_owned();
+    let Some(text) = fs.read_to_string(&path)? else {
+        return Ok(None);
+    };
+    if reject_conditions
+        && text.lines().any(|line| {
+            line.split_once('=')
+                .is_some_and(|(key, _)| key.trim() == "ExecCondition")
+        })
+    {
+        return Ok(None);
+    }
+    Ok(units::exec_start(&text).map(|exec| HomeUnit {
+        name,
+        link,
+        path,
+        exec,
+    }))
+}
+
+/// User units enabled for the graphical session, in home then system order.
+pub(crate) fn graphical_units(
+    fs: &RootFs,
+    home: Option<&str>,
+) -> Result<Vec<HomeUnit>, CheckError> {
+    let mut dirs = Vec::new();
+    if let Some(home) = home {
+        dirs.push(join(home, ".config/systemd/user"));
+    }
+    dirs.push(units::SYSTEM_DIRS[0].to_owned());
+    let mut found = Vec::<HomeUnit>::new();
+    for dir in &dirs {
+        let wants = join(dir, "graphical-session.target.wants");
+        for name in fs.read_dir(&wants)? {
+            let link = join(&wants, &name);
+            if found.iter().any(|unit| unit.name == name) || !fs.is_link(&link)? {
+                continue;
+            }
+            let mut masked = units::links_to_null(fs, &link)?;
+            for dir in &dirs {
+                masked |= units::links_to_null(fs, &join(dir, &name))?;
+            }
+            if masked {
+                continue;
+            }
+            if let Some(unit) = enabled_unit(fs, name, link, true)? {
+                found.push(unit);
+            }
+        }
+    }
+    Ok(found)
+}
+
 /// The enabled user units of the home, in folder and file name order.
 pub(crate) fn home_units(inputs: &Inputs) -> Result<Vec<HomeUnit>, CheckError> {
     enabled_units(&inputs.fs, inputs.home.as_deref(), false)
@@ -433,19 +502,8 @@ fn enabled_units(
                 {
                     continue;
                 }
-                let Some(path) = fs.canonical(&link)? else {
-                    continue;
-                };
-                let Some(text) = fs.read_to_string(&path)? else {
-                    continue;
-                };
-                if let Some(exec) = units::exec_start(&text) {
-                    found.push(HomeUnit {
-                        name,
-                        link,
-                        path: path.to_string_lossy().into_owned(),
-                        exec,
-                    });
+                if let Some(unit) = enabled_unit(fs, name, link, false)? {
+                    found.push(unit);
                 }
             }
         }
@@ -686,6 +744,129 @@ mod tests {
     const LEGACY: &str = "/usr/share/regolith/common/config.d/90_user-programs";
     const WANTS_SUFFIX: &str = ".config/systemd/user/default.target.wants/badge.service";
     const UNIT: &str = "/etc/systemd/user/badge.service";
+
+    #[test]
+    fn graphical_units_prefer_home_links_and_ignore_masks_and_nonlinks() {
+        let tree = regolith("");
+        let home = format!("{HOME}/.config/systemd/user");
+        let system = "/etc/systemd/user";
+        let wants = "graphical-session.target.wants";
+        let exec = "[Service]\nExecStart=-/usr/bin/polybar main\n";
+        for (dir, name) in [
+            (home.as_str(), "both.service"),
+            (system, "both.service"),
+            (system, "system.service"),
+        ] {
+            let unit = join(dir, name);
+            tree.file(&unit, exec)
+                .link(&format!("{dir}/{wants}/{name}"), &unit);
+        }
+        for (name, mask) in [
+            ("home-mask.service", format!("{home}/home-mask.service")),
+            (
+                "system-mask.service",
+                format!("{system}/system-mask.service"),
+            ),
+            (
+                "link-mask.service",
+                format!("{system}/{wants}/link-mask.service"),
+            ),
+        ] {
+            let target = format!("/usr/lib/systemd/user/{name}");
+            tree.file(&target, exec).link(&mask, "/dev/null");
+            if name != "link-mask.service" {
+                tree.link(&format!("{system}/{wants}/{name}"), target);
+            }
+        }
+        tree.file(&format!("{system}/{wants}/regular.service"), exec);
+
+        let fs = RootFs::new(tree.root()).unwrap();
+        let found = graphical_units(&fs, Some(HOME)).unwrap();
+        assert_eq!(found.len(), 2);
+        for (unit, dir, name) in [
+            (&found[0], home.as_str(), "both.service"),
+            (&found[1], system, "system.service"),
+        ] {
+            assert_eq!(unit.name, name);
+            assert_eq!(unit.link, format!("{dir}/{wants}/{name}"));
+            assert_eq!(unit.path, join(dir, name));
+            assert_eq!(unit.exec.line, 2);
+            assert_eq!(
+                wm::without_exec_prefixes(&unit.exec.words),
+                ["/usr/bin/polybar", "main"]
+            );
+        }
+        let system_units = graphical_units(&fs, None).unwrap();
+        assert_eq!(system_units[0].path, "/etc/systemd/user/both.service");
+    }
+
+    #[test]
+    fn enabled_units_need_a_readable_target_and_only_graphical_units_reject_conditions() {
+        let tree = regolith("");
+        let unit = "/etc/systemd/user/panel.service";
+        let link =
+            &format!("{HOME}/.config/systemd/user/graphical-session.target.wants/panel.service");
+        tree.link(link, unit);
+        let fs = RootFs::new(tree.root()).unwrap();
+        let load =
+            |reject| enabled_unit(&fs, "panel.service".into(), link.clone(), reject).unwrap();
+        assert!(load(true).is_none());
+        tree.dir(unit);
+        assert!(load(true).is_none());
+        std::fs::remove_dir(tree.path(unit)).unwrap();
+        tree.file(unit, "[Service]\nExecStop=/usr/bin/panel --quit\n");
+        assert!(load(true).is_none());
+        tree.file(
+            unit,
+            "[Service]\nExecCondition = /usr/bin/check-panel\nExecStart=/usr/bin/panel\n",
+        );
+        assert!(load(true).is_none());
+        assert!(graphical_units(&fs, Some(HOME)).unwrap().is_empty());
+        let found = enabled_units(&fs, Some(HOME), false).unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].exec.line, 3);
+        assert_eq!(found[0].exec.words, ["/usr/bin/panel"]);
+    }
+
+    #[test]
+    fn enabled_unit_surfaces_permission_errors_at_the_unit_file() {
+        use std::fs::{File, Permissions, set_permissions};
+        use std::os::unix::fs::PermissionsExt;
+
+        let tree = regolith("");
+        let unit = "/etc/systemd/user/panel.service";
+        let link =
+            &format!("{HOME}/.config/systemd/user/graphical-session.target.wants/panel.service");
+        tree.file(unit, "[Service]\nExecStart=/usr/bin/panel\n")
+            .link(link, unit);
+        set_permissions(tree.path(unit), Permissions::from_mode(0o000)).unwrap();
+        if File::open(tree.path(unit)).is_err() {
+            let fs = RootFs::new(tree.root()).unwrap();
+            assert!(matches!(
+                enabled_unit(&fs, "panel.service".into(), link.clone(), true),
+                Err(CheckError::Fs(doctor_core::FsError::Io { path, source }))
+                    if path == std::path::Path::new(unit)
+                        && source.kind() == std::io::ErrorKind::PermissionDenied
+            ));
+        }
+    }
+
+    #[test]
+    fn bar_duplicates_own_polybar_started_by_exec_and_autostart() {
+        let tree = regolith("");
+        let config = "/etc/regolith/i3/config";
+        let entry = &format!("{HOME}/.config/autostart/panel.desktop");
+        tree.file(config, "exec polybar main\n")
+            .file(entry, app("").replace("Exec=app", "Exec=polybar main"));
+        let cx = context(&tree);
+        assert!(AutostartCheck::Duplicate.run(&cx).unwrap().is_empty());
+
+        tree.file(config, "exec panel-clock\n")
+            .file(entry, app("").replace("Exec=app", "Exec=panel-clock"));
+        let found = AutostartCheck::Duplicate.run(&cx).unwrap();
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].message.starts_with("panel-clock "));
+    }
 
     #[test]
     fn media_commands_include_programs_owned_elsewhere() {

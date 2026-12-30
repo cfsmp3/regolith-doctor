@@ -27,7 +27,7 @@ const USER_I3: &str = "/home/user/.config/regolith3/i3/config.d";
 const BINARY: &str = "/opt/regolith-doctor-tests/bin/i3status-rs";
 
 /// A system with a home and neither session.
-fn tree() -> TempTree {
+pub(super) fn tree() -> TempTree {
     let tree = TempTree::new();
     tree.file(
         "/etc/os-release",
@@ -46,7 +46,7 @@ const SWAY_BAR: &str = "bar {\n  status_command i3status-rs\n}\n";
 
 /// The i3 session, its root configuration with the shipped bar partial
 /// and the shipped bar folder.
-fn i3(tree: &TempTree) {
+pub(super) fn i3(tree: &TempTree) {
     tree.file(
         "/usr/share/xsessions/regolith-x11.desktop",
         "[Desktop Entry]\nName=Regolith on X11\n",
@@ -64,7 +64,7 @@ fn i3(tree: &TempTree) {
 }
 
 /// The sway session, its root configuration and the shipped bar partial.
-fn sway(tree: &TempTree) {
+pub(super) fn sway(tree: &TempTree) {
     tree.file(
         "/usr/share/wayland-sessions/regolith-wayland.desktop",
         "[Desktop Entry]\nName=Regolith on Wayland\n",
@@ -94,13 +94,13 @@ fn packages(tree: &TempTree, list: &[(&str, &str, &str, &[&str])]) {
 }
 
 /// An executable file.
-fn executable(tree: &TempTree, path: &str) {
+pub(super) fn executable(tree: &TempTree, path: &str) {
     use std::os::unix::fs::PermissionsExt;
     tree.file(path, "");
     std::fs::set_permissions(tree.path(path), std::fs::Permissions::from_mode(0o755)).unwrap();
 }
 
-fn cx(tree: &TempTree) -> Context {
+pub(super) fn cx(tree: &TempTree) -> Context {
     let mut cx = Context::new(RootFs::new(tree.root()).unwrap());
     cx.home = Some(HOME.into());
     cx

@@ -110,6 +110,7 @@ pub mod deflate;
 pub mod diff;
 pub mod dpkg;
 pub mod edit;
+pub mod external_bar;
 pub mod finding;
 pub mod fix;
 pub mod flatpak;

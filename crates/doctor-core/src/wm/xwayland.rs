@@ -19,6 +19,8 @@ const X11_PROGRAMS: &[&str] = &[
     "dmenu",
     "stalonetray",
     "trayer",
+    "polybar",
+    "lemonbar",
 ];
 
 /// How sway starts XWayland.
@@ -125,6 +127,7 @@ fn guard_test(command: &str) -> Option<bool> {
 #[derive(Clone, Copy)]
 enum ShellToken<'a> {
     Word(&'a str),
+    RedirectFd(&'a str),
     Operator(char),
 }
 
@@ -143,7 +146,14 @@ fn shell_tokens(command: &str, commas: bool) -> Vec<ShellToken<'_>> {
                 ) || (commas && c == ',') =>
             {
                 if let Some(start) = start.take() {
-                    tokens.push(ShellToken::Word(&command[start..index]));
+                    let word = &command[start..index];
+                    tokens.push(
+                        if matches!(c, '<' | '>') && word.bytes().all(|b| b.is_ascii_digit()) {
+                            ShellToken::RedirectFd(word)
+                        } else {
+                            ShellToken::Word(word)
+                        },
+                    );
                 }
                 if !c.is_ascii_whitespace() || c == '\n' {
                     tokens.push(ShellToken::Operator(c));
@@ -173,7 +183,7 @@ fn shell_words(command: &str) -> Vec<&str> {
     shell_tokens(command, false)
         .into_iter()
         .filter_map(|token| match token {
-            ShellToken::Word(word) => Some(word),
+            ShellToken::Word(word) | ShellToken::RedirectFd(word) => Some(word),
             ShellToken::Operator(_) => None,
         })
         .collect()
@@ -197,6 +207,16 @@ pub fn simple_commands_with_commas(command: &str) -> Vec<Vec<&str>> {
         .collect()
 }
 
+/// As in [simple_commands], without the descriptor numbers of redirects
+/// (the `2` of `2>&1` or `2>/dev/null`), which the shell does not pass to
+/// the program as arguments.
+pub fn simple_commands_without_descriptors(command: &str) -> Vec<Vec<&str>> {
+    invocations(command, false, false)
+        .into_iter()
+        .map(|invocation| invocation.words)
+        .collect()
+}
+
 /// One statically identifiable shell command and its output redirects.
 pub struct Invocation<'a> {
     /// The program followed by its arguments.
@@ -207,6 +227,12 @@ pub struct Invocation<'a> {
 
 /// Reads simple commands, retaining output paths for callers that inspect writes.
 pub fn simple_invocations(command: &str, commas: bool) -> Vec<Invocation<'_>> {
+    invocations(command, commas, true)
+}
+
+/// Reads simple commands; `descriptors` keeps the number before a redirect
+/// operator as a word.
+fn invocations(command: &str, commas: bool, descriptors: bool) -> Vec<Invocation<'_>> {
     fn finish<'a>(
         words: &mut Vec<&'a str>,
         outputs: &mut Vec<&'a str>,
@@ -234,6 +260,10 @@ pub fn simple_invocations(command: &str, commas: bool) -> Vec<Invocation<'_>> {
     let mut redirect = None;
     let mut comment = false;
     for token in shell_tokens(command, commas) {
+        let token = match token {
+            ShellToken::RedirectFd(word) if descriptors => ShellToken::Word(word),
+            token => token,
+        };
         match token {
             ShellToken::Operator('\n') => {
                 finish(&mut words, &mut outputs, &mut commands);
@@ -241,6 +271,7 @@ pub fn simple_invocations(command: &str, commas: bool) -> Vec<Invocation<'_>> {
                 redirect = None;
             }
             _ if comment => {}
+            ShellToken::RedirectFd(_) => {}
             ShellToken::Word(word) if word.starts_with('#') => comment = true,
             ShellToken::Word(word) if redirect.is_some() => {
                 if redirect.take() == Some('>') {
@@ -353,6 +384,23 @@ mod tests {
         assert_eq!(calls[0].outputs, ["first"]);
         assert_eq!(calls[1].words, ["echo", "two"]);
         assert_eq!(calls[1].outputs, ["second"]);
+    }
+
+    #[test]
+    fn descriptor_free_commands_keep_digits_that_are_arguments() {
+        let command = "polybar 7 2>&1; lemonbar 2>/dev/null; waybar 9 1>log";
+        let kept = vec![
+            vec!["polybar", "7", "2"],
+            vec!["lemonbar", "2"],
+            vec!["waybar", "9", "1"],
+        ];
+        assert_eq!(simple_commands(command), kept);
+        assert_eq!(simple_commands_with_commas(command), kept);
+        assert_eq!(
+            simple_commands_without_descriptors(command),
+            [vec!["polybar", "7"], vec!["lemonbar"], vec!["waybar", "9"]]
+        );
+        assert_eq!(shell_words("polybar 7 2>&1"), ["polybar", "7", "2", "1"]);
     }
 
     #[test]

@@ -3,10 +3,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
+use doctor_core::external_bar::launch_may_exist;
 use doctor_core::fix::{Proposal, Repair};
-use doctor_core::program::{self, Program};
 use doctor_core::session::autostart::Item;
-use doctor_core::session::programs::{self, polkit_partial};
+use doctor_core::session::programs::polkit_partial;
 use doctor_core::wm::lines::first_word;
 use doctor_core::wm::xwayland::{DEFAULT_RESOURCE_MODE, MODE_RESOURCE, Mode, Xwayland};
 use doctor_core::wm::{self, Config, Origin};
@@ -126,16 +126,12 @@ pub(super) fn settings(world: &World) -> Result<Vec<Finding>, CheckError> {
 }
 
 fn may_exist(world: &World, word: String, path: Option<&[String]>) -> Result<bool, CheckError> {
-    let fs = &world.inputs.fs;
-    match program::resolve_word(fs, word, world.inputs.home.as_deref())? {
-        Program::Missing(name) => Ok(match path {
-            Some(path) if !name.contains('/') => {
-                programs::resolve(fs, &name, Some(path))?.may_exist()
-            }
-            _ => false,
-        }),
-        _ => Ok(true),
-    }
+    Ok(launch_may_exist(
+        &world.inputs.fs,
+        word,
+        world.inputs.home.as_deref(),
+        path,
+    )?)
 }
 
 fn started_exec(item: &Item) -> Option<(&str, String)> {
@@ -508,6 +504,57 @@ mod tests {
         GSD_PARTIAL, XwaylandCommands, XwaylandResources, XwaylandSettings, application_class,
     };
     use crate::session::fixture;
+
+    #[test]
+    fn disabled_xwayland_reports_x11_bars_from_each_startup_source() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tree = fixture::regolith("");
+        let config = "/etc/regolith/sway/config";
+        let desktop = "/home/user/.config/autostart/panel.desktop";
+        for bar in ["polybar", "lemonbar"] {
+            let program = format!("/usr/bin/{bar}");
+            tree.file(&program, "");
+            std::fs::set_permissions(
+                tree.path(program.as_str()),
+                std::fs::Permissions::from_mode(0o755),
+            )
+            .unwrap();
+        }
+        tree.file(
+            config,
+            "xwayland disable\nexec polybar main\nbindsym Mod4+b exec lemonbar\n",
+        )
+        .file(
+            desktop,
+            fixture::app("").replace("Exec=app", "Exec=polybar aux"),
+        );
+        let found = fixture::run(&XwaylandCommands, &tree);
+        assert_eq!(found.len(), 3, "{found:?}");
+        for (finding, path, line, bar) in [
+            (&found[0], config, Some(2), "polybar"),
+            (&found[1], config, Some(3), "lemonbar"),
+            (&found[2], desktop, None, "polybar"),
+        ] {
+            assert_eq!(finding.evidence[0].path.as_deref(), Some(path));
+            assert_eq!(finding.evidence[0].line, line);
+            assert!(
+                finding
+                    .message
+                    .contains(&format!("runs {bar}, which needs X11"))
+            );
+        }
+    }
+
+    #[test]
+    fn disabled_xwayland_ignores_a_missing_polybar_program() {
+        let tree = fixture::regolith("");
+        tree.file(
+            "/etc/regolith/sway/config",
+            "xwayland disable\nexec polybar main\n",
+        );
+        assert!(fixture::run(&XwaylandCommands, &tree).is_empty());
+    }
 
     #[test]
     fn sway_only_checks_are_silent_on_an_i3_installation() {
