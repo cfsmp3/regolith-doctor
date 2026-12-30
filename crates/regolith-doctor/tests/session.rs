@@ -21,6 +21,8 @@ mod capture;
 mod default_apps;
 #[path = "session/end_session.rs"]
 mod end_session;
+#[path = "session/external_bars.rs"]
+mod external_bars;
 #[path = "session/flatpak.rs"]
 mod flatpak;
 #[path = "session/gestures.rs"]

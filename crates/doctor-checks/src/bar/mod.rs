@@ -24,6 +24,7 @@
 mod config;
 mod devices;
 mod doctor;
+mod external;
 mod files;
 mod model;
 
@@ -273,4 +274,16 @@ desktop_checks! {
     /// BAR-011: a time format only one bar uses. See
     /// `docs/checks/BAR-011.md`.
     BarTime = Bar 11, ReportOnly, BOTH, files: false, commands: false, "A time format reaches only one bar", model::evaluate_time;
+    /// BAR-012: a third-party bar next to the shipped one, or the same bar
+    /// twice. See `docs/checks/BAR-012.md`.
+    BarDuplicates = Bar 12, ReportOnly, BOTH, files: false, commands: false, "A third-party bar is drawn next to the shipped bar or started twice", external::evaluate_duplicates;
+    /// BAR-013: a third-party bar the session cannot host. See
+    /// `docs/checks/BAR-013.md`.
+    BarCompatibility = Bar 13, ReportOnly, BOTH, files: false, commands: false, "A third-party bar cannot run or dock in the session", external::evaluate_compatibility;
+    /// BAR-014: a third-party bar whose configuration cannot be loaded.
+    /// See `docs/checks/BAR-014.md`.
+    BarLoad = Bar 14, ReportOnly, BOTH, files: false, commands: false, "A third-party bar's configuration cannot be loaded", external::evaluate_load;
+    /// BAR-015: bar parts written for another compositor, or a tray the
+    /// shipped bar holds. See `docs/checks/BAR-015.md`.
+    BarComponents = Bar 15, ReportOnly, BOTH, files: false, commands: false, "A third-party bar uses parts that stay empty in the session", external::evaluate_components;
 }
