@@ -368,6 +368,10 @@ fn clean_system_exits_zero_with_an_empty_report() {
             "SES-018",
             "SES-019",
             "SES-020",
+            "SES-021",
+            "SES-022",
+            "SES-023",
+            "SES-024",
             "START-001",
             "START-002",
             "START-003",
@@ -463,7 +467,7 @@ fn text_output_names_the_check_and_the_file() {
     assert!(text.contains("ENV-001 error [i3, sway]:"), "{text}");
     assert!(text.contains("at /proc/sys/kernel/arch"), "{text}");
     assert!(
-        text.contains("283 checks run: 1 error, 0 warnings, 0 info"),
+        text.contains("287 checks run: 1 error, 0 warnings, 0 info"),
         "{text}"
     );
 }
@@ -523,10 +527,101 @@ fn apt_checks_can_be_selected_by_id_and_session() {
     // A11Y adds three checks in i3 and five in sway.
     // FLAT-001 through FLAT-004 run in both sessions.
     // APT-012 through APT-015 run in both sessions.
-    for (session, count) in [("i3", 238), ("sway", 263)] {
+    // SES-021 through SES-024 run in both sessions.
+    for (session, count) in [("i3", 242), ("sway", 267)] {
         let out = doctor(&["--json", "check", "--root", root, "--session", session]);
         let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
         assert_eq!(json["checks"].as_array().unwrap().len(), count, "{session}");
+    }
+}
+
+#[test]
+fn radio_checks_are_documented_and_selectable_by_area_and_session() {
+    let root = doctor_core::testutil::TempTree::new();
+    root.dir("/home/user");
+    let ids = ["SES-021", "SES-022", "SES-023", "SES-024"];
+    for id in ids {
+        let out = doctor(&["explain", id]);
+        assert_eq!(out.status.code(), Some(0), "{id}: {out:?}");
+        let page = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../docs/checks")
+            .join(format!("{id}.md"));
+        assert_eq!(out.stdout, std::fs::read(page).unwrap(), "{id}");
+    }
+
+    root.dir("/sys/class/bluetooth/hci0")
+        .file("/etc/bluetooth/main.conf", "[Policy]\nAutoEnable=false\n")
+        .file("/etc/os-release", "ID=ubuntu\n")
+        .file(
+            "/var/lib/dpkg/status",
+            "Package: tlp\nStatus: install ok installed\nArchitecture: all\nVersion: 1.10-1\n\n",
+        )
+        .file(
+            "/usr/lib/systemd/system/tlp.service",
+            "[Unit]\nDescription=TLP\n",
+        )
+        .link(
+            "/etc/systemd/system/multi-user.target.wants/tlp.service",
+            "/usr/lib/systemd/system/tlp.service",
+        )
+        .file("/etc/tlp.conf", "DEVICES_TO_DISABLE_ON_STARTUP=wifi\n");
+    let root_path = root.root().to_str().unwrap();
+    let check = |selection: &[&str]| {
+        let mut args = vec![
+            "--json",
+            "check",
+            "--root",
+            root_path,
+            "--home",
+            "/home/user",
+        ];
+        args.extend_from_slice(selection);
+        let out = doctor(&args);
+        let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert!(report.get("failures").is_none(), "{report}");
+        report
+    };
+    let report = check(&["--area", "ses"]);
+    let findings = report["findings"].as_array().unwrap();
+    let kinds: Vec<_> = findings
+        .iter()
+        .map(|finding| {
+            (
+                finding["id"].as_str().unwrap(),
+                finding["evidence"][0]["note"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            ("SES-023", "no-bluez"),
+            ("SES-023", "not-powered"),
+            ("SES-024", "tlp")
+        ]
+    );
+
+    root.file(
+        "/usr/share/xsessions/regolith-x11.desktop",
+        "[Desktop Entry]\nName=Regolith on X11\n",
+    )
+    .file(
+        "/usr/share/wayland-sessions/regolith-wayland.desktop",
+        "[Desktop Entry]\nName=Regolith on Wayland\n",
+    );
+    for session in [None, Some("i3"), Some("sway")] {
+        let mut args = vec!["--area", "ses"];
+        if let Some(session) = session {
+            args.extend(["--session", session]);
+        }
+        let report = check(&args);
+        let checks = report["checks"].as_array().unwrap();
+        if session.is_none() {
+            assert_eq!(checks.len(), 22, "{report}");
+        }
+        for id in ids {
+            assert!(checks.iter().any(|check| check == id), "{id}: {report}");
+        }
     }
 }
 
@@ -1775,6 +1870,10 @@ fn link_loops_fail_only_the_checks_that_need_the_file() {
             "SES-018",
             "SES-019",
             "SES-020",
+            "SES-021",
+            "SES-022",
+            "SES-023",
+            "SES-024",
             "START-001",
             "START-002",
             "START-003",
@@ -1784,7 +1883,7 @@ fn link_loops_fail_only_the_checks_that_need_the_file() {
         ]
     );
     let checks = json["checks"].as_array().unwrap();
-    assert_eq!(checks.len(), 283);
+    assert_eq!(checks.len(), 287);
     for id in ["CAP-005", "CAP-006", "CAP-007", "CAP-008"] {
         assert!(checks.iter().any(|check| check == id), "{id}");
     }

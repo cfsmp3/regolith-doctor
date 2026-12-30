@@ -63,6 +63,9 @@ mod picom_versions;
 #[path = "session/power_keys.rs"]
 mod power_keys;
 
+#[path = "session/radio.rs"]
+mod radio;
+
 #[path = "session/recording.rs"]
 mod recording;
 

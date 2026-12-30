@@ -191,6 +191,25 @@ const PANELS: CheckId = CheckId::new(Area::Lnch, 7);
 const PAGES: CheckId = CheckId::new(Area::Lnch, 8);
 const GPU: CheckId = CheckId::new(Area::Lnch, 9);
 
+/// Returns the Bluetooth unit problem unless LNCH-007 owns it for a bound panel.
+pub(super) fn bluetooth_service_problem(world: &World) -> Result<Option<Evidence>, CheckError> {
+    let name = units::BLUETOOTH;
+    let alias = Some(units::BLUEZ_ALIAS);
+    let Some(model) = Model::read(&world.cx)? else {
+        return Ok(units::SystemUnit::read(&world.inputs.fs, name, alias)?.problem());
+    };
+    let problem = model.system_unit(name, alias)?.problem();
+    if problem.is_some()
+        && model.markers()?.path(Marker::Panels).is_some()
+        && model
+            .sessions()
+            .any(|session| model.bound(session.spec.session).contains_key("bluetooth"))
+    {
+        return Ok(None);
+    }
+    Ok(problem)
+}
+
 struct LauncherCheck(CheckInfo);
 
 impl Check for LauncherCheck {
