@@ -404,6 +404,101 @@ fn a_plan_whose_file_changed_is_refused() {
     assert!(tree.read(LIST).contains("resolute"));
 }
 
+fn rfkill_tree(name: &str) -> Tree {
+    let tree = Tree::ubuntu(name);
+    tree.file(
+        "/usr/share/xsessions/regolith-x11.desktop",
+        "[Desktop Entry]\nName=Regolith on X11\n",
+    )
+    .file(
+        "/var/lib/dpkg/status",
+        "Package: regolith-session-flashback\nStatus: install ok installed\nArchitecture: amd64\nVersion: 1.0-1regolith-resolute\n",
+    )
+    .file("/sys/class/rfkill/rfkill0/type", "wlan\n")
+    .file("/usr/libexec/gsd-rfkill", "")
+    .file(
+        "/usr/lib/systemd/user/gnome-session@regolith-x11.target",
+        "[Unit]\nWants=org.gnome.SettingsDaemon.Rfkill.target\n",
+    )
+    .file(
+        "/usr/lib/systemd/user/org.gnome.SettingsDaemon.Rfkill.target",
+        "[Unit]\nWants=org.gnome.SettingsDaemon.Rfkill.service\n",
+    )
+    .file(
+        "/usr/lib/systemd/user/org.gnome.SettingsDaemon.Rfkill.service",
+        "[Service]\nExecStart=/usr/libexec/gsd-rfkill\n",
+    );
+    tree
+}
+
+#[test]
+fn home_rfkill_masks_are_removed_and_undo_restores_the_link_targets() {
+    let tree = rfkill_tree("rfkill-home-mask");
+    let dir = "/home/user/.config/systemd/user";
+    std::fs::create_dir_all(tree.host(dir)).unwrap();
+    for suffix in ["service", "target"] {
+        let path = format!("{dir}/org.gnome.SettingsDaemon.Rfkill.{suffix}");
+        let host = tree.host(&path);
+        std::os::unix::fs::symlink("/dev/null", &host).unwrap();
+        let original = std::fs::read_link(&host).unwrap();
+        let (code, plan) = tree.json(&[
+            "--home",
+            "/home/user",
+            "fix",
+            "--dry-run",
+            "--id",
+            "SES-022",
+        ]);
+        assert_eq!(code, 1, "{plan}");
+        assert_eq!(plan["changes"].as_array().unwrap().len(), 1, "{plan}");
+        assert_eq!(plan["changes"][0]["path"], path);
+        assert_eq!(plan["changes"][0]["action"], "remove");
+        assert_eq!(plan["manual"], serde_json::json!([]));
+        assert_eq!(std::fs::read_link(&host).unwrap(), original);
+        let (code, result) =
+            tree.json(&["--home", "/home/user", "fix", "--id", "SES-022", "--yes"]);
+        assert_eq!(code, 0, "{result}");
+        assert!(host.symlink_metadata().is_err(), "{result}");
+        let (code, result) = tree.json(&["--home", "/home/user", "undo"]);
+        assert_eq!(code, 0, "{result}");
+        assert_eq!(std::fs::read_link(&host).unwrap(), original);
+        std::fs::remove_file(host).unwrap();
+    }
+}
+
+#[test]
+fn empty_home_rfkill_masks_and_system_masks_have_only_manual_advice() {
+    let tree = rfkill_tree("rfkill-manual-mask");
+    let home = "/home/user/.config/systemd/user/org.gnome.SettingsDaemon.Rfkill.service";
+    let system = "/etc/systemd/user/org.gnome.SettingsDaemon.Rfkill.service";
+    std::fs::create_dir_all(tree.host("/etc/systemd/user")).unwrap();
+    for path in [home, system] {
+        if path == home {
+            tree.file(path, "");
+        } else {
+            std::os::unix::fs::symlink("/dev/null", tree.host(path)).unwrap();
+        }
+        let args = [
+            "--home",
+            "/home/user",
+            "fix",
+            "--dry-run",
+            "--id",
+            "SES-022",
+        ];
+        let (_, plan) = tree.json(&args);
+        assert_eq!(plan["changes"], serde_json::json!([]));
+        assert_eq!(plan["actions"], serde_json::json!([]));
+        assert_eq!(plan["manual"].as_array().unwrap().len(), 1, "{plan}");
+        let out = tree.doctor(&args, "");
+        assert_eq!((out.status.code(), stdout(&out).as_str()), (Some(1), ""));
+        let text = stderr(&out);
+        assert!(text.starts_with("manual SES-022 (manual)"), "{text}");
+        assert_eq!(text.lines().count(), 1, "{text}");
+        std::fs::remove_file(tree.host(path)).unwrap();
+    }
+}
+
 #[test]
 fn an_apt_conf_file_left_empty_is_removed_and_undo_brings_it_back() {
     let tree = Tree::ubuntu("conf");

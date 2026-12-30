@@ -13,7 +13,8 @@ use super::{Marker, Model, PANELS};
 pub(in crate::session) const PACKAGED_SYSTEM_DIRS: [&str; 2] =
     ["/usr/lib/systemd/system", "/lib/systemd/system"];
 const NETWORK: &str = "NetworkManager.service";
-const BLUETOOTH: &str = "bluetooth.service";
+pub(super) const BLUETOOTH: &str = "bluetooth.service";
+pub(super) const BLUEZ_ALIAS: &str = "dbus-org.bluez.service";
 const PPD: &str = "power-profiles-daemon.service";
 const TUNED_PPD: &str = "tuned-ppd.service";
 const TUNED: &str = "tuned.service";
@@ -115,7 +116,7 @@ pub(super) fn panels(model: &Model) -> Result<Vec<Finding>, CheckError> {
                 NETWORK,
                 Some("dbus-org.freedesktop.NetworkManager.service"),
             ),
-            ("bluetooth", BLUETOOTH, Some("dbus-org.bluez.service")),
+            ("bluetooth", BLUETOOTH, Some(BLUEZ_ALIAS)),
             ("power", PPD, None),
         ] {
             let Some(binding) = bound.get(page) else {

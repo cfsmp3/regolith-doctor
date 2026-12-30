@@ -36,6 +36,7 @@ mod nvidia;
 mod picom_checks;
 mod picom_start;
 mod portals;
+mod radio;
 mod recording;
 mod screencast;
 pub(crate) mod services;
@@ -66,7 +67,9 @@ macro_rules! session_checks {
     (@run $run:path, $world:expr, $state:expr, shared) => { $run($world, $state) };
     (@modern) => { false };
     (@modern true) => { true };
-    ($($(#[$doc:meta])* $name:ident = $area:ident $number:literal, $sessions:ident, $class:ident, $title:literal, $run:path $(, using $shared:ident)? $(, modern: $modern:tt)? $(, gate: $gate:path)? $(, fixes: $fixes:path)?;)*) => {
+    (@system) => { false };
+    (@system true) => { true };
+    ($($(#[$doc:meta])* $name:ident = $area:ident $number:literal, $sessions:ident, $class:ident, $title:literal, $run:path $(, using $shared:ident)? $(, system: $system:tt)? $(, modern: $modern:tt)? $(, gate: $gate:path)? $(, fixes: $fixes:path)?;)*) => {
         $(
             $(#[$doc])*
             #[derive(Debug, Clone, Copy, Default)]
@@ -78,6 +81,7 @@ macro_rules! session_checks {
                 /// The fix class of the check.
                 pub const FIX_CLASS: FixClass = FixClass::$class;
                 const NEEDS_MODERN: bool = session_checks!(@modern $($modern)?);
+                const SYSTEM: bool = session_checks!(@system $($system)?);
 
                 fn world(cx: &Context) -> Result<Option<World>, CheckError> {
                     let world = World::read(cx);
@@ -113,7 +117,7 @@ macro_rules! session_checks {
                         return Ok(Judged::default());
                     };
                     let unjudged = world.require_modern(Self::NEEDS_MODERN, $sessions);
-                    let findings = if world.models.is_empty() {
+                    let findings = if world.models.is_empty() && !Self::SYSTEM {
                         Vec::new()
                     } else {
                         session_checks!(@run $run, &world, _state $(, $shared)?)?
@@ -215,6 +219,14 @@ session_checks! {
     SshAgent = Ses 19, BOTH, Auto, "The session has no working SSH agent or uses a different one", services::ssh::run, fixes: services::ssh::fixes;
     /// SES-020: NetworkManager needs a secret agent.
     NetworkAgent = Ses 20, BOTH, Guided, "No NetworkManager secret agent in the session", services::network::run;
+    /// SES-021: Radio key handling has an interruption.
+    RadioKeys = Ses 21, BOTH, ReportOnly, "Airplane mode or Bluetooth key has no effect", radio::keys::run;
+    /// SES-022: The GNOME rfkill service cannot start cleanly.
+    SessionRfkill = Ses 22, BOTH, Guided, "The session's GNOME rfkill service is unavailable", radio::rfkill::run, fixes: radio::rfkill::fixes;
+    /// SES-023: Bluetooth power and saved radio state.
+    BluetoothPower = Ses 23, BOTH, ReportOnly, "Bluetooth stays off or powers off again", radio::bluetooth::run, system: true;
+    /// SES-024: Competing sources of radio state.
+    RadioManagers = Ses 24, BOTH, ReportOnly, "Another program also manages the radios", radio::managers::run, system: true;
     /// LNCH-001: programs not on the session's PATH. See
     /// `docs/checks/LNCH-001.md`.
     SessionPath = Lnch 1, BOTH, Guided, "Programs on the user's PATH are not on the session's PATH", launch::path, modern: true, fixes: launch::path_fixes;
@@ -552,6 +564,10 @@ mod tests {
                 "SES-018",
                 "SES-019",
                 "SES-020",
+                "SES-021",
+                "SES-022",
+                "SES-023",
+                "SES-024",
                 "LNCH-001",
                 "LNCH-002",
                 "LNCH-003",
