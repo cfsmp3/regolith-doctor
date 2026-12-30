@@ -581,6 +581,24 @@ fn quoted(words: &[&str]) -> String {
 const TWO_LINES: &str = "Keep two lines, one in each session's own folder: the X session's name of the port in ~/.config/regolith3/i3/config.d, sway's name of the same port in ~/.config/regolith3/sway/config.d.";
 
 /// DISP-013.
+/// Which sessions' naming schemes produce an output name, by its shape
+/// alone, as DISP-013 places words: sway's when it is [`sway_shaped`];
+/// the X session's when a word failing that test has an X driver's shape
+/// ([`x_scheme`]), or, for a sway-shaped word, when the modesetting
+/// driver (X's default) names a connector that way too (`eDP-1`, `DP-1`,
+/// but not `HDMI-A-1`). Returns `(sway, x11)`.
+pub(crate) fn produced_by(word: &str) -> (bool, bool) {
+    let sway = sway_shaped(word);
+    let x11 = if sway {
+        MODESETTING_TYPES
+            .iter()
+            .any(|kind| after_type(word, kind).is_some_and(|rest| indexed(rest, 1, false)))
+    } else {
+        x_scheme(word).is_some()
+    };
+    (sway, x11)
+}
+
 pub(crate) fn foreign_names(desktop: &mut Desktop<'_>) -> Result<Vec<Proposal>, CheckError> {
     let sessions: Vec<Session> = [Session::I3, Session::Sway]
         .into_iter()

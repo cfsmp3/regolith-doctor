@@ -28,6 +28,8 @@ The evidence is the sway line, then the first matching profile output in reading
 
 The finding holds under the working assumptions of [DISP-008](DISP-008.md).
 
+[DISP-022](DISP-022.md) and [DISP-024](DISP-024.md) use the winning scale to check for doubled X11 scaling in sway and display scales that reach only one session, respectively.
+
 ## Fix
 
 Report-only: move the setting into the kanshi profile (Settings ▸ Displays saves layouts there) or drop the line.

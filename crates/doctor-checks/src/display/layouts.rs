@@ -426,7 +426,7 @@ impl Parameter {
 /// state directives, the on/off state and every layout directive it
 /// carries; with `disable` last, the on/off state alone; without either,
 /// nothing.
-fn sets(output: &ProfileOutput) -> Vec<Parameter> {
+pub(crate) fn sets(output: &ProfileOutput) -> Vec<Parameter> {
     let last = output
         .settings
         .iter()
@@ -547,12 +547,17 @@ pub(crate) fn monitor_parameters(words: &[String]) -> Vec<Parameter> {
 
 /// A user `output NAME …` line of the sway session, with the parameters
 /// it sets.
-struct SwayLine {
-    path: String,
-    line: u32,
-    name: String,
-    parameters: Vec<Parameter>,
-    scales: Vec<String>,
+pub(crate) struct SwayLine {
+    /// The file.
+    pub path: String,
+    /// The line of the statement (of the block's opening line).
+    pub line: u32,
+    /// The output name, quotes removed.
+    pub name: String,
+    /// The parameters it sets, in order, each once.
+    pub parameters: Vec<Parameter>,
+    /// Its scale values as written, inline then in its block.
+    pub scales: Vec<String>,
 }
 
 /// Whether a file of `config` lives in the home.
@@ -563,7 +568,7 @@ fn user_file(config: &Config, file: usize) -> bool {
 }
 
 /// The `output` lines of the user's sway files, one-line and block forms.
-fn sway_lines(config: &Config) -> Vec<SwayLine> {
+pub(crate) fn sway_lines(config: &Config) -> Vec<SwayLine> {
     let mut lines: Vec<SwayLine> = Vec::new();
     // The block being read: its index in `lines`.
     let mut block: Option<usize> = None;

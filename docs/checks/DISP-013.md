@@ -51,6 +51,8 @@ A word that is the session's own name for an area of a divided monitor, compared
 
 Words matching neither scheme (output identifiers with blanks, misspellings) are left alone, and so is a line that [DISP-003](DISP-003.md) reports for the same session in the same run (with a running session or `--snapshot`).
 
+[DISP-023](DISP-023.md) uses these naming schemes to check whether shared Qt screen scale factors can match in both sessions.
+
 ## Fix
 
 Report-only. Keep two lines, one in each session's own folder: the X session's name of the port in `~/.config/regolith3/i3/config.d`, sway's name of the same port in `~/.config/regolith3/sway/config.d`.

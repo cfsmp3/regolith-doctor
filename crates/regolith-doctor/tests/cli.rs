@@ -213,6 +213,10 @@ fn clean_system_exits_zero_with_an_empty_report() {
             "DISP-018",
             "DISP-019",
             "DISP-020",
+            "DISP-021",
+            "DISP-022",
+            "DISP-023",
+            "DISP-024",
             "DNF-001",
             "DNF-002",
             "DNF-003",
@@ -459,7 +463,7 @@ fn text_output_names_the_check_and_the_file() {
     assert!(text.contains("ENV-001 error [i3, sway]:"), "{text}");
     assert!(text.contains("at /proc/sys/kernel/arch"), "{text}");
     assert!(
-        text.contains("279 checks run: 1 error, 0 warnings, 0 info"),
+        text.contains("283 checks run: 1 error, 0 warnings, 0 info"),
         "{text}"
     );
 }
@@ -509,6 +513,7 @@ fn apt_checks_can_be_selected_by_id_and_session() {
     // All five AUD checks concern both sessions.
     // DISP-013, DISP-014 and DISP-016 run in both. DISP-015 runs only in i3.
     // DISP-017 runs in both.
+    // DISP-021 and DISP-022 run only in sway; DISP-023 and DISP-024 run in both.
     // BAR-008 is i3-only and BAR-009 is sway-only. BAR-010 through BAR-015 run in both.
     // PWR-011 through PWR-025 run in both sessions.
     // INPUT-010 is i3-only and INPUT-011 is sway-only. INPUT-012 and INPUT-013 run in both.
@@ -518,7 +523,7 @@ fn apt_checks_can_be_selected_by_id_and_session() {
     // A11Y adds three checks in i3 and five in sway.
     // FLAT-001 through FLAT-004 run in both sessions.
     // APT-012 through APT-015 run in both sessions.
-    for (session, count) in [("i3", 236), ("sway", 259)] {
+    for (session, count) in [("i3", 238), ("sway", 263)] {
         let out = doctor(&["--json", "check", "--root", root, "--session", session]);
         let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
         assert_eq!(json["checks"].as_array().unwrap().len(), count, "{session}");
@@ -609,6 +614,55 @@ fn monitor_split_checks_are_documented_and_selectable_by_session() {
             assert_eq!(out.status.code(), Some(0), "{id} {session}: {out:?}");
             let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
             let expected: &[&str] = if id == "DISP-017" || session == "sway" {
+                &[id]
+            } else {
+                &[]
+            };
+            assert_eq!(
+                report["checks"],
+                serde_json::json!(expected),
+                "{id} {session}"
+            );
+            assert_eq!(report["findings"], serde_json::json!([]));
+        }
+    }
+}
+
+#[test]
+fn app_scaling_checks_are_documented_and_selectable_by_session() {
+    let root = doctor_core::testutil::TempTree::new();
+    root.file(
+        "/usr/share/xsessions/regolith-x11.desktop",
+        "[Desktop Entry]\nName=Regolith on X11\n",
+    )
+    .file(
+        "/usr/share/wayland-sessions/regolith-wayland.desktop",
+        "[Desktop Entry]\nName=Regolith on Wayland\n",
+    )
+    .dir("/home/user");
+    for id in ["DISP-021", "DISP-022", "DISP-023", "DISP-024"] {
+        let out = doctor(&["explain", id]);
+        assert_eq!(out.status.code(), Some(0), "{id}: {out:?}");
+        let page = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../docs/checks")
+            .join(format!("{id}.md"));
+        assert_eq!(out.stdout, std::fs::read(page).unwrap(), "{id}");
+        for session in ["i3", "sway"] {
+            let out = doctor(&[
+                "--json",
+                "check",
+                "--root",
+                root.root().to_str().unwrap(),
+                "--home",
+                "/home/user",
+                "--session",
+                session,
+                "--id",
+                id,
+            ]);
+            assert_eq!(out.status.code(), Some(0), "{id} {session}: {out:?}");
+            let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+            let expected: &[&str] = if session == "sway" || matches!(id, "DISP-023" | "DISP-024") {
                 &[id]
             } else {
                 &[]
@@ -1730,7 +1784,7 @@ fn link_loops_fail_only_the_checks_that_need_the_file() {
         ]
     );
     let checks = json["checks"].as_array().unwrap();
-    assert_eq!(checks.len(), 279);
+    assert_eq!(checks.len(), 283);
     for id in ["CAP-005", "CAP-006", "CAP-007", "CAP-008"] {
         assert!(checks.iter().any(|check| check == id), "{id}");
     }

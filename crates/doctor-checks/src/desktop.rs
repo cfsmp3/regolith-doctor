@@ -19,9 +19,10 @@ use crate::wm_view::WmConfig;
 /// class, sessions, whether it proposes file edits, whether it proposes
 /// commands or resource lines, title and the function computing its
 /// proposals; optionally, after `unjudged:`, the function naming the
-/// sessions the check leaves unjudged, with the reason.
+/// sessions the check leaves unjudged, with the reason; optionally, after
+/// `keeps_order:`, whether its findings keep the order it reports them in.
 macro_rules! desktop_checks {
-    ($($(#[$doc:meta])* $name:ident = $area:ident $number:literal, $class:ident, $sessions:expr, files: $files:literal, commands: $commands:literal, $title:literal, $eval:path $(, unjudged: $unjudged:path)?;)*) => {
+    ($($(#[$doc:meta])* $name:ident = $area:ident $number:literal, $class:ident, $sessions:expr, files: $files:literal, commands: $commands:literal, $title:literal, $eval:path $(, unjudged: $unjudged:path)? $(, keeps_order: $keeps:literal)?;)*) => {
         $(
             $(#[$doc])*
             #[derive(Debug, Clone, Copy, Default)]
@@ -53,6 +54,12 @@ macro_rules! desktop_checks {
                 fn has_commands(&self) -> bool {
                     $commands
                 }
+
+                $(
+                fn keeps_order(&self) -> bool {
+                    $keeps
+                }
+                )?
 
                 fn fixes(&self, cx: &doctor_core::Context) -> Result<Vec<doctor_core::fix::Proposal>, doctor_core::CheckError> {
                     let mut desktop = $crate::desktop::Desktop::load(cx)?;

@@ -139,6 +139,70 @@ fn started_exec(item: &Item) -> Option<(&str, String)> {
     Some((&entry.path, entry.keys.string("Exec")?))
 }
 
+/// An X11 program the sway session starts at login.
+pub(crate) struct X11Start {
+    /// The file of the startup line or autostart entry.
+    pub path: String,
+    /// The startup line's line; `None` for an autostart entry.
+    pub line: Option<u32>,
+    /// The program's name.
+    pub program: String,
+}
+
+/// The X11 programs sway starts: its startup lines and the autostart
+/// entries that start in it, each judged as XWL-002 judges them (the
+/// program needs X11 and may exist), whatever XWayland's mode.
+pub(crate) fn x11_starts(world: &World) -> Result<Vec<X11Start>, CheckError> {
+    let Some(model) = world
+        .models
+        .iter()
+        .find(|model| model.spec.session == Session::Sway)
+    else {
+        return Ok(Vec::new());
+    };
+    let config = config(world, Session::Sway);
+    let mut out = Vec::new();
+    let mut judge = |command: &str,
+                     path: &str,
+                     line: Option<u32>,
+                     search: Option<&[String]>|
+     -> Result<(), CheckError> {
+        let Some(word) = wm::xwayland::command_needing_x11(command) else {
+            return Ok(());
+        };
+        let program = wm::base_name(&word).to_owned();
+        if may_exist(world, word, search)? {
+            out.push(X11Start {
+                path: path.to_owned(),
+                line,
+                program,
+            });
+        }
+        Ok(())
+    };
+    let wm_path = model.wm_path();
+    for startup in &config.startup {
+        let file = &config.files[startup.file];
+        if file.folder.is_some() && polkit_partial(&file.entry) {
+            continue;
+        }
+        let origin = config.origin(startup.file, startup.line);
+        judge(
+            &startup.command,
+            &origin.path,
+            Some(origin.line),
+            wm_path.as_deref(),
+        )?;
+    }
+    let session_path = model.session_path();
+    for item in doctor_core::session::autostart::evaluate(&world.inputs, model)? {
+        if let Some((path, command)) = started_exec(&item) {
+            judge(&command, path, None, session_path.as_deref())?;
+        }
+    }
+    Ok(out)
+}
+
 /// XWL-002.
 pub(super) fn commands(world: &World) -> Result<Vec<Finding>, CheckError> {
     Ok(command_findings(world)?

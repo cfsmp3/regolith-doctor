@@ -584,6 +584,7 @@ fn profile_outputs_set_what_their_last_state_directive_allows() {
         settings,
         mode: None,
         transform: None,
+        scale: None,
     };
     assert!(sets(&output(vec![Setting::Mode])).is_empty());
     assert_eq!(

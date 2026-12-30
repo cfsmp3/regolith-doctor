@@ -40,6 +40,8 @@ Name words are read as DISP-013 reads them (directions, `*`, `primary` and `nonp
 
 Under GNOME Flashback, an area naming one output or `none` survives; an area spanning several outputs is dropped once, when the session starts; an area with an explicit geometry keeps its rectangle when the mode changes.
 
+[DISP-024](DISP-024.md) compares display scales across sessions for whole outputs.
+
 ## Fix
 
 Report-only. Divide the monitor in each session's own folder: RandR monitors in `~/.config/regolith3/i3/config.d`, a split line in `~/.config/regolith3/sway/config.d`, with matching names when lines refer to the areas.

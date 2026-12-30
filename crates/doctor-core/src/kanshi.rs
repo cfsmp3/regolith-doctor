@@ -414,6 +414,9 @@ pub struct ProfileOutput {
     /// The value of its last `transform` parameter; `None` when it sets
     /// none.
     pub transform: Option<String>,
+    /// The value of its last `scale` parameter, as written; `None` when it
+    /// sets none.
+    pub scale: Option<String>,
 }
 
 /// A profile, with its outputs in file order.
@@ -802,6 +805,7 @@ impl Reader<'_> {
                         name: lossy(criterion),
                         profile: Some(name.clone()),
                     });
+                    let scale = output.scales.last().cloned();
                     scales.extend(output.scales);
                     outputs.push(ProfileOutput {
                         path: path.to_owned(),
@@ -811,6 +815,7 @@ impl Reader<'_> {
                         settings: output.settings,
                         mode: output.mode,
                         transform: output.transform,
+                        scale,
                     });
                 }
                 b"exec" => {
