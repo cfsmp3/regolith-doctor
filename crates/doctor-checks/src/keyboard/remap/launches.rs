@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 
 use doctor_core::fix::Proposal;
 use doctor_core::installed::PackageSystem;
-use doctor_core::session::{Inputs, SessionModel, autostart};
+use doctor_core::session::{Inputs, SessionModel, X11Startup, autostart};
 use doctor_core::wm::lines::first_word;
 use doctor_core::wm::xwayland::simple_commands;
 use doctor_core::wm::{Config, Role, base_name};
@@ -12,7 +12,8 @@ use doctor_core::{CheckError, Context, Evidence, RootFs, Session, Severity};
 
 use super::{I3, INPUT_SOURCES, Model, OPTIONS, RemapCheck, SWAY, checked, in_home};
 use crate::desktop::at;
-use crate::keyboard::sources::{X_START_FILES, first_column};
+use crate::keyboard::sources::first_column;
+use crate::keyboard::xkbmap;
 
 pub(crate) struct Launch {
     pub(crate) path: String,
@@ -85,9 +86,22 @@ pub(crate) fn autostart_launch(item: &autostart::Item) -> Option<Launch> {
     })
 }
 
+/// The system remap file that `xinitrc-common` hands to xmodmap.
+const SYSTEM_XMODMAP: &str = "/etc/X11/Xmodmap";
+
+/// The keymap and remap files an X11 login loads.
 pub(super) struct Login {
+    /// `~/.Xkbmap`: when it exists, or on the Xinit family when it is one
+    /// of the keymap files `xinitrc-common` applies ([`xkbmap::files`]).
     pub(super) xkbmap: Option<String>,
+    /// `~/.Xmodmap`, when it exists.
     xmodmap: Option<String>,
+    /// `/etc/X11/Xkbmap`, on the Xinit family only, when it is one of the
+    /// keymap files `xinitrc-common` applies.
+    system_xkbmap: Option<String>,
+    /// `/etc/X11/Xmodmap`, on the Xinit family only, when it holds a line
+    /// that is neither blank nor a `!` comment.
+    system_xmodmap: Option<String>,
 }
 
 impl Login {
@@ -95,7 +109,24 @@ impl Login {
         let mut login = Self {
             xkbmap: None,
             xmodmap: None,
+            system_xkbmap: None,
+            system_xmodmap: None,
         };
+        let xinit = X11Startup::of(fs)? == X11Startup::Xinit;
+        if xinit {
+            for file in xkbmap::files(fs, home)? {
+                if file.path == xkbmap::SYSTEM {
+                    login.system_xkbmap = Some(file.path);
+                } else {
+                    login.xkbmap = Some(file.path);
+                }
+            }
+            if xkbmap::login_file(fs, SYSTEM_XMODMAP)?
+                .is_some_and(|bytes| has_remap_line(&String::from_utf8_lossy(&bytes)))
+            {
+                login.system_xmodmap = Some(SYSTEM_XMODMAP.to_owned());
+            }
+        }
         let Some(home) = home else {
             return Ok(login);
         };
@@ -103,9 +134,21 @@ impl Login {
             let path = format!("{home}/{name}");
             Ok(fs.exists(&path)?.then_some(path))
         };
-        login.xkbmap = read_path(".Xkbmap")?;
+        if !xinit {
+            login.xkbmap = read_path(".Xkbmap")?;
+        }
         login.xmodmap = read_path(".Xmodmap")?;
         Ok(login)
+    }
+
+    /// The keymap files the login applies, the system file first.
+    pub(super) fn keymaps(&self) -> impl Iterator<Item = &String> {
+        self.system_xkbmap.iter().chain(&self.xkbmap)
+    }
+
+    /// The remap files xmodmap would load, the system file first.
+    fn remaps(&self) -> impl Iterator<Item = &String> {
+        self.system_xmodmap.iter().chain(&self.xmodmap)
     }
 
     fn scripts(
@@ -120,7 +163,10 @@ impl Login {
         let Some(home) = home else {
             return Ok(scripts);
         };
-        for name in X_START_FILES {
+        // KBD-013/014 keep their own gate, the dpkg package system, and read
+        // the Debian family's login scripts there whatever files decide the
+        // start-up family.
+        for name in X11Startup::Xsession.login_scripts() {
             let path = format!("{home}/{name}");
             let Some(bytes) = fs.read(&path)? else {
                 continue;
@@ -140,6 +186,15 @@ impl Login {
         }
         Ok(scripts)
     }
+}
+
+/// Whether an xmodmap file holds a line that is neither blank nor a `!`
+/// comment.
+fn has_remap_line(text: &str) -> bool {
+    text.lines().any(|line| {
+        let line = line.trim();
+        !line.is_empty() && !line.starts_with('!')
+    })
 }
 
 fn remaps(args: &[&str]) -> bool {
@@ -388,17 +443,21 @@ pub(super) fn xmodmap(model: &mut Model, cx: &Context) -> Result<Vec<Proposal>, 
     let flashback = *checked(&model.flashback)?;
     if model.installed.contains(&Session::I3) {
         let login = model.login(cx)?;
-        if let Some(path) = &login.xmodmap {
-            if let Some(map) = &login.xkbmap {
+        let keymaps: Vec<&String> = login.keymaps().collect();
+        for path in login.remaps() {
+            if !keymaps.is_empty() {
                 let mut proposal = xmodmap_report(
                     I3,
                     ".Xmodmap is skipped because .Xkbmap is present".to_owned(),
                     at(path, None, "Unread login remap"),
                 );
-                proposal.finding =
-                    proposal
-                        .finding
-                        .with_evidence(at(map, None, "Login keymap takes precedence"));
+                for map in &keymaps {
+                    proposal.finding = proposal.finding.with_evidence(at(
+                        map,
+                        None,
+                        "Login keymap takes precedence",
+                    ));
+                }
                 out.push(proposal);
             } else if flashback {
                 out.push(xmodmap_report(
@@ -510,6 +569,45 @@ pub(super) fn tools(model: &mut Model, cx: &Context) -> Result<Vec<Proposal>, Ch
 mod tests {
     use super::*;
     use doctor_core::testutil::TempTree;
+
+    #[test]
+    fn xinit_login_lists_system_and_user_files_in_order() {
+        let tree = TempTree::new();
+        tree.file("/etc/X11/xinit/xinitrc-common", "");
+        tree.file(xkbmap::SYSTEM, "fr");
+        tree.file("/home/user/.Xkbmap", "");
+        tree.file("/home/user/.Xmodmap", "keycode 66 = Escape");
+        let stock = "! Default Xmodmap\n\n  ! Add system mappings here\n";
+        tree.file(SYSTEM_XMODMAP, stock);
+        let fs = RootFs::new(tree.root()).unwrap();
+        let home = Some("/home/user");
+        let login = Login::read(&fs, home).unwrap();
+        assert_eq!(
+            login.keymaps().map(String::as_str).collect::<Vec<_>>(),
+            [xkbmap::SYSTEM, "/home/user/.Xkbmap"]
+        );
+        assert_eq!(
+            login.remaps().map(String::as_str).collect::<Vec<_>>(),
+            ["/home/user/.Xmodmap"]
+        );
+        assert!(!has_remap_line(stock));
+        tree.file(SYSTEM_XMODMAP, format!("{stock}  clear Lock\n"));
+        assert!(has_remap_line(" \n! ignored\n  clear Lock\n"));
+        let login = Login::read(&fs, home).unwrap();
+        assert_eq!(
+            login.remaps().map(String::as_str).collect::<Vec<_>>(),
+            [SYSTEM_XMODMAP, "/home/user/.Xmodmap"]
+        );
+        let login = Login::read(&fs, None).unwrap();
+        assert_eq!(
+            login.keymaps().map(String::as_str).collect::<Vec<_>>(),
+            [xkbmap::SYSTEM]
+        );
+        assert_eq!(
+            login.remaps().map(String::as_str).collect::<Vec<_>>(),
+            [SYSTEM_XMODMAP]
+        );
+    }
 
     #[test]
     fn xmodmap_changes_are_detected_after_shell_prefixes() {

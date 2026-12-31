@@ -704,6 +704,13 @@ mod check {
             ]
         );
         assert_eq!(rows[0].3.len(), 1, "{rows:?}");
+        t.file("/etc/X11/xinit/xinitrc-common", "");
+        let xinit = found(&t, &DivisionParity);
+        assert_eq!(
+            firsts(&xinit),
+            [format!("i3 {SWAY}:1 sway-only")],
+            "{xinit:?}"
+        );
     }
 
     #[test]

@@ -19,7 +19,7 @@ From files, for each installed session:
 
 - the `exec` and `exec_always` lines of the user files the session loads (the user's root configuration and user partials, common and session folders);
 - the `bindsym` and `bindcode` bindings of those files whose command runs `exec`;
-- in the i3 session, the lines of `~/.xprofile` and `~/.xsessionrc` that start in the first column (as KBD-003 reads them; sourced files are not followed).
+- in the i3 session, the lines that start in the first column of the X11 login scripts of the root's start-up family (as KBD-003 reads them; sourced files are not followed). On the Xsession (Debian) family, where `/etc/X11/Xsession.d` is a directory, these are `~/.xprofile` and `~/.xsessionrc`. On the Xinit (Fedora) family, where there is no `/etc/X11/Xsession.d` and `/etc/X11/xinit/xinitrc-common` exists, Fedora's `/etc/X11/xinit/Xsession` reads neither file, so no line of `~/.xprofile` or `~/.xsessionrc` is judged and nothing is said about them; `~/.profile` is not read on either family.
 
 A line counts when its program (CFG-006's normalisation: `--no-startup-id`, `env NAME=value` and `systemd-run --user --scope` dropped, quotes removed, the base name of the first word) is `xrandr` with a layout option (`--output` with any of `--auto`, `--below`, `--left-of`, `--mode`, `--off`, `--pos`, `--primary`, `--rate`, `--reflect`, `--right-of`, `--rotate`, `--same-as`, `--scale`, `--transform`; or `--fb`), `autorandr` with any arguments, or a program whose path (a leading `~` expanded to the home) lies under the home's `.screenlayout/` folder; the script is not read.
 

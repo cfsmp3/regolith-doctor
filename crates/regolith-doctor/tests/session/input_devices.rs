@@ -578,6 +578,14 @@ fn pen_commands_use_effective_bindings_login_and_autostart_once_per_place() {
     lines.sort_unstable();
     assert_eq!(lines, [1, 2, 3, 4, 8], "{rows:?}");
 
+    tree.file("/etc/X11/xinit/xinitrc-common", "");
+    let xinit = findings(&tree, "INPUT-009");
+    let x11 = by_session(&xinit, "i3");
+    assert_eq!(x11.len(), 1, "{xinit:?}");
+    assert!(evidence(x11[0], STARTUP, "xinput"));
+    assert_eq!(by_session(&xinit, "sway"), sway);
+    tree.dir("/etc/X11/Xsession.d");
+
     tree.file(FLASHBACK, FORK_MARKER);
     let rows = findings(&tree, "INPUT-009");
     let x11 = by_session(&rows, "i3");

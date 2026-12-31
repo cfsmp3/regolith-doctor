@@ -39,8 +39,12 @@
 //!
 //! `grp:win_space_toggle`, `grp:alt_space_toggle` and
 //! `grp:ctrl_space_toggle`, from the options the keymap gets: on i3 GNOME's
-//! `xkb-options` when the GNOME list is in force, else localed's
-//! `XKBOPTIONS`; on sway GNOME's `xkb-options` when regolith-inputd is
+//! `xkb-options` when the GNOME list is in force, else localed's options
+//! when its file sets a layout (`XKBOPTIONS` of `/etc/default/keyboard` on
+//! dpkg systems; on rpm systems `XKBOPTIONS` of `/etc/vconsole.conf` when
+//! it assigns any `XKB*` key, else the `Option "XkbOptions"` line of
+//! `/etc/X11/xorg.conf.d/00-keyboard.conf`, the keyboard model's
+//! [`keyboard::localed_settings`]); on sway GNOME's `xkb-options` when regolith-inputd is
 //! installed and they are not empty, else the last `input type:keyboard`
 //! (or else `input *`) `xkb_options` line, else `XKB_DEFAULT_OPTIONS`.
 //! Options from files count whoever made the bindings; GNOME's follow the
@@ -94,9 +98,6 @@ pub(crate) const MIRRORED: [(&str, bool); 21] = [
 
 /// The first regolith-inputd release that mirrors shortcuts into sway.
 const INPUTD_SHORTCUTS: &str = "0.6.0";
-
-/// localed's keyboard file.
-const LOCALED: &str = "/etc/default/keyboard";
 
 /// A finding the first half of KBD-001 already makes: session, schema,
 /// path, key and accelerator.
@@ -598,12 +599,12 @@ enum Options {
     },
 }
 
-/// The options the session's keymap gets, with their source.
+/// The options the session's keymap gets, by source.
 fn session_options(
     world: &World<'_>,
     desktop: &mut Desktop<'_>,
     session: &SessionInfo,
-) -> Result<Option<Options>, CheckError> {
+) -> Result<Vec<Options>, CheckError> {
     let gnome = || -> Option<Resolved> {
         let (schema, key) = world.key(INPUT_SOURCES, "xkb-options")?;
         (key.ty.as_str() == "as").then(|| world.resolve(schema, key, session))
@@ -618,12 +619,12 @@ fn session_options(
                 if let Some(resolved) =
                     gnome().filter(|r| r.value.as_strs().is_some_and(|l| !l.is_empty()))
                 {
-                    return Ok(Some(gnome_options(resolved)));
+                    return Ok(vec![gnome_options(resolved)]);
                 }
             }
             let config = desktop.wm(Session::Sway)?;
             if let Some(input) = keyboard::sway_own(config, "xkb_options") {
-                return Ok(Some(Options::File {
+                return Ok(vec![Options::File {
                     path: input.place.path.clone(),
                     line: input.place.line,
                     note: format!("input {} xkb_options {}", input.identifier, input.value),
@@ -632,34 +633,79 @@ fn session_options(
                         input.identifier, input.place.path, input.place.line
                     ),
                     value: input.value.clone(),
-                }));
+                }]);
             }
             let env = resources::xkb_environment(&world.cx.fs, world.home.as_deref())?;
-            Ok(env.get("XKB_DEFAULT_OPTIONS").map(|a| Options::File {
-                path: a.path.clone(),
-                line: a.line,
-                note: format!("XKB_DEFAULT_OPTIONS={}", a.value),
-                what: format!("XKB_DEFAULT_OPTIONS in {}", a.path),
-                value: a.value.clone(),
-            }))
+            Ok(env
+                .get("XKB_DEFAULT_OPTIONS")
+                .map(|a| Options::File {
+                    path: a.path.clone(),
+                    line: a.line,
+                    note: format!("XKB_DEFAULT_OPTIONS={}", a.value),
+                    what: format!("XKB_DEFAULT_OPTIONS in {}", a.path),
+                    value: a.value.clone(),
+                })
+                .into_iter()
+                .collect())
         }
         _ => {
             if keyboard::gnome_in_force(desktop, Session::I3)? {
-                return Ok(gnome().map(gnome_options));
+                return Ok(gnome().map(gnome_options).into_iter().collect());
             }
-            let found = resources::assignments(&world.cx.fs, LOCALED)?;
-            if !found.contains_key("XKBLAYOUT") {
-                return Ok(None);
-            }
-            Ok(found.get("XKBOPTIONS").map(|a| Options::File {
-                path: a.path.clone(),
-                line: a.line,
-                note: format!("XKBOPTIONS={}", a.value),
-                what: format!("XKBOPTIONS in {}", a.path),
-                value: a.value.clone(),
-            }))
+            x11_options(world)
         }
     }
+}
+
+/// The i3 options without the GNOME list, by the place that set them:
+/// localed's file for those of its options the keymap keeps, then each
+/// line of a login keymap file of the Xinit family that adds some.
+fn x11_options(world: &World<'_>) -> Result<Vec<Options>, CheckError> {
+    let keymap = keyboard::x11_keymap(&world.cx.fs, world.home.as_deref())?;
+    let mut out = Vec::new();
+    let kept: Vec<&str> = keymap
+        .options
+        .iter()
+        .filter(|o| o.file.is_none())
+        .map(|o| o.name.as_str())
+        .collect();
+    if !kept.is_empty() {
+        let localed = keyboard::localed_settings(&world.cx.fs)?
+            .and_then(|mut found| found.remove("XKBOPTIONS"));
+        if let Some(a) = localed {
+            let name = keyboard::localed_options_name(&a.path);
+            out.push(Options::File {
+                path: a.path.clone(),
+                line: a.line,
+                note: format!("{name}={}", a.value),
+                what: format!("{name} in {}", a.path),
+                value: kept.join(","),
+            });
+        }
+    }
+    let mut places: Vec<(&(String, u32), Vec<&keyboard::xkbmap::XkbOption>)> = Vec::new();
+    for option in &keymap.options {
+        let Some(place) = &option.file else {
+            continue;
+        };
+        match places.iter_mut().find(|(known, _)| *known == place) {
+            Some((_, list)) => list.push(option),
+            None => places.push((place, vec![option])),
+        }
+    }
+    for ((path, line), list) in places {
+        let mut written: Vec<&str> = list.iter().map(|o| o.written.as_str()).collect();
+        written.dedup();
+        let names: Vec<&str> = list.iter().map(|o| o.name.as_str()).collect();
+        out.push(Options::File {
+            path: path.clone(),
+            line: *line,
+            note: written.join(" "),
+            what: path.clone(),
+            value: names.join(","),
+        });
+    }
+    Ok(out)
 }
 
 /// Whether the first half already reports a schema, path and key with one
@@ -675,9 +721,24 @@ fn option_proposals(
     candidates: &[Candidate<'_>],
     is_known: IsKnown<'_>,
 ) -> Result<Vec<Proposal>, CheckError> {
-    let Some(options) = session_options(world, desktop, session)? else {
-        return Ok(Vec::new());
-    };
+    let mut out = Vec::new();
+    for options in session_options(world, desktop, session)? {
+        out.extend(source_proposals(
+            world, session, candidates, is_known, options,
+        ));
+    }
+    Ok(out)
+}
+
+/// The layout-switch options of one source that take a binding's
+/// combination.
+fn source_proposals(
+    world: &World<'_>,
+    session: &SessionInfo,
+    candidates: &[Candidate<'_>],
+    is_known: IsKnown<'_>,
+    options: Options,
+) -> Vec<Proposal> {
     let wm = crate::wm_view::wm_name(session.session);
     let list: Vec<(usize, String)> = match &options {
         Options::Gnome { resolved, .. } => entries(&resolved.value)
@@ -793,7 +854,7 @@ fn option_proposals(
         };
         out.push(proposal);
     }
-    Ok(out)
+    out
 }
 
 #[cfg(test)]

@@ -7,9 +7,11 @@
 //! - warning (sway): with the GNOME list in force, `XKB_DEFAULT_LAYOUT`
 //!   assigned;
 //! - warning (i3): gnome-flashback's `input-sources` enabled while a user
-//!   file runs `setxkbmap`: a top-level line of `~/.xprofile` or
-//!   `~/.xsessionrc` (one that starts in the first column), or an `exec`
-//!   or `exec_always` line of a user partial;
+//!   file runs `setxkbmap`: a top-level line (one that starts in the
+//!   first column) of an X11 login script of the root's start-up family
+//!   (`~/.xprofile` and `~/.xsessionrc` on the Xsession family, none on
+//!   the Xinit family: [`X11Startup::login_scripts`]), or an `exec` or
+//!   `exec_always` line of a user partial;
 //! - info (sway): an `input` line for one device identifier setting
 //!   `xkb_layout`, which applies to that keyboard alone;
 //! - warning (both sessions installed): the sessions settle on different
@@ -22,6 +24,7 @@ use doctor_core::fix::{Command, Proposal, Reason, Repair};
 use doctor_core::gsettings::{Resolved, Settings};
 use doctor_core::gvariant::{Type, Value};
 use doctor_core::resources;
+use doctor_core::session::X11Startup;
 use doctor_core::{CheckError, Evidence, FixClass, Session, Severity};
 
 use super::{
@@ -31,9 +34,6 @@ use super::{
 use crate::desktop::{Desktop, at, finding};
 use crate::settings::{fix_summary, restore_command, set_command};
 use crate::wm_view::split_words;
-
-/// The X session start files that may run `setxkbmap`, inside the home.
-pub(crate) const X_START_FILES: [&str; 2] = [".xprofile", ".xsessionrc"];
 
 pub(crate) fn first_column(line: &str) -> Option<&str> {
     let line = line.trim_end_matches('\r');
@@ -132,7 +132,7 @@ fn i3_conflicts(desktop: &mut Desktop<'_>) -> Result<Vec<Conflict>, CheckError> 
             "`{command}` sets the layout behind gnome-flashback, which manages the X11 layouts from the GNOME input sources"
         )
     };
-    for name in X_START_FILES {
+    for name in X11Startup::login_scripts_of(&desktop.cx.fs)? {
         let path = format!("{home}/{name}");
         let Some(bytes) = desktop.cx.fs.read(&path)? else {
             continue;

@@ -342,6 +342,25 @@ impl X11Startup {
             None
         })
     }
+
+    /// The X11 login scripts of the home, relative to it, that the
+    /// family's session start sources, in order: Debian's Xsession and the
+    /// display managers' session scripts read `~/.xprofile` and
+    /// `~/.xsessionrc`; Fedora's `xinitrc-common` reads neither (its
+    /// `~/.profile` is a profile, read through [`env::profile_files`]).
+    pub fn login_scripts(self) -> &'static [&'static str] {
+        match self {
+            Self::Xsession => &[".xprofile", ".xsessionrc"],
+            Self::Xinit => &[],
+        }
+    }
+
+    /// The login scripts of the root's family ([`X11Startup::of`]), whose
+    /// first-column lines the checks judge as commands run at an X11
+    /// login.
+    pub fn login_scripts_of(fs: &RootFs) -> Result<&'static [&'static str], FsError> {
+        Ok(Self::of(fs)?.login_scripts())
+    }
 }
 
 /// The user and the system as the session model sees them.
@@ -698,6 +717,8 @@ pub(crate) mod tests {
             .file("/home/user/.bash_profile", "");
         let fs = RootFs::new(tree.root()).unwrap();
         assert_eq!(X11Startup::of(&fs).unwrap(), X11Startup::Xinit);
+        assert!(X11Startup::Xinit.login_scripts().is_empty());
+        assert!(X11Startup::login_scripts_of(&fs).unwrap().is_empty());
         let mut cx = Context::new(fs.clone());
         cx.home = Some("/home/user/".into());
         let inputs = Inputs::read(&cx).unwrap();
@@ -720,6 +741,9 @@ pub(crate) mod tests {
         // A Debian layout next to it (an Xsession.d directory) wins.
         tree.dir("/etc/X11/Xsession.d");
         assert_eq!(X11Startup::of(&fs).unwrap(), X11Startup::Xsession);
+        let scripts = [".xprofile", ".xsessionrc"];
+        assert_eq!(X11Startup::Xsession.login_scripts(), scripts);
+        assert_eq!(X11Startup::login_scripts_of(&fs).unwrap(), scripts);
         std::fs::remove_dir(tree.path("/etc/X11/Xsession.d")).unwrap();
         std::fs::remove_file(tree.path(env::XINITRC_COMMON)).unwrap();
         assert_eq!(X11Startup::of(&fs).unwrap(), X11Startup::Xsession);

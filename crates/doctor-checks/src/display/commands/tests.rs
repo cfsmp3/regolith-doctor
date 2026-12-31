@@ -192,6 +192,8 @@ fn i3_reads_the_x_session_start_files_from_the_first_column() {
     assert_eq!(shown.len(), 2, "{shown:#?}");
     assert!(shown[0].contains("at /srv/u/.xprofile:1 xrandr --output HDMI-1 --right-of DP-1\n"));
     assert!(shown[1].contains("at /srv/u/.xsessionrc:1 autorandr --change\n"));
+    t.file("/etc/X11/xinit/xinitrc-common", "");
+    assert!(run(&t).is_empty());
     // Not for sway.
     let t = system();
     std::fs::remove_file(t.path("/usr/share/xsessions/regolith-x11.desktop")).unwrap();

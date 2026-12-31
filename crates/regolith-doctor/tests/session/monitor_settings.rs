@@ -307,6 +307,13 @@ fn loaders_use_each_sessions_launch_sources_in_file_order() {
         "xwayland-only: starts dispwin",
     );
     assert_monitor_evidence(&report[2], 0, unit, Some(2), "xwayland-only: starts xcalib");
+    tree.file("/etc/X11/xinit/xinitrc-common", "");
+    let report = monitor_findings(&tree, "MON-003", "i3");
+    assert_eq!(report.len(), 1, "{report:?}");
+    assert_eq!(report[0]["evidence"].as_array().unwrap().len(), 3);
+    assert_monitor_evidence(&report[0], 0, I3, Some(1), "two-loaders: starts xiccd");
+    assert_monitor_evidence(&report[0], 1, desktop, Some(4), "starts dispwin");
+    assert_monitor_evidence(&report[0], 2, unit, Some(2), "starts xcalib");
 }
 
 fn set_monitor_schema_defaults(tree: &Tree, night_light: bool, orientation_lock: bool) {

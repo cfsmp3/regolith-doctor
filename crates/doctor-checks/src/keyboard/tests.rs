@@ -1142,6 +1142,50 @@ fn an_i3_exec_of_setxkbmap_behind_gnome_flashback() {
     assert!(
         matches!(&i3[0].repair, Repair::Command(c) if c.command == gsettings_set("[('xkb', 'de')]"))
     );
+    tree.file("/home/user/.xprofile", "setxkbmap de\n")
+        .file("/home/user/.xsessionrc", "setxkbmap de\n")
+        .dir("/etc/X11/Xsession.d");
+    let baseline = run(&tree, &LayoutConflicts);
+    for path in ["/home/user/.xprofile", "/home/user/.xsessionrc"] {
+        assert!(
+            baseline
+                .iter()
+                .any(|f| f.evidence[0].path.as_deref() == Some(path))
+        );
+    }
+    std::fs::remove_dir(tree.path("/etc/X11/Xsession.d")).unwrap();
+    tree.file("/etc/X11/xinit/xinitrc-common", "");
+    let xinit = run(&tree, &LayoutConflicts);
+    assert_eq!(xinit.len(), 1, "{xinit:?}");
+    assert_eq!(xinit[0].message, i3[0].finding.message);
+    assert_eq!(xinit[0].evidence[0].path, i3[0].finding.evidence[0].path);
+}
+
+#[test]
+fn unreachable_bindings_use_the_xinit_layout() {
+    let tree = system(&[]);
+    tree.file("/etc/X11/xinit/xinitrc-common", "")
+        .file("/etc/X11/Xkbmap", "\n-layout fr\n")
+        .file("/usr/share/X11/xkb/symbols/fr", "default xkb_symbols \"basic\" { key <AD01> {[ a, A ]}; };\n xkb_symbols \"azerty\" { include \"fr(basic)\" };")
+        .file("/home/user/.Xkbmap", "-variant azerty\n");
+    let cx = context(&tree);
+    let mut desktop = Desktop::load(&cx).unwrap();
+    let keymap = resolve(&mut desktop, Session::I3).unwrap();
+    assert_eq!(keymap.origin.describe(), "xkbmap (/etc/X11/Xkbmap:2)");
+    let found = run(&tree, &UnreachableBindings);
+    assert!(
+        found
+            .iter()
+            .any(|f| f.sessions == [Session::I3]
+                && f.message.contains("no key of fr(azerty) types q")),
+        "{found:?}"
+    );
+    tree.file("/home/user/.Xkbmap", "us\n");
+    assert!(
+        !run(&tree, &UnreachableBindings)
+            .iter()
+            .any(|f| f.message.contains("types q"))
+    );
 }
 
 #[test]

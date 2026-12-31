@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 
-use doctor_core::session::{SessionModel, autostart};
+use doctor_core::session::{SessionModel, X11Startup, autostart};
 use doctor_core::wm::lines::first_word;
 use doctor_core::wm::xwayland::simple_commands;
 use doctor_core::wm::{self, Config, Origin};
@@ -11,7 +11,7 @@ use super::{Facts, Judged, SESSIONS, Unit, dropin_wants, finding, join, units};
 use doctor_core::fix::Proposal;
 use doctor_core::{CheckError, CheckId, Evidence, FixClass, Session, Severity};
 
-use crate::keyboard::sources::{X_START_FILES, first_column};
+use crate::keyboard::sources::first_column;
 use crate::pkg::features::{drop_criteria, split_commands, unquote_whole};
 use crate::session::duplicate_autostart::{HomeUnit, home_units};
 use crate::session::input_methods::marker;
@@ -130,8 +130,11 @@ fn configured_launches(
     Ok(result)
 }
 
+/// The first-column lines of the X11 login scripts the session model's
+/// start-up family sources ([`X11Startup::login_scripts`]).
 fn x_start_launches(facts: &Facts, out: &mut Vec<Launch>) -> Result<(), CheckError> {
-    for name in X_START_FILES {
+    let family: X11Startup = facts.inputs.x11_startup;
+    for name in family.login_scripts() {
         let Some(path) = facts.inputs.in_home(name) else {
             break;
         };

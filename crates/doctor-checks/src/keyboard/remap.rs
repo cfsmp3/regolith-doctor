@@ -1,7 +1,7 @@
 //! Where keyboard changes come from and which session keeps them.
 
 pub(crate) mod launches;
-mod localed;
+pub(crate) mod localed;
 mod user_xkb;
 
 use std::collections::BTreeSet;

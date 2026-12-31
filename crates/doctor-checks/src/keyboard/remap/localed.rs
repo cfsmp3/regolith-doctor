@@ -1,5 +1,7 @@
 //! Keyboard options read by localed and the two session startup paths.
 
+use std::collections::BTreeMap;
+
 use doctor_core::fix::Proposal;
 use doctor_core::gsettings::Origin;
 use doctor_core::installed::PackageSystem;
@@ -46,33 +48,53 @@ impl Options {
     }
 }
 
+/// The `InputClass` options of `00-keyboard.conf` and the
+/// `vconsole.conf` names they are kept under.
+const XORG_OPTIONS: [(&str, &str); 4] = [
+    ("XkbLayout", "XKBLAYOUT"),
+    ("XkbModel", "XKBMODEL"),
+    ("XkbVariant", "XKBVARIANT"),
+    ("XkbOptions", "XKBOPTIONS"),
+];
+
 fn localed(fs: &RootFs, system: PackageSystem) -> Result<Options, CheckError> {
-    let read = |path| resources::assignments(fs, path);
     let key = "XKBOPTIONS";
     let options = match system {
-        PackageSystem::Dpkg => read(super::super::LOCALED)?
+        PackageSystem::Dpkg => resources::assignments(fs, super::super::LOCALED)?
             .get(key)
             .map(Options::assignment),
-        PackageSystem::Rpm => {
-            let console = read(VCONSOLE)?;
-            if console.keys().any(|key| key.starts_with("XKB")) {
-                console.get(key).map(Options::assignment)
-            } else if let Some(bytes) = fs.read(INPUTCLASS)? {
-                inputclass(&String::from_utf8_lossy(&bytes)).map(|(line, value)| Options {
-                    set: OptionSet::split(&value),
-                    evidence: Some(at(INPUTCLASS, Some(line), value)),
-                })
-            } else {
-                None
-            }
-        }
+        PackageSystem::Rpm => rpm_settings(fs)?.get(key).map(Options::assignment),
     };
     Ok(options.unwrap_or_default())
 }
 
-fn inputclass(text: &str) -> Option<(u32, String)> {
+/// localed's X11 keyboard settings on an rpm system, as localed itself
+/// picks them: the assignments of `/etc/vconsole.conf` when it assigns
+/// any `XKB*` key, otherwise the `XkbLayout`, `XkbModel`, `XkbVariant` and
+/// `XkbOptions` options of the `InputClass` sections of
+/// `/etc/X11/xorg.conf.d/00-keyboard.conf`, kept under the vconsole.conf
+/// names (`XKBLAYOUT`, `XKBMODEL`, `XKBVARIANT`, `XKBOPTIONS`). Only the
+/// chosen file is read, and in each the last assignment of a key wins.
+pub(crate) fn rpm_settings(fs: &RootFs) -> Result<BTreeMap<String, Assignment>, CheckError> {
+    let console = resources::assignments(fs, VCONSOLE)?;
+    if console.keys().any(|key| key.starts_with("XKB")) {
+        return Ok(console);
+    }
+    Ok(match fs.read(INPUTCLASS)? {
+        Some(bytes) => inputclass(&String::from_utf8_lossy(&bytes)),
+        None => BTreeMap::new(),
+    })
+}
+
+/// Whether `path` is localed's Xorg file, whose option names are written
+/// in Xorg's spelling.
+pub(crate) fn is_inputclass(path: &str) -> bool {
+    path == INPUTCLASS
+}
+
+fn inputclass(text: &str) -> BTreeMap<String, Assignment> {
     let mut in_class = false;
-    let mut option = None;
+    let mut found = BTreeMap::new();
     for (index, line) in text.lines().enumerate() {
         let words = split_args(line.trim_start());
         let starts =
@@ -82,15 +104,25 @@ fn inputclass(text: &str) -> Option<(u32, String)> {
                 in_class = starts(section, "InputClass");
             }
             [first, ..] if starts(first, "EndSection") => in_class = false,
-            [first, key, value, ..]
-                if in_class && starts(first, "Option") && starts(key, "XkbOptions") =>
-            {
-                option = Some((index as u32 + 1, strip_quotes(value).to_owned()));
+            [first, key, value, ..] if in_class && starts(first, "Option") => {
+                let Some((_, name)) = XORG_OPTIONS.iter().find(|(option, _)| starts(key, option))
+                else {
+                    continue;
+                };
+                found.insert(
+                    (*name).to_owned(),
+                    Assignment {
+                        value: strip_quotes(value).to_owned(),
+                        path: INPUTCLASS.to_owned(),
+                        line: index as u32 + 1,
+                        layer: None,
+                    },
+                );
             }
             _ => {}
         }
     }
-    option
+    found
 }
 
 fn sway_options(
@@ -126,12 +158,17 @@ pub(super) fn evaluate(model: &mut Model, cx: &Context) -> Result<Vec<Proposal>,
     let flashback = *checked(&model.flashback)?;
     let system = localed(fs, PackageSystem::of(fs)?)?;
     if flashback {
-        if let Some(path) = &model.login(cx)?.xkbmap {
+        let keymaps: Vec<Evidence> = model
+            .login(cx)?
+            .keymaps()
+            .map(|path| at(path, None, "X11 login keymap"))
+            .collect();
+        if !keymaps.is_empty() {
             out.push(RemapCheck::Localed.report(
                 Severity::Warning,
                 I3,
                 "GNOME replaces the keymap loaded from .Xkbmap after login".to_owned(),
-                vec![at(path, None, "X11 login keymap")],
+                keymaps,
                 "Set the keyboard layout and options in GNOME.",
             ));
         }
@@ -215,10 +252,28 @@ mod tests {
         let tree = TempTree::new();
         let fs = RootFs::new(tree.root()).unwrap();
         tree.file("etc/default/keyboard", b"# defaults\nXKBOPTIONS=deb\n");
-        tree.file("etc/X11/xorg.conf.d/00-keyboard.conf", b"Section \"InputDevice\"\nOption \"XkbOptions\" \"wrong\"\nEndSection\nSection \"InputClass\"\nOption \"XkbOptions\" \"xorg\"\nEndSection\n");
+        tree.file(
+            INPUTCLASS,
+            concat!(
+                "Section \"InputDevice\"\nOption \"XkbOptions\" \"wrong\"\nEndSection\n",
+                "Section \"InputClass\"\nOption \"XkbLayout\" \"fr\"\n",
+                "Option \"XkbModel\" \"pc105\"\nOption \"XkbVariant\" \"azerty\"\n",
+                "Option \"XkbOptions\" \"xorg\"\nOption \"MatchSeat\" \"seat0\"\nEndSection\n",
+            ),
+        );
         tree.file("etc/vconsole.conf", b"KEYMAP=us\n");
         assert_eq!(localed(&fs, PackageSystem::Dpkg).unwrap().set.0, ["deb"]);
         assert_eq!(localed(&fs, PackageSystem::Rpm).unwrap().set.0, ["xorg"]);
+        let settings = rpm_settings(&fs).unwrap();
+        assert_eq!(settings.len(), 4);
+        assert_eq!(settings["XKBLAYOUT"].value, "fr");
+        assert_eq!(settings["XKBMODEL"].value, "pc105");
+        assert_eq!(settings["XKBVARIANT"].value, "azerty");
+        assert_eq!(settings["XKBOPTIONS"].line, 8);
+        tree.file(VCONSOLE, "XKBEXTRA=present\n");
+        let settings = rpm_settings(&fs).unwrap();
+        assert_eq!(settings.len(), 1);
+        assert_eq!(settings["XKBEXTRA"].path, VCONSOLE);
         tree.file("etc/vconsole.conf", b"XKBLAYOUT=us\n");
         assert!(localed(&fs, PackageSystem::Rpm).unwrap().set.is_empty());
         tree.file("etc/vconsole.conf", b"XKBOPTIONS=console\n");

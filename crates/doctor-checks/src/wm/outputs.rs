@@ -1256,6 +1256,11 @@ mod tests {
                 "output HDMI-A-1 split HDMI-1 100x100+0+0\nworkspace Desk output hdmi-1\n",
             );
             assert!(found(&t, &ForeignOutputNames).is_empty());
+            t.file("/etc/X11/xinit/xinitrc-common", "");
+            let xinit = found(&t, &ForeignOutputNames);
+            assert_eq!(xinit.len(), 1, "{xinit:?}");
+            assert_eq!(xinit[0].1, format!("{i3}:1 wayland-name"));
+            t.dir("/etc/X11/Xsession.d");
             t.file(
                 SWAY,
                 "output HDMI-A-1 split HDMI-1 bad\nworkspace Desk output hdmi-1\n",

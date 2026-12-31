@@ -11,9 +11,21 @@
 //!
 //! - **i3**: the GNOME `sources` list, mapped as below, with the GNOME
 //!   `xkb-options`, when gnome-flashback's `input-sources` setting is true
-//!   and the list has entries; else `XKBLAYOUT`, `XKBVARIANT`,
-//!   `XKBOPTIONS` and `XKBMODEL` from `/etc/default/keyboard` when it sets
-//!   `XKBLAYOUT`; else `us`.
+//!   and the list has entries; else localed's layout, variant, options and
+//!   model when its file sets a layout; else `us`. localed's file follows
+//!   the package system: on dpkg systems `XKBLAYOUT`, `XKBVARIANT`,
+//!   `XKBOPTIONS` and `XKBMODEL` of `/etc/default/keyboard`; on rpm
+//!   systems the same keys of `/etc/vconsole.conf` when it assigns any
+//!   `XKB*` key, otherwise the `Option "XkbLayout"`, `"XkbVariant"`,
+//!   `"XkbOptions"` and `"XkbModel"` lines of the `InputClass` sections of
+//!   `/etc/X11/xorg.conf.d/00-keyboard.conf`. Only the chosen file is read,
+//!   so a field it lacks stays empty (the model then defaults to `pc105`).
+//!   On the Xinit start-up family, whose `xinitrc-common` hands
+//!   `/etc/X11/Xkbmap` and then `~/.Xkbmap` to `setxkbmap` at login, those
+//!   files are layered over localed's settings (or `us`) as setxkbmap
+//!   layers them ([`xkbmap`]); the origin becomes the file and line of the
+//!   layout word when a file gives a layout. The GNOME list still wins
+//!   when it is in force.
 //! - **sway**: the GNOME list when it has entries and `regolith-inputd` is
 //!   installed, with the GNOME `xkb-options` when that list has entries and
 //!   sway's own options otherwise; else sway's own settings when a line
@@ -35,6 +47,7 @@ mod press;
 pub(crate) mod remap;
 pub(crate) use remap::reports_x11_gesture_program;
 pub(crate) mod sources;
+pub(crate) mod xkbmap;
 
 pub(crate) use bindings::evidence as binding_evidence;
 
@@ -42,6 +55,7 @@ use std::collections::BTreeMap;
 
 use doctor_core::gsettings::Resolved;
 use doctor_core::gvariant::Value;
+use doctor_core::installed::PackageSystem;
 use doctor_core::markup;
 use doctor_core::resources::{self, Assignment};
 use doctor_core::xkb::{self, Keymap, Rmlvo, XkbError};
@@ -59,7 +73,8 @@ const INPUT_SOURCES: &str = "org.gnome.desktop.input-sources";
 /// gnome-flashback's schema, whose `input-sources` key hands it the
 /// layouts on X11.
 const FLASHBACK: &str = "org.gnome.gnome-flashback";
-/// localed's keyboard file.
+/// localed's keyboard file on dpkg systems (rpm systems: see
+/// [`localed_settings`]).
 const LOCALED: &str = "/etc/default/keyboard";
 /// The IBus engine descriptions.
 const IBUS_COMPONENTS: &str = "/usr/share/ibus/component";
@@ -99,8 +114,13 @@ pub(crate) fn reported_bindings(
 pub enum OriginKind {
     /// The GNOME input sources.
     Gnome,
-    /// localed's `/etc/default/keyboard`.
+    /// localed's file: `/etc/default/keyboard` on dpkg systems,
+    /// `/etc/vconsole.conf` or `/etc/X11/xorg.conf.d/00-keyboard.conf` on
+    /// rpm systems.
     Localed,
+    /// An X11 login keymap file of the Xinit family: `/etc/X11/Xkbmap` or
+    /// `~/.Xkbmap`.
+    Xkbmap,
     /// A sway `input type:keyboard` line.
     SwayType,
     /// A sway `input *` line.
@@ -117,6 +137,7 @@ impl OriginKind {
         match self {
             OriginKind::Gnome => "gnome",
             OriginKind::Localed => "localed",
+            OriginKind::Xkbmap => "xkbmap",
             OriginKind::SwayType => "sway-type",
             OriginKind::SwayAll => "sway-all",
             OriginKind::Environment => "environment",
@@ -439,22 +460,35 @@ pub(crate) fn resolve(
         });
     }
     let (origin, rmlvo) = match session {
-        Session::Sway => sway_layout(desktop)?,
-        _ => localed_layout(&desktop.cx.fs)?,
-    }
-    .unwrap_or_else(|| {
-        let origin = Origin {
-            kind: OriginKind::Default,
-            path: None,
-            line: None,
-        };
-        (origin, Rmlvo::default())
-    });
+        Session::Sway => sway_layout(desktop)?.unwrap_or_else(default_layout),
+        _ => {
+            let keymap = x11_keymap(&desktop.cx.fs, desktop.home())?;
+            (keymap.origin, keymap.rmlvo)
+        }
+    };
     Ok(SessionLayout {
         session,
         origin,
         rmlvo,
     })
+}
+
+/// No setting at all: `us`.
+fn default_layout() -> (Origin, Rmlvo) {
+    let origin = Origin {
+        kind: OriginKind::Default,
+        path: None,
+        line: None,
+    };
+    (origin, Rmlvo::default())
+}
+
+/// The X11 keymap when the GNOME list is not in force: localed's settings
+/// when its file sets a layout, else `us`, with the login's keymap files of
+/// the Xinit family layered over them ([`xkbmap::files`]).
+pub(crate) fn x11_keymap(fs: &RootFs, home: Option<&str>) -> Result<xkbmap::Layered, CheckError> {
+    let (origin, rmlvo) = localed_layout(fs)?.unwrap_or_else(default_layout);
+    Ok(xkbmap::Layered::new(origin, rmlvo).apply_all(&xkbmap::files(fs, home)?))
 }
 
 /// Variants by position, or nothing when every one is empty.
@@ -466,9 +500,37 @@ fn joined_variants(variants: &[String]) -> String {
     }
 }
 
-/// localed's settings, when the file sets `XKBLAYOUT`.
+/// localed's keyboard settings, keyed `XKBLAYOUT`, `XKBMODEL`,
+/// `XKBVARIANT` and `XKBOPTIONS`, from the file localed keeps them in on
+/// the root's package system: `/etc/default/keyboard` on dpkg systems; on
+/// rpm systems `/etc/vconsole.conf` when it assigns any `XKB*` key, else
+/// the `InputClass` options of `/etc/X11/xorg.conf.d/00-keyboard.conf`
+/// (KBD-012's reader). Only the chosen file is read; it counts only when
+/// it gives a layout.
+pub(crate) fn localed_settings(
+    fs: &RootFs,
+) -> Result<Option<BTreeMap<String, Assignment>>, CheckError> {
+    let found = match PackageSystem::of(fs)? {
+        PackageSystem::Dpkg => resources::assignments(fs, LOCALED)?,
+        PackageSystem::Rpm => remap::localed::rpm_settings(fs)?,
+    };
+    Ok(found.contains_key("XKBLAYOUT").then_some(found))
+}
+
+/// The name of the options key in a localed file, as that file spells it.
+pub(crate) fn localed_options_name(path: &str) -> &'static str {
+    if remap::localed::is_inputclass(path) {
+        "XkbOptions"
+    } else {
+        "XKBOPTIONS"
+    }
+}
+
+/// localed's settings, when the chosen file sets a layout.
 fn localed_layout(fs: &RootFs) -> Result<Option<(Origin, Rmlvo)>, CheckError> {
-    let mut found = resources::assignments(fs, LOCALED)?;
+    let Some(mut found) = localed_settings(fs)? else {
+        return Ok(None);
+    };
     let Some(layout) = found.remove("XKBLAYOUT") else {
         return Ok(None);
     };

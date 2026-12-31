@@ -158,6 +158,16 @@ fn xset_uses_each_launch_location_and_reports_each_kind_once() {
         locations(&findings(&tree, "PWR-014", "sway")),
         [("no-effect", SWAY, 1), ("no-effect", desktop.as_str(), 4)],
     );
+    tree.file("/etc/X11/xinit/xinitrc-common", "");
+    assert_eq!(
+        locations(&findings(&tree, "PWR-014", "i3")),
+        [
+            ("dpms-disabled", I3, 1),
+            ("undone", I3, 1),
+            ("undone", I3, 2),
+            ("undone", desktop.as_str(), 4),
+        ],
+    );
 }
 
 #[test]

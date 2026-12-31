@@ -1,5 +1,6 @@
 //! Sources of pointer settings outside the GNOME mirrors.
 
+use doctor_core::session::X11Startup;
 use doctor_core::wm::base_name;
 use doctor_core::{CheckError, FileKind, RootFs};
 
@@ -466,13 +467,15 @@ pub(super) fn xinput_requests(
     Ok(requests)
 }
 
+/// The commands of the first-column lines of the X11 login scripts the
+/// root's start-up family sources ([`X11Startup::login_scripts`]).
 pub(super) fn login_commands(
     fs: &RootFs,
     home: Option<&str>,
 ) -> Result<Vec<Invocation>, CheckError> {
     let mut commands = Vec::new();
     if let Some(home) = home {
-        for name in [".xprofile", ".xsessionrc"] {
+        for name in X11Startup::login_scripts_of(fs)? {
             let path = format!("{home}/{name}");
             let Some(text) = fs.read_to_string(&path)? else {
                 continue;

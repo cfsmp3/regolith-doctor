@@ -3,12 +3,16 @@
 //!
 //! For each installed session: the `exec`/`exec_always` lines and the
 //! `exec` bindings of the user's own window manager files, and, for i3,
-//! the lines of `~/.xprofile` and `~/.xsessionrc` that start in the first
-//! column. In i3, GNOME Flashback re-applies its own layout over such a
-//! command (warning); in sway, the command reaches only Xwayland's outputs
-//! (warning). A binding that only switches one output off or on is info.
+//! the first-column lines of the X11 login scripts the root's start-up
+//! family sources (`~/.xprofile` and `~/.xsessionrc` on the Xsession
+//! family, none on the Xinit family; see
+//! [`X11Startup::login_scripts`]). In i3, GNOME Flashback re-applies its
+//! own layout over such a command (warning); in sway, the command reaches
+//! only Xwayland's outputs (warning). A binding that only switches one
+//! output off or on is info.
 
 use doctor_core::fix::Proposal;
+use doctor_core::session::X11Startup;
 use doctor_core::wm::lines::{split_args, strip_quotes};
 use doctor_core::wm::{self, Config, Role, World};
 use doctor_core::{CheckError, FixClass, FsError, RootFs, Session, Severity};
@@ -16,16 +20,14 @@ use doctor_core::{CheckError, FixClass, FsError, RootFs, Session, Severity};
 use super::XrandrLayouts;
 use crate::desktop::{Desktop, at, finding};
 
-/// The X session start files, inside the home (KBD-003's).
-const X_START_FILES: [&str; 2] = [".xprofile", ".xsessionrc"];
-
-/// Commands beginning at the first column of the user's X startup files.
+/// Commands beginning at the first column of the user's X11 login scripts,
+/// those of the root's start-up family.
 pub(crate) fn x_start_lines(
     fs: &RootFs,
     home: &str,
     mut visit: impl FnMut(&str, u32, &str),
 ) -> Result<(), FsError> {
-    for name in X_START_FILES {
+    for name in X11Startup::login_scripts_of(fs)? {
         let path = format!("{home}/{name}");
         let Some(bytes) = fs.read(&path)? else {
             continue;
@@ -181,7 +183,8 @@ pub(crate) enum Source {
     Exec,
     /// An `exec` binding of a home file.
     Binding,
-    /// A line of `~/.xprofile` or `~/.xsessionrc` (i3 only).
+    /// A line of an X11 login script of the root's start-up family:
+    /// `~/.xprofile` or `~/.xsessionrc` on the Xsession family (i3 only).
     StartFile,
 }
 

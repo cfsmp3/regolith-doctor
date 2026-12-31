@@ -600,3 +600,118 @@ fn fedora_keyboard_parity_uses_the_console_before_the_xorg_fallback() {
         [("i3", "/home/user/.Xmodmap", None)]
     );
 }
+
+#[test]
+fn xinit_keymap_options_report_each_source_on_its_own_line() {
+    const SYSTEM: &str = "/etc/X11/Xkbmap";
+    const USER: &str = "/home/user/.Xkbmap";
+    const XORG: &str = "/etc/X11/xorg.conf.d/00-keyboard.conf";
+    let tree = Tree::new("xinit-option-origins");
+    tree.remove("/var/lib/dpkg/status")
+        .file("/etc/os-release", "ID=fedora\nVERSION_ID=45\n")
+        .file("/etc/X11/xinit/xinitrc-common", "")
+        .file(
+            XORG,
+            "Section \"InputClass\"\nOption \"XkbLayout\" \"us\"\nOption \"XkbOptions\" \"grp:ctrl_space_toggle\"\nEndSection\n",
+        )
+        .file(SYSTEM, "\n-layout fr -option grp:win_space_toggle,compose:ralt\n")
+        .file(USER, "\n\n-option grp:alt_space_toggle\n")
+        .file(
+            I3,
+            "bindsym Mod4+space exec xterm\nbindsym Mod1+space exec xterm\nbindsym Control+space exec xterm\n",
+        );
+    let found = findings(&tree, "KBD-001");
+    assert_eq!(
+        source_lines(&found),
+        [
+            ("i3", SYSTEM, Some(2)),
+            ("i3", XORG, Some(3)),
+            ("i3", USER, Some(3))
+        ]
+    );
+    for (finding, (path, option)) in found.iter().zip([
+        (SYSTEM, "grp:win_space_toggle"),
+        (XORG, "grp:ctrl_space_toggle"),
+        (USER, "grp:alt_space_toggle"),
+    ]) {
+        let message = finding["message"].as_str().unwrap();
+        assert!(
+            message.contains(path) && message.contains(option),
+            "{finding}"
+        );
+    }
+    assert_eq!(
+        found[0]["evidence"][0]["note"],
+        "-option grp:win_space_toggle,compose:ralt"
+    );
+    let out = tree.doctor(&["check", "--id", "KBD-001"]);
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(text.contains(&format!("XkbOptions in {XORG}")), "{text}");
+    assert!(text.contains(&format!("{SYSTEM}:2")), "{text}");
+    assert!(text.contains(&format!("{USER}:3")), "{text}");
+
+    tree.file("/etc/vconsole.conf", "XKBMODEL=pc104\n")
+        .file(USER, "-variant azerty\n");
+    let found = findings(&tree, "KBD-001");
+    assert_eq!(source_lines(&found), [("i3", SYSTEM, Some(2))]);
+    let found = findings(&tree, "KBD-003");
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(source_lines(&found), [("i3", SYSTEM, Some(2))]);
+    let origin = format!("fr(azerty) from xkbmap ({SYSTEM}:2)");
+    assert!(found[0]["message"].as_str().unwrap().contains(&origin));
+    let out = tree.doctor(&["check", "--id", "KBD-003"]);
+    assert!(String::from_utf8(out.stdout).unwrap().contains(&origin));
+}
+
+#[test]
+fn xinit_remap_checks_name_all_keymaps_and_ignore_stock_xmodmap() {
+    const SYSTEM_MAP: &str = "/etc/X11/Xkbmap";
+    const USER_MAP: &str = "/home/user/.Xkbmap";
+    const SYSTEM_REMAP: &str = "/etc/X11/Xmodmap";
+    const USER_REMAP: &str = "/home/user/.Xmodmap";
+    let tree = Tree::new("xinit-remap-files");
+    schemas(&tree, true);
+    tree.remove("/var/lib/dpkg/status")
+        .file("/etc/os-release", "ID=fedora\nVERSION_ID=45\n")
+        .file("/etc/X11/xinit/xinitrc-common", "")
+        .file(
+            FLASHBACK,
+            "[GNOME Session]\nRequiredComponents=gnome-flashback;regolith-x11;\n",
+        )
+        .file(
+            SYSTEM_REMAP,
+            "! Default Xmodmap\n\n  ! Add system mappings here\n",
+        );
+    assert!(findings(&tree, "KBD-013").is_empty());
+    tree.file(USER_REMAP, "clear Mod4\n");
+    assert_eq!(
+        source_lines(&findings(&tree, "KBD-013")),
+        [("i3", USER_REMAP, None)]
+    );
+
+    tree.file(SYSTEM_MAP, "fr\n").file(USER_MAP, "");
+    let found = findings(&tree, "KBD-012");
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0]["evidence"][0]["path"], SYSTEM_MAP);
+    assert_eq!(found[0]["evidence"][1]["path"], USER_MAP);
+    let found = findings(&tree, "KBD-013");
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(
+        found[0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("skipped because .Xkbmap is present")
+    );
+    assert_eq!(found[0]["evidence"][0]["path"], USER_REMAP);
+    assert_eq!(found[0]["evidence"][1]["path"], SYSTEM_MAP);
+    assert_eq!(found[0]["evidence"][2]["path"], USER_MAP);
+
+    tree.file(SYSTEM_REMAP, "! Default Xmodmap\nclear Lock\n");
+    let found = findings(&tree, "KBD-013");
+    assert_eq!(
+        source_lines(&found),
+        [("i3", SYSTEM_REMAP, None), ("i3", USER_REMAP, None)]
+    );
+    assert!(found.iter().all(|f| f["evidence"][1]["path"] == SYSTEM_MAP
+        && f["evidence"][2]["path"] == USER_MAP));
+}

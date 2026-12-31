@@ -166,6 +166,56 @@ fn text_names_where_each_session_got_its_layout() {
 }
 
 #[test]
+fn xinit_keyboard_shows_the_file_that_supplied_the_layout() {
+    let tree = Tree::new("xinit-keymap");
+    let system = "/etc/X11/Xkbmap";
+    let user = "/home/user/.Xkbmap";
+    tree.file("/etc/X11/xinit/xinitrc-common", "")
+        .file(system, "\n-layout fr\n")
+        .file(user, "-variant azerty\n");
+    let read = |path: &str, line: u32, layout: &str, variant: &str| {
+        let args = ["--home", "/home/user", "keyboard", "--session", "i3"];
+        let out = tree.doctor(&args);
+        assert!(out.status.success(), "{out:?}");
+        assert!(text(&out).starts_with(&format!("i3: from xkbmap ({path}:{line})\n")));
+        let out = tree.doctor(&[&["--json"], args.as_slice()].concat());
+        assert!(out.status.success(), "{out:?}");
+        let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        let session = &doc["sessions"]["i3"];
+        assert_eq!(
+            session["origin"],
+            serde_json::json!({ "kind": "xkbmap", "path": path, "line": line })
+        );
+        assert_eq!(session["rmlvo"]["layout"], layout);
+        assert_eq!(session["rmlvo"]["variant"], variant);
+    };
+    read(system, 2, "fr", "azerty");
+    tree.file(user, "\n\nus\n");
+    read(user, 3, "us", "");
+}
+
+#[test]
+fn xsession_keyboard_is_unchanged_by_system_and_user_xkbmaps() {
+    let tree = Tree::new("xsession-keymap");
+    tree.file("/etc/X11/Xsession.d/50x11-common_determine-startup", "");
+    let args = [
+        "--home",
+        "/home/user",
+        "--json",
+        "keyboard",
+        "--session",
+        "i3",
+    ];
+    let before = tree.doctor(&args);
+    assert!(before.status.success(), "{before:?}");
+    tree.file("/etc/X11/Xkbmap", "-layout fr\n")
+        .file("/home/user/.Xkbmap", "-layout fr -variant azerty\n");
+    let after = tree.doctor(&args);
+    assert!(after.status.success(), "{after:?}");
+    assert_eq!(after.stdout, before.stdout);
+}
+
+#[test]
 fn a_missing_or_unreadable_rules_file_is_an_error() {
     let tree = Tree::new("no-rules");
     std::fs::remove_file(tree.0.join("usr/share/X11/xkb/rules/evdev")).unwrap();

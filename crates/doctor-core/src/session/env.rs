@@ -509,8 +509,9 @@ pub fn profile_files(inputs: &Inputs, spec: &Spec) -> Result<Vec<String>, FsErro
             files.extend(system);
             files.extend(home(".profile"));
             files.push("/etc/xprofile".to_owned());
-            files.extend(home(".xprofile"));
-            files.extend(home(".xsessionrc"));
+            for rel in X11Startup::Xsession.login_scripts() {
+                files.extend(home(rel));
+            }
         }
         // xinitrc-common sources the locale and ~/.profile, then Xsession
         // starts the session with `exec -l $SHELL -c`.

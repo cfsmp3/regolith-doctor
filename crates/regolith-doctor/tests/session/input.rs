@@ -312,6 +312,14 @@ xinput set-float-prop "Mouse" "libinput Accel Speed" 0.5
         assert_eq!(lines(&at_path, path, "i3"), expected);
     }
     assert_eq!(found.len(), 12, "{found:?}");
+    tree.file("/etc/X11/xinit/xinitrc-common", "");
+    let xinit = findings(&tree, "INPUT-003");
+    let expected: Vec<_> = found
+        .into_iter()
+        .filter(|f| f["evidence"][0]["path"] != LOGIN)
+        .collect();
+    assert_eq!(xinit, expected);
+    tree.dir("/etc/X11/Xsession.d");
     tree.bytes(
         USER,
         &gvdb(&[(FLASHBACK, variant(&Value::Bool(false)))], &[]),
@@ -764,6 +772,8 @@ xinput set-prop "Mouse" "libinput Accel Profile Enabled" 0 1
         let item = manual.iter().find(|f| f["line"] == line).unwrap();
         assert!(item["command"].is_null(), "{item}");
     }
+    tree.file("/etc/X11/xinit/xinitrc-common", "");
+    assert!(findings(&tree, "INPUT-003").is_empty());
 }
 
 #[test]

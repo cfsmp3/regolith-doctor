@@ -1015,9 +1015,18 @@ The fix commands use these statuses:
 ```
 
 - `sessions` has a member per selected session, or the single member `explicit` for a `--layout` request, whose `origin` is `null`.
-- `origin.kind` is `gnome` (the GNOME input sources, with the database, override file or schema file their value comes from), `localed` (`/etc/default/keyboard`), `sway-type` (a `type:keyboard` input block), `sway-all` (an `input *` block), `environment` (`XKB_DEFAULT_*`) or `default` (`us`, with `path` and `line` `null`).
+- `origin.kind` is `gnome` (the GNOME input sources, with the database, override file or schema file their value comes from), `localed` (on dpkg systems `/etc/default/keyboard`, `line` that of `XKBLAYOUT`; on rpm systems such as Fedora the file localed keeps the layout in, `/etc/vconsole.conf` when it assigns any `XKB*` key, else `/etc/X11/xorg.conf.d/00-keyboard.conf`, `line` that of `XKBLAYOUT=` or `Option "XkbLayout"`; only that file is read, so a model it lacks shows as the default `pc105`), `xkbmap` (i3 on the Xinit start-up family: `/etc/X11/Xkbmap` or `~/.Xkbmap`, the file whose layout word set the layout last as the login's `setxkbmap` runs layer them over localed's settings, `line` that of the layout word; the text form is `xkbmap (<path>:<line>)`), `sway-type` (a `type:keyboard` input block), `sway-all` (an `input *` block), `environment` (`XKB_DEFAULT_*`) or `default` (`us`, with `path` and `line` `null`).
 - `rmlvo` has the defaults filled in; `kccgst` is what the rules turned it into.
 - Each layout has `keys`: every keycode from 8 up the layout gives a symbol, in numeric order (keycodes above 255, which xkeyboard-config names for newer keys such as KEY_SHUFFLE, exist for the sway session only: an X server stops at 255), to the keysyms of its levels 1 and 2, an empty level 2 left out (`0` for an empty level 1); a layout that cannot be compiled (no symbols file or section, or an empty name inside the list, as the first of `,us`) has `keys` `null` and an `error`, and the other layouts are still compiled.
+
+On the Xinit (Fedora) start-up family the i3 member follows the login's keymap files. Say `/etc/X11/Xkbmap` holds `fr` on its first line and `-option ctrl:nocaps` on its second, and `~/.Xkbmap` holds `-layout de -variant nodeadkeys`: the login applies the system file and then the user's, so `keyboard --session i3` starts with
+
+```
+i3: from xkbmap (<home>/.Xkbmap:1)
+  rules evdev, model pc105, layout de, variant nodeadkeys, options ctrl:nocaps
+```
+
+and the JSON origin is `{ "kind": "xkbmap", "path": "<home>/.Xkbmap", "line": 1 }`. The user's file gave the layout and variant, so the origin moved to it; it gave no options, so the system file's `ctrl:nocaps` stayed. The same files on the Xsession (Debian) family leave the i3 member at localed's file or `us`.
 
 Other keys may be added to these documents.
 
